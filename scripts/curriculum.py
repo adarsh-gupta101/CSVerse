@@ -112,17 +112,37 @@ track("distributed-systems", "Distributed Systems", "Consistency, consensus, clo
   ("Data", ["distributed-transactions", "crdts-and-eventual-consistency", "stream-processing"]),
 ])
 
-track("java", "Java & the JVM", "Java from syntax to the JVM internals — GC, JIT, memory model, concurrency.",
-  "Modern Java end to end: the language and OOP model, collections and generics, exceptions, streams and lambdas — and deep dives into how the JVM loads, verifies, JIT-compiles and garbage-collects your code, plus the Java Memory Model and concurrency, including virtual threads.",
+track("java", "Java", "The complete Java guide — syntax to the JVM, collections, streams, concurrency, tooling and interviews.",
+  "A one-stop guide to Java: the language from variables and control flow through OOP, generics, collections, lambdas and streams; the core APIs for strings, dates, I/O and numbers; modern Java (records, sealed types, pattern matching, modules); how the JVM loads, compiles and garbage-collects code; concurrency from threads to virtual threads; the build, test and logging ecosystem; and focused interview preparation.",
   "coffee", "#e76f00", "Languages & Runtimes", 12, [
-  ("The Language", ["java-basics", "java-oop", "java-collections", "java-generics", "java-exceptions", "java-streams-and-lambdas", "modern-java"]),
-  ("The JVM", ["jvm-architecture", "class-loading", "jvm-memory-and-gc", "jit-compilation"]),
-  ("Concurrency", ["java-concurrency", "java-memory-model", "virtual-threads"]),
+  ("Getting Started", ["java-introduction", "java-basics", "variables-and-data-types", "operators-and-expressions", "control-flow", "methods", "arrays", "strings-in-depth"]),
+  ("Object-Oriented Java", ["java-oop", "classes-and-objects", "encapsulation-and-access-control", "inheritance-and-polymorphism", "abstract-classes-and-interfaces", "nested-and-anonymous-classes", "enums-in-depth", "records-and-sealed-classes", "object-class-methods"]),
+  ("Core APIs", ["java-exceptions", "exception-handling-in-practice", "java-optional", "date-and-time-api", "java-io-and-nio", "regular-expressions", "math-and-bigdecimal"]),
+  ("Collections & Generics", ["java-collections", "lists-in-depth", "hashmap-internals", "sets-queues-and-deques", "comparable-and-comparator", "iterators-and-collection-utilities", "java-generics"]),
+  ("Functional Java", ["lambdas-and-functional-interfaces", "java-streams-and-lambdas", "stream-api-in-depth"]),
+  ("Modern & Advanced Java", ["modern-java", "pattern-matching", "annotations-and-reflection", "java-modules"]),
+  ("The JVM", ["jvm-architecture", "class-loading", "bytecode-and-class-files", "jvm-memory-and-gc", "jit-compilation", "jvm-tuning-and-troubleshooting", "graalvm-and-native-image"]),
+  ("Concurrency", ["threads-and-thread-lifecycle", "java-concurrency", "synchronization-and-locks", "java-memory-model", "executors-and-thread-pools", "completablefuture", "concurrent-collections-and-atomics", "virtual-threads"]),
+  ("Tooling & Ecosystem", ["maven-and-gradle", "testing-with-junit-and-mockito", "logging-in-java", "jdbc"]),
+  ("Mastery & Interviews", ["effective-java-practices", "java-for-coding-interviews", "java-interview-questions"]),
+])
+
+track("spring", "Spring & Spring Boot", "IoC, DI, Boot auto-configuration, REST APIs, JPA, transactions, security, testing and microservices.",
+  "Spring from first principles to production: the IoC container and dependency injection, beans, configuration and AOP; how Spring Boot's starters and auto-configuration work; building REST APIs with Spring MVC and WebFlux; data access with JDBC, JPA, Hibernate and Spring Data; transactions; Spring Security with JWT and OAuth2; testing; Actuator and observability; messaging, microservices and deployment; and interview preparation.",
+  "leaf", "#6db33f", "Languages & Runtimes", 13, [
+  ("Spring Fundamentals", ["spring-introduction", "ioc-and-dependency-injection", "spring-beans-and-lifecycle", "spring-configuration", "spring-aop"]),
+  ("Spring Boot", ["spring-boot-introduction", "spring-boot-auto-configuration", "spring-boot-configuration"]),
+  ("Building Web APIs", ["spring-mvc-and-rest-controllers", "validation-and-error-handling", "rest-clients", "spring-webflux"]),
+  ("Data Access", ["spring-jdbc-and-migrations", "jpa-and-hibernate", "spring-data-jpa", "spring-transactions", "spring-caching"]),
+  ("Security", ["spring-security-fundamentals", "jwt-and-oauth2"]),
+  ("Testing", ["testing-spring-boot"]),
+  ("Production & Microservices", ["actuator-and-observability", "scheduling-and-async", "messaging-with-kafka-and-rabbitmq", "spring-cloud-and-microservices", "deploying-spring-boot"]),
+  ("Projects & Interviews", ["build-a-rest-api-with-spring-boot", "spring-interview-questions"]),
 ])
 
 track("javascript", "JavaScript & TypeScript", "Closures, prototypes, the event loop, V8 internals and TypeScript.",
   "JavaScript as it really works: types and coercion, scope and closures, this, prototypes, the event loop, promises and async/await, modules, how V8 parses and optimises your code — and TypeScript's type system.",
-  "braces", "#f0b400", "Languages & Runtimes", 13, [
+  "braces", "#f0b400", "Languages & Runtimes", 14, [
   ("Core Language", ["js-basics", "types-and-coercion", "scope-closures-hoisting", "this-keyword", "prototypes-and-classes"]),
   ("Async", ["event-loop", "promises-and-async-await"]),
   ("Runtime & Ecosystem", ["v8-engine-internals", "modules", "nodejs-internals"]),
@@ -131,7 +151,7 @@ track("javascript", "JavaScript & TypeScript", "Closures, prototypes, the event 
 
 track("python", "Python", "Pythonic code and CPython internals — data model, GIL, generators, async.",
   "Python from idioms to internals: the data model and dunder methods, how CPython compiles to bytecode, reference counting and the GIL, iterators and generators, decorators, context managers, asyncio and typing.",
-  "feather", "#3776ab", "Languages & Runtimes", 14, [
+  "feather", "#3776ab", "Languages & Runtimes", 15, [
   ("The Language", ["python-basics", "python-data-structures", "python-functions-and-decorators", "python-oop-and-data-model", "iterators-and-generators"]),
   ("Internals", ["cpython-internals", "python-memory-and-gil"]),
   ("Advanced", ["python-concurrency-and-asyncio", "python-typing", "python-packaging"]),
@@ -139,7 +159,7 @@ track("python", "Python", "Pythonic code and CPython internals — data model, G
 
 track("rust", "Rust", "Ownership, borrowing, lifetimes, traits — memory safety without GC.",
   "Rust's big idea — memory safety without a garbage collector — explained from scratch: ownership, borrowing and lifetimes, structs, enums and pattern matching, traits and generics, error handling, smart pointers, fearless concurrency and async.",
-  "cog", "#ce422b", "Languages & Runtimes", 15, [
+  "cog", "#ce422b", "Languages & Runtimes", 16, [
   ("Foundations", ["rust-basics", "ownership", "borrowing-and-lifetimes", "structs-enums-and-matching"]),
   ("Abstractions", ["traits-and-generics", "error-handling-in-rust", "smart-pointers"]),
   ("Concurrency", ["fearless-concurrency", "async-rust"]),
@@ -147,7 +167,7 @@ track("rust", "Rust", "Ownership, borrowing, lifetimes, traits — memory safety
 
 track("compilers", "Compilers & Interpreters", "Lexing, parsing, ASTs, IR, optimisation, codegen and GC.",
   "How programming languages are implemented: lexers, parsers and grammars, abstract syntax trees, type checking, intermediate representations, optimisation passes, code generation, interpreters and virtual machines, and garbage collection algorithms.",
-  "function", "#64748b", "Languages & Runtimes", 16, [
+  "function", "#64748b", "Languages & Runtimes", 17, [
   ("Front End", ["compiler-overview", "lexical-analysis", "parsing", "semantic-analysis"]),
   ("Middle & Back End", ["intermediate-representation-and-optimization", "code-generation"]),
   ("Runtimes", ["interpreters-and-vms", "garbage-collection-algorithms"]),
@@ -155,7 +175,7 @@ track("compilers", "Compilers & Interpreters", "Lexing, parsing, ASTs, IR, optim
 
 track("web", "Web Development", "HTML, CSS, browsers, React, Node, APIs, auth, security and performance.",
   "Building for the web from scratch: semantic HTML, modern CSS layout, how browsers render pages, JavaScript in the browser, React and state, servers with Node, REST and GraphQL APIs, authentication, web security, performance and rendering strategies.",
-  "globe", "#3b82f6", "Web & Cloud", 17, [
+  "globe", "#3b82f6", "Web & Cloud", 18, [
   ("Frontend Foundations", ["html", "css-fundamentals", "css-layout", "browser-rendering", "dom-and-events"]),
   ("Frameworks", ["react-fundamentals", "react-state-and-hooks", "rendering-strategies"]),
   ("Backend", ["backend-fundamentals", "rest-and-graphql", "authentication"]),
@@ -164,7 +184,7 @@ track("web", "Web Development", "HTML, CSS, browsers, React, Node, APIs, auth, s
 
 track("devops", "DevOps & Cloud", "Linux, Git, Docker, Kubernetes, CI/CD, cloud and infrastructure as code.",
   "Shipping and running software: Linux and the shell, Git internals, Docker and containers, Kubernetes, CI/CD pipelines, cloud fundamentals, infrastructure as code, and monitoring.",
-  "cloud", "#0ea5e9", "Web & Cloud", 18, [
+  "cloud", "#0ea5e9", "Web & Cloud", 19, [
   ("Tools", ["linux-essentials", "git", "docker"]),
   ("Platforms", ["kubernetes", "cloud-fundamentals", "serverless-and-edge"]),
   ("Delivery", ["ci-cd", "infrastructure-as-code", "monitoring-and-sre"]),
@@ -172,7 +192,7 @@ track("devops", "DevOps & Cloud", "Linux, Git, Docker, Kubernetes, CI/CD, cloud 
 
 track("aws", "AWS", "EC2, S3, Lambda, VPC, IAM, DynamoDB, RDS and how to architect on Amazon Web Services.",
   "Amazon Web Services in practice: the global infrastructure and IAM, compute with EC2, containers and Lambda, storage with S3 and EBS, databases with RDS, Aurora and DynamoDB, networking with VPC, Route 53 and CloudFront, messaging and event-driven architecture, infrastructure as code, observability, security, cost and the Well-Architected Framework.",
-  "cloudcog", "#f59e0b", "Web & Cloud", 19, [
+  "cloudcog", "#f59e0b", "Web & Cloud", 20, [
   ("Getting Started", ["aws-fundamentals", "iam"]),
   ("Compute", ["ec2", "load-balancing-and-auto-scaling", "lambda", "containers-on-aws"]),
   ("Storage & Databases", ["s3", "ebs-and-efs", "rds-and-aurora", "dynamodb"]),
@@ -183,7 +203,7 @@ track("aws", "AWS", "EC2, S3, Lambda, VPC, IAM, DynamoDB, RDS and how to archite
 
 track("ai", "AI & Machine Learning", "From linear regression to transformers, LLMs, embeddings and RAG.",
   "Machine learning from first principles: the maths you actually need, core supervised and unsupervised algorithms, neural networks and backpropagation, CNNs and RNNs, attention and transformers, large language models, embeddings and retrieval-augmented generation, and running ML in production.",
-  "brain", "#d946ef", "AI & Security", 20, [
+  "brain", "#d946ef", "AI & Security", 21, [
   ("Foundations", ["what-is-machine-learning", "math-for-ml", "linear-and-logistic-regression", "gradient-descent"]),
   ("Classical ML", ["classical-ml-algorithms", "model-evaluation"]),
   ("Deep Learning", ["neural-networks", "backpropagation", "cnns", "rnns-and-sequence-models"]),
@@ -192,7 +212,7 @@ track("ai", "AI & Machine Learning", "From linear regression to transformers, LL
 
 track("cryptography", "Cryptography & Security", "Hashing, AES, RSA, ECC, signatures, TLS and common attacks.",
   "The cryptography behind every secure system, without hand-waving: hashes, symmetric ciphers and modes, MACs, public-key crypto with RSA, Diffie-Hellman and elliptic curves, signatures, certificates and PKI, password storage, and the attacks that break real systems.",
-  "lock", "#10b981", "AI & Security", 21, [
+  "lock", "#10b981", "AI & Security", 22, [
   ("Foundations", ["intro-to-cryptography", "hash-functions", "symmetric-encryption", "block-cipher-modes", "macs-and-authenticated-encryption"]),
   ("Public Key", ["public-key-cryptography", "rsa", "diffie-hellman-and-ecc", "digital-signatures", "pki-and-certificates"]),
   ("Applied", ["password-storage", "common-attacks"]),
@@ -200,14 +220,14 @@ track("cryptography", "Cryptography & Security", "Hashing, AES, RSA, ECC, signat
 
 track("theory", "Math & Theory", "Discrete math, probability, automata, computability and P vs NP.",
   "The mathematical foundations of computer science: logic and proofs, sets and functions, combinatorics, probability, graph theory, automata and formal languages, computability and complexity theory.",
-  "sigma", "#7c3aed", "Theory", 22, [
+  "sigma", "#7c3aed", "Theory", 23, [
   ("Discrete Math", ["logic-and-proofs", "sets-relations-functions", "combinatorics", "probability", "graph-theory"]),
   ("Theory of Computation", ["automata-and-regular-languages", "context-free-grammars", "turing-machines-and-computability", "complexity-classes"]),
 ])
 
 track("software-engineering", "Engineering Practice", "SDLC, agile, testing, code review, versioning and debugging.",
   "How professional software gets built: development lifecycles and agile, requirements, version control workflows, testing strategy, code review, clean code, debugging, documentation, and working effectively on a team.",
-  "git", "#f43f5e", "Engineering Practice", 23, [
+  "git", "#f43f5e", "Engineering Practice", 24, [
   ("Process", ["sdlc-and-agile", "requirements-and-estimation"]),
   ("Code Quality", ["clean-code", "testing", "code-review", "debugging"]),
   ("Shipping", ["version-control-workflows", "semantic-versioning-and-releases", "documentation"]),
