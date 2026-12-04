@@ -170,9 +170,20 @@ track("devops", "DevOps & Cloud", "Linux, Git, Docker, Kubernetes, CI/CD, cloud 
   ("Delivery", ["ci-cd", "infrastructure-as-code", "monitoring-and-sre"]),
 ])
 
+track("aws", "AWS", "EC2, S3, Lambda, VPC, IAM, DynamoDB, RDS and how to architect on Amazon Web Services.",
+  "Amazon Web Services in practice: the global infrastructure and IAM, compute with EC2, containers and Lambda, storage with S3 and EBS, databases with RDS, Aurora and DynamoDB, networking with VPC, Route 53 and CloudFront, messaging and event-driven architecture, infrastructure as code, observability, security, cost and the Well-Architected Framework.",
+  "cloudcog", "#f59e0b", "Web & Cloud", 19, [
+  ("Getting Started", ["aws-fundamentals", "iam"]),
+  ("Compute", ["ec2", "load-balancing-and-auto-scaling", "lambda", "containers-on-aws"]),
+  ("Storage & Databases", ["s3", "ebs-and-efs", "rds-and-aurora", "dynamodb"]),
+  ("Networking", ["vpc", "route-53-and-cloudfront"]),
+  ("Integration", ["sqs-sns-and-eventbridge", "api-gateway-and-step-functions"]),
+  ("Operations", ["cloudformation-and-cdk", "cloudwatch-and-observability", "aws-security", "cost-optimization", "well-architected-and-architectures"]),
+])
+
 track("ai", "AI & Machine Learning", "From linear regression to transformers, LLMs, embeddings and RAG.",
   "Machine learning from first principles: the maths you actually need, core supervised and unsupervised algorithms, neural networks and backpropagation, CNNs and RNNs, attention and transformers, large language models, embeddings and retrieval-augmented generation, and running ML in production.",
-  "brain", "#d946ef", "AI & Security", 19, [
+  "brain", "#d946ef", "AI & Security", 20, [
   ("Foundations", ["what-is-machine-learning", "math-for-ml", "linear-and-logistic-regression", "gradient-descent"]),
   ("Classical ML", ["classical-ml-algorithms", "model-evaluation"]),
   ("Deep Learning", ["neural-networks", "backpropagation", "cnns", "rnns-and-sequence-models"]),
@@ -181,7 +192,7 @@ track("ai", "AI & Machine Learning", "From linear regression to transformers, LL
 
 track("cryptography", "Cryptography & Security", "Hashing, AES, RSA, ECC, signatures, TLS and common attacks.",
   "The cryptography behind every secure system, without hand-waving: hashes, symmetric ciphers and modes, MACs, public-key crypto with RSA, Diffie-Hellman and elliptic curves, signatures, certificates and PKI, password storage, and the attacks that break real systems.",
-  "lock", "#10b981", "AI & Security", 20, [
+  "lock", "#10b981", "AI & Security", 21, [
   ("Foundations", ["intro-to-cryptography", "hash-functions", "symmetric-encryption", "block-cipher-modes", "macs-and-authenticated-encryption"]),
   ("Public Key", ["public-key-cryptography", "rsa", "diffie-hellman-and-ecc", "digital-signatures", "pki-and-certificates"]),
   ("Applied", ["password-storage", "common-attacks"]),
@@ -189,14 +200,14 @@ track("cryptography", "Cryptography & Security", "Hashing, AES, RSA, ECC, signat
 
 track("theory", "Math & Theory", "Discrete math, probability, automata, computability and P vs NP.",
   "The mathematical foundations of computer science: logic and proofs, sets and functions, combinatorics, probability, graph theory, automata and formal languages, computability and complexity theory.",
-  "sigma", "#7c3aed", "Theory", 21, [
+  "sigma", "#7c3aed", "Theory", 22, [
   ("Discrete Math", ["logic-and-proofs", "sets-relations-functions", "combinatorics", "probability", "graph-theory"]),
   ("Theory of Computation", ["automata-and-regular-languages", "context-free-grammars", "turing-machines-and-computability", "complexity-classes"]),
 ])
 
 track("software-engineering", "Engineering Practice", "SDLC, agile, testing, code review, versioning and debugging.",
   "How professional software gets built: development lifecycles and agile, requirements, version control workflows, testing strategy, code review, clean code, debugging, documentation, and working effectively on a team.",
-  "git", "#f43f5e", "Engineering Practice", 22, [
+  "git", "#f43f5e", "Engineering Practice", 23, [
   ("Process", ["sdlc-and-agile", "requirements-and-estimation"]),
   ("Code Quality", ["clean-code", "testing", "code-review", "debugging"]),
   ("Shipping", ["version-control-workflows", "semantic-versioning-and-releases", "documentation"]),

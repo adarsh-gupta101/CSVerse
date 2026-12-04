@@ -1,6 +1,6 @@
 # CSverse
 
-A text-first course covering computer science and software engineering: 22 tracks and 300 lessons, with diagrams, code in Java, Python and JS/TS, and interview Q&A. It is built with Next.js as a static export and served from Cloudflare Workers.
+A text-first course covering computer science and software engineering: 23 tracks and 319 lessons, with diagrams, code in Java, Python and JS/TS, and interview Q&A. It is built with Next.js as a static export and served from Cloudflare Workers.
 
 ## Commands
 

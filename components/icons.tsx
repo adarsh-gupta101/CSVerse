@@ -2,7 +2,7 @@ import {
   Binary, Boxes, Network, Cpu, Database, Server, Layers, Puzzle, Braces, Coffee, Globe, Brain, Lock, GitBranch, Cloud,
   Workflow, Sigma, Terminal, Route, Hash, Waypoints, Container, Shapes, MemoryStick, Rocket, Atom, GraduationCap, Target,
   Cog, KeyRound, Microchip, Orbit, Library, Blocks, Component, Feather, Box, SquareFunction, Shield, Bot, Compass, Trophy,
-  Zap, BookOpen, type LucideIcon,
+  Zap, BookOpen, CloudCog, type LucideIcon,
 } from "lucide-react";
 
 const ICONS: Record<string, LucideIcon> = {
@@ -12,7 +12,7 @@ const ICONS: Record<string, LucideIcon> = {
   container: Container, shapes: Shapes, memory: MemoryStick, rocket: Rocket, atom: Atom, grad: GraduationCap,
   target: Target, cog: Cog, key: KeyRound, chip: Microchip, orbit: Orbit, library: Library, blocks: Blocks,
   component: Component, feather: Feather, box: Box, function: SquareFunction, shield: Shield, bot: Bot,
-  compass: Compass, trophy: Trophy, zap: Zap, book: BookOpen,
+  compass: Compass, trophy: Trophy, zap: Zap, book: BookOpen, cloudcog: CloudCog,
 };
 
 export function Icon({ name, size = 18, className }: { name: string; size?: number; className?: string }) {
