@@ -1,0 +1,319 @@
+---
+title: "Project: Build a Production-Grade URL Shortener"
+description: Design, build, test and deploy a URL shortener end to end. Requirements and estimation, ID generation (counter with base62 versus hashing), schema, API, redirect path with caching, analytics pipeline, abuse protection, scaling, containerisation and a CI pipeline, with a working Python and FastAPI implementation.
+difficulty: intermediate
+tags: [project, url shortener, system design, fastapi, redis, postgresql, base62, caching, rate limiting, analytics, docker]
+---
+
+A URL shortener is the classic project because it is small enough to finish and rich enough to touch every layer: API design, data modelling, ID generation, caching, abuse prevention, analytics and deployment. You will build it, then reason about how it scales to billions of redirects. (Design-interview view: [system design basics](/system-design/back-of-the-envelope), [caching](/system-design/caching), [rate limiting](/system-design/rate-limiting).)
+
+## 1. Requirements
+
+**Functional**
+- `POST /links` creates a short link for a long URL (optional custom alias, optional expiry).
+- `GET /{code}` redirects (302 or 301) to the long URL.
+- `GET /links/{code}/stats` shows click counts.
+- Users can delete their links.
+
+**Non-functional**
+- Redirects must be **very fast** (p99 under 50 ms) and highly available; creation can be slower.
+- **Read-heavy**: assume 100 reads per write.
+- Short codes are **unguessable enough** and not trivially enumerable, collision free.
+- Abuse resistance (malware and phishing links, spam, scraping).
+
+### Back-of-the-envelope
+
+```text
+Writes: 100M new links/month  ->  ~40 writes/s average, ~400/s peak
+Reads : 100:1                 ->  ~4,000 redirects/s average, ~40,000/s peak
+Storage: 500 bytes/record x 100M/month x 5 years = ~3 TB  (fits in one sharded relational or key-value store)
+Code length: base62, 7 chars = 62^7 = 3.5 trillion codes, far more than 6 billion links
+Cache: 20% of links get 80% of traffic -> cache the hot ~20 GB working set in Redis
+```
+
+Conclusion: the redirect path is a **key-value lookup behind a cache**, a perfect fit for caching and horizontal scaling ([estimation technique](/system-design/back-of-the-envelope)).
+
+## 2. The core decision: generating short codes
+
+| Approach | How | Pros | Cons |
+| --- | --- | --- | --- |
+| **Hash the URL** (MD5/SHA, take 7 chars) | `base62(hash(url))[:7]` | Stateless, same URL gives same code | **Collisions** need handling; not unique per user; hash prefix reveals nothing but retries add complexity |
+| **Random** | 7 random base62 chars, retry on conflict | Unguessable, simple | Collision check per insert (cheap with a unique index) |
+| **Counter + base62** | Auto-increment ID encoded in base62 | No collisions, tiny codes, trivial | **Sequential and enumerable** (easily scraped), single counter bottleneck |
+| **Counter + permutation / Feistel** | Encode a counter after a reversible scramble | No collisions and not sequential-looking | A bit more code |
+| **Pre-generated key service** | Separate service hands out unused keys in batches | Fast, no collision logic at write time | Another component to run |
+
+A sound production choice: a **distributed counter** (database sequence, or Snowflake-style IDs) passed through a **reversible scramble** and encoded in base62. For this project we use a database sequence plus base62 for clarity and mention scrambling as a hardening step.
+
+```python
+ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+
+def encode(n: int) -> str:
+    if n == 0: return ALPHABET[0]
+    out = []
+    while n:
+        n, r = divmod(n, 62)
+        out.append(ALPHABET[r])
+    return "".join(reversed(out))
+
+def decode(s: str) -> int:
+    n = 0
+    for ch in s: n = n * 62 + ALPHABET.index(ch)
+    return n
+
+# Hardening: make codes non-sequential with a reversible bijection (here a simple multiplicative scramble)
+MOD = 62 ** 7
+MULT = 2_654_435_761          # must be coprime with MOD
+INV  = pow(MULT, -1, MOD)
+def scramble(n: int) -> int: return (n * MULT) % MOD
+def unscramble(n: int) -> int: return (n * INV) % MOD
+```
+
+## 3. Data model
+
+```sql
+CREATE TABLE links (
+  id          BIGSERIAL PRIMARY KEY,
+  code        VARCHAR(16) UNIQUE NOT NULL,
+  long_url    TEXT NOT NULL,
+  owner_id    BIGINT,
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+  expires_at  TIMESTAMPTZ,
+  is_disabled BOOLEAN NOT NULL DEFAULT false
+);
+CREATE INDEX idx_links_owner ON links(owner_id, created_at DESC);
+
+-- Clicks are append-only and high volume: keep them OUT of the hot table
+CREATE TABLE click_events (
+  code        VARCHAR(16) NOT NULL,
+  ts          TIMESTAMPTZ NOT NULL,
+  country     CHAR(2),
+  referrer    TEXT,
+  user_agent  TEXT
+) PARTITION BY RANGE (ts);        -- or send to a columnar / time-series store
+```
+
+The lookup `code -> long_url` is a primary-key-style read, ideal for Redis, DynamoDB or a sharded SQL table ([indexing](/databases/indexing), [SQL vs NoSQL](/system-design/choosing-a-database)).
+
+## 4. API and redirect semantics
+
+| Status | Meaning | Trade-off |
+| --- | --- | --- |
+| **301 Moved Permanently** | Browsers and proxies cache it | Fewer hits on your server, but **you lose click analytics** and cannot change the target |
+| **302 / 307 Found** | Not cached | Every click hits you: accurate analytics, editable, more load |
+
+Choose 302 when you need analytics or editable links (usual), 301 for pure performance.
+
+## 5. Implementation (FastAPI, PostgreSQL, Redis)
+
+```python
+# app/main.py
+import os, re, time, secrets
+from datetime import datetime, timedelta, timezone
+from urllib.parse import urlparse
+import asyncpg, redis.asyncio as redis
+from fastapi import FastAPI, HTTPException, Request, Depends
+from fastapi.responses import RedirectResponse
+from pydantic import BaseModel, HttpUrl, Field
+
+app = FastAPI()
+pool: asyncpg.Pool; cache: redis.Redis
+
+@app.on_event("startup")
+async def startup():
+    global pool, cache
+    pool = await asyncpg.create_pool(os.environ["DATABASE_URL"], min_size=2, max_size=10)
+    cache = redis.from_url(os.environ["REDIS_URL"], decode_responses=True)
+
+class CreateLink(BaseModel):
+    url: HttpUrl
+    alias: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{3,32}$")
+    ttl_days: int | None = Field(default=None, ge=1, le=3650)
+
+BLOCKED_HOSTS = {"localhost", "127.0.0.1", "0.0.0.0", "169.254.169.254"}
+
+def validate_target(url: str) -> None:
+    p = urlparse(url)
+    if p.scheme not in ("http", "https"):
+        raise HTTPException(422, "only http and https links are allowed")     # block javascript:, data:, file:
+    if p.hostname in BLOCKED_HOSTS or (p.hostname or "").endswith(".internal"):
+        raise HTTPException(422, "target not allowed")
+    if len(url) > 2048:
+        raise HTTPException(422, "url too long")
+
+async def rate_limit(request: Request, limit=30, window=60):
+    key = f"rl:{request.client.host}:{int(time.time() // window)}"
+    n = await cache.incr(key)
+    if n == 1: await cache.expire(key, window)
+    if n > limit: raise HTTPException(429, "slow down", headers={"Retry-After": str(window)})
+
+@app.post("/links", status_code=201, dependencies=[Depends(rate_limit)])
+async def create(body: CreateLink):
+    validate_target(str(body.url))
+    expires = datetime.now(timezone.utc) + timedelta(days=body.ttl_days) if body.ttl_days else None
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            if body.alias:
+                try:
+                    await conn.execute("INSERT INTO links(code,long_url,expires_at) VALUES($1,$2,$3)", body.alias, str(body.url), expires)
+                except asyncpg.UniqueViolationError:
+                    raise HTTPException(409, "alias already taken")
+                code = body.alias
+            else:
+                n = await conn.fetchval("SELECT nextval('links_id_seq')")
+                code = encode(scramble(n))
+                await conn.execute("INSERT INTO links(id,code,long_url,expires_at) VALUES($1,$2,$3,$4)", n, code, str(body.url), expires)
+    return {"code": code, "short_url": f"{os.environ['BASE_URL']}/{code}"}
+
+@app.get("/{code}")
+async def redirect(code: str, request: Request):
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", code): raise HTTPException(404)
+    target = await cache.get(f"u:{code}")                        # 1. cache-aside read
+    if target == "!":                                              # negative cache: stop DB hammering on junk codes
+        raise HTTPException(404)
+    if target is None:
+        row = await pool.fetchrow("SELECT long_url, expires_at, is_disabled FROM links WHERE code=$1", code)
+        if not row or row["is_disabled"] or (row["expires_at"] and row["expires_at"] < datetime.now(timezone.utc)):
+            await cache.set(f"u:{code}", "!", ex=60)
+            raise HTTPException(404)
+        target = row["long_url"]
+        await cache.set(f"u:{code}", target, ex=3600)
+    # 2. record the click without slowing the redirect: fire-and-forget to a stream
+    await cache.xadd("clicks", {"code": code, "ts": time.time(), "ref": request.headers.get("referer", ""), "ua": request.headers.get("user-agent", "")[:200]}, maxlen=1_000_000, approximate=True)
+    return RedirectResponse(target, status_code=302, headers={"Cache-Control": "no-store"})
+```
+
+Details worth noticing:
+- **Cache-aside with negative caching** protects the database from scanners requesting random codes.
+- Clicks go to a **Redis Stream** (or Kafka); a separate worker batches inserts, so the hot path stays fast ([queues](/system-design/message-queues)).
+- **URL validation** blocks dangerous schemes and internal targets; shorteners are abused for phishing and SSRF-style probing ([SSRF](/security/injection-xss-csrf-and-ssrf-deep-dive)).
+- A fixed-window rate limiter is shown for simplicity; a token bucket or sliding window is smoother ([rate limiter design](/system-design/design-rate-limiter)).
+
+### The analytics consumer
+
+```python
+# worker/clicks.py : consume the stream and bulk insert
+async def run():
+    last = "0"
+    while True:
+        batch = await cache.xread({"clicks": last}, count=500, block=5000)
+        if not batch: continue
+        rows = [(f["code"], datetime.fromtimestamp(float(f["ts"]), timezone.utc), f["ref"], f["ua"]) for _, msgs in batch for _, f in msgs]
+        async with pool.acquire() as c:
+            await c.executemany("INSERT INTO click_events(code,ts,referrer,user_agent) VALUES($1,$2,$3,$4)", rows)
+        last = batch[0][1][-1][0]          # production: use consumer groups with XACK for at-least-once delivery
+```
+
+Use consumer groups for scaling and acknowledgements, and aggregate into rollup tables (clicks per code per hour) for fast stats queries.
+
+## 6. Tests
+
+```python
+# tests/test_codes.py
+from app.main import encode, decode, scramble, unscramble
+import pytest
+
+@pytest.mark.parametrize("n", [0, 1, 61, 62, 12345678901])
+def test_base62_roundtrip(n): assert decode(encode(n)) == n
+
+def test_scramble_is_bijective_and_hides_order():
+    codes = [encode(scramble(i)) for i in range(1, 1000)]
+    assert len(set(codes)) == len(codes)                       # no collisions
+    assert all(unscramble(scramble(i)) == i for i in range(1, 1000))
+    assert codes != sorted(codes)                              # not sequential
+
+# tests/test_api.py (httpx + Testcontainers for Postgres and Redis)
+async def test_create_then_redirect(client):
+    r = await client.post("/links", json={"url": "https://example.com/a/very/long/path"})
+    assert r.status_code == 201
+    code = r.json()["code"]
+    r2 = await client.get(f"/{code}", follow_redirects=False)
+    assert r2.status_code == 302 and r2.headers["location"] == "https://example.com/a/very/long/path"
+
+async def test_rejects_dangerous_schemes(client):
+    assert (await client.post("/links", json={"url": "javascript:alert(1)"})).status_code == 422
+```
+
+Use real Postgres and Redis via Testcontainers for the API tests, and add a load test (k6) to prove the redirect SLO ([testing](/software-engineering/integration-contract-and-e2e-testing)).
+
+## 7. Containerise and run
+
+```dockerfile
+FROM python:3.12-slim AS base
+ENV PYTHONUNBUFFERED=1
+WORKDIR /app
+COPY requirements.txt . && RUN pip install --no-cache-dir -r requirements.txt
+COPY app ./app
+USER 10001
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "2"]
+```
+
+```yaml
+# docker-compose.yml for local development
+services:
+  api:    { build: ., ports: ["8000:8000"], environment: { DATABASE_URL: postgres://app:app@db/app, REDIS_URL: redis://cache:6379, BASE_URL: http://localhost:8000 }, depends_on: [db, cache] }
+  worker: { build: ., command: python -m worker.clicks, environment: { DATABASE_URL: postgres://app:app@db/app, REDIS_URL: redis://cache:6379 }, depends_on: [db, cache] }
+  db:     { image: postgres:16, environment: { POSTGRES_USER: app, POSTGRES_PASSWORD: app, POSTGRES_DB: app }, volumes: [pgdata:/var/lib/postgresql/data] }
+  cache:  { image: redis:7 }
+volumes: { pgdata: {} }
+```
+
+([Docker Compose](/containers/docker-compose), [Dockerfile practices](/containers/dockerfile-best-practices).)
+
+## 8. Scaling it up
+
+| Bottleneck | Evolution |
+| --- | --- |
+| Redirect latency and DB load | CDN or edge caching for hot codes (with 301 or short-TTL 302), larger Redis cluster, local in-process LRU in front of Redis |
+| Single DB write counter | Range allocation: each app server leases a block of 1,000 IDs from a counter service and hands them out locally; or Snowflake IDs ([distributed IDs](/system-design/consistent-hashing)) |
+| Storage size | Shard `links` by hash of `code`; move cold links to cheaper storage |
+| Global users | Multi-region read replicas or a globally replicated key-value store; route users to the nearest region ([multi-region](/aws/route-53-and-cloudfront)) |
+| Click volume | Kafka, a stream processor and a columnar store (ClickHouse) for analytics ([stream processing](/distributed-systems/stream-processing)) |
+| Abuse | URL reputation checks (Safe Browsing), per-user quotas, CAPTCHA on anonymous creation, takedown workflow, link preview or interstitial for flagged domains |
+| Availability | Stateless API behind a load balancer across AZs, Redis replicas with failover, DB with automatic failover ([load balancing](/system-design/load-balancing)) |
+
+## 9. Deployment and operations checklist
+
+1. CI: lint, unit and Testcontainers integration tests, image scan, push by digest ([pipelines](/cicd-tools/github-actions-advanced)).
+2. Kubernetes or ECS with readiness probes, HPA on CPU and request rate, rolling deploys ([progressive delivery](/cicd-tools/deployment-strategies-and-release-engineering)).
+3. Metrics: redirect rate, p50/p95/p99 latency, cache hit ratio, 404 ratio, queue lag; alert on SLO burn ([Prometheus](/cicd-tools/prometheus-and-grafana)).
+4. Backups and tested restore for the links database; link table is the crown jewel.
+5. Security: input validation, rate limits, no open redirect to internal hosts, admin endpoints protected, secrets in a manager ([cloud security](/security/cloud-and-infrastructure-security)).
+
+## Extensions to try
+
+- Custom domains per user, QR code generation, link-in-bio pages.
+- Expiring and one-time links, password-protected links.
+- Geo and device targeting, A/B redirect splits.
+- Public API with API keys and per-key quotas.
+- Replace the counter with a key-generation service and benchmark both.
+
+<Interview>
+<QA q="How do you generate unique short codes?" level="medium">
+Encode a unique integer from a database sequence or distributed ID generator in base62, optionally through a reversible scramble so codes are not sequential; alternatively use random codes with a unique constraint and retry. Hashing the URL requires collision handling and is not unique per user.
+</QA>
+<QA q="301 or 302 for redirects?" level="easy">
+301 is cached by browsers so it reduces load but loses analytics and editability; 302 or 307 is not cached, so every click reaches the service, which supports analytics and changing destinations.
+</QA>
+<QA q="How would you make redirects fast at global scale?" level="hard">
+Cache-aside with Redis and an in-process LRU, edge caching or CDN for hot links, read replicas or a globally replicated store near users, and keep analytics off the hot path with asynchronous event streaming.
+</QA>
+<QA q="How do you prevent abuse of a URL shortener?" level="medium">
+Validate and restrict schemes and targets, check reputation lists, rate limit and require authentication or CAPTCHA, monitor reports, support takedowns and consider interstitial warnings.
+</QA>
+<QA q="Why store click events separately from links?" level="medium">
+Clicks are high-volume append-only data with different access and retention patterns; separating them keeps the hot lookup table small, allows partitioning or a columnar store and avoids write contention on link rows.
+</QA>
+<QA q="How would you scale ID generation to many servers?" level="hard">
+Lease ranges of IDs to each server from a coordination service, use Snowflake-style time-based IDs with worker bits, or a dedicated key service, avoiding a per-write central bottleneck.
+</QA>
+</Interview>
+
+<KeyPoints>
+- Estimate first: read-heavy 100:1, a key-value lookup behind a cache is the heart of the system.
+- Generate codes with a unique counter encoded in base62 plus a reversible scramble, or random codes with a unique index.
+- Choose 302 for analytics and flexibility; record clicks asynchronously through a stream.
+- Use cache-aside with negative caching, validate targets, rate limit and plan for abuse.
+- Test code generation and the API with real Postgres and Redis; load test the redirect SLO.
+- Scale by range-leased IDs, sharding, edge caching, multi-region reads and a dedicated analytics pipeline.
+</KeyPoints>

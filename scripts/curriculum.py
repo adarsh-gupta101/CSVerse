@@ -190,6 +190,7 @@ track("web", "Web Development", "HTML, CSS, browsers, React, Node, APIs, auth, s
   "globe", "#3b82f6", "Web & Cloud", 18, [
   ("Frontend Foundations", ["html", "css-fundamentals", "css-layout", "browser-rendering", "dom-and-events"]),
   ("Frameworks", ["react-fundamentals", "react-state-and-hooks", "rendering-strategies"]),
+  ("React in Depth", ["react-performance-and-rendering-internals", "react-data-fetching-forms-and-routing", "nextjs-app-router-in-practice"]),
   ("Backend", ["backend-fundamentals", "rest-and-graphql", "authentication"]),
   ("Quality", ["web-security", "web-performance", "accessibility"]),
 ])
@@ -308,6 +309,13 @@ track("career", "Career & Interview Toolkit", "Interview strategy, behavioural a
   ("Strategy", ["interview-roadmap-and-strategy", "behavioral-interviews-star", "resume-and-portfolio"]),
   ("CS Fundamentals Q&A", ["os-interview-questions", "dbms-and-sql-interview-questions", "networking-interview-questions", "docker-and-kubernetes-interview-questions", "oop-and-core-cs-rapid-fire"]),
   ("Growth", ["offers-and-negotiation", "engineering-career-growth"]),
+])
+
+track("projects", "Build Real Systems", "Hands-on projects: URL shortener, mini Redis, job queue, real-time chat.",
+  "Learn by building. Four end-to-end projects that combine design, implementation, testing and operations: a production-grade URL shortener, a Redis-compatible server in Go, a reliable PostgreSQL job queue and scheduler, and a scalable WebSocket chat system.",
+  "blocks", "#14b8a6", "Interview Prep", 4.9, [
+  ("Backend Projects", ["project-url-shortener-end-to-end", "project-job-queue-and-scheduler"]),
+  ("Systems Projects", ["project-build-a-mini-redis", "project-realtime-chat-system"]),
 ])
 
 track("ai", "AI & Machine Learning", "From linear regression to transformers, LLMs, embeddings and RAG.",

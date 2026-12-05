@@ -1,0 +1,310 @@
+---
+title: "Project: Build a Reliable Job Queue and Scheduler"
+description: Build a durable background job system on PostgreSQL. Leasing jobs with SKIP LOCKED, visibility timeouts, retries with exponential backoff and jitter, dead-letter handling, idempotency, scheduled and recurring jobs, priorities, graceful shutdown, observability and when to use Redis, SQS or Kafka instead.
+difficulty: advanced
+tags: [project, job queue, scheduler, postgresql, skip locked, retries, backoff, idempotency, dead letter queue, worker, python, reliability]
+---
+
+Every real system needs background work: emails, image processing, webhooks, billing runs, reports. A job queue looks trivial ("put a message in a list") until you ask: what if a worker crashes mid-job? Two workers grab the same job? A job fails forever? The server restarts? This project builds a queue that answers those questions, using the database you already run. (Related: [message queues](/system-design/message-queues), [Node queues with BullMQ](/nodejs/nodejs-realtime-queues-and-microservices), [reliability patterns](/system-design/reliability-patterns).)
+
+## Requirements
+
+- **Durable**: jobs survive restarts and crashes.
+- **At-least-once delivery** with **retries**, exponential backoff and a maximum attempt count; permanent failures go to a **dead-letter** state.
+- **No double processing** by concurrent workers; stuck jobs are **recovered**.
+- **Scheduling**: run at a future time and on a recurring cron schedule.
+- **Priorities**, **delays**, **unique jobs** (deduplication) and **concurrency limits**.
+- Observable: queue depth, age of oldest job, failure rate.
+
+## Why PostgreSQL as a queue?
+
+For thousands of jobs per second (most applications), a database queue is excellent: **transactional enqueue** (the job is created in the same transaction as the business change, avoiding the dual-write problem), no extra infrastructure, easy inspection with SQL. Use Redis, SQS or Kafka when you need very high throughput, fan-out streaming or you already operate them ([when to switch](#when-to-use-something-else)).
+
+## 1. Schema
+
+```sql
+CREATE TYPE job_state AS ENUM ('queued', 'running', 'succeeded', 'failed', 'dead');
+
+CREATE TABLE jobs (
+  id            BIGSERIAL PRIMARY KEY,
+  queue         TEXT        NOT NULL DEFAULT 'default',
+  kind          TEXT        NOT NULL,                 -- handler name, e.g. 'send_email'
+  payload       JSONB       NOT NULL DEFAULT '{}',
+  state         job_state   NOT NULL DEFAULT 'queued',
+  priority      INT         NOT NULL DEFAULT 0,       -- higher runs first
+  run_at        TIMESTAMPTZ NOT NULL DEFAULT now(),   -- delay and retry scheduling
+  attempts      INT         NOT NULL DEFAULT 0,
+  max_attempts  INT         NOT NULL DEFAULT 5,
+  locked_by     TEXT,
+  locked_until  TIMESTAMPTZ,                          -- lease: visibility timeout
+  last_error    TEXT,
+  unique_key    TEXT,                                 -- deduplication
+  created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+  finished_at   TIMESTAMPTZ
+);
+
+-- The hot path: find the next runnable job
+CREATE INDEX jobs_runnable ON jobs (queue, priority DESC, run_at)
+  WHERE state = 'queued';
+
+-- Deduplicate only while a job is pending or running
+CREATE UNIQUE INDEX jobs_unique_active ON jobs (queue, unique_key)
+  WHERE unique_key IS NOT NULL AND state IN ('queued', 'running');
+```
+
+A **partial index** on `state = 'queued'` keeps the index tiny even with millions of finished rows ([indexing](/databases/indexing)). Plan to **delete or partition old finished jobs**.
+
+## 2. Enqueue
+
+```python
+# queue.py
+import json, psycopg
+from datetime import datetime, timedelta, timezone
+
+def enqueue(conn, kind, payload, *, queue="default", delay=0, priority=0, max_attempts=5, unique_key=None):
+    """Call inside the caller's transaction: the job commits or rolls back with the business data."""
+    run_at = datetime.now(timezone.utc) + timedelta(seconds=delay)
+    row = conn.execute(
+        """INSERT INTO jobs (queue, kind, payload, priority, run_at, max_attempts, unique_key)
+           VALUES (%s,%s,%s,%s,%s,%s,%s)
+           ON CONFLICT (queue, unique_key) WHERE unique_key IS NOT NULL AND state IN ('queued','running')
+           DO NOTHING RETURNING id""",
+        (queue, kind, json.dumps(payload), priority, run_at, max_attempts, unique_key)).fetchone()
+    return row[0] if row else None          # None means an identical job is already pending
+```
+
+```python
+with conn.transaction():                       # the order and its confirmation email commit atomically
+    conn.execute("INSERT INTO orders ...")
+    enqueue(conn, "send_receipt", {"order_id": order_id}, unique_key=f"receipt:{order_id}")
+```
+
+## 3. Claiming jobs safely: `FOR UPDATE SKIP LOCKED`
+
+The core problem: N workers polling the same table must never claim the same job. `SKIP LOCKED` lets each worker lock a different row and skip rows already locked by others, **without blocking**.
+
+```python
+CLAIM_SQL = """
+UPDATE jobs SET state = 'running', locked_by = %(worker)s,
+                locked_until = now() + make_interval(secs => %(lease)s),
+                attempts = attempts + 1
+WHERE id = (
+  SELECT id FROM jobs
+  WHERE queue = ANY(%(queues)s) AND state = 'queued' AND run_at <= now()
+  ORDER BY priority DESC, run_at
+  FOR UPDATE SKIP LOCKED
+  LIMIT 1
+)
+RETURNING id, kind, payload, attempts, max_attempts;
+"""
+
+def claim(conn, worker, queues, lease_seconds=60):
+    return conn.execute(CLAIM_SQL, {"worker": worker, "queues": queues, "lease": lease_seconds}).fetchone()
+```
+
+Because claiming is one atomic `UPDATE ... RETURNING`, a job is either claimed fully or not at all. The lease (`locked_until`) is the **visibility timeout**: it says "if I do not finish or extend this by then, assume I died".
+
+## 4. The worker loop
+
+```python
+import time, random, socket, signal, traceback, threading
+
+HANDLERS = {}
+def job(name):
+    def deco(fn): HANDLERS[name] = fn; return fn
+    return deco
+
+@job("send_receipt")
+def send_receipt(payload):
+    order = load_order(payload["order_id"])
+    if order.receipt_sent_at: return                      # IDEMPOTENT: safe if the job runs twice
+    mailer.send(order.email, render(order))
+    mark_receipt_sent(order.id)
+
+class Worker:
+    def __init__(self, dsn, queues=("default",), concurrency=4):
+        self.dsn, self.queues, self.name = dsn, list(queues), f"{socket.gethostname()}:{id(self)}"
+        self.stop = threading.Event()
+        self.sem = threading.Semaphore(concurrency)
+
+    def run(self):
+        signal.signal(signal.SIGTERM, lambda *_: self.stop.set())     # graceful shutdown
+        signal.signal(signal.SIGINT,  lambda *_: self.stop.set())
+        while not self.stop.is_set():
+            self.sem.acquire()
+            with psycopg.connect(self.dsn, autocommit=True) as conn:
+                j = claim(conn, self.name, self.queues)
+            if not j:
+                self.sem.release()
+                time.sleep(0.5 + random.random() * 0.5)       # idle poll with jitter (or use LISTEN/NOTIFY)
+                continue
+            threading.Thread(target=self.execute, args=j, daemon=False).start()
+        for _ in range(self.sem._value, 4): pass              # wait for in-flight jobs (join threads in real code)
+
+    def execute(self, job_id, kind, payload, attempts, max_attempts):
+        try:
+            HANDLERS[kind](payload)
+            self.finish(job_id, ok=True)
+        except Exception as e:
+            self.fail(job_id, attempts, max_attempts, traceback.format_exc(limit=3))
+        finally:
+            self.sem.release()
+```
+
+Use `LISTEN/NOTIFY` so workers wake immediately on enqueue instead of only polling, while keeping a slow poll as the safety net.
+
+### Retries with exponential backoff and jitter
+
+```python
+def backoff_seconds(attempt, base=5, cap=3600):
+    delay = min(cap, base * 2 ** (attempt - 1))
+    return delay * (0.5 + random.random() / 2)       # jitter: avoid thundering herds retrying at the same moment
+
+def fail(self, job_id, attempts, max_attempts, error):
+    with psycopg.connect(self.dsn, autocommit=True) as c:
+        if attempts >= max_attempts:
+            c.execute("UPDATE jobs SET state='dead', last_error=%s, finished_at=now(), locked_by=NULL WHERE id=%s", (error, job_id))
+        else:
+            c.execute("""UPDATE jobs SET state='queued', last_error=%s, locked_by=NULL, locked_until=NULL,
+                         run_at = now() + make_interval(secs => %s) WHERE id=%s""",
+                      (error, backoff_seconds(attempts), job_id))
+```
+
+Distinguish **retryable** (timeouts, 5xx, deadlocks) from **permanent** errors (validation failure, 404): raise a `PermanentError` to skip retries and dead-letter immediately. A **dead** job needs an owner: alert on dead count, provide a way to inspect and **requeue** after the bug is fixed.
+
+## 5. Recovering crashed workers: the reaper
+
+If a worker dies, its job stays `running` forever unless something notices the **expired lease**.
+
+```sql
+-- run every 30 seconds from any worker or a cron
+UPDATE jobs
+SET state = CASE WHEN attempts >= max_attempts THEN 'dead' ELSE 'queued' END,
+    locked_by = NULL, locked_until = NULL,
+    run_at = now(), last_error = coalesce(last_error, 'lease expired (worker crashed or hung)')
+WHERE state = 'running' AND locked_until < now();
+```
+
+For jobs longer than the lease, the worker must **heartbeat** (extend `locked_until` every lease/3). If a job outlives its lease without heartbeating, it may be run twice, which is exactly why handlers must be idempotent.
+
+## 6. Delivery semantics and idempotency
+
+- This design is **at-least-once**: a worker can finish the side effect then crash before marking success, so the job runs again.
+- **Exactly-once effects** require idempotent handlers: record a processed marker in the same transaction as the effect, use idempotency keys with external APIs (Stripe-style `Idempotency-Key`), conditional updates, upserts.
+- Never rely on "the job will only run once".
+
+```python
+def charge_customer(payload):
+    # pass a stable key so a retried job cannot double charge
+    payments.charge(amount=payload["amount"], customer=payload["customer"], idempotency_key=f"order-{payload['order_id']}")
+```
+
+## 7. Scheduling and recurring jobs
+
+**Delayed jobs** are just `run_at` in the future. **Recurring jobs** (cron) need care in a multi-instance deployment: exactly one scheduler tick must enqueue each occurrence.
+
+```sql
+CREATE TABLE schedules (
+  name TEXT PRIMARY KEY, cron TEXT NOT NULL, kind TEXT NOT NULL, payload JSONB DEFAULT '{}',
+  next_run TIMESTAMPTZ NOT NULL, enabled BOOLEAN DEFAULT true
+);
+```
+
+```python
+from croniter import croniter
+
+def tick(conn):
+    with conn.transaction():
+        for s in conn.execute("""SELECT name, cron, kind, payload, next_run FROM schedules
+                                 WHERE enabled AND next_run <= now() FOR UPDATE SKIP LOCKED""").fetchall():
+            enqueue(conn, s.kind, s.payload, unique_key=f"{s.name}:{s.next_run.isoformat()}")   # one job per occurrence
+            nxt = croniter(s.cron, s.next_run).get_next(datetime)
+            conn.execute("UPDATE schedules SET next_run=%s WHERE name=%s", (nxt, s.name))
+```
+
+`FOR UPDATE SKIP LOCKED` plus the unique key means that even if every instance runs `tick`, each occurrence is enqueued once. Decide a **missed-run policy** (run once on catch-up versus skip) and handle **time zones and DST** explicitly. Use leader election only if you need it ([leader election](/distributed-systems/leader-election-and-coordination)).
+
+## 8. Fairness, priorities and concurrency limits
+
+- **Priorities** can starve low-priority jobs; add **aging** (boost priority with wait time) or reserve worker capacity per queue (workers listening to specific queues).
+- **Rate-limit per tenant** or per downstream API (for example 10 emails per second): token bucket per key, or concurrency limits through advisory locks (`pg_try_advisory_lock(hash(key))`).
+- **Isolate noisy workloads** in separate queues and worker pools so a flood of reports cannot block password-reset emails.
+
+## 9. Observability
+
+```sql
+SELECT queue, state, count(*) FROM jobs GROUP BY 1, 2;                                  -- depth by state
+SELECT queue, now() - min(run_at) AS oldest_wait FROM jobs WHERE state='queued' AND run_at <= now() GROUP BY 1;   -- queue lag
+SELECT kind, count(*) FILTER (WHERE state='dead') AS dead, count(*) FILTER (WHERE state='succeeded') AS ok FROM jobs
+WHERE finished_at > now() - interval '1 hour' GROUP BY kind;
+```
+
+Export as metrics: **queue depth**, **age of the oldest runnable job** (the best health signal: it measures user-visible delay), processing duration histograms per kind, retry and dead rates. Alert on oldest-job age and dead count ([Prometheus](/cicd-tools/prometheus-and-grafana)). Propagate a trace context in the payload so a job links to the request that created it ([tracing](/cicd-tools/opentelemetry-and-distributed-tracing)). Include `job_id` and `attempt` in every log line.
+
+## 10. Testing the failure modes
+
+```python
+def test_two_workers_never_claim_same_job(db):
+    for i in range(200): enqueue(db, "noop", {"i": i})
+    claimed = run_concurrently(lambda: claim_all(db), workers=8)
+    ids = [j.id for batch in claimed for j in batch]
+    assert len(ids) == len(set(ids)) == 200            # no duplicates, nothing lost
+
+def test_crashed_worker_job_is_recovered(db, freeze_time):
+    enqueue(db, "noop", {}); j = claim(db, "w1", ["default"], lease_seconds=1)
+    freeze_time.advance(5); reap(db)
+    assert claim(db, "w2", ["default"]).id == j.id     # picked up again
+
+def test_backoff_then_dead_letter(db):
+    enqueue(db, "always_fails", {}, max_attempts=3)
+    for _ in range(3): run_one(db, advance_clock=True)
+    assert state_of(db) == "dead"
+
+def test_handler_is_idempotent(db):
+    send_receipt({"order_id": 1}); send_receipt({"order_id": 1})
+    assert mailer.sent_count(order_id=1) == 1
+```
+
+Inject faults: kill -9 workers during a load test and assert that every job still completes exactly once in effect ([chaos testing](/software-engineering/integration-contract-and-e2e-testing)).
+
+## When to use something else
+
+| Need | Better fit |
+| --- | --- |
+| 10k+ jobs per second, low latency | Redis-based (BullMQ, Sidekiq), SQS |
+| Event streaming with replay and many independent consumers | Kafka ([messaging](/system-design/message-queues)) |
+| Managed, no ops, AWS ecosystem | SQS with DLQ, EventBridge Scheduler, Step Functions for workflows ([AWS messaging](/aws/sqs-sns-and-eventbridge)) |
+| Complex multi-step workflows, long timers, human approval | A workflow engine (Temporal, Step Functions) |
+| Just cron | Kubernetes CronJob, with idempotent jobs ([K8s workloads](/containers/pods-and-workloads)) |
+
+Existing libraries implement this pattern well: **Oban** (Elixir), **Graphile Worker** and **pg-boss** (Node), **River** (Go), **Procrastinate** (Python), **Solid Queue** (Rails). Build it once to understand them, then use them.
+
+<Interview>
+<QA q="How do you stop two workers from processing the same job?" level="medium">
+Claim jobs atomically with a single UPDATE ... RETURNING driven by SELECT ... FOR UPDATE SKIP LOCKED, so each worker locks different rows without blocking. Still make handlers idempotent because crashes can cause redelivery.
+</QA>
+<QA q="What is a visibility timeout or lease?" level="medium">
+A time window during which a claimed job is hidden from other workers. If the worker does not complete or extend it, the job becomes available again, which recovers from crashes at the cost of possible duplicates.
+</QA>
+<QA q="Why is exactly-once delivery hard and what do you do instead?" level="hard">
+A worker can complete a side effect and crash before acknowledging, so the system cannot distinguish success from failure. Use at-least-once delivery with idempotent handlers and idempotency keys to get exactly-once effects.
+</QA>
+<QA q="Why add jitter to retry backoff?" level="easy">
+Without jitter many failed jobs retry at the same instants, producing synchronized load spikes that can prolong an outage. Randomising delays spreads retries out.
+</QA>
+<QA q="How do you schedule recurring jobs in a multi-instance deployment?" level="hard">
+Store schedules with next_run, have instances tick using FOR UPDATE SKIP LOCKED and enqueue a job with a unique key per occurrence, then advance next_run, so each occurrence runs once regardless of how many instances tick.
+</QA>
+<QA q="What metric best indicates queue health?" level="medium">
+The age of the oldest runnable job, since it measures actual user-visible delay and rises whether the cause is stuck workers, insufficient capacity or poison jobs. Combine with depth, failure and dead-letter rates.
+</QA>
+</Interview>
+
+<KeyPoints>
+- A PostgreSQL queue gives transactional enqueue, simplicity and visibility; claim jobs with FOR UPDATE SKIP LOCKED in one atomic UPDATE.
+- Leases (visibility timeouts), heartbeats and a reaper recover jobs from crashed workers.
+- Delivery is at-least-once, so handlers must be idempotent; use idempotency keys with external APIs.
+- Retry with exponential backoff and jitter, separate permanent from transient errors and dead-letter with alerting and requeue tools.
+- Schedule with run_at and a schedules table protected by SKIP LOCKED and per-occurrence unique keys.
+- Monitor oldest-job age, depth and failure rates; test concurrency, crashes and idempotency explicitly.
+</KeyPoints>

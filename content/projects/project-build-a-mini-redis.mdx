@@ -1,0 +1,415 @@
+---
+title: "Project: Build a Mini Redis in Go"
+description: Implement an in-memory key-value server speaking the Redis protocol (RESP). TCP servers and concurrency, protocol parsing, commands with TTLs, a concurrent map with sharding, active and lazy expiry, persistence with an append-only file, pub/sub, benchmarking and what real Redis does differently.
+difficulty: advanced
+tags: [project, redis, go, tcp server, resp protocol, concurrency, ttl, aof persistence, pubsub, networking, systems programming]
+---
+
+Building a small Redis teaches networking, protocol design, concurrency, data structures and durability in one weekend project. Because we speak **RESP** (the Redis wire protocol), the real `redis-cli` and client libraries work against your server. (Background: [Go goroutines and channels](/go/sync-and-context), [sockets](/networks/http), [file I/O](/c/file-io-and-system-calls), [Redis in system design](/system-design/caching).)
+
+## Goals and scope
+
+Commands: `PING`, `ECHO`, `SET key value [EX seconds]`, `GET`, `DEL`, `EXISTS`, `EXPIRE`, `TTL`, `INCR`, `LPUSH`/`RPUSH`/`LRANGE`, `SUBSCRIBE`/`PUBLISH`. Features: concurrent clients, TTL expiry, **AOF persistence** that survives restart, and a benchmark with `redis-benchmark`.
+
+Layout:
+
+```text
+miniredis/
+  main.go              # listen, accept loop
+  resp.go              # RESP reader and writer
+  store.go             # sharded map, TTL, data types
+  commands.go          # command table
+  aof.go               # append-only file
+  pubsub.go
+  store_test.go, resp_test.go
+```
+
+## 1. The protocol: RESP
+
+RESP is a simple, length-prefixed text protocol. A client sends commands as **arrays of bulk strings**:
+
+```text
+*3\r\n$3\r\nSET\r\n$3\r\nfoo\r\n$3\r\nbar\r\n        -> SET foo bar
+```
+
+Server replies by first byte:
+
+| Prefix | Type | Example |
+| --- | --- | --- |
+| `+` | Simple string | `+OK\r\n` |
+| `-` | Error | `-ERR unknown command\r\n` |
+| `:` | Integer | `:42\r\n` |
+| `$` | Bulk string (length-prefixed, binary safe) | `$3\r\nbar\r\n`, null is `$-1\r\n` |
+| `*` | Array | `*2\r\n$1\r\na\r\n$1\r\nb\r\n` |
+
+```go
+// resp.go
+package main
+
+import ("bufio"; "fmt"; "io"; "strconv"; "strings")
+
+func readCommand(r *bufio.Reader) ([]string, error) {
+	line, err := r.ReadString('\n')
+	if err != nil { return nil, err }
+	line = strings.TrimRight(line, "\r\n")
+	if len(line) == 0 || line[0] != '*' {
+		return strings.Fields(line), nil                      // inline command support (telnet-friendly)
+	}
+	n, err := strconv.Atoi(line[1:])
+	if err != nil || n < 0 || n > 1024 { return nil, fmt.Errorf("bad array length") }   // bound untrusted sizes
+	args := make([]string, 0, n)
+	for i := 0; i < n; i++ {
+		hdr, err := r.ReadString('\n')
+		if err != nil { return nil, err }
+		if hdr[0] != '$' { return nil, fmt.Errorf("expected bulk string") }
+		size, err := strconv.Atoi(strings.TrimRight(hdr[1:], "\r\n"))
+		if err != nil || size < 0 || size > 512*1024*1024 { return nil, fmt.Errorf("bad bulk length") }
+		buf := make([]byte, size+2)                           // data + trailing \r\n
+		if _, err := io.ReadFull(r, buf); err != nil { return nil, err }
+		args = append(args, string(buf[:size]))
+	}
+	return args, nil
+}
+
+func simple(w io.Writer, s string)  { fmt.Fprintf(w, "+%s\r\n", s) }
+func errReply(w io.Writer, s string) { fmt.Fprintf(w, "-ERR %s\r\n", s) }
+func integer(w io.Writer, n int64)  { fmt.Fprintf(w, ":%d\r\n", n) }
+func bulk(w io.Writer, s string, ok bool) {
+	if !ok { io.WriteString(w, "$-1\r\n"); return }
+	fmt.Fprintf(w, "$%d\r\n%s\r\n", len(s), s)
+}
+func arrayOfBulk(w io.Writer, items []string) {
+	fmt.Fprintf(w, "*%d\r\n", len(items))
+	for _, it := range items { bulk(w, it, true) }
+}
+```
+
+Note the defensive limits: **never trust lengths from the network** (memory exhaustion is an easy attack) ([secure coding](/security/secure-coding-secrets-and-supply-chain)).
+
+## 2. The TCP server
+
+```go
+// main.go
+package main
+
+import ("bufio"; "log"; "net"; "strings")
+
+func main() {
+	store := NewStore(64)                                 // 64 shards
+	aof, err := OpenAOF("appendonly.aof", store); if err != nil { log.Fatal(err) }
+	go store.ActiveExpiryLoop()
+
+	ln, err := net.Listen("tcp", ":6380"); if err != nil { log.Fatal(err) }
+	log.Println("miniredis listening on :6380")
+	for {
+		conn, err := ln.Accept()
+		if err != nil { log.Println("accept:", err); continue }
+		go handle(conn, store, aof)                      // one goroutine per connection: cheap in Go
+	}
+}
+
+func handle(conn net.Conn, s *Store, aof *AOF) {
+	defer conn.Close()
+	r := bufio.NewReader(conn)
+	w := bufio.NewWriter(conn)
+	for {
+		args, err := readCommand(r)
+		if err != nil { return }                          // EOF or protocol error: drop the client
+		if len(args) == 0 { continue }
+		cmd := strings.ToUpper(args[0])
+		if h, ok := commands[cmd]; ok {
+			h(&Ctx{conn: conn, w: w, store: s, aof: aof}, args[1:])
+		} else {
+			errReply(w, "unknown command '"+args[0]+"'")
+		}
+		w.Flush()                                         // flush once per command (batch for pipelining)
+	}
+}
+```
+
+Goroutine-per-connection is simple and scales to tens of thousands of connections thanks to Go's scheduler. Real Redis uses a **single-threaded event loop** (epoll) for commands, which makes every command atomic without locks; Go's model needs explicit synchronisation ([event loops versus threads](/os/threads)).
+
+## 3. The store: a sharded concurrent map
+
+A single map with one mutex serialises everything. **Shard** by key hash so independent keys rarely contend.
+
+```go
+// store.go
+package main
+
+import ("hash/fnv"; "sync"; "time")
+
+type entry struct {
+	val      string
+	list     []string
+	expireAt int64 // unix nano, 0 = no expiry
+}
+
+type shard struct {
+	mu sync.RWMutex
+	m  map[string]*entry
+}
+
+type Store struct{ shards []*shard }
+
+func NewStore(n int) *Store {
+	s := &Store{shards: make([]*shard, n)}
+	for i := range s.shards { s.shards[i] = &shard{m: make(map[string]*entry)} }
+	return s
+}
+
+func (s *Store) shardFor(key string) *shard {
+	h := fnv.New32a(); h.Write([]byte(key))
+	return s.shards[h.Sum32()%uint32(len(s.shards))]
+}
+
+func (e *entry) expired(now int64) bool { return e.expireAt != 0 && now >= e.expireAt }
+
+func (s *Store) Get(key string) (string, bool) {
+	sh := s.shardFor(key)
+	sh.mu.RLock()
+	e, ok := sh.m[key]
+	sh.mu.RUnlock()
+	if !ok { return "", false }
+	if e.expired(time.Now().UnixNano()) {                 // lazy expiry: delete on access
+		sh.mu.Lock()
+		if cur, ok := sh.m[key]; ok && cur.expired(time.Now().UnixNano()) { delete(sh.m, key) }
+		sh.mu.Unlock()
+		return "", false
+	}
+	return e.val, true
+}
+
+func (s *Store) Set(key, val string, ttl time.Duration) {
+	sh := s.shardFor(key)
+	e := &entry{val: val}
+	if ttl > 0 { e.expireAt = time.Now().Add(ttl).UnixNano() }
+	sh.mu.Lock(); sh.m[key] = e; sh.mu.Unlock()
+}
+
+func (s *Store) Incr(key string) (int64, error) {
+	sh := s.shardFor(key)
+	sh.mu.Lock(); defer sh.mu.Unlock()                    // read-modify-write must be atomic under ONE lock
+	e, ok := sh.m[key]
+	var n int64
+	if ok && !e.expired(time.Now().UnixNano()) {
+		var err error; n, err = parseInt(e.val); if err != nil { return 0, errNotInt }
+	} else { e = &entry{}; sh.m[key] = e }
+	n++; e.val = formatInt(n)
+	return n, nil
+}
+```
+
+The `INCR` method shows a classic bug source: doing `Get` then `Set` under separate lock acquisitions creates a **race** where concurrent increments are lost. Hold one write lock for the whole read-modify-write ([races and synchronisation](/os/synchronization)).
+
+### Expiry: lazy plus active
+
+Real Redis uses both:
+- **Lazy**: check expiry on access (above).
+- **Active**: periodically sample keys with TTLs and delete the expired ones so memory is reclaimed even if never read.
+
+```go
+func (s *Store) ActiveExpiryLoop() {
+	t := time.NewTicker(100 * time.Millisecond)
+	for range t.C {
+		now := time.Now().UnixNano()
+		for _, sh := range s.shards {
+			sh.mu.Lock()
+			checked := 0
+			for k, e := range sh.m {                      // Go map iteration order is random: free random sampling
+				if e.expired(now) { delete(sh.m, k) }
+				if checked++; checked >= 20 { break }      // bounded work per shard per tick
+			}
+			sh.mu.Unlock()
+		}
+	}
+}
+```
+
+## 4. Commands
+
+```go
+// commands.go
+type Ctx struct { conn net.Conn; w *bufio.Writer; store *Store; aof *AOF }
+type handler func(c *Ctx, args []string)
+
+var commands map[string]handler
+
+func init() {
+	commands = map[string]handler{
+		"PING": func(c *Ctx, a []string) { if len(a) > 0 { bulk(c.w, a[0], true) } else { simple(c.w, "PONG") } },
+		"SET": func(c *Ctx, a []string) {
+			if len(a) < 2 { errReply(c.w, "wrong number of arguments for 'set'"); return }
+			var ttl time.Duration
+			if len(a) == 4 && strings.EqualFold(a[2], "EX") {
+				secs, err := strconv.Atoi(a[3]); if err != nil || secs <= 0 { errReply(c.w, "invalid expire time"); return }
+				ttl = time.Duration(secs) * time.Second
+			}
+			c.store.Set(a[0], a[1], ttl)
+			c.aof.Log("SET", a, ttl)
+			simple(c.w, "OK")
+		},
+		"GET": func(c *Ctx, a []string) {
+			if len(a) != 1 { errReply(c.w, "wrong number of arguments for 'get'"); return }
+			v, ok := c.store.Get(a[0]); bulk(c.w, v, ok)
+		},
+		"DEL": func(c *Ctx, a []string) { n := c.store.Del(a...); c.aof.Log("DEL", a, 0); integer(c.w, int64(n)) },
+		"INCR": func(c *Ctx, a []string) {
+			n, err := c.store.Incr(a[0])
+			if err != nil { errReply(c.w, "value is not an integer or out of range"); return }
+			c.aof.Log("INCR", a, 0); integer(c.w, n)
+		},
+		// EXISTS, EXPIRE, TTL, LPUSH, RPUSH, LRANGE follow the same pattern
+	}
+}
+```
+
+Try it with the real client:
+
+```bash
+go run . &
+redis-cli -p 6380 SET greeting hello EX 10
+redis-cli -p 6380 GET greeting
+redis-cli -p 6380 INCR counter
+redis-benchmark -p 6380 -t set,get -n 200000 -c 50 -P 16
+```
+
+## 5. Persistence: the append-only file
+
+Memory is volatile. The simplest durable design is a **write-ahead style log**: append every mutating command to a file, and **replay** it on startup.
+
+```go
+// aof.go
+type AOF struct {
+	mu   sync.Mutex
+	f    *os.File
+	w    *bufio.Writer
+	stop chan struct{}
+}
+
+func OpenAOF(path string, s *Store) (*AOF, error) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o644)
+	if err != nil { return nil, err }
+	a := &AOF{f: f, w: bufio.NewWriter(f), stop: make(chan struct{})}
+	a.replay(s)                                           // rebuild state by re-executing logged commands
+	go a.fsyncEverySecond()
+	return a, nil
+}
+
+func (a *AOF) Log(cmd string, args []string, ttl time.Duration) {
+	a.mu.Lock(); defer a.mu.Unlock()
+	if cmd == "SET" && ttl > 0 {                          // log ABSOLUTE expiry time so replay does not extend TTLs
+		args = []string{args[0], args[1], "PXAT", strconv.FormatInt(time.Now().Add(ttl).UnixMilli(), 10)}
+	}
+	writeRESPArray(a.w, append([]string{cmd}, args...))   // reuse the RESP encoding as the log format
+}
+
+func (a *AOF) fsyncEverySecond() {                        // durability policy: lose at most ~1s of writes
+	t := time.NewTicker(time.Second)
+	for range t.C { a.mu.Lock(); a.w.Flush(); a.f.Sync(); a.mu.Unlock() }
+}
+```
+
+Durability trade-offs (same options real Redis offers via `appendfsync`):
+
+| Policy | Safety | Speed |
+| --- | --- | --- |
+| `always` (fsync every write) | Lose nothing | Slow (disk latency per write) |
+| `everysec` | Lose up to ~1 second | Fast, the usual default |
+| `no` (OS decides) | Lose up to tens of seconds | Fastest |
+
+Two more production concerns: **log rewriting (compaction)**, since the file grows forever (snapshot current state as a minimal command set and atomically swap it in), and **crash-safe loading** (a torn final record must be detected and truncated). The alternative persistence design is **RDB snapshots**: periodically dump the whole dataset, which is compact and fast to load but loses recent writes ([logs and WAL](/databases/storage-engines), [fsync and the page cache](/os/file-systems)).
+
+## 6. Pub/Sub
+
+```go
+// pubsub.go
+type Hub struct { mu sync.RWMutex; subs map[string]map[*subscriber]struct{} }
+type subscriber struct{ ch chan string }
+
+func (h *Hub) Publish(channel, msg string) int {
+	h.mu.RLock(); defer h.mu.RUnlock()
+	n := 0
+	for s := range h.subs[channel] {
+		select {
+		case s.ch <- msg: n++
+		default: /* slow subscriber: drop (or disconnect) rather than block the publisher */
+		}
+	}
+	return n
+}
+```
+
+A subscribing connection enters a special mode: a goroutine reads from `ch` and writes RESP `message` arrays to the socket while the read loop watches for `UNSUBSCRIBE`. The **slow consumer policy** (drop, buffer with limit, or disconnect) is the key design question, the same one Kafka and WebSockets face ([backpressure](/nodejs/nodejs-async-streams-and-performance)).
+
+## 7. Testing
+
+```go
+func TestSetGetExpire(t *testing.T) {
+	s := NewStore(8)
+	s.Set("k", "v", 50*time.Millisecond)
+	if v, ok := s.Get("k"); !ok || v != "v" { t.Fatal("expected value") }
+	time.Sleep(80 * time.Millisecond)
+	if _, ok := s.Get("k"); ok { t.Fatal("expected expiry") }
+}
+
+func TestIncrIsAtomic(t *testing.T) {
+	s := NewStore(8)
+	var wg sync.WaitGroup
+	for i := 0; i < 1000; i++ { wg.Add(1); go func() { defer wg.Done(); s.Incr("c") }() }
+	wg.Wait()
+	if v, _ := s.Get("c"); v != "1000" { t.Fatalf("lost updates: %s", v) }
+}
+// run: go test -race ./...   <- the race detector is essential for this project
+```
+
+Add table-driven RESP parser tests including malformed input, and a fuzz test (`go test -fuzz=FuzzReadCommand`) because parsers of untrusted input are where bugs live ([fuzzing](/security/application-security-testing), [Go testing](/go/generics-and-testing-in-go)).
+
+## 8. How real Redis differs
+
+| Aspect | Real Redis | Your mini version |
+| --- | --- | --- |
+| Concurrency | Single-threaded command execution, I/O threads optional | Goroutine per connection, sharded locks |
+| Data types | Strings, lists, sets, sorted sets, hashes, streams, bitmaps, HyperLogLog | Strings and lists |
+| Memory | Custom encodings (listpack, intset), eviction policies (LRU, LFU) | Go maps, no eviction |
+| Persistence | RDB snapshots, AOF with rewrite, hybrid | AOF only, no rewrite |
+| Replication | Async leader-follower, Sentinel, Cluster with 16,384 hash slots | None |
+| Transactions | MULTI/EXEC, Lua scripts | None |
+
+Extension ideas, each teaching something real:
+1. **Eviction**: `maxmemory` with approximated LRU sampling.
+2. **Sorted sets** with a skip list or balanced tree ([DSA](/dsa/heaps)).
+3. **AOF rewrite** and RDB snapshots with a background goroutine.
+4. **Leader-follower replication** by streaming the AOF to replicas, then discuss failover and split brain ([consensus](/distributed-systems/consensus-and-raft)).
+5. **Cluster mode**: hash slots with `CRC16 mod 16384` and `MOVED` redirects ([consistent hashing](/system-design/consistent-hashing)).
+6. **MULTI/EXEC** with a per-connection command queue.
+
+<Interview>
+<QA q="Why is Redis fast with a single thread?" level="medium">
+Data is in memory, operations are simple and O(1) or O(log n), and an epoll event loop avoids context switches and locking. Single-threaded execution makes commands atomic. The bottleneck is usually network I/O, which newer versions parallelise with I/O threads.
+</QA>
+<QA q="How would you make INCR safe under concurrency?" level="easy">
+Perform the read-modify-write under one lock (or atomic operation) per key so concurrent increments cannot interleave and lose updates; verify with a race detector test.
+</QA>
+<QA q="Compare AOF and RDB persistence." level="medium">
+AOF logs every write and replays on startup, giving finer durability with fsync policies but larger files needing rewrite; RDB snapshots the dataset periodically, which is compact with fast restarts but can lose recent writes.
+</QA>
+<QA q="Lazy versus active expiry?" level="medium">
+Lazy expiry deletes a key when accessed after its TTL; active expiry periodically samples keys to reclaim memory from keys never read. Using both bounds memory without scanning everything.
+</QA>
+<QA q="What risks exist when parsing a network protocol?" level="medium">
+Untrusted length fields can cause huge allocations, malformed input can crash the parser, and slow clients can hold resources. Bound sizes, set timeouts, validate framing and fuzz the parser.
+</QA>
+<QA q="How would you add replication?" level="hard">
+Stream the write log from leader to followers (initial snapshot then incremental), track offsets for resync, make replication asynchronous or semi-synchronous based on durability needs, and add failure detection and leader election for failover while handling split brain.
+</QA>
+</Interview>
+
+<KeyPoints>
+- RESP is a simple length-prefixed protocol, so real redis-cli works against your server; always bound untrusted lengths.
+- Goroutine-per-connection with a sharded RWMutex map gives concurrency; read-modify-write operations need one lock for atomicity.
+- Combine lazy and active expiry; log absolute expiry times in the AOF.
+- AOF with an fsync policy provides durability; compaction and crash-safe loading are the hard parts.
+- Pub/sub forces a slow-consumer policy: drop, bound or disconnect.
+- Test with the race detector, concurrency tests and fuzzing; benchmark with redis-benchmark and pipelining.
+</KeyPoints>

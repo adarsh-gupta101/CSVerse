@@ -1,0 +1,312 @@
+---
+title: "Project: Build a Scalable Real-Time Chat System"
+description: Design and build a chat service with WebSockets. Requirements and architecture, connection handling, message model and ordering, delivery guarantees and acknowledgements, presence, fan-out with Redis pub/sub, persistence and history pagination, scaling across servers, security and a TypeScript implementation.
+difficulty: advanced
+tags: [project, chat, websockets, redis, pubsub, typescript, presence, message ordering, fan-out, scaling, system design, node]
+---
+
+A chat system is a showcase for real-time architecture: long-lived connections, ordering, delivery guarantees, fan-out and scaling stateful servers. You will build a working multi-room chat with persistence and horizontal scaling, and learn why each design choice exists. (Related: [WebSockets and real-time in Node](/nodejs/nodejs-realtime-queues-and-microservices), [networks: WebSockets](/networks/websockets-and-realtime), [designing messaging systems](/system-design/message-queues).)
+
+## Requirements
+
+**Functional**: authenticate, join rooms (channels and direct messages), send and receive messages in real time, see history when joining, typing indicators, presence (online or offline), read receipts (optional extension).
+
+**Non-functional**:
+- Latency: delivery within ~100 ms for online users.
+- **Per-room ordering**: everyone sees the same order.
+- **At-least-once delivery** with client-side de-duplication, no message loss after acknowledgement.
+- Scale: 1M concurrent connections (design target), horizontally scalable.
+- Resilience: a server crash drops only its connections; clients reconnect and resync automatically.
+
+### Capacity thinking
+
+```text
+1M concurrent connections, ~50 KB memory each (buffers, state)  ->  ~50 GB total  ->  ~10-20 servers at 50-100k conns each
+Messages: 100k msg/s peak. A room of N members fans out to N deliveries: 100k x average fan-out 10 = ~1M deliveries/s across the fleet
+File descriptors per server: raise ulimit -n well above connection count
+```
+
+The hard parts are **fan-out** (one message becomes many deliveries) and **state** (a connection lives on exactly one server).
+
+## Architecture
+
+<BoxDiagram width={980} height={300} nodes={[
+  {id:"c1",label:"Client A",sub:"WebSocket",x:90,y:60,w:130,tone:"slate"},
+  {id:"c2",label:"Client B",sub:"WebSocket",x:90,y:210,w:130,tone:"slate"},
+  {id:"lb",label:"Load balancer",sub:"L4/L7, sticky not required",x:300,y:135,w:190,tone:"blue"},
+  {id:"g1",label:"Gateway 1",sub:"holds sockets",x:540,y:60,w:150,tone:"green"},
+  {id:"g2",label:"Gateway 2",sub:"holds sockets",x:540,y:210,w:150,tone:"green"},
+  {id:"r",label:"Redis",sub:"pub/sub, presence",x:780,y:60,w:150,tone:"amber"},
+  {id:"d",label:"PostgreSQL",sub:"messages, rooms",x:780,y:210,w:150,tone:"purple"}
+]} edges={[
+  {from:"c1",to:"lb"},{from:"c2",to:"lb"},{from:"lb",to:"g1"},{from:"lb",to:"g2"},
+  {from:"g1",to:"r"},{from:"g2",to:"r"},{from:"g1",to:"d"},{from:"g2",to:"d"}
+]} />
+
+- **Gateways** terminate WebSockets, authenticate, validate and rate-limit messages; they are otherwise stateless.
+- **Redis pub/sub** (or NATS, Kafka) carries messages between gateways so a message sent to Gateway 1 reaches users on Gateway 2.
+- **PostgreSQL** (or Cassandra/Scylla at very large scale) stores messages durably.
+- A user may have **several devices**; deliver to all.
+
+## Data model
+
+```sql
+CREATE TABLE rooms (id BIGSERIAL PRIMARY KEY, name TEXT, kind TEXT CHECK (kind IN ('channel','dm')));
+CREATE TABLE members (room_id BIGINT REFERENCES rooms, user_id BIGINT, last_read_seq BIGINT DEFAULT 0, PRIMARY KEY (room_id, user_id));
+
+CREATE TABLE messages (
+  room_id    BIGINT NOT NULL,
+  seq        BIGINT NOT NULL,            -- per-room monotonic sequence: the ordering authority
+  id         UUID   NOT NULL,            -- client-generated idempotency key
+  sender_id  BIGINT NOT NULL,
+  body       TEXT   NOT NULL CHECK (length(body) <= 4000),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (room_id, seq),
+  UNIQUE (room_id, id)                   -- de-duplicates retries
+);
+CREATE TABLE room_counters (room_id BIGINT PRIMARY KEY, next_seq BIGINT NOT NULL DEFAULT 1);
+```
+
+### Ordering: assign a sequence per room
+
+Timestamps from different servers disagree (clock skew), so they cannot order messages. Use a **per-room sequence number** assigned at a single point of serialisation: the database row for that room.
+
+```sql
+-- atomically allocate the next sequence and insert; duplicate client ids are ignored (idempotent retry)
+WITH s AS (
+  INSERT INTO room_counters(room_id) VALUES ($1)
+  ON CONFLICT (room_id) DO UPDATE SET next_seq = room_counters.next_seq + 1
+  RETURNING next_seq - 1 AS seq
+)
+INSERT INTO messages (room_id, seq, id, sender_id, body)
+SELECT $1, s.seq, $2, $3, $4 FROM s
+ON CONFLICT (room_id, id) DO NOTHING
+RETURNING seq;
+```
+
+At very large scale you shard rooms across partitions so each room has one owner (single-writer per room), the same idea as a Kafka partition key. Clients then detect **gaps** (received seq 41 then 43) and request the missing range ([clocks and ordering](/distributed-systems/clocks-and-ordering)).
+
+## Protocol
+
+Define a tiny typed JSON protocol over the WebSocket:
+
+```typescript
+// shared/protocol.ts
+export type ClientMsg =
+  | { t: 'send';    room: number; id: string; body: string }               // id = client UUID for idempotency
+  | { t: 'sync';    room: number; afterSeq: number }                       // request missed messages
+  | { t: 'typing';  room: number }
+  | { t: 'ping' };
+
+export type ServerMsg =
+  | { t: 'ack';     id: string; seq: number }                              // message accepted and persisted
+  | { t: 'message'; room: number; seq: number; id: string; from: number; body: string; ts: number }
+  | { t: 'typing';  room: number; from: number }
+  | { t: 'presence'; user: number; online: boolean }
+  | { t: 'error';   id?: string; code: string };
+```
+
+Optimistic UI: the client shows the message as "sending", and flips to "sent" on `ack`; if no ack arrives it **retries with the same `id`**, safe because of the unique constraint.
+
+## Gateway implementation
+
+```typescript
+// gateway.ts
+import { WebSocketServer, WebSocket } from 'ws';
+import { createClient } from 'redis';
+import { Pool } from 'pg';
+import { ClientMsg, ServerMsg } from './shared/protocol';
+import { z } from 'zod';
+
+const pg = new Pool({ connectionString: process.env.DATABASE_URL, max: 20 });
+const pub = createClient({ url: process.env.REDIS_URL }); const sub = pub.duplicate();
+await Promise.all([pub.connect(), sub.connect()]);
+
+type Conn = WebSocket & { userId: number; rooms: Set<number>; alive: boolean; bucket: { tokens: number; ts: number } };
+const byRoom = new Map<number, Set<Conn>>();                    // local index: room -> sockets on THIS gateway
+
+const SendSchema = z.object({ t: z.literal('send'), room: z.number().int(), id: z.string().uuid(), body: z.string().min(1).max(4000) });
+
+const wss = new WebSocketServer({ port: 8080, maxPayload: 16 * 1024 });   // cap frame size
+
+wss.on('connection', async (ws: Conn, req) => {
+  const user = await authenticate(req);                          // verify token from the upgrade request / first message
+  if (!user || !isAllowedOrigin(req.headers.origin)) return ws.close(1008, 'unauthorized');   // check Origin: WS is not covered by CORS
+  ws.userId = user.id; ws.alive = true; ws.bucket = { tokens: 20, ts: Date.now() };
+  ws.rooms = new Set(await roomsOf(user.id));
+  for (const r of ws.rooms) await joinLocal(r, ws);
+  await pub.sAdd(`presence:${user.id}`, process.env.GATEWAY_ID!);           // user is online on this gateway
+  await pub.publish('presence', JSON.stringify({ user: user.id, online: true }));
+
+  ws.on('pong', () => (ws.alive = true));
+  ws.on('message', raw => onMessage(ws, raw.toString()).catch(err => logger.error({ err })));
+  ws.on('close', () => onClose(ws));
+});
+
+async function onMessage(ws: Conn, raw: string) {
+  if (!takeToken(ws)) return send(ws, { t: 'error', code: 'rate_limited' });          // per-connection token bucket
+  let msg: ClientMsg; try { msg = JSON.parse(raw); } catch { return ws.close(1003); }
+
+  if (msg.t === 'send') {
+    const m = SendSchema.safeParse(msg); if (!m.success) return send(ws, { t: 'error', code: 'invalid' });
+    if (!ws.rooms.has(m.data.room)) return send(ws, { t: 'error', id: m.data.id, code: 'forbidden' });   // authorise EVERY action
+    const seq = await persist(m.data.room, m.data.id, ws.userId, m.data.body);                       // durable before ack
+    send(ws, { t: 'ack', id: m.data.id, seq });
+    await pub.publish(`room:${m.data.room}`, JSON.stringify({ t: 'message', room: m.data.room, seq, id: m.data.id, from: ws.userId, body: m.data.body, ts: Date.now() }));
+  } else if (msg.t === 'sync') {
+    const { rows } = await pg.query('SELECT seq,id,sender_id AS "from",body FROM messages WHERE room_id=$1 AND seq>$2 ORDER BY seq LIMIT 500', [msg.room, msg.afterSeq]);
+    rows.forEach(r => send(ws, { t: 'message', room: msg.room, ts: 0, ...r }));
+  } else if (msg.t === 'typing') {
+    await pub.publish(`room:${msg.room}`, JSON.stringify({ t: 'typing', room: msg.room, from: ws.userId }));   // ephemeral: not persisted
+  }
+}
+
+// Receive from Redis and fan out to local sockets only
+async function joinLocal(room: number, ws: Conn) {
+  if (!byRoom.has(room)) { byRoom.set(room, new Set()); await sub.subscribe(`room:${room}`, (m) => deliver(room, m)); }
+  byRoom.get(room)!.add(ws);
+}
+function deliver(room: number, payload: string) {
+  for (const ws of byRoom.get(room) ?? []) if (ws.readyState === WebSocket.OPEN && ws.bufferedAmount < 1_000_000) ws.send(payload);   // skip/close slow consumers
+}
+
+setInterval(() => wss.clients.forEach((c: any) => (c.alive ? ((c.alive = false), c.ping()) : c.terminate())), 30_000);   // heartbeats detect dead peers
+```
+
+Key design points in this code:
+1. **Persist before ack, ack before relying on delivery**: a message the sender saw acknowledged is durable.
+2. **Fan-out is two-tier**: Redis delivers one copy per gateway subscribed to the room, and each gateway fans out to its local sockets. This keeps Redis traffic proportional to gateways, not users.
+3. `bufferedAmount` check handles **slow consumers**: never let one slow client grow server memory unbounded (drop, or close and let it resync).
+4. Rate limit and size limit every connection; validate every message; check room membership for each action.
+5. Pub/sub is **fire-and-forget**: if a gateway is briefly disconnected it misses messages, which the client's **sync by sequence** repairs. Durability lives in PostgreSQL, not in Redis.
+
+## Client: reconnect, resync, de-duplicate
+
+```typescript
+class ChatClient {
+  private ws!: WebSocket; private retry = 0;
+  private lastSeq = new Map<number, number>();           // room -> highest contiguous seq seen
+  private pending = new Map<string, ClientMsg>();         // sent but not yet acked
+
+  connect() {
+    this.ws = new WebSocket(`${WS_URL}?token=${token}`);
+    this.ws.onopen = () => {
+      this.retry = 0;
+      for (const [room, seq] of this.lastSeq) this.ws.send(JSON.stringify({ t: 'sync', room, afterSeq: seq }));   // fill the gap
+      for (const m of this.pending.values()) this.ws.send(JSON.stringify(m));                                      // resend unacked (same id)
+    };
+    this.ws.onclose = () => setTimeout(() => this.connect(), Math.min(30_000, 500 * 2 ** this.retry++) * (0.5 + Math.random() / 2));  // backoff + jitter
+    this.ws.onmessage = e => this.handle(JSON.parse(e.data));
+  }
+  private handle(m: ServerMsg) {
+    if (m.t === 'ack') this.pending.delete(m.id);
+    if (m.t === 'message') {
+      const last = this.lastSeq.get(m.room) ?? 0;
+      if (m.seq <= last) return;                                  // duplicate: ignore (at-least-once delivery)
+      if (m.seq > last + 1) this.ws.send(JSON.stringify({ t: 'sync', room: m.room, afterSeq: last }));   // gap detected
+      this.lastSeq.set(m.room, Math.max(last, m.seq)); this.render(m);
+    }
+  }
+}
+```
+
+Reconnect with **exponential backoff and jitter**: when a gateway restarts, 100k clients reconnecting simultaneously is a self-inflicted outage ([resilience](/system-design/reliability-patterns)).
+
+## History and pagination
+
+Load recent messages with **keyset pagination** on `(room_id, seq)`, never offset:
+
+```sql
+SELECT seq, sender_id, body, created_at FROM messages
+WHERE room_id = $1 AND seq < $2        -- $2 = oldest seq the client has (or max for first page)
+ORDER BY seq DESC LIMIT 50;
+```
+
+The primary key `(room_id, seq)` makes this a fast range scan ([indexing](/databases/indexing)). Cache the latest page for hot rooms in Redis. At very high volume, partition by room or time, or use a wide-column store designed for this access pattern.
+
+## Presence and typing
+
+- **Presence** with heartbeats and TTL: each gateway refreshes `presence:{user}` keys with expiry; a crash makes keys expire, flipping the user offline automatically. A user with several devices is online if any gateway holds a connection.
+- Avoid broadcasting every presence change to everyone; send presence only to **friends or room members currently viewing**, and debounce flapping (mobile networks reconnect often).
+- **Typing indicators** are ephemeral: never persisted, throttle to one event per few seconds and expire client-side.
+
+## Scaling and failure analysis
+
+| Concern | Strategy |
+| --- | --- |
+| Gateway capacity | Event-loop based servers (Node, Go) hold 50-100k sockets; tune ulimits, kernel buffers, ephemeral ports ([Linux tuning](/linux/linux-hardening-and-mandatory-access-control)) |
+| Deploys | Drain gracefully: stop accepting, send a close frame asking clients to reconnect with jitter, roll a few gateways at a time ([rolling deploys](/cicd-tools/deployment-strategies-and-release-engineering)) |
+| Redis pub/sub bottleneck | Shard channels across Redis nodes (consistent hashing by room), or use NATS or Kafka; Redis pub/sub has no persistence, which is acceptable only because history lives in the DB |
+| Huge rooms (100k members) | Hybrid model: fan-out on read (clients pull from a log) rather than push to everyone; rate-limit senders |
+| Hot rooms | Partition the room's single writer carefully, batch inserts, backpressure on senders |
+| Redis or DB down | Reject sends with a retryable error (no ack means no false promise); keep serving cached reads; clients retry with the same id |
+| Network partition between gateways and DB | Sends fail fast; because delivery needs the durable write first, no phantom messages appear |
+| Load balancer | Any gateway can serve any user, so sticky sessions are unnecessary; use idle timeouts longer than heartbeat interval |
+
+### Delivery guarantees summarised
+
+- **Send**: client retries until `ack`; server deduplicates by `(room, id)` so the effect is exactly once.
+- **Receive**: at-least-once from pub/sub plus **sync-on-gap** and sequence de-duplication give effectively exactly-once, in order, display.
+- **Offline users**: no push; on reconnect they `sync` from `last_read_seq`; add mobile **push notifications** (APNs, FCM) for offline recipients via a queue worker ([job queue project](/projects/project-job-queue-and-scheduler)).
+
+## Security checklist
+
+1. Authenticate during the upgrade with a short-lived token (not a long-lived secret in the URL, which leaks into logs); **validate Origin** to stop cross-site WebSocket hijacking ([CSRF](/security/injection-xss-csrf-and-ssrf-deep-dive)).
+2. Authorise every action by room membership server-side; never trust client-provided user IDs.
+3. **Escape on render**: messages are untrusted input and a classic stored-XSS vector; render as text and sanitise any rich formatting ([XSS](/security/injection-xss-csrf-and-ssrf-deep-dive)).
+4. Rate limit per connection and per user, cap payload sizes, limit connections per user.
+5. TLS everywhere (`wss://`); end-to-end encryption is a separate, much larger design (Signal protocol).
+6. Moderation: reporting, blocking, retention policies and GDPR deletion ([privacy by design](/security/security-fundamentals-and-threat-modeling)).
+
+## Testing
+
+```typescript
+it('delivers messages in order to a client on a different gateway', async () => {
+  const [a, b] = await Promise.all([connect(gateway1, alice), connect(gateway2, bob)]);
+  for (let i = 0; i < 100; i++) a.send({ t: 'send', room: 1, id: uuid(), body: `m${i}` });
+  const got = await b.collect(100);
+  expect(got.map(m => m.seq)).toEqual([...got.map(m => m.seq)].sort((x, y) => x - y));   // ordered
+  expect(new Set(got.map(m => m.id)).size).toBe(100);                                   // no duplicates, none lost
+});
+it('retried send with the same id is stored once', async () => { /* send twice, count rows */ });
+it('reconnecting client receives missed messages via sync', async () => { /* kill socket, send, reconnect */ });
+```
+
+Load test with thousands of simulated sockets (k6 WebSocket support, Artillery) and inject failures: kill a gateway, pause Redis, add network latency ([performance and chaos testing](/software-engineering/integration-contract-and-e2e-testing)).
+
+## Extensions
+
+Read receipts and unread counts (`last_read_seq`), message edits and deletes (versioned events), attachments via presigned object storage URLs, full-text search (a search index fed by an event stream), threads and reactions, end-to-end encryption, and a Kafka-based backbone for analytics and moderation pipelines ([search](/system-design/search-and-indexing)).
+
+<Interview>
+<QA q="How do you guarantee message ordering in a chat room?" level="hard">
+Assign a monotonic per-room sequence number at a single serialisation point (the database row or a single-writer partition per room), not timestamps from many servers. Clients order by sequence and detect gaps to request missing ranges.
+</QA>
+<QA q="How do messages reach users connected to different servers?" level="medium">
+Gateways publish to a shared pub/sub backplane such as Redis, NATS or Kafka; each gateway subscribes to rooms with local members and fans out to its own sockets. Durable storage is separate so the backplane can be best-effort.
+</QA>
+<QA q="How do you make sending idempotent?" level="medium">
+The client generates a UUID per message and retries until acknowledged; the server enforces a unique constraint on room and message id so duplicates are ignored while still returning the same acknowledgement.
+</QA>
+<QA q="What happens when a client disconnects and reconnects?" level="medium">
+It reconnects with backoff and jitter, authenticates, requests messages after its last seen sequence per room, and resends unacknowledged messages with the same ids. Sequence numbers let it de-duplicate and detect gaps.
+</QA>
+<QA q="How would you handle a room with 100,000 active members?" level="hard">
+Push fan-out becomes expensive, so use hybrid approaches: pull-based delivery from a log for large rooms, aggressive batching, per-recipient throttling, partitioned fan-out workers and limits on sender rates and presence events.
+</QA>
+<QA q="Why are sticky sessions not required?" level="easy">
+Any gateway can serve any user because room membership is looked up from shared stores and messages travel over the backplane, and reconnecting clients resync from the database. This lets the load balancer route freely and simplifies deployment.
+</QA>
+<QA q="What are the main security risks of a WebSocket chat?" level="medium">
+Cross-site WebSocket hijacking (check Origin), missing per-action authorisation, stored XSS through messages, abuse and flooding without rate limits, and token leakage via URLs. Mitigate with origin checks, membership checks, output escaping, limits and short-lived tokens.
+</QA>
+</Interview>
+
+<KeyPoints>
+- Gateways hold stateful sockets; a pub/sub backplane connects them, while the database is the durable source of truth.
+- Order with per-room sequence numbers, not timestamps; clients detect gaps and sync from their last sequence.
+- Persist then acknowledge; clients retry with idempotency keys, giving effectively exactly-once sends and ordered, de-duplicated receives.
+- Handle slow consumers, heartbeats, rate limits and graceful drains; reconnect with exponential backoff and jitter.
+- Presence uses TTLs and heartbeats; typing indicators are ephemeral.
+- Secure with origin checks, per-action authorisation, output escaping and short-lived tokens; test ordering, duplicates and failures explicitly.
+</KeyPoints>
