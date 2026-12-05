@@ -234,9 +234,10 @@ track("terraform", "Terraform & Ansible", "Infrastructure as code: Terraform wor
 track("cicd-tools", "CI/CD & Ops Tooling", "GitHub Actions, Jenkins, GitOps with Argo CD, Prometheus and Grafana, centralised logging, Nginx and secrets management.",
   "The delivery and operations toolchain: build pipelines with GitHub Actions and Jenkins, GitOps with Argo CD and Flux, metrics and alerting with Prometheus and Grafana, log pipelines with ELK, Loki and OpenTelemetry, Nginx reverse proxies, and secrets with Vault.",
   "rocket", "#16a34a", "Web & Cloud", 14.4, [
-  ("Delivery", ["github-actions", "jenkins", "gitops-and-argocd"]),
-  ("Observability", ["prometheus-and-grafana", "logging-with-elk-and-loki"]),
+  ("Delivery", ["github-actions", "github-actions-advanced", "gitlab-ci-in-depth", "jenkins", "gitops-and-argocd", "deployment-strategies-and-release-engineering"]),
+  ("Observability", ["prometheus-and-grafana", "logging-with-elk-and-loki", "opentelemetry-and-distributed-tracing"]),
   ("Edge & Security", ["nginx-and-reverse-proxies", "secrets-management-vault"]),
+  ("Interview Prep", ["cicd-and-devops-tooling-interview-questions"]),
 ])
 
 track("aws", "AWS", "EC2, S3, Lambda, VPC, IAM, DynamoDB, RDS and how to architect on Amazon Web Services.",
@@ -346,7 +347,8 @@ track("software-engineering", "Engineering Practice", "SDLC, agile, testing, cod
   "How professional software gets built: development lifecycles and agile, requirements, version control workflows, testing strategy, code review, clean code, debugging, documentation, and working effectively on a team.",
   "git", "#f43f5e", "Engineering Practice", 24, [
   ("Process", ["sdlc-and-agile", "requirements-and-estimation"]),
-  ("Code Quality", ["clean-code", "testing", "code-review", "debugging"]),
+  ("Code Quality", ["clean-code", "code-review", "debugging"]),
+  ("Testing", ["testing", "unit-testing-and-tdd-in-practice", "integration-contract-and-e2e-testing"]),
   ("Shipping", ["version-control-workflows", "semantic-versioning-and-releases", "documentation"]),
 ])
 
