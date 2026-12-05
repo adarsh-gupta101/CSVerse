@@ -248,6 +248,52 @@ track("aws", "AWS", "EC2, S3, Lambda, VPC, IAM, DynamoDB, RDS and how to archite
   ("Architect Practice", ["aws-architecture-scenarios"]),
 ])
 
+track("c", "C Programming", "Pointers, memory, structs, the preprocessor, system calls and undefined behaviour.",
+  "C from first principles: compilation, types, pointers and arrays, strings, dynamic memory, structs and unions, the preprocessor and build tools, file and system-call I/O, and the undefined behaviour and debugging skills that systems work demands.",
+  "chip", "#64748b", "Languages & Runtimes", 16.1, [
+  ("The Language", ["c-basics-and-compilation", "pointers-and-arrays", "strings-and-memory-layout", "dynamic-memory-and-leaks"]),
+  ("Building Real Programs", ["structs-unions-and-bitfields", "c-preprocessor-and-build", "file-io-and-system-calls", "undefined-behavior-and-debugging"]),
+])
+
+track("cpp", "C++", "RAII, move semantics, templates, the STL, concurrency and modern C++.",
+  "Modern C++ for working engineers: references and value categories, classes and RAII, the rule of five, move semantics and smart pointers, templates and concepts, STL containers and algorithms, lambdas, concurrency and the memory model, and exception safety.",
+  "braces", "#00599c", "Languages & Runtimes", 16.2, [
+  ("Core Language", ["cpp-basics-and-references", "classes-raii-and-rule-of-five", "move-semantics-and-smart-pointers", "templates-and-concepts"]),
+  ("Library & Idioms", ["stl-containers-and-algorithms", "lambdas-and-functional-cpp", "exceptions-and-error-handling", "modern-cpp-features"]),
+  ("Concurrency & Interviews", ["cpp-concurrency-and-memory-model", "cpp-interview-questions"]),
+])
+
+track("go", "Go", "Simple, fast, concurrent: slices, interfaces, goroutines, channels and the runtime.",
+  "Go for backend and infrastructure work: the type system, slices and maps, structs and interfaces, error handling and defer, goroutines and channels, sync and context, the scheduler and garbage collector, generics, testing and building web services.",
+  "zap", "#00add8", "Languages & Runtimes", 16.3, [
+  ("The Language", ["go-basics", "slices-maps-and-strings-in-go", "structs-interfaces-and-methods", "errors-defer-and-panic"]),
+  ("Concurrency", ["goroutines-and-channels", "sync-and-context", "go-runtime-scheduler-and-gc"]),
+  ("Production Go", ["generics-and-testing-in-go", "go-web-services"]),
+])
+
+track("infra-internals", "Data Systems Internals", "How Redis, Kafka, Postgres, MongoDB, Cassandra, Elasticsearch and Spark work inside.",
+  "Under the hood of the systems you use every day: Redis data structures and persistence, Kafka logs and consumer groups, RabbitMQ, PostgreSQL MVCC and tuning, MongoDB, Cassandra, Elasticsearch, Spark and the warehouse and lakehouse.",
+  "database", "#dc382d", "Systems", 11.5, [
+  ("Caching & Messaging", ["redis-internals", "redis-patterns-and-use-cases", "kafka-internals", "kafka-in-practice", "rabbitmq-and-message-brokers"]),
+  ("Databases", ["postgresql-internals", "postgresql-performance-tuning", "mongodb-internals", "cassandra-and-wide-column-stores", "elasticsearch-internals"]),
+  ("Big Data", ["spark-fundamentals", "data-warehouse-and-lakehouse", "batch-and-stream-pipelines"]),
+])
+
+track("architecture", "Software Architecture", "Clean architecture, DDD, microservices, API design, gRPC and GraphQL.",
+  "How to structure larger systems: layered, hexagonal and clean architecture, domain-driven design, monolith versus microservices and their patterns, API design, gRPC and Protocol Buffers, and GraphQL.",
+  "blocks", "#0ea5e9", "Engineering Practice", 23.5, [
+  ("Structure", ["layered-hexagonal-and-clean-architecture", "domain-driven-design", "monolith-vs-microservices"]),
+  ("Services & APIs", ["microservices-patterns", "api-design-best-practices", "grpc-and-protobuf", "graphql-fundamentals"]),
+])
+
+track("career", "Career & Interview Toolkit", "Interview strategy, behavioural answers, CS fundamentals Q&A, offers and growth.",
+  "The non-coding half of getting hired and growing: a preparation roadmap, behavioural interviews with STAR, rapid-fire CS fundamentals for OS, DBMS, networking and OOP, resumes, negotiation and career growth.",
+  "trophy", "#f97316", "Interview Prep", 4.8, [
+  ("Strategy", ["interview-roadmap-and-strategy", "behavioral-interviews-star", "resume-and-portfolio"]),
+  ("CS Fundamentals Q&A", ["os-interview-questions", "dbms-and-sql-interview-questions", "networking-interview-questions", "oop-and-core-cs-rapid-fire"]),
+  ("Growth", ["offers-and-negotiation", "engineering-career-growth"]),
+])
+
 track("ai", "AI & Machine Learning", "From linear regression to transformers, LLMs, embeddings and RAG.",
   "Machine learning from first principles: the maths you actually need, core supervised and unsupervised algorithms, neural networks and backpropagation, CNNs and RNNs, attention and transformers, large language models, embeddings and retrieval-augmented generation, and running ML in production.",
   "brain", "#d946ef", "AI & Security", 21, [
