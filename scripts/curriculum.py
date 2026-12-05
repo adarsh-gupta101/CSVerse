@@ -37,13 +37,14 @@ track("algorithms", "Algorithms", "Complexity, sorting, searching, greedy, DP, g
 track("patterns", "Coding Patterns", "The 20+ patterns behind nearly every coding-interview question.",
   "Most coding-interview questions are variations of a small set of patterns. Learn to recognise each one, a reusable template in Java, Python and TypeScript, worked examples, and a curated practice list.",
   "puzzle", "#f97316", "Interview Prep", 4, [
-  ("Start Here", ["how-to-recognize-patterns"]),
-  ("Array & String Patterns", ["two-pointers", "fast-and-slow-pointers", "sliding-window", "prefix-sum", "merge-intervals", "cyclic-sort", "monotonic-stack", "modified-binary-search"]),
+  ("Start Here", ["how-to-recognize-patterns", "pattern-cheat-sheet"]),
+  ("Array & String Patterns", ["two-pointers", "fast-and-slow-pointers", "sliding-window", "prefix-sum", "merge-intervals", "cyclic-sort", "monotonic-stack", "monotonic-deque", "modified-binary-search", "binary-search-on-answer", "line-sweep", "matrix-traversal", "string-and-palindrome-patterns", "math-and-geometry-patterns"]),
   ("Linked List Patterns", ["in-place-linked-list-reversal"]),
-  ("Tree & Graph Patterns", ["tree-bfs", "tree-dfs", "graph-patterns", "topological-sort", "union-find-pattern", "trie-pattern"]),
+  ("Tree & Graph Patterns", ["tree-bfs", "tree-dfs", "graph-patterns", "topological-sort", "union-find-pattern", "trie-pattern", "shortest-path-pattern", "tree-construction-and-bst-patterns"]),
   ("Heap Patterns", ["two-heaps", "top-k-elements", "k-way-merge"]),
-  ("Search Space Patterns", ["subsets-and-backtracking", "bitwise-xor", "greedy-pattern"]),
-  ("Dynamic Programming Patterns", ["knapsack-dp", "dp-on-sequences", "dp-on-grids-and-intervals"]),
+  ("Search Space Patterns", ["subsets-and-backtracking", "backtracking-permutations-and-constraints", "bitwise-xor", "greedy-pattern"]),
+  ("Design & Randomisation", ["design-data-structure-patterns", "sampling-and-randomization"]),
+  ("Dynamic Programming Patterns", ["knapsack-dp", "dp-on-sequences", "dp-on-grids-and-intervals", "bitmask-dp", "dp-on-trees-and-state-machines"]),
 ])
 
 track("design-patterns", "Design Patterns & OOP", "OOP, SOLID and all the GoF patterns with real-world code.",
@@ -56,13 +57,24 @@ track("design-patterns", "Design Patterns & OOP", "OOP, SOLID and all the GoF pa
   ("Beyond GoF", ["dependency-injection", "anti-patterns-and-clean-code", "low-level-design-interviews"]),
 ])
 
+track("lld", "Low-Level Design", "Object-oriented design interviews: a framework plus worked designs — parking lot, ATM, elevator, BookMyShow and more.",
+  "Low-level design interviews test class modelling, SOLID and design patterns under time pressure. Learn a five-step framework and work through the classic problems end to end with complete, extensible Java code.",
+  "blocks", "#d946ef", "Interview Prep", 4.5, [
+  ("Framework", ["lld-interview-framework"]),
+  ("State & Strategy Problems", ["design-parking-lot", "design-vending-machine", "design-atm"]),
+  ("Scheduling & Booking", ["design-elevator-system", "design-bookmyshow", "design-library-management"]),
+  ("Algorithms in Design", ["design-splitwise", "design-tic-tac-toe-and-chess", "design-logger-and-rate-limiter"]),
+])
+
 track("system-design", "System Design", "Scale from one server to millions of users. Building blocks and case studies.",
   "How large systems are built: the building blocks (load balancers, caches, queues, databases, CDNs), the trade-offs between them, a framework for interviews, and end-to-end case studies.",
   "layers", "#ec4899", "Interview Prep", 6, [
-  ("Fundamentals", ["intro-to-system-design", "scalability-basics", "latency-and-throughput", "back-of-the-envelope"]),
-  ("Building Blocks", ["load-balancing", "caching", "cdn", "database-scaling", "consistent-hashing", "message-queues", "api-design", "rate-limiting"]),
-  ("Architecture", ["microservices", "observability", "reliability-patterns"]),
+  ("Fundamentals", ["intro-to-system-design", "system-design-interview-framework", "scalability-basics", "latency-and-throughput", "back-of-the-envelope"]),
+  ("Building Blocks", ["load-balancing", "caching", "cdn", "database-scaling", "consistent-hashing", "message-queues", "api-design", "rate-limiting", "choosing-a-database", "unique-id-generation", "search-and-indexing", "geospatial-indexing"]),
+  ("Architecture", ["microservices", "event-driven-architecture-and-cqrs", "observability", "reliability-patterns"]),
   ("Case Studies", ["design-url-shortener", "design-chat-system", "design-news-feed", "design-video-streaming", "design-distributed-cache"]),
+  ("More Case Studies", ["design-rate-limiter", "design-notification-system", "design-web-crawler", "design-typeahead", "design-key-value-store", "design-job-scheduler", "design-metrics-monitoring", "design-ad-click-aggregator"]),
+  ("Stateful & Transactional Systems", ["design-ride-sharing", "design-file-storage", "design-collaborative-editor", "design-ticket-booking", "design-payment-system"]),
 ])
 
 track("coa", "Computer Architecture", "Logic gates to multicore CPUs — how hardware executes your code.",
@@ -190,15 +202,50 @@ track("devops", "DevOps & Cloud", "Linux, Git, Docker, Kubernetes, CI/CD, cloud 
   ("Delivery", ["ci-cd", "infrastructure-as-code", "monitoring-and-sre"]),
 ])
 
+track("linux", "Linux & Shell", "Permissions, processes, systemd, bash scripting, text tools, SSH, networking and performance troubleshooting.",
+  "The practical Linux skills every engineer and SRE needs: users and permissions, processes and systemd, writing reliable bash, grep, sed, awk and jq, SSH tunnels, network and performance debugging, and storage.",
+  "terminal", "#eab308", "Web & Cloud", 14.1, [
+  ("Fundamentals", ["users-permissions-and-sudo", "processes-signals-and-systemd", "storage-lvm-and-filesystems"]),
+  ("Shell Productivity", ["bash-scripting", "text-processing-grep-sed-awk", "ssh-and-tunnels"]),
+  ("Troubleshooting", ["network-troubleshooting", "performance-troubleshooting"]),
+])
+
+track("containers", "Docker & Kubernetes", "Dockerfiles, Compose, networking, security, then Kubernetes architecture, workloads, services, storage, Helm, scaling and debugging.",
+  "From writing a good Dockerfile to operating Kubernetes in production: images, Compose, container networking and security, the Kubernetes control plane, workloads and probes, services and ingress, config and storage, Helm, RBAC, autoscaling and a troubleshooting playbook.",
+  "container", "#2563eb", "Web & Cloud", 14.2, [
+  ("Docker", ["dockerfile-best-practices", "docker-compose", "docker-networking-and-volumes", "container-security"]),
+  ("Kubernetes Core", ["kubernetes-architecture", "pods-and-workloads", "services-ingress-and-networking", "config-secrets-and-storage"]),
+  ("Kubernetes in Production", ["helm-and-kustomize", "autoscaling-and-scheduling", "kubernetes-security-and-rbac", "kubernetes-troubleshooting"]),
+])
+
+track("terraform", "Terraform & Ansible", "Infrastructure as code: Terraform workflow, state, modules, CI pipelines, and Ansible configuration management.",
+  "Provision and configure infrastructure as code. Terraform fundamentals, remote state and drift, modules and repository layout, production CI/CD with policy and testing, plus Ansible playbooks, roles and rolling deployments.",
+  "cog", "#7c3aed", "Web & Cloud", 14.3, [
+  ("Terraform", ["terraform-basics", "terraform-state-and-backends", "terraform-modules-and-workspaces", "terraform-in-practice"]),
+  ("Ansible", ["ansible-fundamentals", "ansible-roles-and-production"]),
+])
+
+track("cicd-tools", "CI/CD & Ops Tooling", "GitHub Actions, Jenkins, GitOps with Argo CD, Prometheus and Grafana, centralised logging, Nginx and secrets management.",
+  "The delivery and operations toolchain: build pipelines with GitHub Actions and Jenkins, GitOps with Argo CD and Flux, metrics and alerting with Prometheus and Grafana, log pipelines with ELK, Loki and OpenTelemetry, Nginx reverse proxies, and secrets with Vault.",
+  "rocket", "#16a34a", "Web & Cloud", 14.4, [
+  ("Delivery", ["github-actions", "jenkins", "gitops-and-argocd"]),
+  ("Observability", ["prometheus-and-grafana", "logging-with-elk-and-loki"]),
+  ("Edge & Security", ["nginx-and-reverse-proxies", "secrets-management-vault"]),
+])
+
 track("aws", "AWS", "EC2, S3, Lambda, VPC, IAM, DynamoDB, RDS and how to architect on Amazon Web Services.",
   "Amazon Web Services in practice: the global infrastructure and IAM, compute with EC2, containers and Lambda, storage with S3 and EBS, databases with RDS, Aurora and DynamoDB, networking with VPC, Route 53 and CloudFront, messaging and event-driven architecture, infrastructure as code, observability, security, cost and the Well-Architected Framework.",
   "cloudcog", "#f59e0b", "Web & Cloud", 20, [
   ("Getting Started", ["aws-fundamentals", "iam"]),
-  ("Compute", ["ec2", "load-balancing-and-auto-scaling", "lambda", "containers-on-aws"]),
-  ("Storage & Databases", ["s3", "ebs-and-efs", "rds-and-aurora", "dynamodb"]),
-  ("Networking", ["vpc", "route-53-and-cloudfront"]),
-  ("Integration", ["sqs-sns-and-eventbridge", "api-gateway-and-step-functions"]),
+  ("Compute", ["ec2", "load-balancing-and-auto-scaling", "lambda", "containers-on-aws", "eks-in-depth"]),
+  ("Storage & Databases", ["s3", "ebs-and-efs", "rds-and-aurora", "dynamodb", "elasticache"]),
+  ("Networking", ["vpc", "route-53-and-cloudfront", "aws-networking-advanced"]),
+  ("Integration", ["sqs-sns-and-eventbridge", "api-gateway-and-step-functions", "kinesis-and-data-streaming"]),
+  ("Data & AI", ["analytics-athena-glue-redshift", "bedrock-and-sagemaker"]),
+  ("Identity & Security", ["cognito-and-identity", "kms-and-secrets-manager", "aws-organizations-and-governance"]),
   ("Operations", ["cloudformation-and-cdk", "cloudwatch-and-observability", "aws-security", "cost-optimization", "well-architected-and-architectures"]),
+  ("Tooling & Delivery", ["aws-cli-and-sdks", "aws-developer-tools-cicd"]),
+  ("Architect Practice", ["aws-architecture-scenarios"]),
 ])
 
 track("ai", "AI & Machine Learning", "From linear regression to transformers, LLMs, embeddings and RAG.",
