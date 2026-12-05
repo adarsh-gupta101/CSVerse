@@ -1,0 +1,507 @@
+---
+title: Hands-On Project — Build a Production-Style AWS Stack with Terraform
+description: A guided project. Remote state, a VPC module with public and private subnets, a security-grouped ALB, an Auto Scaling group of web servers, an RDS database with secrets, IAM roles, outputs, environments and teardown. Build, break and verify each layer.
+difficulty: intermediate
+tags: [terraform, aws, project, vpc, alb, asg, rds, iam, modules, remote state, hands-on, lab]
+---
+
+This project builds a realistic three-tier stack on AWS entirely with Terraform: **VPC, load balancer, auto-scaled web servers and a database**. You will use remote state, modules, variables, outputs and multiple environments, then destroy everything. Allow three to four hours. **Cost**: a few dollars if you destroy it the same day (NAT gateway, ALB and RDS bill hourly); set an AWS budget alert first ([cost optimization](/aws/cost-optimization)).
+
+**Prerequisites**: an AWS account with an admin user or role for the lab, AWS CLI configured, Terraform 1.7+. Concepts: [Terraform basics](/terraform/terraform-basics), [HCL deep dive](/terraform/hcl-language-deep-dive), [state and backends](/terraform/terraform-state-and-backends), [VPC](/aws/vpc), [load balancing](/aws/load-balancing-and-auto-scaling), [RDS](/aws/rds-and-aurora).
+
+## Target architecture
+
+<BoxDiagram width={960} height={400} nodes={[
+  {id:"u",label:"Users",x:80,y:200,w:100,tone:"slate"},
+  {id:"alb",label:"ALB",sub:"public subnets, 80/443",x:260,y:200,w:150,tone:"blue"},
+  {id:"asg",label:"Auto Scaling group",sub:"web servers, private subnets",x:520,y:120,w:230,tone:"green"},
+  {id:"nat",label:"NAT gateway",sub:"outbound only",x:520,y:300,w:200,tone:"amber"},
+  {id:"db",label:"RDS PostgreSQL",sub:"private subnets, encrypted",x:820,y:120,w:200,tone:"rose"},
+  {id:"sm",label:"Secrets Manager",sub:"DB password",x:820,y:300,w:200,tone:"violet"}
+]} edges={[
+  {from:"u",to:"alb"},{from:"alb",to:"asg"},{from:"asg",to:"db"},{from:"asg",to:"nat"},{from:"asg",to:"sm"}
+]} />
+
+Layers (each its own module or file): **network**, **security groups**, **load balancer**, **compute**, **database**. Security rule of thumb: only the ALB is public; servers accept traffic only from the ALB's security group; the database accepts traffic only from the servers' security group.
+
+## Repository layout
+
+```text
+tf-aws-project/
+  bootstrap/               # one-time: creates the state bucket and lock table
+    main.tf
+  modules/
+    network/   main.tf variables.tf outputs.tf
+    web/       main.tf variables.tf outputs.tf
+    database/  main.tf variables.tf outputs.tf
+  envs/
+    dev/       main.tf backend.tf terraform.tfvars
+    prod/      main.tf backend.tf terraform.tfvars
+  .gitignore               # *.tfstate*, .terraform/, *.tfvars with secrets
+```
+
+## Step 1: Bootstrap remote state
+
+State must live somewhere shared, encrypted, versioned and locked ([backends](/terraform/terraform-state-and-backends)). Create it once with local state:
+
+```hcl
+# bootstrap/main.tf
+terraform {
+  required_version = ">= 1.7"
+  required_providers { aws = { source = "hashicorp/aws", version = "~> 5.60" } }
+}
+provider "aws" { region = "us-east-1" }
+
+resource "aws_s3_bucket" "state" {
+  bucket = "acme-tfstate-${data.aws_caller_identity.me.account_id}"
+}
+data "aws_caller_identity" "me" {}
+
+resource "aws_s3_bucket_versioning" "state" {
+  bucket = aws_s3_bucket.state.id
+  versioning_configuration { status = "Enabled" }
+}
+resource "aws_s3_bucket_server_side_encryption_configuration" "state" {
+  bucket = aws_s3_bucket.state.id
+  rule { apply_server_side_encryption_by_default { sse_algorithm = "aws:kms" } }
+}
+resource "aws_s3_bucket_public_access_block" "state" {
+  bucket                  = aws_s3_bucket.state.id
+  block_public_acls       = true
+  block_public_policy     = true
+  ignore_public_acls      = true
+  restrict_public_buckets = true
+}
+output "state_bucket" { value = aws_s3_bucket.state.id }
+```
+
+```bash
+cd bootstrap && terraform init && terraform apply
+```
+
+Environments then use `backend "s3" { bucket = "...", key = "dev/terraform.tfstate", region = "us-east-1", use_lockfile = true }` (S3-native locking in recent Terraform; older setups use a DynamoDB table).
+
+**Checkpoint:** the bucket exists with versioning and encryption; `terraform init` in `envs/dev` migrates state to it.
+
+## Step 2: The network module
+
+```hcl
+# modules/network/variables.tf
+variable "name"     { type = string }
+variable "vpc_cidr" { type = string }
+variable "az_count" {
+  type    = number
+  default = 2
+  validation {
+    condition     = var.az_count >= 2 && var.az_count <= 3
+    error_message = "Use 2 or 3 AZs."
+  }
+}
+variable "single_nat_gateway" {
+  type        = bool
+  default     = true                    # dev: one NAT (cheap); prod: one per AZ (resilient)
+  description = "Share one NAT gateway across AZs"
+}
+```
+
+```hcl
+# modules/network/main.tf
+data "aws_availability_zones" "available" { state = "available" }
+
+locals {
+  azs             = slice(data.aws_availability_zones.available.names, 0, var.az_count)
+  public_subnets  = { for i, az in local.azs : az => cidrsubnet(var.vpc_cidr, 8, i) }
+  private_subnets = { for i, az in local.azs : az => cidrsubnet(var.vpc_cidr, 8, i + 10) }
+  nat_azs         = var.single_nat_gateway ? [local.azs[0]] : local.azs
+}
+
+resource "aws_vpc" "this" {
+  cidr_block           = var.vpc_cidr
+  enable_dns_hostnames = true
+  enable_dns_support   = true
+  tags                 = { Name = var.name }
+}
+
+resource "aws_internet_gateway" "this" {
+  vpc_id = aws_vpc.this.id
+  tags   = { Name = var.name }
+}
+
+resource "aws_subnet" "public" {
+  for_each                = local.public_subnets
+  vpc_id                  = aws_vpc.this.id
+  cidr_block              = each.value
+  availability_zone       = each.key
+  map_public_ip_on_launch = true
+  tags                    = { Name = "${var.name}-public-${each.key}", Tier = "public" }
+}
+
+resource "aws_subnet" "private" {
+  for_each          = local.private_subnets
+  vpc_id            = aws_vpc.this.id
+  cidr_block        = each.value
+  availability_zone = each.key
+  tags              = { Name = "${var.name}-private-${each.key}", Tier = "private" }
+}
+
+resource "aws_eip" "nat" {
+  for_each = toset(local.nat_azs)
+  domain   = "vpc"
+}
+resource "aws_nat_gateway" "this" {
+  for_each      = toset(local.nat_azs)
+  allocation_id = aws_eip.nat[each.key].id
+  subnet_id     = aws_subnet.public[each.key].id
+  depends_on    = [aws_internet_gateway.this]
+  tags          = { Name = "${var.name}-nat-${each.key}" }
+}
+
+resource "aws_route_table" "public" {
+  vpc_id = aws_vpc.this.id
+  route {
+    cidr_block = "0.0.0.0/0"
+    gateway_id = aws_internet_gateway.this.id
+  }
+}
+resource "aws_route_table_association" "public" {
+  for_each       = aws_subnet.public
+  subnet_id      = each.value.id
+  route_table_id = aws_route_table.public.id
+}
+
+resource "aws_route_table" "private" {
+  for_each = aws_subnet.private
+  vpc_id   = aws_vpc.this.id
+  route {
+    cidr_block     = "0.0.0.0/0"
+    nat_gateway_id = aws_nat_gateway.this[var.single_nat_gateway ? local.azs[0] : each.key].id
+  }
+}
+resource "aws_route_table_association" "private" {
+  for_each       = aws_subnet.private
+  subnet_id      = each.value.id
+  route_table_id = aws_route_table.private[each.key].id
+}
+```
+
+```hcl
+# modules/network/outputs.tf
+output "vpc_id"             { value = aws_vpc.this.id }
+output "public_subnet_ids"  { value = [for s in aws_subnet.public : s.id] }
+output "private_subnet_ids" { value = [for s in aws_subnet.private : s.id] }
+```
+
+**Checkpoint:** `terraform plan` shows about 20 resources; apply; in the console verify route tables: public routes via the internet gateway, private via NAT. Test your understanding: why does the private route table choose a NAT gateway by key? ([VPC](/aws/vpc)).
+
+## Step 3: Root module for the environment
+
+```hcl
+# envs/dev/main.tf
+terraform {
+  required_version = ">= 1.7"
+  required_providers { aws = { source = "hashicorp/aws", version = "~> 5.60" } }
+  backend "s3" {
+    bucket       = "acme-tfstate-123456789012"
+    key          = "dev/terraform.tfstate"
+    region       = "us-east-1"
+    encrypt      = true
+    use_lockfile = true
+  }
+}
+
+provider "aws" {
+  region = var.region
+  default_tags { tags = { Project = "shop", Env = var.env, ManagedBy = "terraform" } }
+}
+
+variable "region" { default = "us-east-1" }
+variable "env"    { type = string }
+variable "instance_count_min" { default = 2 }
+variable "instance_count_max" { default = 4 }
+
+module "network" {
+  source             = "../../modules/network"
+  name               = "shop-${var.env}"
+  vpc_cidr           = "10.${var.env == "prod" ? 20 : 10}.0.0/16"
+  single_nat_gateway = var.env != "prod"
+}
+
+module "database" {
+  source             = "../../modules/database"
+  name               = "shop-${var.env}"
+  vpc_id             = module.network.vpc_id
+  subnet_ids         = module.network.private_subnet_ids
+  allowed_sg_id      = module.web.instance_sg_id
+  multi_az           = var.env == "prod"
+  deletion_protection = var.env == "prod"
+}
+
+module "web" {
+  source             = "../../modules/web"
+  name               = "shop-${var.env}"
+  vpc_id             = module.network.vpc_id
+  public_subnet_ids  = module.network.public_subnet_ids
+  private_subnet_ids = module.network.private_subnet_ids
+  min_size           = var.instance_count_min
+  max_size           = var.instance_count_max
+  db_secret_arn      = module.database.secret_arn
+  db_endpoint        = module.database.endpoint
+}
+
+output "app_url" { value = "http://${module.web.alb_dns_name}" }
+```
+
+Notice `module.database` references `module.web.instance_sg_id` and `module.web` references `module.database.secret_arn`: a **dependency cycle** if both consumed each other's outputs through the same resources. Break it by creating the **security groups first** (a separate small module or resources in the root), then passing IDs to both modules. Terraform will tell you: `Error: Cycle`. Resolve it as an exercise before continuing: the cleanest fix is an `aws_security_group` for instances defined in the root module and passed to both.
+
+## Step 4: The web module (ALB plus Auto Scaling)
+
+```hcl
+# modules/web/main.tf (key parts)
+data "aws_ami" "al2023" {
+  most_recent = true
+  owners      = ["amazon"]
+  filter { name = "name", values = ["al2023-ami-2023*-x86_64"] }
+}
+
+resource "aws_security_group" "alb" {
+  name_prefix = "${var.name}-alb-"
+  vpc_id      = var.vpc_id
+  ingress { from_port = 80, to_port = 80, protocol = "tcp", cidr_blocks = ["0.0.0.0/0"] }
+  egress  { from_port = 0,  to_port = 0,  protocol = "-1",  cidr_blocks = ["0.0.0.0/0"] }
+  lifecycle { create_before_destroy = true }
+}
+
+resource "aws_security_group" "instance" {
+  name_prefix = "${var.name}-web-"
+  vpc_id      = var.vpc_id
+  ingress {
+    from_port       = 8080
+    to_port         = 8080
+    protocol        = "tcp"
+    security_groups = [aws_security_group.alb.id]      # only the ALB may connect
+  }
+  egress { from_port = 0, to_port = 0, protocol = "-1", cidr_blocks = ["0.0.0.0/0"] }
+  lifecycle { create_before_destroy = true }
+}
+
+resource "aws_iam_role" "instance" {
+  name_prefix = "${var.name}-web-"
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{ Effect = "Allow", Action = "sts:AssumeRole", Principal = { Service = "ec2.amazonaws.com" } }]
+  })
+}
+resource "aws_iam_role_policy_attachment" "ssm" {                    # shell access without SSH
+  role       = aws_iam_role.instance.name
+  policy_arn = "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"
+}
+resource "aws_iam_role_policy" "read_db_secret" {                    # least privilege: just this secret
+  role = aws_iam_role.instance.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{ Effect = "Allow", Action = ["secretsmanager:GetSecretValue"], Resource = var.db_secret_arn }]
+  })
+}
+resource "aws_iam_instance_profile" "instance" {
+  name_prefix = "${var.name}-web-"
+  role        = aws_iam_role.instance.name
+}
+
+resource "aws_launch_template" "web" {
+  name_prefix            = "${var.name}-web-"
+  image_id               = data.aws_ami.al2023.id
+  instance_type          = "t3.micro"
+  vpc_security_group_ids = [aws_security_group.instance.id]
+  iam_instance_profile { name = aws_iam_instance_profile.instance.name }
+  metadata_options { http_tokens = "required" }                      # IMDSv2 only
+  block_device_mappings {
+    device_name = "/dev/xvda"
+    ebs { volume_size = 20, volume_type = "gp3", encrypted = true }
+  }
+  user_data = base64encode(templatefile("${path.module}/user_data.sh.tftpl", {
+    db_endpoint = var.db_endpoint
+    secret_arn  = var.db_secret_arn
+  }))
+  lifecycle { create_before_destroy = true }
+}
+
+resource "aws_lb" "web" {
+  name_prefix        = "shop-"
+  load_balancer_type = "application"
+  subnets            = var.public_subnet_ids
+  security_groups    = [aws_security_group.alb.id]
+}
+resource "aws_lb_target_group" "web" {
+  name_prefix = "web-"
+  port        = 8080
+  protocol    = "HTTP"
+  vpc_id      = var.vpc_id
+  health_check { path = "/healthz", matcher = "200", interval = 15, healthy_threshold = 2 }
+  lifecycle { create_before_destroy = true }
+}
+resource "aws_lb_listener" "http" {
+  load_balancer_arn = aws_lb.web.arn
+  port              = 80
+  protocol          = "HTTP"
+  default_action { type = "forward", target_group_arn = aws_lb_target_group.web.arn }
+}
+
+resource "aws_autoscaling_group" "web" {
+  name_prefix         = "${var.name}-web-"
+  min_size            = var.min_size
+  max_size            = var.max_size
+  vpc_zone_identifier = var.private_subnet_ids
+  target_group_arns   = [aws_lb_target_group.web.arn]
+  health_check_type   = "ELB"
+  launch_template { id = aws_launch_template.web.id, version = aws_launch_template.web.latest_version }
+  instance_refresh { strategy = "Rolling", preferences { min_healthy_percentage = 50 } }
+  lifecycle { create_before_destroy = true }
+}
+
+resource "aws_autoscaling_policy" "cpu" {
+  autoscaling_group_name = aws_autoscaling_group.web.name
+  name                   = "cpu-target"
+  policy_type            = "TargetTrackingScaling"
+  target_tracking_configuration {
+    predefined_metric_specification { predefined_metric_type = "ASGAverageCPUUtilization" }
+    target_value = 60
+  }
+}
+```
+
+(Formatting multi-argument blocks on one line is shown for brevity; `terraform fmt` splits them.) The user data starts a tiny app on port 8080 with a `/healthz` endpoint (a simple Python or Go server installed by the template), reading the database password from Secrets Manager with the instance role.
+
+**Checkpoint:** after apply, `terraform output app_url` returns a DNS name; instances appear healthy in the target group within a couple of minutes; `curl` the URL repeatedly and see responses from different instances ([load balancing](/aws/load-balancing-and-auto-scaling)).
+
+## Step 5: The database module
+
+```hcl
+# modules/database/main.tf
+resource "random_password" "db" {
+  length  = 24
+  special = false
+}
+
+resource "aws_secretsmanager_secret" "db" {
+  name_prefix = "${var.name}-db-"
+}
+resource "aws_secretsmanager_secret_version" "db" {
+  secret_id     = aws_secretsmanager_secret.db.id
+  secret_string = jsonencode({ username = "app", password = random_password.db.result })
+}
+
+resource "aws_db_subnet_group" "this" {
+  name_prefix = "${var.name}-"
+  subnet_ids  = var.subnet_ids
+}
+
+resource "aws_security_group" "db" {
+  name_prefix = "${var.name}-db-"
+  vpc_id      = var.vpc_id
+  ingress {
+    from_port       = 5432
+    to_port         = 5432
+    protocol        = "tcp"
+    security_groups = [var.allowed_sg_id]
+  }
+}
+
+resource "aws_db_instance" "this" {
+  identifier              = var.name
+  engine                  = "postgres"
+  engine_version          = "16"
+  instance_class          = "db.t4g.micro"
+  allocated_storage       = 20
+  storage_encrypted       = true
+  db_name                 = "shop"
+  username                = "app"
+  password                = random_password.db.result
+  db_subnet_group_name    = aws_db_subnet_group.this.name
+  vpc_security_group_ids  = [aws_security_group.db.id]
+  multi_az                = var.multi_az
+  publicly_accessible     = false
+  backup_retention_period = 7
+  deletion_protection     = var.deletion_protection
+  skip_final_snapshot     = !var.deletion_protection      # lab convenience; prod keeps a final snapshot
+  lifecycle { ignore_changes = [password] }
+}
+```
+
+Teaching points: the password is **generated and stored in Secrets Manager**, but it is also in **Terraform state** in plain text, so the backend is encrypted and locked down ([security](/terraform/terraform-testing-security-and-policy)). For production use RDS-managed master passwords (`manage_master_user_password = true`) so Terraform never sees it ([RDS](/aws/rds-and-aurora), [Secrets Manager](/aws/kms-and-secrets-manager)).
+
+## Step 6: Run, inspect, change
+
+```bash
+cd envs/dev
+terraform init
+terraform fmt -recursive && terraform validate
+terraform plan -var env=dev -out=tfplan
+terraform apply tfplan
+terraform output app_url
+curl -s "$(terraform output -raw app_url)/healthz"
+terraform state list | head -40
+```
+
+Experiments (predict each plan before running it):
+
+1. Change `max_size` from 4 to 6: in-place update of the ASG only.
+2. Change `instance_type`: a new launch template version; the ASG **instance refresh** replaces instances gradually, so the site stays up.
+3. Add `az_count = 3`: new subnets and route tables appear; existing ones untouched (`for_each` keys protect them).
+4. Rename a resource in a module **without** a `moved` block: see the destroy and create in the plan, then fix with `moved` ([refactoring](/terraform/terraform-import-refactoring-and-state-surgery)).
+5. Run `terraform plan` after manually changing a security group rule in the console: see the **drift** and revert it.
+6. Create a `prod` workspace-free environment by copying `envs/dev` with different tfvars: multi-AZ database, one NAT per AZ ([workspaces versus directories](/terraform/terraform-modules-and-workspaces)).
+
+## Step 7: Harden and automate
+
+- Add an **HTTPS listener** with an ACM certificate and redirect HTTP to HTTPS; a Route 53 record for the ALB ([Route 53 and CloudFront](/aws/route-53-and-cloudfront)).
+- Add **CloudWatch alarms** (5xx rate, unhealthy hosts, RDS CPU and storage) and a dashboard ([CloudWatch](/aws/cloudwatch-and-observability)).
+- Run `tflint`, `checkov` and `terraform test`; wire the pipeline from the testing lesson ([testing and policy](/terraform/terraform-testing-security-and-policy)).
+- Add **Infracost** to see the monthly cost in each PR.
+- Replace the EC2 tier with ECS Fargate or EKS and compare the module changes ([containers on AWS](/aws/containers-on-aws), [EKS](/aws/eks-in-depth)).
+
+## Step 8: Destroy everything
+
+```bash
+terraform destroy -var env=dev
+# delete the bootstrap state bucket last (empty all versions first) if you are finished with the lab
+```
+
+Verify in the console that no NAT gateways, ALBs, RDS instances or Elastic IPs remain; they are the usual surprise bills. Run `aws resourcegroupstaggingapi get-resources --tag-filters Key=Project,Values=shop` to find anything left by tag (the `default_tags` pay off here).
+
+## What you practised
+
+| Concept | Where |
+| --- | --- |
+| Remote state, locking, encryption | Bootstrap and backend |
+| Modules with typed, validated inputs and outputs | Network, web, database |
+| `for_each` over maps and `cidrsubnet` | Subnets and routes |
+| Security by reference (SG to SG), least-privilege IAM, IMDSv2, encryption | Web and database modules |
+| Environment differences through variables | dev versus prod |
+| Safe change: plan reading, instance refresh, `create_before_destroy`, `prevent_destroy` | Experiments |
+| Drift and refactoring | Experiments 4 and 5 |
+
+<Interview>
+<QA q="How would you structure Terraform for multiple environments?" level="medium">
+Reusable modules for each layer (network, compute, database) and one root configuration per environment (directories or Terragrunt) with its own backend key and variable values, so environments are structurally identical and differ only by inputs. Workspaces suit lightweight variations but hide environment differences, so many teams prefer directories.
+</QA>
+<QA q="How do you keep the database reachable only from the application tier?" level="easy">
+Place it in private subnets with publicly_accessible false and give its security group an ingress rule that references the application security group rather than a CIDR range, so only members of that group can connect on the database port.
+</QA>
+<QA q="Why use an Auto Scaling group with a launch template and instance refresh?" level="medium">
+The ASG maintains capacity and replaces unhealthy instances; the launch template defines the instance configuration with versions; instance refresh rolls a new template version across the fleet gradually while keeping a minimum healthy percentage, giving zero-downtime updates.
+</QA>
+<QA q="What did you do about secrets in this project and what is the remaining risk?" level="medium">
+Generated the password with Terraform, stored it in Secrets Manager and allowed instances to read only that secret through IAM. The remaining risk is that the value is in state, so state must be encrypted and access-controlled; using RDS-managed master credentials avoids exposing it to Terraform.
+</QA>
+<QA q="How do you avoid surprise AWS bills in a lab?" level="easy">
+Set budgets and alerts, tag everything (default_tags), use one NAT gateway in non-prod, destroy at the end of each session, and verify leftovers by tag or in Cost Explorer.
+</QA>
+</Interview>
+
+<KeyPoints>
+- Bootstrap an encrypted, versioned, locked remote state before building anything else.
+- Compose the stack from typed modules: network, web (ALB plus ASG), database; connect tiers by security group references.
+- Use for_each and cidrsubnet for subnets, IMDSv2, encrypted volumes and databases, least-privilege IAM and Secrets Manager.
+- Environments share modules and differ by variables; reading plans, instance refresh and create_before_destroy make changes safe.
+- Break and fix on purpose (cycles, renames, drift), automate checks in CI, and always destroy lab resources.
+</KeyPoints>

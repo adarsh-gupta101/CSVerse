@@ -202,12 +202,13 @@ track("devops", "DevOps & Cloud", "Linux, Git, Docker, Kubernetes, CI/CD, cloud 
   ("Delivery", ["ci-cd", "infrastructure-as-code", "monitoring-and-sre"]),
 ])
 
-track("linux", "Linux & Shell", "Permissions, processes, systemd, bash scripting, text tools, SSH, networking and performance troubleshooting.",
-  "The practical Linux skills every engineer and SRE needs: users and permissions, processes and systemd, writing reliable bash, grep, sed, awk and jq, SSH tunnels, network and performance debugging, and storage.",
+track("linux", "Linux & Shell", "Filesystem and core commands, permissions, packages, processes, systemd, bash, text tools, SSH, firewalls, boot, hardening, networking and performance troubleshooting.",
+  "The practical Linux skills every engineer and SRE needs: the filesystem and core commands, users and permissions, package management, processes and systemd units and timers, writing reliable bash, grep, sed and awk, SSH tunnels, firewalls with netfilter and nftables, the boot process, hardening with SELinux and auditd, network and performance debugging, storage, and interview scenarios.",
   "terminal", "#eab308", "Web & Cloud", 14.1, [
-  ("Fundamentals", ["users-permissions-and-sudo", "processes-signals-and-systemd", "storage-lvm-and-filesystems"]),
+  ("Fundamentals", ["linux-filesystem-and-core-commands", "users-permissions-and-sudo", "package-management-and-software", "processes-signals-and-systemd", "storage-lvm-and-filesystems"]),
   ("Shell Productivity", ["bash-scripting", "text-processing-grep-sed-awk", "ssh-and-tunnels"]),
-  ("Troubleshooting", ["network-troubleshooting", "performance-troubleshooting"]),
+  ("System Administration", ["systemd-units-timers-and-journald", "boot-process-and-kernel-modules", "firewalls-iptables-nftables-and-ufw", "linux-hardening-and-mandatory-access-control"]),
+  ("Troubleshooting", ["network-troubleshooting", "performance-troubleshooting", "linux-interview-questions"]),
 ])
 
 track("containers", "Docker & Kubernetes", "Docker from CLI to container internals and BuildKit, then Kubernetes from core objects to control-plane internals, operators, observability, GitOps, upgrades and a hands-on lab.",
@@ -222,10 +223,12 @@ track("containers", "Docker & Kubernetes", "Docker from CLI to container interna
 ])
 
 track("terraform", "Terraform & Ansible", "Infrastructure as code: Terraform workflow, state, modules, CI pipelines, and Ansible configuration management.",
-  "Provision and configure infrastructure as code. Terraform fundamentals, remote state and drift, modules and repository layout, production CI/CD with policy and testing, plus Ansible playbooks, roles and rolling deployments.",
+  "Provision and configure infrastructure as code. Terraform fundamentals, remote state and drift, modules and repository layout, production CI/CD with policy and testing, plus Ansible playbooks, roles, Jinja2, vault and dynamic inventory, a hands-on AWS project and interview prep.",
   "cog", "#7c3aed", "Web & Cloud", 14.3, [
-  ("Terraform", ["terraform-basics", "terraform-state-and-backends", "terraform-modules-and-workspaces", "terraform-in-practice"]),
-  ("Ansible", ["ansible-fundamentals", "ansible-roles-and-production"]),
+  ("Terraform Core", ["terraform-basics", "hcl-language-deep-dive", "terraform-state-and-backends", "terraform-modules-and-workspaces"]),
+  ("Terraform in Production", ["terraform-in-practice", "terraform-import-refactoring-and-state-surgery", "terraform-testing-security-and-policy", "terraform-aws-hands-on-project"]),
+  ("Ansible", ["ansible-fundamentals", "ansible-roles-and-production", "ansible-templates-vault-and-dynamic-inventory"]),
+  ("Interview Prep", ["terraform-and-ansible-interview-questions"]),
 ])
 
 track("cicd-tools", "CI/CD & Ops Tooling", "GitHub Actions, Jenkins, GitOps with Argo CD, Prometheus and Grafana, centralised logging, Nginx and secrets management.",
@@ -319,6 +322,15 @@ track("theory", "Math & Theory", "Discrete math, probability, automata, computab
   "sigma", "#7c3aed", "Theory", 23, [
   ("Discrete Math", ["logic-and-proofs", "sets-relations-functions", "combinatorics", "probability", "graph-theory"]),
   ("Theory of Computation", ["automata-and-regular-languages", "context-free-grammars", "turing-machines-and-computability", "complexity-classes"]),
+])
+
+track("git", "Git & GitHub", "From your first commit to internals, branching, recovery, team workflows, hooks and large repositories.",
+  "Master Git end to end: fundamentals, how Git stores data (objects, refs, the index), branching, merging and rebasing, undoing mistakes and recovering lost work, pull requests and GitHub workflows, hooks and automation, bisect, worktrees, submodules, LFS and monorepos, plus interview scenarios.",
+  "git", "#f05133", "Engineering Practice", 24.5, [
+  ("Getting Started", ["git-fundamentals-hands-on", "git-internals-objects-and-refs"]),
+  ("Everyday Git", ["branching-merging-and-rebasing", "undoing-changes-and-recovering-work"]),
+  ("Teams and Automation", ["git-collaboration-and-github-workflows", "git-hooks-and-automation"]),
+  ("Advanced", ["advanced-git-bisect-worktrees-submodules-and-lfs", "git-interview-questions"]),
 ])
 
 track("software-engineering", "Engineering Practice", "SDLC, agile, testing, code review, versioning and debugging.",
