@@ -317,6 +317,15 @@ track("cryptography", "Cryptography & Security", "Hashing, AES, RSA, ECC, signat
   ("Applied", ["password-storage", "common-attacks"]),
 ])
 
+track("security", "Application & Systems Security", "Threat modeling, OWASP, web attacks, authentication, secure coding, testing and incident response.",
+  "A practical security curriculum for developers: threat modeling, the OWASP Top 10 in depth, injection, XSS, CSRF and SSRF, authentication and sessions, secure coding and secrets, the software supply chain, security testing, cloud security and incident response.",
+  "shield", "#ef4444", "AI & Security", 22.5, [
+  ("Foundations", ["security-fundamentals-and-threat-modeling", "owasp-top-10-in-depth"]),
+  ("Attacks and Defences", ["injection-xss-csrf-and-ssrf-deep-dive", "authentication-and-session-security", "secure-coding-secrets-and-supply-chain"]),
+  ("Testing and Operations", ["application-security-testing", "cloud-and-infrastructure-security", "incident-response-and-security-operations"]),
+  ("Interview Prep", ["security-interview-questions"]),
+])
+
 track("theory", "Math & Theory", "Discrete math, probability, automata, computability and P vs NP.",
   "The mathematical foundations of computer science: logic and proofs, sets and functions, combinatorics, probability, graph theory, automata and formal languages, computability and complexity theory.",
   "sigma", "#7c3aed", "Theory", 23, [
