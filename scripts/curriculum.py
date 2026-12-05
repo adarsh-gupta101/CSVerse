@@ -210,12 +210,15 @@ track("linux", "Linux & Shell", "Permissions, processes, systemd, bash scripting
   ("Troubleshooting", ["network-troubleshooting", "performance-troubleshooting"]),
 ])
 
-track("containers", "Docker & Kubernetes", "Dockerfiles, Compose, networking, security, then Kubernetes architecture, workloads, services, storage, Helm, scaling and debugging.",
-  "From writing a good Dockerfile to operating Kubernetes in production: images, Compose, container networking and security, the Kubernetes control plane, workloads and probes, services and ingress, config and storage, Helm, RBAC, autoscaling and a troubleshooting playbook.",
+track("containers", "Docker & Kubernetes", "Docker from CLI to container internals and BuildKit, then Kubernetes from core objects to control-plane internals, operators, observability, GitOps, upgrades and a hands-on lab.",
+  "Docker and Kubernetes end to end: the CLI, how containers work (namespaces, cgroups, runc), image internals, BuildKit and real-world Dockerfiles; Kubernetes objects, kubectl mastery, the API server, etcd, scheduler and kubelet, CNI and kube-proxy networking, CRDs and operators, Helm, RBAC, Prometheus observability, GitOps with Argo CD, cluster upgrades and backups, a hands-on lab and a troubleshooting playbook.",
   "container", "#2563eb", "Web & Cloud", 14.2, [
-  ("Docker", ["dockerfile-best-practices", "docker-compose", "docker-networking-and-volumes", "container-security"]),
-  ("Kubernetes Core", ["kubernetes-architecture", "pods-and-workloads", "services-ingress-and-networking", "config-secrets-and-storage"]),
-  ("Kubernetes in Production", ["helm-and-kustomize", "autoscaling-and-scheduling", "kubernetes-security-and-rbac", "kubernetes-troubleshooting"]),
+  ("Docker Essentials", ["docker-cli-in-depth", "dockerfile-best-practices", "docker-compose", "docker-networking-and-volumes", "container-security"]),
+  ("Docker Deep Dive", ["containers-from-scratch", "docker-architecture-and-runtimes", "image-internals-and-registries", "buildkit-and-advanced-builds", "dockerizing-real-applications"]),
+  ("Kubernetes Core", ["kubernetes-architecture", "pods-and-workloads", "services-ingress-and-networking", "config-secrets-and-storage", "kubectl-mastery"]),
+  ("Kubernetes Internals", ["api-server-etcd-and-controllers", "scheduler-and-kubelet-internals", "kubernetes-networking-deep-dive", "crds-and-operators"]),
+  ("Kubernetes in Production", ["helm-and-kustomize", "autoscaling-and-scheduling", "kubernetes-security-and-rbac", "kubernetes-observability", "gitops-and-progressive-delivery", "cluster-operations-and-upgrades", "kubernetes-troubleshooting"]),
+  ("Hands-On", ["kubernetes-hands-on-project"]),
 ])
 
 track("terraform", "Terraform & Ansible", "Infrastructure as code: Terraform workflow, state, modules, CI pipelines, and Ansible configuration management.",
@@ -290,7 +293,7 @@ track("career", "Career & Interview Toolkit", "Interview strategy, behavioural a
   "The non-coding half of getting hired and growing: a preparation roadmap, behavioural interviews with STAR, rapid-fire CS fundamentals for OS, DBMS, networking and OOP, resumes, negotiation and career growth.",
   "trophy", "#f97316", "Interview Prep", 4.8, [
   ("Strategy", ["interview-roadmap-and-strategy", "behavioral-interviews-star", "resume-and-portfolio"]),
-  ("CS Fundamentals Q&A", ["os-interview-questions", "dbms-and-sql-interview-questions", "networking-interview-questions", "oop-and-core-cs-rapid-fire"]),
+  ("CS Fundamentals Q&A", ["os-interview-questions", "dbms-and-sql-interview-questions", "networking-interview-questions", "docker-and-kubernetes-interview-questions", "oop-and-core-cs-rapid-fire"]),
   ("Growth", ["offers-and-negotiation", "engineering-career-growth"]),
 ])
 

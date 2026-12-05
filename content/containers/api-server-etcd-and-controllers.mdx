@@ -1,0 +1,248 @@
+---
+title: Inside the Control Plane — API Server, etcd & Controllers
+description: How Kubernetes works internally. The API request pipeline, resourceVersion and watch, optimistic concurrency, etcd and Raft, informers and work queues, how a Deployment becomes running pods step by step, owner references, finalizers and garbage collection.
+difficulty: advanced
+tags: [kubernetes, api server, etcd, raft, controllers, informers, watch, reconciliation, admission, finalizers, garbage collection]
+---
+
+Kubernetes looks like a pile of YAML, but internally it is a small set of ideas repeated everywhere: a **consistent, watchable store of objects** and many **independent control loops** that move the world toward the declared state. If you understand these, behaviour that seems magical or flaky becomes predictable. (Overview: [Kubernetes architecture](/containers/kubernetes-architecture).)
+
+## The shape of the system
+
+<BoxDiagram width={960} height={380} nodes={[
+  {id:"kc",label:"kubectl, CI, GitOps",x:100,y:190,w:170,tone:"slate"},
+  {id:"api",label:"kube-apiserver",sub:"only component that talks to etcd",x:380,y:190,w:230,tone:"blue"},
+  {id:"etcd",label:"etcd (3 or 5 nodes)",sub:"Raft consensus, MVCC, watch",x:380,y:330,w:230,tone:"rose"},
+  {id:"cm",label:"controller-manager",sub:"deployment, replicaset, node, job ...",x:700,y:60,w:230,tone:"amber"},
+  {id:"sch",label:"scheduler",sub:"binds pods to nodes",x:700,y:150,w:200,tone:"amber"},
+  {id:"kl",label:"kubelet (per node)",sub:"runs and reports pods",x:700,y:240,w:200,tone:"green"},
+  {id:"kp",label:"kube-proxy / CNI",sub:"service and pod networking",x:700,y:330,w:200,tone:"violet"}
+]} edges={[
+  {from:"kc",to:"api"},{from:"api",to:"etcd"},{from:"cm",to:"api"},{from:"sch",to:"api"},{from:"kl",to:"api"},{from:"kp",to:"api"}
+]} />
+
+Two rules define the architecture:
+
+1. **Everything goes through the API server.** Controllers, the scheduler and kubelets never talk to each other or to etcd directly. They read and write objects through the API and **watch** for changes.
+2. **State lives in etcd; components are stateless.** Any controller can crash and restart and simply re-list and re-watch.
+
+There is no central orchestrator issuing commands. Components coordinate **only through the shared state**, which makes the system loosely coupled and self-healing.
+
+## The life of an API request
+
+A `kubectl apply` is an HTTPS request that passes through a fixed pipeline:
+
+```text
+client --> authentication --> authorization --> mutating admission
+       --> schema validation --> validating admission
+       --> persist to etcd --> response (then watchers are notified)
+```
+
+| Stage | Purpose | Examples |
+| --- | --- | --- |
+| **Authentication** | Who are you? | Client certificates, bearer tokens (service accounts), OIDC, webhook |
+| **Authorization** | May you do this verb on this resource? | RBAC (default), ABAC, Node, webhook ([RBAC](/containers/kubernetes-security-and-rbac)) |
+| **Mutating admission** | Rewrite the object | Inject sidecars, default values, add labels (Istio, Vault agent) |
+| **Schema validation** | Is it a valid object? | OpenAPI schema, CRD structural schema, CEL rules |
+| **Validating admission** | Policy gate: allow or deny | Pod Security, OPA Gatekeeper, Kyverno, ValidatingAdmissionPolicy (CEL) |
+| **Persistence** | Write to etcd | A transaction; returns the new `resourceVersion` |
+
+Webhook admission is a common source of cluster outages: if a webhook is down and its `failurePolicy` is `Fail`, creating pods can block cluster-wide. Scope webhooks with namespace selectors and exclude `kube-system`.
+
+### Object anatomy
+
+Every object has the same envelope:
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+  namespace: shop
+  uid: 7c1f...                     # unique per object instance
+  resourceVersion: "184233"        # etcd revision; changes on every write
+  generation: 3                    # increments when .spec changes
+  labels: { app: api }
+  annotations: { owner: payments }
+  ownerReferences: []              # who owns this (for garbage collection)
+  finalizers: []                   # delete blockers
+spec:                              # desired state, written by users
+  replicas: 3
+status:                            # observed state, written by controllers
+  readyReplicas: 3
+  observedGeneration: 3
+```
+
+**spec is the intent; status is the observation.** `observedGeneration` equal to `generation` tells you a controller has seen your latest change. Rollout tooling uses exactly this.
+
+## Concurrency control: resourceVersion
+
+Many actors write to the same objects. Kubernetes uses **optimistic concurrency**: an update that includes a stale `resourceVersion` fails with **409 Conflict**; the client re-reads and retries.
+
+```text
+GET  deployment/api          -> resourceVersion 100
+(another actor updates it)   -> resourceVersion 101
+PUT  deployment/api (rv=100) -> 409 Conflict: the object has been modified
+```
+
+Controllers handle this by retrying the reconcile. **Server-side apply** tracks **field ownership** (`managedFields`), so two tools managing different fields of one object do not clobber each other; conflicts on the same field are reported explicitly. Prefer `kubectl apply --server-side` for shared objects and in GitOps ([kubectl](/containers/kubectl-mastery)).
+
+## Watch: the event stream that powers everything
+
+Polling would crush the API server. Instead clients open a **watch**: an HTTP streaming connection that delivers `ADDED`, `MODIFIED` and `DELETED` events starting from a given `resourceVersion`.
+
+```bash
+kubectl get pods -w                                        # a watch under the hood
+kubectl get --raw "/api/v1/namespaces/default/pods?watch=1&resourceVersion=184233"
+```
+
+etcd keeps a **multi-version history** keyed by revision, so a watcher that disconnects can resume from its last version. If it falls too far behind (history compacted), it gets `410 Gone` and must **re-list** then re-watch. Bookmarks keep long-lived watches resumable.
+
+The API server caches objects in memory (the **watch cache**) and serves most reads and all watches from it, protecting etcd. Listing with `resourceVersion=0` allows slightly stale cached reads; omit it to get a consistent quorum read from etcd (expensive on large clusters). Pagination (`limit`, `continue`) keeps large lists from overloading the server.
+
+## etcd: the source of truth
+
+etcd is a distributed, consistent key-value store using the **Raft** consensus algorithm ([consensus](/distributed-systems/consensus-and-raft)).
+
+- A **leader** receives writes, appends them to its log and commits once a **majority (quorum)** has persisted them. 3 members tolerate 1 failure; 5 tolerate 2; even numbers add no tolerance.
+- Keys look like `/registry/pods/default/api-7d9f...`; values are protobuf-encoded objects.
+- **Latency-sensitive**: every write fsyncs to disk, so use fast SSDs or NVMe; slow disks cause leader elections and API timeouts.
+- Default size limit is about **2 GB** (configurable to 8 GB). Large objects (huge ConfigMaps, thousands of Events) and heavy churn grow it; **compaction** and **defragmentation** reclaim space.
+- **Back it up**: periodic `etcdctl snapshot save`, tested restores. Losing etcd quorum with no backup means losing the cluster's state (not the running containers) ([cluster operations](/containers/cluster-operations-and-upgrades)).
+
+```bash
+ETCDCTL_API=3 etcdctl --endpoints=https://127.0.0.1:2379 \
+  --cacert=/etc/kubernetes/pki/etcd/ca.crt --cert=/etc/kubernetes/pki/etcd/server.crt --key=/etc/kubernetes/pki/etcd/server.key \
+  endpoint health --cluster
+etcdctl snapshot save /backup/etcd-$(date +%F).db
+etcdctl get /registry/deployments/default/api --print-value-only | head -c 200
+```
+
+Managed services (EKS, GKE, AKS) run and back up etcd for you ([EKS](/aws/eks-in-depth)). Secrets are stored in etcd base64 encoded, not encrypted, unless **encryption at rest** is configured with a KMS provider.
+
+## Controllers: the reconciliation loop
+
+A **controller** watches some objects and tries to make reality match their spec:
+
+```text
+loop forever:
+    desired = read spec from the API (via local cache)
+    actual  = observe the world
+    if actual != desired: take one step toward desired
+    write status
+```
+
+This is **level-triggered**, not edge-triggered: the controller does not rely on seeing every event; it compares full current state, so missed events or restarts are harmless. Idempotent actions make the loop safe to repeat.
+
+### Informers, caches and work queues
+
+Production controllers (client-go, controller-runtime) all use the same machinery:
+
+<BoxDiagram width={940} height={240} nodes={[
+  {id:"a",label:"API server",x:100,y:120,w:140,tone:"blue"},
+  {id:"r",label:"Reflector",sub:"list then watch",x:290,y:120,w:150,tone:"violet"},
+  {id:"c",label:"Local cache (indexer)",sub:"read-only store of objects",x:520,y:60,w:210,tone:"green"},
+  {id:"h",label:"Event handlers",sub:"enqueue object keys",x:520,y:190,w:190,tone:"amber"},
+  {id:"q",label:"Work queue",sub:"dedupe, rate limit, retry",x:760,y:190,w:170,tone:"rose"},
+  {id:"w",label:"Reconcile workers",sub:"read cache, act, write API",x:880,y:60,w:170,tone:"slate"}
+]} edges={[
+  {from:"a",to:"r"},{from:"r",to:"c"},{from:"r",to:"h"},{from:"h",to:"q"},{from:"q",to:"w"}
+]} />
+
+1. The **reflector** lists all objects, then watches for changes, feeding a **local cache**.
+2. Event handlers push only the object's **namespace/name key** onto a **work queue**; many events for one object collapse into one item.
+3. **Workers** pop a key, read the latest object from the cache, reconcile, and on error requeue with exponential backoff.
+
+Reads come from the in-process cache (no API load); writes go to the API. This is why a cluster with thousands of controller instances is feasible.
+
+## One command, many controllers: `kubectl apply` of a Deployment
+
+Trace what actually happens when you create a Deployment with 3 replicas:
+
+1. **kubectl** sends the Deployment to the API server; it passes authn, authz and admission and is stored.
+2. The **Deployment controller** sees the new Deployment and creates a **ReplicaSet** (setting an owner reference back to the Deployment).
+3. The **ReplicaSet controller** sees a ReplicaSet wanting 3 pods and none existing, and creates 3 **Pod** objects with `spec.nodeName` empty.
+4. The **scheduler** watches for unscheduled pods, filters and scores nodes and writes a **binding** that sets `nodeName` ([scheduler internals](/containers/scheduler-and-kubelet-internals)).
+5. The **kubelet** on that node sees a pod assigned to it, calls the container runtime through CRI to pull images and start containers, sets up volumes and networking (CNI) and reports **status**.
+6. The **EndpointSlice controller** sees ready pods matching a Service selector and publishes their IPs; **kube-proxy** programs routing rules.
+7. The Deployment controller watches ReplicaSet status and updates the Deployment's `status`, which `kubectl rollout status` reads.
+
+```bash
+kubectl get events --sort-by=.lastTimestamp -w     # watch the chain happen
+kubectl get deploy,rs,pods -l app=api -o wide
+```
+
+Each step is a different component reacting to a change another component wrote. **Nothing calls anything else directly.** When something is stuck, ask "which controller should act next, and what does its status or event say?" ([troubleshooting](/containers/kubernetes-troubleshooting)).
+
+## Ownership, garbage collection and finalizers
+
+**Owner references** link dependents to owners: Pod to ReplicaSet to Deployment. Deleting the owner makes the **garbage collector** delete dependents, with three propagation modes:
+
+| Mode | Behaviour |
+| --- | --- |
+| **Background** (default) | Owner deleted now; dependents removed afterwards |
+| **Foreground** | Dependents deleted first; owner removed last |
+| **Orphan** | Owner deleted; dependents kept (`kubectl delete --cascade=orphan`) |
+
+**Finalizers** are strings in `metadata.finalizers` that block deletion until a controller removes them. Deleting an object with finalizers sets `deletionTimestamp` and leaves it in `Terminating` while controllers do cleanup (detach a volume, delete a cloud load balancer, remove a DNS record). A namespace or PVC stuck in `Terminating` almost always has a finalizer whose controller is gone or failing:
+
+```bash
+kubectl get ns stuck -o jsonpath='{.spec.finalizers}{"\n"}{.metadata.finalizers}'
+kubectl api-resources --verbs=list --namespaced -o name | xargs -n1 kubectl get -n stuck --ignore-not-found
+```
+
+Removing finalizers by hand skips their cleanup and can leak cloud resources: fix the controller first, patch as a last resort.
+
+## Leader election and high availability
+
+Controllers and the scheduler run on every control-plane node but **only one is active**: they compete for a **Lease** object in `kube-system` and the holder renews it every few seconds. If it dies, another acquires the lease. The API server is **stateless and active-active** behind a load balancer; etcd is the stateful piece.
+
+```bash
+kubectl get lease -n kube-system
+kubectl get lease kube-scheduler -n kube-system -o jsonpath='{.spec.holderIdentity}'
+```
+
+## Why this design matters in practice
+
+| Observation | Explanation |
+| --- | --- |
+| Deleting a pod makes a new one | The ReplicaSet controller's level-triggered loop notices the count is below spec |
+| Editing a pod's owned fields reverts | A controller reconciles it back; edit the owner |
+| `kubectl apply` returns success but nothing happens | Only the API write succeeded; a controller or admission step downstream is failing: read events and status |
+| Cluster feels slow | API server latency, etcd disk latency, overloaded webhooks or controllers hammering List without cache |
+| Rolling back an etcd snapshot loses recent objects | etcd is the whole truth; anything created after the snapshot is gone |
+| Custom behaviour needed | Write your own controller: watch objects, reconcile ([CRDs and operators](/containers/crds-and-operators)) |
+
+<Interview>
+<QA q="Explain the Kubernetes control loop and why it is level-triggered." level="medium">
+A controller compares desired state (spec) with observed state and takes actions to converge them, then updates status, repeating continuously. It is level-triggered because it reacts to the current difference rather than to individual events, so missed events, restarts and retries are safe as long as actions are idempotent.
+</QA>
+<QA q="What happens when you run kubectl apply on a Deployment?" level="medium">
+The request is authenticated, authorised, passes mutating and validating admission and is stored in etcd. The Deployment controller creates a ReplicaSet, which creates Pods; the scheduler binds each pod to a node; the kubelet pulls images and starts containers via the runtime; endpoint controllers publish ready pods to Services. Each component only watches the API and reacts.
+</QA>
+<QA q="How do resourceVersion and watch work, and what is a 409 conflict?" level="hard">
+resourceVersion is derived from the etcd revision and changes on every write. Watches stream events from a resourceVersion and can resume after reconnects, or fail with 410 Gone if history was compacted, forcing a re-list. Updates carry the version they were based on; if the object changed meanwhile the server returns 409 Conflict and the client must re-read and retry (optimistic concurrency).
+</QA>
+<QA q="Why does etcd need an odd number of members and fast disks?" level="medium">
+Raft needs a majority to commit writes, and an even count gives no more fault tolerance than the next lower odd count while raising the quorum size. Each write is fsynced, so slow disks raise commit latency, trigger leader elections and cause API timeouts.
+</QA>
+<QA q="What is a finalizer and why might a namespace be stuck in Terminating?" level="medium">
+A finalizer is a key that blocks object deletion until its controller finishes cleanup and removes it. A namespace sticks in Terminating when some resource inside has a finalizer whose controller is missing or failing, or an API service is unavailable. Find the blocking resources and fix the controller; remove finalizers manually only as a last resort.
+</QA>
+<QA q="How do informers reduce API server load?" level="hard">
+They list once, then watch, maintaining an in-memory cache and secondary indexes. Controllers read from the cache instead of the API and enqueue object keys onto a deduplicating, rate-limited work queue, so thousands of reads and repeated events cost little. Only writes go to the API server.
+</QA>
+<QA q="What is server-side apply?" level="hard">
+An apply mode where the API server tracks which manager owns each field (managedFields) and merges changes, reporting conflicts when two managers set the same field. It lets multiple tools or controllers share objects safely and is better suited to GitOps than client-side three-way merge.
+</QA>
+</Interview>
+
+<KeyPoints>
+- Everything is an API object in etcd; components only talk to the API server and coordinate through shared state.
+- Requests flow authn, authz, mutating admission, validation, validating admission, then etcd.
+- resourceVersion gives optimistic concurrency (409) and resumable watches (410 means re-list).
+- Controllers are level-triggered loops built on informers, caches and work queues.
+- A Deployment becomes pods through Deployment, ReplicaSet, scheduler, kubelet and endpoint controllers, each reacting to the last.
+- Owner references drive garbage collection; finalizers block deletion until cleanup; leases elect active controllers.
+- etcd needs quorum, fast disks and backups; protect the API from slow or failing admission webhooks.
+</KeyPoints>

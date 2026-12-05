@@ -1,0 +1,324 @@
+---
+title: Dockerizing Real Applications — Node, Python, Java, Go & Rust
+description: Production-grade Dockerfiles for common stacks. Node.js and Next.js, Python with uv and gunicorn, Spring Boot with layered jars, Go and Rust static binaries, plus signals, non-root users, health checks, configuration, logging and a Compose dev setup.
+difficulty: intermediate
+tags: [docker, dockerfile, node, nextjs, python, fastapi, spring boot, go, rust, distroless, production, multi-stage]
+---
+
+Every stack has the same goals: **small image, fast rebuilds, non-root, handles signals, no secrets, observable**. Only the details change. This lesson gives a battle-tested Dockerfile per ecosystem and explains each decision. (Principles: [Dockerfile best practices](/containers/dockerfile-best-practices); advanced features: [BuildKit](/containers/buildkit-and-advanced-builds).)
+
+## The universal checklist
+
+1. **Multi-stage**: compile and install tooling in a builder stage, copy only artefacts into the runtime stage.
+2. **Cache-friendly order**: copy dependency manifests, install, *then* copy source.
+3. **Pinned, minimal base** (slim, distroless, or scratch for static binaries); pin by version, ideally digest.
+4. **Non-root user** and a read-only filesystem where possible.
+5. **Exec-form CMD** so your process is PID 1 and receives SIGTERM; handle shutdown gracefully ([PID 1](/containers/containers-from-scratch)).
+6. **Config via environment**, secrets from the platform, never baked in ([config and secrets](/containers/config-secrets-and-storage)).
+7. **Logs to stdout and stderr**, one line per event (structured JSON in production).
+8. **`.dockerignore`** to keep the context small and cache stable.
+9. A **health endpoint** for orchestrator probes ([probes](/containers/pods-and-workloads)).
+
+A starter `.dockerignore`:
+
+```text
+.git
+.gitignore
+node_modules
+**/__pycache__
+*.pyc
+target
+dist
+build
+.env
+.env.*
+*.log
+Dockerfile*
+docker-compose*.yml
+README.md
+.vscode
+.idea
+```
+
+## Node.js (Express, Fastify, NestJS)
+
+```dockerfile
+# syntax=docker/dockerfile:1.7
+FROM node:22-slim AS deps
+WORKDIR /app
+COPY package.json package-lock.json ./
+RUN --mount=type=cache,target=/root/.npm npm ci --omit=dev
+
+FROM node:22-slim AS build
+WORKDIR /app
+COPY package.json package-lock.json ./
+RUN --mount=type=cache,target=/root/.npm npm ci
+COPY . .
+RUN npm run build                    # tsc or nest build to dist/
+
+FROM gcr.io/distroless/nodejs22-debian12 AS runtime
+WORKDIR /app
+ENV NODE_ENV=production
+COPY --from=deps  /app/node_modules ./node_modules
+COPY --from=build /app/dist ./dist
+COPY package.json ./
+USER nonroot
+EXPOSE 3000
+CMD ["dist/server.js"]
+```
+
+Key points:
+
+- `npm ci` is deterministic from the lockfile; `--omit=dev` keeps dev dependencies out of production.
+- **Never** `CMD ["npm","start"]`: npm becomes PID 1 and does not forward SIGTERM. Run `node` directly.
+- Handle shutdown: `process.on("SIGTERM", () => server.close(() => process.exit(0)))`.
+- Set `NODE_ENV=production` (Express and many libraries change behaviour).
+- Native modules (bcrypt, sharp) need the same libc as the build stage: use matching Debian images, not an Alpine mix.
+
+### Next.js standalone output
+
+```js
+// next.config.js
+module.exports = { output: "standalone" };
+```
+
+```dockerfile
+FROM node:22-slim AS build
+WORKDIR /app
+COPY package*.json ./
+RUN npm ci
+COPY . .
+RUN npm run build
+
+FROM node:22-slim AS run
+WORKDIR /app
+ENV NODE_ENV=production PORT=3000 HOSTNAME=0.0.0.0
+COPY --from=build /app/.next/standalone ./
+COPY --from=build /app/.next/static ./.next/static
+COPY --from=build /app/public ./public
+USER node
+EXPOSE 3000
+CMD ["node","server.js"]
+```
+
+Standalone output traces only the needed files, cutting images from over 1 GB to roughly 150 MB. Static-export sites need only nginx or a CDN, no Node at runtime ([static hosting](/devops/serverless-and-edge)).
+
+## Python (FastAPI, Flask, Django)
+
+```dockerfile
+# syntax=docker/dockerfile:1.7
+FROM python:3.12-slim AS build
+ENV PIP_NO_CACHE_DIR=1 PYTHONDONTWRITEBYTECODE=1
+WORKDIR /app
+RUN python -m venv /opt/venv
+ENV PATH="/opt/venv/bin:$PATH"
+COPY requirements.txt .
+RUN --mount=type=cache,target=/root/.cache/pip pip install -r requirements.txt
+
+FROM python:3.12-slim AS runtime
+ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PATH="/opt/venv/bin:$PATH"
+WORKDIR /app
+RUN useradd --system --uid 10001 --no-create-home app
+COPY --from=build /opt/venv /opt/venv
+COPY . .
+USER app
+EXPOSE 8000
+CMD ["gunicorn","app.main:app","-k","uvicorn.workers.UvicornWorker","-w","4","-b","0.0.0.0:8000","--graceful-timeout","30"]
+```
+
+Faster and more reproducible with **uv**:
+
+```dockerfile
+FROM python:3.12-slim
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /bin/uv
+WORKDIR /app
+COPY pyproject.toml uv.lock ./
+RUN --mount=type=cache,target=/root/.cache/uv uv sync --frozen --no-dev --no-install-project
+COPY . .
+RUN uv sync --frozen --no-dev
+CMD ["uv","run","--no-sync","uvicorn","app.main:app","--host","0.0.0.0","--port","8000"]
+```
+
+Key points:
+
+- `PYTHONUNBUFFERED=1` so logs appear immediately; `PYTHONDONTWRITEBYTECODE=1` avoids stray `.pyc` files.
+- Production server: **gunicorn with uvicorn workers** (or uvicorn with several workers, or one process per container under Kubernetes autoscaling). Never the Flask dev server or `--reload`.
+- Workers: roughly 2 x cores plus 1 for sync apps; in containers, set from the CPU **limit**, not the host core count ([concurrency](/python/python-concurrency-and-asyncio)).
+- Wheels with C extensions may need build tools (`gcc`, headers) in the **build stage only**.
+
+## Java and Spring Boot
+
+Use **layered jars** so dependencies (rarely changing) cache separately from your classes (often changing).
+
+```dockerfile
+# syntax=docker/dockerfile:1.7
+FROM eclipse-temurin:21-jdk AS build
+WORKDIR /src
+COPY mvnw pom.xml ./
+COPY .mvn .mvn
+RUN --mount=type=cache,target=/root/.m2 ./mvnw -q dependency:go-offline
+COPY src ./src
+RUN --mount=type=cache,target=/root/.m2 ./mvnw -q package -DskipTests
+
+FROM eclipse-temurin:21-jdk AS extract
+WORKDIR /layers
+COPY --from=build /src/target/*.jar app.jar
+RUN java -Djarmode=tools -jar app.jar extract --layers --destination extracted
+
+FROM eclipse-temurin:21-jre AS runtime
+WORKDIR /app
+RUN useradd --system --uid 10001 app
+COPY --from=extract /layers/extracted/dependencies/          ./
+COPY --from=extract /layers/extracted/spring-boot-loader/    ./
+COPY --from=extract /layers/extracted/snapshot-dependencies/ ./
+COPY --from=extract /layers/extracted/application/           ./
+USER app
+EXPOSE 8080
+ENV JAVA_TOOL_OPTIONS="-XX:MaxRAMPercentage=75 -XX:+ExitOnOutOfMemoryError"
+ENTRYPOINT ["java","-jar","app.jar"]
+```
+
+Key points:
+
+- Use a **JRE** (not JDK) at runtime; `MaxRAMPercentage` sizes the heap from the container limit; remember metaspace, threads and direct buffers sit outside the heap, so 75 percent is a ceiling, not a target ([JVM memory](/java/jvm-memory-and-gc)).
+- `server.shutdown=graceful` plus `spring.lifecycle.timeout-per-shutdown-phase` lets in-flight requests finish.
+- Alternatives: `mvn spring-boot:build-image` (Buildpacks), **Jib** (no Dockerfile or daemon), and **GraalVM native image** for fast startup and tiny footprints at the cost of long builds ([Spring Boot Docker](/spring/deploying-spring-boot)).
+- Startup takes seconds: configure a **startup probe** so Kubernetes does not kill the pod early.
+- Use **CRaC or AppCDS** to cut startup if scale-to-zero matters.
+
+## Go
+
+Go compiles to a **static binary**, so the runtime image can be nearly empty.
+
+```dockerfile
+# syntax=docker/dockerfile:1.7
+FROM golang:1.23 AS build
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN --mount=type=cache,target=/go/pkg/mod go mod download
+COPY . .
+RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/api ./cmd/api
+
+FROM gcr.io/distroless/static-debian12:nonroot
+COPY --from=build /out/api /api
+EXPOSE 8080
+ENTRYPOINT ["/api"]
+```
+
+Final image: around 10 to 20 MB. Notes:
+
+- `CGO_ENABLED=0` avoids a libc dependency; if you need cgo (SQLite, some DNS behaviours), use a `distroless/base` or `debian-slim` runtime.
+- `scratch` works too, but you must copy CA certificates and timezone data yourself; distroless static includes them.
+- Set `GOMAXPROCS` to the container CPU limit (the `automaxprocs` library or Go 1.25+ container-aware defaults) and `GOMEMLIMIT` near 90 percent of the memory limit ([Go concurrency](/go/goroutines-and-channels)).
+
+## Rust
+
+```dockerfile
+# syntax=docker/dockerfile:1.7
+FROM rust:1.82 AS build
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    mkdir src && echo "fn main(){}" > src/main.rs && cargo build --release && rm -rf src
+COPY src ./src
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/target \
+    touch src/main.rs && cargo build --release && cp target/release/api /out-api
+
+FROM gcr.io/distroless/cc-debian12:nonroot
+COPY --from=build /out-api /api
+ENTRYPOINT ["/api"]
+```
+
+The dummy `main.rs` trick caches dependency compilation in its own layer. `cargo-chef` automates this more robustly. For a truly static binary use the `x86_64-unknown-linux-musl` target and `scratch` ([Rust deployment](/rust/rust-basics)).
+
+## A development Compose setup
+
+Production images are lean; development wants **live reload and real dependencies**:
+
+```yaml
+# compose.yaml
+services:
+  api:
+    build: { context: ., target: dev }
+    ports: ["3000:3000"]
+    environment:
+      DATABASE_URL: postgres://app:dev@db:5432/app
+      REDIS_URL: redis://cache:6379
+    volumes:
+      - ./src:/app/src                # live code
+      - /app/node_modules             # keep container deps, not host ones
+    depends_on:
+      db: { condition: service_healthy }
+  db:
+    image: postgres:16
+    environment: { POSTGRES_USER: app, POSTGRES_PASSWORD: dev, POSTGRES_DB: app }
+    volumes: ["pgdata:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL","pg_isready -U app"]
+      interval: 5s
+      retries: 10
+  cache:
+    image: redis:7
+volumes:
+  pgdata:
+```
+
+See [Docker Compose](/containers/docker-compose) for overrides, profiles and CI use.
+
+## Production concerns by stack
+
+| Concern | What to do |
+| --- | --- |
+| **Signals** | Exec-form CMD; app traps SIGTERM and drains; `--init` if the app spawns children |
+| **Memory** | Set container limit; tune runtime (JVM RAM percentage, GOMEMLIMIT, Node `--max-old-space-size`) |
+| **CPU** | Match worker count to CPU limit (gunicorn workers, GOMAXPROCS, Node cluster or one process per pod) |
+| **Config** | Environment variables or mounted files, validated at startup; fail fast if missing |
+| **Logging** | stdout JSON with request IDs; no log files inside the container |
+| **Health** | `/healthz` (liveness: process only) and `/readyz` (readiness: dependencies ready) |
+| **Timezones and certs** | Distroless and slim images include CA certs; add `tzdata` if you use local time |
+| **File uploads and temp files** | Use `emptyDir` or object storage; keep the root filesystem read-only |
+| **Migrations** | Run as a separate Job or init step, not on every replica start ([Jobs](/containers/pods-and-workloads)) |
+
+## Verifying the image
+
+```bash
+docker build -t api:test .
+docker run --rm -p 8080:8080 api:test &
+curl -fsS localhost:8080/healthz
+docker stop <id>                                  # should exit in well under 10 s: proves SIGTERM works
+docker image ls api:test                          # size sanity check
+docker run --rm api:test id                       # not uid 0
+trivy image api:test                              # vulnerabilities
+hadolint Dockerfile                               # Dockerfile lint
+```
+
+<Interview>
+<QA q="Why should you avoid CMD npm start in a container?" level="medium">
+npm (or a shell) becomes PID 1 and may not forward SIGTERM to the Node process, so `docker stop` waits the full grace period and kills it without a graceful shutdown. Use the exec form to run node directly and handle SIGTERM in the application.
+</QA>
+<QA q="How do you make a Java image build fast and small?" level="medium">
+Multi-stage build with a JDK for compiling and a JRE or distroless runtime, a layered jar so dependencies cache separately from application classes, cache mounts for Maven or Gradle, a non-root user, container-aware JVM memory flags, and optionally Jib, buildpacks or GraalVM native image.
+</QA>
+<QA q="What base image would you choose for a Go service and why?" level="easy">
+Build with the official golang image using CGO_ENABLED=0 for a static binary, then run it on distroless static (or scratch). The result is a tiny image with no shell or package manager, which reduces attack surface and size. Use a glibc-based runtime only if cgo is required.
+</QA>
+<QA q="How should a Python web app be run in a container?" level="medium">
+With a production server such as gunicorn with uvicorn workers, not the development server. Use a virtualenv built in a separate stage, a non-root user, PYTHONUNBUFFERED for logs, graceful timeouts, and a worker count aligned with CPU limits. Pin dependencies with a lockfile.
+</QA>
+<QA q="How do you handle database migrations in containerised deployments?" level="medium">
+Run them as a one-off job or init step that completes before new pods serve traffic, with idempotent, backward-compatible migrations (expand then contract). Running migrations at every replica start causes races and long startups.
+</QA>
+<QA q="What are the signs of a well-built production image?" level="easy">
+Small, built in multiple stages from a pinned minimal base, runs as non-root, starts the app directly as PID 1 and handles SIGTERM, has no secrets or build tools, logs to stdout, exposes a health endpoint, and passes vulnerability scans and lint.
+</QA>
+</Interview>
+
+<KeyPoints>
+- All stacks share the pattern: multi-stage, cache-friendly ordering, pinned minimal base, non-root, exec-form CMD, stdout logs.
+- Node: run node directly, `npm ci --omit=dev`, Next.js standalone output; Python: venv or uv, gunicorn with uvicorn workers.
+- Java: layered jars on a JRE, container-aware heap flags, graceful shutdown, startup probes; consider Jib or native image.
+- Go and Rust: static binaries on distroless or scratch give 10 to 20 MB images.
+- Tune runtimes to cgroup limits and verify signals, user, size and scans before shipping.
+</KeyPoints>

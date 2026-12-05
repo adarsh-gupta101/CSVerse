@@ -1,0 +1,267 @@
+---
+title: Kubernetes Networking Deep Dive — CNI, kube-proxy, eBPF & CoreDNS
+description: How packets move in a cluster. The pod network model, CNI plugins and overlays versus routed networks, how Services work with iptables, IPVS and eBPF, DNS and ndots, NodePort and LoadBalancer paths, externalTrafficPolicy, NetworkPolicy enforcement and debugging recipes.
+difficulty: advanced
+tags: [kubernetes, networking, cni, kube-proxy, iptables, ipvs, ebpf, cilium, calico, coredns, ndots, network policy, loadbalancer]
+---
+
+Kubernetes networking works because of **four rules**, plus plugins that implement them. Once you know the rules and the packet paths, most "cannot connect" problems become a short checklist. (User-level view: [Services and Ingress](/containers/services-ingress-and-networking); Linux basics: [containers from scratch](/containers/containers-from-scratch).)
+
+## The four requirements
+
+1. Every **pod gets its own IP**.
+2. **Pods can reach all other pods** by IP without NAT (across nodes too).
+3. **Agents on a node** (kubelet, daemons) can reach all pods on that node.
+4. The IP a pod sees for itself is the same IP others use to reach it.
+
+Services add stable virtual IPs on top; Ingress and Gateway add HTTP routing; NetworkPolicy adds filtering. The first rule set is implemented by a **CNI plugin**; Services by **kube-proxy** (or a replacement).
+
+## Pod networking: what the CNI plugin does
+
+When the kubelet creates a pod sandbox, the runtime calls the **CNI plugin** with the new network namespace. The plugin:
+
+1. Creates a **veth pair**: one end in the pod namespace as `eth0`, the other on the node.
+2. Allocates a pod IP from the node's **pod CIDR** (IPAM).
+3. Connects the host end to a bridge or routes to it.
+4. Programs routes so other nodes can reach this pod CIDR.
+
+```bash
+# on a node
+ip link | grep veth                       # one veth per pod
+ip route                                  # routes per pod or per node CIDR
+kubectl get node worker-1 -o jsonpath='{.spec.podCIDR}'
+kubectl exec api-xyz -- ip addr show eth0
+```
+
+### How cross-node traffic is carried
+
+| Mode | How it works | Plugins | Trade-off |
+| --- | --- | --- | --- |
+| **Overlay** (VXLAN, Geneve, IP-in-IP) | Pod packets are encapsulated in UDP or IP between nodes | Flannel, Calico (IPIP/VXLAN), Cilium (tunnel) | Works on any network; extra headers lower MTU and add CPU |
+| **Routed / BGP** | Nodes advertise pod CIDRs to routers; no encapsulation | Calico (BGP), Cilium (native routing) | Best performance; needs network cooperation |
+| **VPC-native** | Pods get real VPC IPs from ENIs | AWS VPC CNI, GKE VPC-native, Azure CNI | No overlay, security groups per pod; consumes VPC IPs ([EKS networking](/aws/eks-in-depth)) |
+
+**MTU** is a frequent hidden bug: with VXLAN the pod MTU must be about 50 bytes below the node MTU, or large packets silently fail while small ones work.
+
+On AWS VPC CNI the number of pods per node is limited by ENI count and IPs per ENI (for example, a t3.medium allows 17 pods); **prefix delegation** raises it. Plan the VPC CIDR for pod IPs ([VPC](/aws/vpc)).
+
+### Choosing a CNI
+
+| Plugin | Strengths |
+| --- | --- |
+| **Cilium** | eBPF data plane, can replace kube-proxy, rich NetworkPolicy (L3 to L7), Hubble observability, transparent encryption |
+| **Calico** | Mature, BGP, strong policy, eBPF mode available |
+| **Flannel** | Minimal and simple; no NetworkPolicy support |
+| **AWS VPC CNI** | Native VPC IPs; default on EKS |
+| **Weave, Antrea, Kube-OVN** | Alternatives with specific features |
+
+## Services: virtual IPs without a process
+
+A **ClusterIP** is a virtual IP with **no interface and no listener**. The magic is rewriting: when a packet is addressed to the Service IP, rules on the **source node** change its destination to one of the backend pod IPs (**DNAT**).
+
+<BoxDiagram width={960} height={300} nodes={[
+  {id:"c",label:"client pod",sub:"to 10.96.0.20:80",x:110,y:150,w:160,tone:"slate"},
+  {id:"r",label:"node rules",sub:"iptables / IPVS / eBPF DNAT",x:380,y:150,w:210,tone:"violet"},
+  {id:"a",label:"pod A 10.244.1.5",x:690,y:60,w:190,tone:"green"},
+  {id:"b",label:"pod B 10.244.2.7",x:690,y:150,w:190,tone:"green"},
+  {id:"d",label:"pod C 10.244.3.2",x:690,y:240,w:190,tone:"green"},
+  {id:"e",label:"EndpointSlice controller",sub:"keeps the backend list current",x:380,y:270,w:240,tone:"amber"}
+]} edges={[
+  {from:"c",to:"r"},{from:"r",to:"a"},{from:"r",to:"b"},{from:"r",to:"d"},{from:"e",to:"r"}
+]} />
+
+### kube-proxy modes
+
+| Mode | Mechanism | Characteristics |
+| --- | --- | --- |
+| **iptables** (long-time default) | Chains `KUBE-SERVICES` to `KUBE-SVC-*` to `KUBE-SEP-*` with random probability rules | Simple; rule evaluation is **linear**, so thousands of Services slow updates and connection setup |
+| **IPVS** | Kernel L4 load balancer with hash tables and algorithms (rr, lc, sh) | Scales to many Services; more algorithms |
+| **nftables** (newer) | Same idea on nftables | Better update performance than iptables |
+| **eBPF (Cilium) replacement** | Socket-level or tc BPF programs | O(1) lookups, can DNAT at connect time, no conntrack for some paths |
+
+```bash
+# see the generated rules for a Service on a node
+sudo iptables -t nat -L KUBE-SERVICES -n | grep my-svc
+sudo iptables -t nat -L KUBE-SVC-XXXXXXXX -n          # load balance chain with probabilities
+sudo ipvsadm -Ln                                      # IPVS mode
+kubectl -n kube-system get cm kube-proxy -o yaml | grep mode
+```
+
+Load balancing is **per connection**, not per request: a long-lived HTTP/2 or gRPC connection sticks to one pod, so a "balanced" Service can be badly skewed. Use client-side balancing with headless Services, an L7 proxy or mesh, or limit connection lifetime ([gRPC load balancing](/system-design/load-balancing)).
+
+### EndpointSlices
+
+The **EndpointSlice** controller watches pods matching a Service's selector and publishes their IPs, ports and readiness in slices of up to 100 endpoints (the old single Endpoints object did not scale). kube-proxy and other consumers watch slices. Only **Ready** pods receive traffic, which is why readiness probes matter; terminating pods are marked `terminating` so connections can drain.
+
+```bash
+kubectl get endpointslices -l kubernetes.io/service-name=api
+kubectl get endpoints api -o yaml
+```
+
+If a Service has **no endpoints**, the selector does not match pod labels, or pods are not Ready, or ports are named inconsistently.
+
+## Reaching a Service from outside
+
+| Type | Path | Notes |
+| --- | --- | --- |
+| **NodePort** | `nodeIP:30000-32767` on every node, DNAT to a pod | Simple; exposes a port on all nodes |
+| **LoadBalancer** | Cloud LB to NodePort (or directly to pod IPs) | Cloud controller provisions the LB; one LB per Service gets expensive |
+| **Ingress / Gateway API** | One LB to an L7 proxy (nginx, Envoy, Traefik) inside the cluster, which routes by host and path | Share one LB across many apps |
+| **ExternalName** | DNS CNAME to an external hostname | No proxying |
+| **Headless** (`clusterIP: None`) | DNS returns pod IPs directly | StatefulSets and client-side discovery |
+
+On AWS the **AWS Load Balancer Controller** creates ALBs for Ingress and NLBs for Services, with `target-type: ip` sending traffic directly to pod IPs (skipping a NodePort hop) ([ELB](/aws/load-balancing-and-auto-scaling)).
+
+### externalTrafficPolicy and source IPs
+
+| Setting | Behaviour |
+| --- | --- |
+| `Cluster` (default) | Traffic may be forwarded to a pod on another node: balanced, but **SNAT hides the client IP** and adds a hop |
+| `Local` | Only to pods on the receiving node: **preserves client IP**, no extra hop, but uneven balancing and LB health checks must find nodes with pods |
+
+Use `Local` when you need real client IPs or lower latency; use `internalTrafficPolicy: Local` or topology-aware routing to keep intra-cluster traffic in-zone and cut cross-AZ costs.
+
+## DNS in the cluster
+
+**CoreDNS** runs as a Deployment behind the `kube-dns` Service (IP like 10.96.0.10). Each pod's `/etc/resolv.conf` points there:
+
+```text
+nameserver 10.96.0.10
+search shop.svc.cluster.local svc.cluster.local cluster.local ec2.internal
+options ndots:5
+```
+
+Names resolve as:
+
+| Name | Resolves to |
+| --- | --- |
+| `api` (same namespace) | `api.shop.svc.cluster.local` via the search list |
+| `api.payments` | Service in another namespace |
+| `api.payments.svc.cluster.local` | Fully qualified |
+| `db-0.db.shop.svc.cluster.local` | A StatefulSet pod via its headless Service |
+
+### The ndots:5 trap
+
+With `ndots:5`, any name with fewer than 5 dots is tried against **each search domain first**. A lookup of `api.stripe.com` (2 dots) triggers queries for `api.stripe.com.shop.svc.cluster.local`, `...svc.cluster.local`, `...cluster.local`, `...ec2.internal`, and finally the real name. That is up to 5 times the DNS queries (times A and AAAA), adding latency and load, and causing intermittent timeouts under conntrack pressure.
+
+Fixes:
+
+- Use a **trailing dot** (`api.stripe.com.`) in hot paths, or set `dnsConfig.options: ndots: 2`.
+- Run **NodeLocal DNSCache** (a per-node caching agent) to cut latency and avoid UDP conntrack races.
+- Scale CoreDNS with the cluster (cluster-proportional autoscaler) and cache aggressively.
+
+```yaml
+spec:
+  dnsConfig:
+    options:
+      - { name: ndots, value: "2" }
+```
+
+```bash
+kubectl exec -it api-xyz -- cat /etc/resolv.conf
+kubectl exec -it api-xyz -- nslookup kubernetes.default
+kubectl logs -n kube-system -l k8s-app=kube-dns --tail=50
+```
+
+## NetworkPolicy: enforced by the CNI
+
+By default **all pods can talk to all pods**. A **NetworkPolicy** selects pods and allows only listed traffic; once a pod is selected by an ingress policy, everything not allowed is **denied**. The policy is only an API object: if the CNI does not implement policies (plain Flannel), it is **silently ignored**.
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: api-allow, namespace: shop }
+spec:
+  podSelector: { matchLabels: { app: api } }
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector: { matchLabels: { app: web } }
+        - namespaceSelector: { matchLabels: { name: ingress-nginx } }
+      ports: [{ port: 8080 }]
+  egress:
+    - to: [{ podSelector: { matchLabels: { app: db } } }]
+      ports: [{ port: 5432 }]
+    - to: [{ namespaceSelector: {}, podSelector: { matchLabels: { k8s-app: kube-dns } } }]
+      ports: [{ port: 53, protocol: UDP }, { port: 53, protocol: TCP }]   # do not forget DNS
+```
+
+Start with a **default-deny** policy per namespace and add explicit allows. Forgetting DNS egress is the most common mistake. Cilium and Calico add L7 rules, FQDN egress and cluster-wide policies ([security](/containers/kubernetes-security-and-rbac)).
+
+## Observing and debugging network paths
+
+A systematic ladder from the inside out:
+
+```bash
+# 1. Is the app listening?  (inside the pod)
+kubectl exec api-xyz -- ss -ltnp
+
+# 2. Pod to pod by IP: proves the CNI path
+kubectl exec client -- wget -qO- http://10.244.2.7:8080/healthz
+
+# 3. Service DNS: proves CoreDNS
+kubectl exec client -- nslookup api.shop
+
+# 4. Service IP: proves kube-proxy / endpoints
+kubectl exec client -- wget -qO- http://api.shop:80/healthz
+kubectl get endpointslices -l kubernetes.io/service-name=api
+
+# 5. From outside: ingress, load balancer, security groups
+curl -v https://api.example.com/healthz
+
+# 6. Capture packets with an ephemeral debug container
+kubectl debug -it api-xyz --image=nicolaka/netshoot --target=api -- tcpdump -ni eth0 port 8080
+```
+
+| Symptom | Likely cause |
+| --- | --- |
+| Pod-to-pod fails across nodes only | CNI overlay broken, MTU, node firewall or security group blocking VXLAN or IPIP |
+| Service name does not resolve | CoreDNS down or overloaded, NetworkPolicy blocking port 53, wrong namespace |
+| Service IP works only sometimes | Some endpoints not actually ready, stale conntrack, or one bad pod |
+| `connection refused` on Service | Pod not listening on the targetPort (named-port mismatch) |
+| `no endpoints` | Selector mismatch or no Ready pods |
+| Slow first DNS lookups for external hosts | `ndots:5` search expansion |
+| Client IP is the node IP | SNAT with `externalTrafficPolicy: Cluster`; use `Local` or proxy protocol |
+| Intermittent 5-second delays | DNS UDP conntrack race (known kernel issue): NodeLocal DNSCache or `single-request-reopen` |
+| Works in one namespace, blocked in another | NetworkPolicy default deny |
+
+## eBPF and the modern data plane
+
+**eBPF** programs run safely in the kernel and attach to network hooks. Cilium uses them to: replace kube-proxy with hash-map service lookups, enforce identity-based policy (labels rather than IPs), provide **Hubble** flow visibility, do transparent WireGuard encryption, and handle load balancing at socket connect time so even the NAT step disappears. Benefits are lower latency, better scaling with thousands of Services and richer observability, at the cost of kernel version requirements and new operational concepts.
+
+## Service mesh and the sidecar question
+
+A mesh (Istio, Linkerd, Cilium service mesh) adds mTLS, retries, timeouts, traffic splitting and L7 metrics by proxying traffic through sidecars or per-node proxies (ambient mode). It also adds CPU, memory, latency and debugging complexity. Adopt it when you need uniform mTLS and traffic policy across many services, not by default ([service mesh](/containers/services-ingress-and-networking), [resilience patterns](/system-design/reliability-patterns)).
+
+<Interview>
+<QA q="What are the Kubernetes networking requirements and who implements them?" level="medium">
+Each pod has a unique IP, all pods can reach each other without NAT, and node agents can reach local pods. A CNI plugin implements this (veth pairs, IPAM, overlay or routed or VPC-native connectivity). Services are implemented by kube-proxy or an eBPF replacement, and NetworkPolicy is enforced by the CNI.
+</QA>
+<QA q="How does a ClusterIP Service actually work?" level="medium">
+A ClusterIP has no interface or process. kube-proxy (or Cilium) programs rules on every node that DNAT packets destined for the virtual IP to one of the ready pod IPs listed in the EndpointSlices. The choice is per connection, so long-lived connections stay on one pod.
+</QA>
+<QA q="iptables versus IPVS versus eBPF for kube-proxy?" level="hard">
+iptables evaluates rules linearly, so large clusters see slow updates and lookups. IPVS uses kernel hash tables and multiple balancing algorithms and scales better. eBPF data planes such as Cilium do O(1) map lookups, can replace kube-proxy and conntrack for many paths, and add identity-based policy and flow observability, but need modern kernels.
+</QA>
+<QA q="Why do external DNS lookups feel slow in Kubernetes?" level="hard">
+Pods use ndots:5, so names with fewer than five dots are tried with every search domain before the real name, multiplying queries (and AAAA doubles it). Mitigate with trailing dots, ndots 2 in dnsConfig, NodeLocal DNSCache and properly scaled CoreDNS.
+</QA>
+<QA q="How do you preserve the client IP behind a LoadBalancer Service?" level="medium">
+Set externalTrafficPolicy: Local so traffic is not forwarded to other nodes and SNAT is avoided, and ensure the load balancer health checks only nodes with local pods. Alternatively use PROXY protocol or X-Forwarded-For at an L7 proxy.
+</QA>
+<QA q="A NetworkPolicy exists but traffic is not blocked. Why?" level="medium">
+The CNI plugin in use may not implement NetworkPolicy (for example plain Flannel), so the object is ignored. Also check that the policy's podSelector actually selects the pods and that policyTypes include the direction you expect.
+</QA>
+<QA q="Pods on different nodes cannot communicate but pods on one node can. What do you check?" level="hard">
+The cross-node path: CNI health on each node, overlay or routing configuration, node or cloud firewall and security groups allowing VXLAN, IPIP or BGP, MTU mismatches, and route tables or pod CIDR overlap with the VPC. Test with direct pod IP pings and packet captures on both nodes.
+</QA>
+</Interview>
+
+<KeyPoints>
+- Pod networking rules: unique pod IPs and flat reachability, implemented by CNI plugins (overlay, routed or VPC-native).
+- Services are virtual IPs realised by DNAT rules (iptables, IPVS or eBPF) over EndpointSlices of ready pods; balancing is per connection.
+- External access: NodePort, LoadBalancer, Ingress and Gateway; externalTrafficPolicy Local preserves client IPs.
+- CoreDNS plus ndots:5 explains slow external lookups; use NodeLocal DNSCache and trailing dots.
+- NetworkPolicy needs a CNI that enforces it; use default deny and remember DNS egress.
+- Debug from inside out: listening, pod IP, DNS, Service IP, endpoints, ingress; use netshoot and ephemeral containers.
+</KeyPoints>

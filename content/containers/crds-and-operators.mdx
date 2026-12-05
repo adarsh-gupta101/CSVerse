@@ -1,0 +1,294 @@
+---
+title: CRDs, Operators & Extending Kubernetes
+description: Extend the API with CustomResourceDefinitions. Schemas, validation with CEL, versions, status and subresources, the operator pattern, writing a controller with controller-runtime and kubebuilder, finalizers and idempotency, and popular operators for databases and certificates.
+difficulty: advanced
+tags: [kubernetes, crd, operator, controller-runtime, kubebuilder, cel, finalizer, reconcile, cert-manager, extension, custom resource]
+---
+
+Kubernetes is a **platform for building platforms**. The built-in objects (Deployment, Service) are just one API group. With **CustomResourceDefinitions (CRDs)** you add new object types to the same API, and with a **controller** you give them behaviour. That combination is the **operator pattern**, and it is how databases, certificate managers, GitOps tools and ML platforms run on Kubernetes. (Foundations: [control plane internals](/containers/api-server-etcd-and-controllers).)
+
+## Why extend Kubernetes
+
+Without CRDs, running something like PostgreSQL means a human runbook: create StatefulSet, configure replication, take backups, handle failover, upgrade carefully. An **operator** encodes that runbook as software:
+
+```yaml
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata: { name: orders-db }
+spec:
+  instances: 3
+  storage: { size: 100Gi }
+  backup:
+    barmanObjectStore: { destinationPath: s3://acme-backups/orders }
+```
+
+You declare *what* (a 3-node cluster with backups); the operator's controller creates the StatefulSet, services, secrets, PVCs, configures streaming replication, promotes a replica on failure and rotates certificates. The user interface is a plain Kubernetes object, so RBAC, `kubectl`, GitOps and admission policy all apply for free.
+
+## CustomResourceDefinitions
+
+A CRD registers a new resource kind and its schema with the API server. After applying it, the API server stores, validates, serves and watches the new objects with no code of your own.
+
+```yaml
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: backups.ops.acme.io          # plural.group
+spec:
+  group: ops.acme.io
+  scope: Namespaced                  # or Cluster
+  names:
+    kind: Backup
+    listKind: BackupList
+    plural: backups
+    singular: backup
+    shortNames: [bk]
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      subresources:
+        status: {}                   # separate /status endpoint
+      additionalPrinterColumns:
+        - { name: Target,  type: string, jsonPath: .spec.target }
+        - { name: Phase,   type: string, jsonPath: .status.phase }
+        - { name: Age,     type: date,   jsonPath: .metadata.creationTimestamp }
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: [spec]
+          properties:
+            spec:
+              type: object
+              required: [target, schedule]
+              properties:
+                target:   { type: string }
+                schedule: { type: string }
+                retentionDays: { type: integer, minimum: 1, maximum: 365, default: 7 }
+              x-kubernetes-validations:
+                - rule: "self.retentionDays >= 1"
+                  message: "retentionDays must be positive"
+            status:
+              type: object
+              properties:
+                phase: { type: string, enum: [Pending, Running, Succeeded, Failed] }
+                lastRun: { type: string, format: date-time }
+```
+
+```yaml
+apiVersion: ops.acme.io/v1
+kind: Backup
+metadata: { name: nightly-orders }
+spec:
+  target: orders-db
+  schedule: "0 2 * * *"
+```
+
+```bash
+kubectl apply -f crd.yaml
+kubectl apply -f backup.yaml
+kubectl get backups            # or: kubectl get bk, with the printer columns
+kubectl explain backup.spec    # documentation generated from the schema
+```
+
+### Schema, validation and defaults
+
+- **Structural schemas** are required: every field typed and described. Unknown fields are **pruned** (dropped) unless `x-kubernetes-preserve-unknown-fields: true`.
+- **OpenAPI validation** covers types, enums, ranges, patterns and required fields.
+- **CEL rules** (`x-kubernetes-validations`) express cross-field logic in the API server without webhooks: `self.max >= self.min`, immutability with `self == oldSelf`.
+- **Defaults** are applied by the API server.
+- **Conversion webhooks** translate between versions (`v1alpha1` to `v1beta1` to `v1`) while one version is the **storage version**; plan deprecations like built-in APIs.
+
+### Spec versus status and subresources
+
+Follow the same convention as built-in objects: users write **spec**, controllers write **status**. Enabling the `status` subresource gives a separate endpoint so a controller can update status without bumping `generation` or conflicting with user edits, and RBAC can allow status writes separately. The `scale` subresource lets HPA scale custom resources.
+
+### Conditions
+
+Report state as a list of **conditions** (type, status True/False/Unknown, reason, message, lastTransitionTime) like `Ready`, `Degraded` and `Progressing`, plus `observedGeneration`. Tools such as `kubectl wait --for=condition=Ready` and Argo CD health checks rely on this convention.
+
+## The operator pattern
+
+An operator is a controller that manages custom resources (and the built-in objects they own) by running a **reconcile loop**:
+
+```text
+on event for object X (create, update, delete, or owned child changed):
+    read desired state from X.spec
+    observe actual state (child resources, external systems)
+    make changes to converge (create, patch, delete)
+    update X.status
+    requeue if needed
+```
+
+Rules for a robust reconciler:
+
+| Rule | Why |
+| --- | --- |
+| **Idempotent** | It will run many times for the same state; creating twice must be safe |
+| **Level-based** | Compute from current state; never assume you saw every event |
+| **Own your children** | Set owner references so deletion cascades and changes to children re-trigger you |
+| **Handle conflicts** | Retry on 409; use patches rather than whole updates when possible |
+| **Update status honestly** | Show progress and failures through conditions and events |
+| **Use finalizers for external cleanup** | Delete cloud resources, DNS or backups before the object disappears |
+| **Do not block** | Return and requeue rather than sleeping in the loop |
+| **Be careful with side effects** | External API calls need idempotency keys and rate limiting |
+
+## Writing a controller with controller-runtime
+
+**Kubebuilder** and **Operator SDK** scaffold Go projects on top of **controller-runtime**, which provides the informer cache, work queue, leader election and client. The core is one `Reconcile` function.
+
+```go
+func (r *BackupReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+    log := log.FromContext(ctx)
+
+    var backup opsv1.Backup
+    if err := r.Get(ctx, req.NamespacedName, &backup); err != nil {
+        return ctrl.Result{}, client.IgnoreNotFound(err)       // deleted: nothing to do
+    }
+
+    // finalizer: clean external state before deletion completes
+    const fin = "ops.acme.io/cleanup"
+    if backup.DeletionTimestamp.IsZero() {
+        if controllerutil.AddFinalizer(&backup, fin) {
+            if err := r.Update(ctx, &backup); err != nil { return ctrl.Result{}, err }
+        }
+    } else {
+        if controllerutil.ContainsFinalizer(&backup, fin) {
+            if err := r.deleteRemoteBackups(ctx, &backup); err != nil { return ctrl.Result{}, err }
+            controllerutil.RemoveFinalizer(&backup, fin)
+            return ctrl.Result{}, r.Update(ctx, &backup)
+        }
+        return ctrl.Result{}, nil
+    }
+
+    // desired child: a CronJob that performs the backup
+    desired := r.buildCronJob(&backup)
+    if err := ctrl.SetControllerReference(&backup, desired, r.Scheme); err != nil {
+        return ctrl.Result{}, err
+    }
+    var existing batchv1.CronJob
+    err := r.Get(ctx, client.ObjectKeyFromObject(desired), &existing)
+    switch {
+    case apierrors.IsNotFound(err):
+        if err := r.Create(ctx, desired); err != nil { return ctrl.Result{}, err }
+    case err != nil:
+        return ctrl.Result{}, err
+    default:
+        existing.Spec = desired.Spec
+        if err := r.Update(ctx, &existing); err != nil { return ctrl.Result{}, err }
+    }
+
+    // status
+    backup.Status.Phase = "Running"
+    meta.SetStatusCondition(&backup.Status.Conditions, metav1.Condition{
+        Type: "Ready", Status: metav1.ConditionTrue, Reason: "CronJobSynced",
+        ObservedGeneration: backup.Generation,
+    })
+    return ctrl.Result{}, r.Status().Update(ctx, &backup)
+}
+
+func (r *BackupReconciler) SetupWithManager(mgr ctrl.Manager) error {
+    return ctrl.NewControllerManagedBy(mgr).
+        For(&opsv1.Backup{}).
+        Owns(&batchv1.CronJob{}).              // changes to owned CronJobs trigger reconcile of the Backup
+        Complete(r)
+}
+```
+
+Kubebuilder markers on Go types generate the CRD YAML and RBAC:
+
+```go
+// +kubebuilder:validation:Minimum=1
+RetentionDays int32 `json:"retentionDays,omitempty"`
+
+// +kubebuilder:rbac:groups=batch,resources=cronjobs,verbs=get;list;watch;create;update;patch;delete
+```
+
+```bash
+kubebuilder init --domain acme.io --repo github.com/acme/ops-operator
+kubebuilder create api --group ops --version v1 --kind Backup
+make manifests generate        # regenerate CRDs and deepcopy code
+make install run               # install CRDs, run the controller locally against your cluster
+make docker-build deploy
+```
+
+Not a Go shop? Alternatives include **Kopf** (Python), **Java Operator SDK**, **kube-rs** (Rust), **Metacontroller** and **KUDO**, or **Crossplane** compositions and **Kyverno** policies to avoid writing code at all ([Go](/go/go-basics), [Rust](/rust/rust-basics)).
+
+## Testing a controller
+
+- **Unit-test** pure functions that build desired child objects.
+- **envtest** starts a real kube-apiserver and etcd (no kubelet) so tests exercise the real API behaviour (validation, ownership, conflicts) quickly.
+- **End-to-end** with kind in CI for flows involving pods, then chaos: kill the operator mid-reconcile and confirm it recovers.
+
+## Related extension points
+
+| Mechanism | Purpose |
+| --- | --- |
+| **Admission webhooks and ValidatingAdmissionPolicy** | Enforce or mutate objects at write time ([policy](/containers/kubernetes-security-and-rbac)) |
+| **Aggregated API server** | Serve a full custom API (metrics-server uses this) |
+| **Scheduler plugins / extra schedulers** | Custom placement ([scheduler](/containers/scheduler-and-kubelet-internals)) |
+| **CSI, CNI, CRI** | Storage, network and runtime plugins |
+| **Device plugins** | Expose GPUs and special hardware to pods |
+| **Gateway API** | Standardised successor to Ingress, itself CRD-based |
+| **kubectl plugins** | Executables named `kubectl-something` on the PATH ([kubectl](/containers/kubectl-mastery)) |
+
+## Operators you will meet in production
+
+| Operator | Manages |
+| --- | --- |
+| **cert-manager** | Issues and renews TLS certificates (Let's Encrypt, Vault, private CAs) from `Certificate` and `Issuer` objects |
+| **Prometheus Operator / kube-prometheus-stack** | `ServiceMonitor`, `PrometheusRule` objects drive monitoring ([observability](/containers/kubernetes-observability)) |
+| **Argo CD / Flux** | GitOps with `Application` and `Kustomization` resources ([GitOps](/containers/gitops-and-progressive-delivery)) |
+| **CloudNativePG, Zalando, Percona, Crunchy** | PostgreSQL clusters with HA and backups |
+| **Strimzi** | Kafka clusters, topics and users ([Kafka](/infra-internals/kafka-in-practice)) |
+| **Redis, MongoDB, Elasticsearch (ECK) operators** | Data stores |
+| **External Secrets Operator** | Sync secrets from AWS Secrets Manager or Vault into Kubernetes Secrets |
+| **Crossplane** | Provision cloud resources (RDS, S3) as Kubernetes objects ([Terraform vs Crossplane](/terraform/terraform-basics)) |
+| **Karpenter** | Node provisioning from `NodePool` objects |
+| **Istio, Linkerd, Gateway implementations** | Mesh and gateway configuration |
+
+Evaluate an operator like any dependency: maturity, maintenance, backup and restore story, upgrade path, and how it behaves when it is down. **Operators are not a substitute for understanding the underlying system**: you will still debug the database during an incident.
+
+## When not to write an operator
+
+Reach for the simplest tool that works:
+
+1. A **Helm chart or Kustomize overlay** if you only need templated manifests ([Helm](/containers/helm-and-kustomize)).
+2. A **CronJob or Job** for periodic tasks.
+3. **Kyverno or Gatekeeper** for policy and simple generation or mutation.
+4. **Crossplane or a Terraform pipeline** for cloud resources.
+5. An operator only when you have **ongoing reconciliation logic**: lifecycle, failover, upgrades, drift correction that must run continuously.
+
+Operators add code to maintain, CRD versioning obligations and a new failure domain.
+
+<Interview>
+<QA q="What is a CRD and how does it differ from an operator?" level="easy">
+A CustomResourceDefinition registers a new resource type and schema with the API server, giving you stored, validated, watchable objects. An operator is a controller that watches those custom resources and continuously reconciles real resources to match them. CRD defines the API; the controller provides behaviour.
+</QA>
+<QA q="What is the operator pattern and when is it worthwhile?" level="medium">
+Encoding operational knowledge for an application (provisioning, scaling, backups, failover, upgrades) in a controller that reconciles a custom resource. It pays off for stateful or complex systems with ongoing lifecycle logic, such as databases, message brokers and certificate management. For simple templating, Helm or Kustomize is enough.
+</QA>
+<QA q="What makes a reconcile function correct?" level="hard">
+It is idempotent and level-based: it recomputes the desired state from the current spec and cluster state each time, tolerates missed or duplicate events, sets owner references, handles conflicts with retries, updates status and conditions, uses finalizers for external cleanup, and returns errors or requeues rather than blocking.
+</QA>
+<QA q="Why use the status subresource?" level="medium">
+It separates spec and status writes: controllers can update status without changing generation or racing with user edits, RBAC can grant them independently, and observedGeneration plus conditions give clear progress reporting. It follows the convention of built-in resources.
+</QA>
+<QA q="What is a finalizer used for in a controller?" level="medium">
+To run cleanup of external or dependent resources before the object is removed. The controller adds a finalizer on creation; on deletion the API sets deletionTimestamp and keeps the object until the controller finishes cleanup and removes the finalizer.
+</QA>
+<QA q="How do you validate custom resources without writing a webhook?" level="medium">
+Use an OpenAPI structural schema with types, enums, ranges and defaults, and CEL rules via x-kubernetes-validations for cross-field and immutability checks. These run inside the API server, are fast and have no availability dependency.
+</QA>
+<QA q="How would you test an operator?" level="hard">
+Unit-test the builders, use envtest (a real API server and etcd) to test reconcile behaviour including validation, ownership and conflicts, run end-to-end tests on kind for flows needing kubelet, and inject failures such as restarting the manager mid-reconcile to confirm recovery.
+</QA>
+</Interview>
+
+<KeyPoints>
+- CRDs add new API types served by the API server with schema, validation, defaults and watch for free.
+- An operator is a controller reconciling custom resources; the same loop as built-in controllers.
+- Write idempotent, level-based reconcilers with owner references, status conditions and finalizers.
+- Kubebuilder and controller-runtime provide the cache, queue, leader election and scaffolding; envtest enables realistic tests.
+- Use CEL validation and structural schemas instead of webhooks where possible; version CRDs carefully.
+- Prefer Helm, Kustomize, CronJobs or policy engines unless you truly need continuous lifecycle logic.
+</KeyPoints>

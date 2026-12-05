@@ -1,0 +1,251 @@
+---
+title: Scheduler & Kubelet Internals — From Pending to Running
+description: How a pod gets placed and run. The scheduling cycle with filters and scores, resource accounting, preemption and priority, topology spread, the kubelet sync loop, CRI, CNI and CSI calls, probes, cgroups, QoS, eviction and node pressure.
+difficulty: advanced
+tags: [kubernetes, scheduler, kubelet, preemption, priority, topology spread, cri, cni, csi, eviction, qos, node pressure]
+---
+
+Two components decide where a pod runs and make it real: the **scheduler** (a placement algorithm) and the **kubelet** (a per-node agent). Most "pod stuck" and "pod evicted" incidents trace back to one of them. This lesson opens both. (Previous: [control plane internals](/containers/api-server-etcd-and-controllers); user-level controls: [autoscaling and scheduling](/containers/autoscaling-and-scheduling).)
+
+## The scheduler
+
+The scheduler watches for pods with an empty `spec.nodeName`, picks a node and writes a **Binding**. It does not start anything; the kubelet does that. Scheduling one pod runs a **scheduling cycle** (decide) then a **binding cycle** (commit), built from plugins at **extension points**.
+
+<BoxDiagram width={960} height={260} nodes={[
+  {id:"q",label:"Scheduling queue",sub:"active, backoff, unschedulable",x:100,y:130,w:170,tone:"slate"},
+  {id:"f",label:"Filter",sub:"which nodes CAN run it",x:330,y:130,w:150,tone:"rose"},
+  {id:"s",label:"Score",sub:"rank feasible nodes 0 to 100",x:530,y:130,w:150,tone:"amber"},
+  {id:"r",label:"Reserve + Permit",sub:"assume it on the node in cache",x:740,y:130,w:190,tone:"violet"},
+  {id:"b",label:"Bind",sub:"write nodeName via API",x:900,y:130,w:130,tone:"green"}
+]} edges={[
+  {from:"q",to:"f"},{from:"f",to:"s"},{from:"s",to:"r"},{from:"r",to:"b"}
+]} />
+
+### Filtering (predicates)
+
+A node is **feasible** only if every filter passes:
+
+| Filter | Rejects a node when |
+| --- | --- |
+| **NodeResourcesFit** | Pod `requests` exceed the node's allocatable minus already requested |
+| **NodeAffinity / nodeSelector** | Node labels do not match |
+| **TaintToleration** | A taint is not tolerated (for example `NoSchedule`) |
+| **NodePorts** | A requested hostPort is taken |
+| **PodTopologySpread (hard)** | Placing here violates `maxSkew` with `DoNotSchedule` |
+| **InterPodAffinity** | Required (anti-)affinity to other pods fails |
+| **VolumeBinding / VolumeZone** | The pod's PV is in another zone or cannot be bound |
+| **NodeUnschedulable** | The node is cordoned |
+
+If none pass, the pod stays **Pending** with an event such as `0/12 nodes are available: 4 Insufficient memory, 6 node(s) had untolerated taint, 2 node(s) didn't match Pod's node affinity`. Read this message literally: it counts nodes per reason.
+
+### Scoring
+
+Feasible nodes are scored by weighted plugins and the highest wins (ties are random):
+
+| Score plugin | Prefers |
+| --- | --- |
+| **NodeResourcesFit** (strategy) | `LeastAllocated` (spread load, default), `MostAllocated` (bin-pack to enable scale-down), or `RequestedToCapacityRatio` |
+| **ImageLocality** | Nodes that already have the image |
+| **InterPodAffinity** | Soft affinity matches; away from soft anti-affinity |
+| **PodTopologySpread (soft)** | Balanced spread across zones |
+| **NodeAffinity / TaintToleration** | Preferred terms satisfied |
+
+Scheduling is **greedy and per-pod**: it never rearranges existing pods for a better global fit. Over time, clusters drift; the **descheduler** can evict pods that violate current preferences.
+
+### Resource accounting: requests, not usage
+
+The scheduler only knows **requests**. A node with 8 CPU where pods *request* 7.5 CPU is "full" even if actual usage is 5 percent; a pod that requests 100m but uses 2 CPU overloads its node. So:
+
+- Under-requesting causes noisy neighbours and evictions; over-requesting wastes money with idle but "full" nodes.
+- **Allocatable** = capacity minus system and kubelet reservations (`kubeReserved`, `systemReserved`) and eviction thresholds: a 16 GB node may offer about 14.5 GB.
+- Right-size using real metrics and the VPA recommender in recommend-only mode ([resource tuning](/containers/autoscaling-and-scheduling)).
+
+```bash
+kubectl describe node worker-1 | sed -n '/Allocated resources/,/Events/p'
+kubectl top node
+kubectl get node worker-1 -o jsonpath='{.status.allocatable}'
+```
+
+### Priority and preemption
+
+Pods can have a **PriorityClass**. When a high-priority pod is unschedulable, the scheduler looks for a node where evicting **lower-priority** pods would make it fit, and **preempts** them (graceful termination), then schedules the pod there.
+
+```yaml
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata: { name: critical-payments }
+value: 100000
+globalDefault: false
+description: "Payments path pods"
+---
+spec:
+  priorityClassName: critical-payments
+```
+
+System components use `system-cluster-critical` and `system-node-critical`. Overusing high priorities lets one team evict another's pods: reserve them, and use `preemptionPolicy: Never` for pods that should queue without evicting.
+
+### Taints, tolerations, affinity and spread (how they combine)
+
+| Tool | Direction | Typical use |
+| --- | --- | --- |
+| `nodeSelector` | Pod picks nodes by label | Simple pinning (`disktype: ssd`) |
+| **Node affinity** | Pod picks nodes (required or preferred, expressions) | Zones, instance types, GPUs |
+| **Taints and tolerations** | **Node repels** pods unless they tolerate | Dedicated nodes, GPU pools, control plane |
+| **Pod affinity** | Co-locate with certain pods | Cache next to app (latency) |
+| **Pod anti-affinity** | Keep apart | Replicas on different nodes (HA) |
+| **Topology spread constraints** | Even distribution across zones and nodes | Replicas balanced across AZs |
+
+```yaml
+topologySpreadConstraints:
+  - maxSkew: 1
+    topologyKey: topology.kubernetes.io/zone
+    whenUnsatisfiable: DoNotSchedule
+    labelSelector: { matchLabels: { app: api } }
+  - maxSkew: 1
+    topologyKey: kubernetes.io/hostname
+    whenUnsatisfiable: ScheduleAnyway
+    labelSelector: { matchLabels: { app: api } }
+```
+
+Spread across zones for availability, but remember cross-AZ traffic costs money ([VPC and AZs](/aws/vpc)).
+
+### Debugging pending pods
+
+```bash
+kubectl describe pod api-xyz | sed -n '/Events/,$p'
+kubectl get events --field-selector involvedObject.name=api-xyz
+kubectl get pod api-xyz -o jsonpath='{.status.conditions}' | jq .
+kubectl get nodes -o custom-columns=NAME:.metadata.name,TAINTS:.spec.taints[*].key,READY:.status.conditions[-1].status
+```
+
+## The kubelet
+
+The kubelet runs on every node, registers the node, watches pods **assigned to it** (from the API, plus static pod manifests on disk) and makes the node match.
+
+### The sync loop
+
+For each pod, the kubelet runs a **PodWorker** that repeatedly reconciles actual versus desired state:
+
+1. Check the pod is admitted (resources fit, node conditions allow it).
+2. Create the **pod sandbox** through CRI: the pause container holding the network namespace, with the CNI plugin attaching networking.
+3. Mount volumes (CSI node plugin stages and publishes them) and prepare ConfigMap, Secret and projected volumes.
+4. Pull images (honouring `imagePullPolicy` and secrets).
+5. Run **init containers** in order, each to completion.
+6. Start **regular containers**, apply cgroups for requests and limits, run **postStart** hooks.
+7. Run **probes** on schedule and update the pod's **status and conditions**.
+8. On deletion, run **preStop**, send SIGTERM, wait up to the grace period, send SIGKILL, tear down the sandbox, volumes and network.
+
+It talks to three plug-in interfaces:
+
+| Interface | Purpose | Examples |
+| --- | --- | --- |
+| **CRI** | Run containers and pull images | containerd, CRI-O ([architecture](/containers/docker-architecture-and-runtimes)) |
+| **CNI** | Give the pod an IP and network | Calico, Cilium, AWS VPC CNI, Flannel ([networking](/containers/kubernetes-networking-deep-dive)) |
+| **CSI** | Provision, attach and mount storage | EBS CSI, Ceph, Longhorn ([storage](/containers/config-secrets-and-storage)) |
+
+### Pod conditions and phases
+
+| Phase | Meaning |
+| --- | --- |
+| **Pending** | Accepted but not running: unscheduled, pulling images, or waiting on init containers or volumes |
+| **Running** | At least one container is running or restarting |
+| **Succeeded / Failed** | All containers terminated (zero or non-zero) and will not restart |
+| **Unknown** | Node communication lost |
+
+Conditions give detail: `PodScheduled`, `Initialized`, `ContainersReady`, `Ready`. A pod that is Running but not **Ready** is excluded from Service endpoints.
+
+### Probes
+
+The kubelet itself executes probes (HTTP, TCP, gRPC or exec) and acts on results: startup gates the others, readiness controls Service membership, liveness triggers a container restart with exponential **CrashLoopBackOff** (10s up to 5m) ([probes](/containers/pods-and-workloads)). Because the kubelet restarts containers **in place**, the pod keeps its IP and node; a *new pod* only appears after eviction or controller replacement.
+
+### cgroups, QoS and the memory limit
+
+The kubelet creates a cgroup hierarchy per QoS class and per pod, translating requests and limits ([cgroup basics](/containers/containers-from-scratch)):
+
+```text
+kubepods.slice/
+   kubepods-guaranteed.slice   (requests == limits)   : protected
+   kubepods-burstable.slice    (requests < limits)
+   kubepods-besteffort.slice   (no requests)          : first to suffer
+```
+
+- **CPU request** becomes a relative weight: under contention, pods share by request; idle CPU is usable by anyone.
+- **CPU limit** is a hard quota per period; short bursts can be **throttled** even when the node is idle, increasing latency. Check `container_cpu_cfs_throttled_periods_total`.
+- **Memory limit** is enforced by the kernel OOM killer; the container is restarted with `OOMKilled`.
+- With the **static CPU manager policy**, Guaranteed pods with integer CPU requests get exclusive cores (low-latency workloads).
+
+### Node pressure and eviction
+
+The kubelet watches the node and **evicts pods** to protect it before the kernel OOM killer acts:
+
+| Signal | Example threshold | Result |
+| --- | --- | --- |
+| `memory.available` | below 100Mi (hard) | Immediate eviction; sets `MemoryPressure` |
+| `nodefs.available`, `imagefs.available` | below 10 percent | Garbage-collect images and evict; `DiskPressure` |
+| `pid.available` | low | `PIDPressure` |
+
+Eviction order: pods using more than their requests first, then by priority, then by how far over request. **BestEffort** and over-requesting Burstable pods go first; Guaranteed last. Evicted pods show `Failed` with reason `Evicted`; their controller creates a replacement elsewhere. A pressured node gets a taint (`node.kubernetes.io/memory-pressure`) that blocks new BestEffort pods.
+
+```bash
+kubectl get pods -A --field-selector=status.phase=Failed | grep Evicted
+kubectl describe node worker-1 | grep -A8 Conditions
+journalctl -u kubelet -f                         # kubelet logs on the node
+```
+
+### Node heartbeats and failure
+
+Each kubelet renews a **Lease** in `kube-node-lease` every 10 seconds and posts node status periodically. If the node controller sees no heartbeat for about 40 seconds the node becomes **NotReady**, and the taints `node.kubernetes.io/unreachable` and `not-ready` are added; pods are evicted after their `tolerationSeconds` (default 300 seconds). Hence a dead node's pods typically move after about five minutes, which is why you tune `tolerationSeconds` for fast-failover workloads. StatefulSet pods are not force-deleted, to avoid split-brain, so manual intervention or node deletion may be required.
+
+### Graceful node shutdown and drain
+
+```bash
+kubectl cordon worker-1                                   # no new pods
+kubectl drain worker-1 --ignore-daemonsets --delete-emptydir-data --grace-period=60
+# evicts pods through the Eviction API, honouring PodDisruptionBudgets
+kubectl uncordon worker-1
+```
+
+`drain` uses the **Eviction API**, which refuses if it would violate a **PodDisruptionBudget**: a PDB with `minAvailable` equal to replica count blocks upgrades forever. Set `maxUnavailable: 1` for typical services ([cluster operations](/containers/cluster-operations-and-upgrades), [PDBs](/containers/pods-and-workloads)).
+
+## Static pods
+
+The kubelet can run pods straight from manifest files in `/etc/kubernetes/manifests`, with no API server needed. That is how kubeadm bootstraps the control plane itself: kube-apiserver, etcd, scheduler and controller manager run as static pods, appearing in the API as read-only **mirror pods**.
+
+## Extending the scheduler
+
+- **Scheduler profiles** and plugin configuration change scoring weights or strategies without code.
+- **Multiple schedulers**: pods choose with `schedulerName`; batch systems such as **Volcano** and **Kueue** add gang scheduling and queues for ML and HPC jobs.
+- **Cluster Autoscaler and Karpenter** react to *unschedulable* pods by adding nodes (Karpenter chooses instance types by pod requirements) ([EKS and Karpenter](/aws/eks-in-depth)).
+
+<Interview>
+<QA q="How does the Kubernetes scheduler choose a node?" level="medium">
+It takes unscheduled pods from a queue and runs filter plugins to drop nodes that cannot host the pod (resource requests, taints, affinity, ports, volumes, topology), then score plugins to rank the remaining nodes (least allocated, image locality, spread, preferred affinity). It picks the top score, reserves the resources in its cache and writes a binding. It reasons only about requests, not live usage.
+</QA>
+<QA q="A pod is Pending. How do you diagnose it?" level="easy">
+Run `kubectl describe pod` and read the scheduling event, which counts nodes per rejection reason (insufficient CPU or memory, untolerated taints, unmatched affinity, unbound PVC, topology spread). Then check node allocatable versus requests, taints, quotas and whether the autoscaler is adding capacity.
+</QA>
+<QA q="What is the difference between requests and limits for scheduling and runtime?" level="easy">
+Requests are used by the scheduler to place pods and become CPU weights and eviction guidance; limits are enforced ceilings, with CPU throttled and memory OOM-killed. Equal requests and limits give Guaranteed QoS; none gives BestEffort, evicted first.
+</QA>
+<QA q="What is preemption?" level="medium">
+When a high-priority pod cannot be scheduled, the scheduler finds a node where evicting lower-priority pods makes room, gracefully terminates them and schedules the pod there. PriorityClasses control it; preemptionPolicy Never makes a pod wait instead.
+</QA>
+<QA q="How does the kubelet handle node memory pressure?" level="hard">
+It monitors eviction signals such as memory.available and nodefs.available. At thresholds it sets node conditions and taints, then evicts pods before the kernel OOM killer acts, ordering by whether usage exceeds requests, then by priority. BestEffort and over-requesting Burstable pods go first, Guaranteed last.
+</QA>
+<QA q="How long until pods move after a node dies, and how do you speed it up?" level="hard">
+The node controller marks it NotReady after about 40 seconds without heartbeats and adds unreachable and not-ready NoExecute taints; pods are evicted after tolerationSeconds, 300 by default. Lower tolerationSeconds on latency-sensitive pods, run multiple replicas spread across nodes and zones, and use PDBs and readiness probes so failover is safe.
+</QA>
+<QA q="Why can a PodDisruptionBudget block a node drain?" level="medium">
+Drain evicts via the Eviction API, which respects PDBs. If a PDB requires, for example, minAvailable equal to the replica count, no pod may ever be evicted, so drain waits indefinitely. Use maxUnavailable of 1 or minAvailable below the replica count and make sure replicas are healthy.
+</QA>
+</Interview>
+
+<KeyPoints>
+- The scheduler filters infeasible nodes, scores feasible ones and binds; it reasons about requests only and is greedy per pod.
+- Pending event messages count nodes per failure reason: read them literally.
+- Priority and preemption evict lower-priority pods; use sparingly. Spread constraints and anti-affinity give availability.
+- The kubelet syncs each pod: sandbox, CNI, volumes, images, init containers, containers, probes, status.
+- QoS classes and cgroups determine eviction and throttling; memory limit exceeded means OOMKilled, CPU limit means throttling.
+- Node failure is detected via leases, with a default five-minute eviction delay; PDBs gate drains and upgrades.
+</KeyPoints>

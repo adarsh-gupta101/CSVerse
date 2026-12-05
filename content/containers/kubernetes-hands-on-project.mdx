@@ -1,0 +1,410 @@
+---
+title: Hands-On Lab — Deploy a Full Stack App on Kubernetes
+description: A step-by-step lab. Create a local kind cluster, containerise an API, deploy PostgreSQL with a StatefulSet, add config and secrets, expose through ingress, add probes, resource limits, autoscaling, a rolling update and rollback, network policy, and break things on purpose to practise debugging.
+difficulty: intermediate
+tags: [kubernetes, lab, kind, hands-on, deployment, statefulset, ingress, hpa, rolling update, network policy, debugging, project]
+---
+
+Reading about Kubernetes only goes so far. This lab builds a small but realistic system on your laptop: **web and API Deployments, a PostgreSQL StatefulSet, config and secrets, Ingress, probes, autoscaling, a rolling update, a rollback and network policy**, then breaks it on purpose. Budget two to three hours. Everything runs locally and costs nothing.
+
+**Prerequisites**: Docker (or Podman), `kubectl`, and `kind`. Concepts used here are explained in [Kubernetes architecture](/containers/kubernetes-architecture), [pods and workloads](/containers/pods-and-workloads), [services and ingress](/containers/services-ingress-and-networking) and [config and storage](/containers/config-secrets-and-storage).
+
+## Step 0: A local cluster with ingress
+
+`kind` runs Kubernetes nodes as Docker containers. Create a cluster with one control plane and two workers, mapping ports 80 and 443 for ingress.
+
+```yaml
+# kind-config.yaml
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+  - role: control-plane
+    kubeadmConfigPatches:
+      - |
+        kind: InitConfiguration
+        nodeRegistration:
+          kubeletExtraArgs:
+            node-labels: "ingress-ready=true"
+    extraPortMappings:
+      - { containerPort: 80,  hostPort: 80,  protocol: TCP }
+      - { containerPort: 443, hostPort: 443, protocol: TCP }
+  - role: worker
+  - role: worker
+```
+
+```bash
+kind create cluster --name lab --config kind-config.yaml
+kubectl cluster-info --context kind-lab
+kubectl get nodes -o wide
+
+# ingress controller and metrics-server (needed for HPA)
+kubectl apply -f https://kind.sigs.k8s.io/examples/ingress/deploy-ingress-nginx.yaml
+kubectl wait --namespace ingress-nginx --for=condition=ready pod --selector=app.kubernetes.io/component=controller --timeout=120s
+kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml
+kubectl -n kube-system patch deploy metrics-server --type=json \
+  -p='[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--kubelet-insecure-tls"}]'   # kind only
+```
+
+**Checkpoint:** `kubectl get nodes` shows three Ready nodes; `kubectl -n ingress-nginx get pods` shows a running controller.
+
+## Step 1: Build and load the API image
+
+Use any small HTTP service. Here is a minimal Node API that reports its pod name, reads config from the environment and talks to Postgres:
+
+```js
+// server.js
+const http = require("http");
+const { Pool } = require("pg");
+const pool = new Pool({
+  host: process.env.DB_HOST, user: process.env.DB_USER,
+  password: process.env.DB_PASSWORD, database: process.env.DB_NAME,
+});
+let ready = false;
+pool.query("CREATE TABLE IF NOT EXISTS hits (id serial primary key, at timestamptz default now())")
+    .then(() => { ready = true; }).catch(e => console.error("db init failed", e.message));
+
+const server = http.createServer(async (req, res) => {
+  if (req.url === "/healthz") { res.end("ok"); return; }                 // liveness: process only
+  if (req.url === "/readyz")  { res.statusCode = ready ? 200 : 503; res.end(ready ? "ready" : "not ready"); return; }
+  if (req.url === "/api/hit") {
+    await pool.query("INSERT INTO hits DEFAULT VALUES");
+    const r = await pool.query("SELECT count(*) FROM hits");
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ hits: Number(r.rows[0].count), pod: process.env.HOSTNAME, version: process.env.APP_VERSION }));
+    return;
+  }
+  res.statusCode = 404; res.end("not found");
+});
+server.listen(3000);
+process.on("SIGTERM", () => server.close(() => { pool.end(); process.exit(0); }));   // graceful shutdown
+```
+
+```dockerfile
+FROM node:22-slim
+WORKDIR /app
+COPY package*.json ./
+RUN npm ci --omit=dev
+COPY server.js .
+USER node
+EXPOSE 3000
+CMD ["node","server.js"]
+```
+
+```bash
+docker build -t lab-api:1.0 .
+kind load docker-image lab-api:1.0 --name lab        # no registry needed for a local cluster
+```
+
+`kind load` copies the image into every node's containerd. (In real clusters you push to a registry; see [image internals](/containers/image-internals-and-registries).) Use a version tag, never `latest`, so Kubernetes does not try to pull it.
+
+**Checkpoint:** `docker exec lab-worker crictl images | grep lab-api` shows the image on the node.
+
+## Step 2: Namespace, config and secrets
+
+```bash
+kubectl create namespace shop
+kubectl config set-context --current --namespace=shop
+```
+
+```yaml
+# 02-config.yaml
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: api-config }
+data:
+  DB_HOST: postgres
+  DB_NAME: shop
+  DB_USER: shop
+  APP_VERSION: "1.0"
+---
+apiVersion: v1
+kind: Secret
+metadata: { name: db-credentials }
+type: Opaque
+stringData:                       # plain text here; stored base64 (NOT encrypted) in etcd
+  DB_PASSWORD: change-me-lab-only
+  POSTGRES_PASSWORD: change-me-lab-only
+```
+
+```bash
+kubectl apply -f 02-config.yaml
+kubectl get secret db-credentials -o jsonpath='{.data.DB_PASSWORD}' | base64 -d
+```
+
+Notice that base64 is **encoding, not encryption**: anyone with read access to the Secret can decode it. Production practice uses external secret managers ([GitOps secrets](/containers/gitops-and-progressive-delivery)).
+
+## Step 3: PostgreSQL as a StatefulSet
+
+Databases need **stable identity and storage**: a headless Service for DNS and a volume per pod.
+
+```yaml
+# 03-postgres.yaml
+apiVersion: v1
+kind: Service
+metadata: { name: postgres }
+spec:
+  clusterIP: None                       # headless: DNS name resolves directly to pod IPs
+  selector: { app: postgres }
+  ports: [{ port: 5432, name: pg }]
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: { name: postgres }
+spec:
+  serviceName: postgres
+  replicas: 1
+  selector: { matchLabels: { app: postgres } }
+  template:
+    metadata: { labels: { app: postgres } }
+    spec:
+      containers:
+        - name: postgres
+          image: postgres:16
+          ports: [{ containerPort: 5432, name: pg }]
+          env:
+            - { name: POSTGRES_DB,   valueFrom: { configMapKeyRef: { name: api-config, key: DB_NAME } } }
+            - { name: POSTGRES_USER, valueFrom: { configMapKeyRef: { name: api-config, key: DB_USER } } }
+            - { name: POSTGRES_PASSWORD, valueFrom: { secretKeyRef: { name: db-credentials, key: POSTGRES_PASSWORD } } }
+            - { name: PGDATA, value: /var/lib/postgresql/data/pgdata }
+          readinessProbe:
+            exec: { command: ["pg_isready","-U","shop","-d","shop"] }
+            periodSeconds: 5
+          resources:
+            requests: { cpu: 100m, memory: 256Mi }
+            limits:   { memory: 512Mi }
+          volumeMounts: [{ name: data, mountPath: /var/lib/postgresql/data }]
+  volumeClaimTemplates:
+    - metadata: { name: data }
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources: { requests: { storage: 1Gi } }
+```
+
+```bash
+kubectl apply -f 03-postgres.yaml
+kubectl get pods -w                                 # postgres-0 appears
+kubectl get pvc                                     # data-postgres-0 Bound
+kubectl exec -it postgres-0 -- psql -U shop -d shop -c '\dt'
+```
+
+**Checkpoint:** `postgres-0` is `1/1 Running` and the PVC is `Bound`. Delete the pod (`kubectl delete pod postgres-0`) and confirm it returns with the **same name and the same data**: the claim follows the pod identity.
+
+## Step 4: The API Deployment with probes and resources
+
+```yaml
+# 04-api.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: api }
+spec:
+  replicas: 3
+  selector: { matchLabels: { app: api } }
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: { maxSurge: 1, maxUnavailable: 0 }
+  template:
+    metadata: { labels: { app: api, version: "1.0" } }
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: api
+          image: lab-api:1.0
+          ports: [{ containerPort: 3000, name: http }]
+          envFrom:
+            - configMapRef: { name: api-config }
+          env:
+            - name: DB_PASSWORD
+              valueFrom: { secretKeyRef: { name: db-credentials, key: DB_PASSWORD } }
+          readinessProbe: { httpGet: { path: /readyz,  port: http }, periodSeconds: 5, failureThreshold: 3 }
+          livenessProbe:  { httpGet: { path: /healthz, port: http }, periodSeconds: 10, failureThreshold: 3 }
+          startupProbe:   { httpGet: { path: /healthz, port: http }, periodSeconds: 2, failureThreshold: 30 }
+          lifecycle: { preStop: { exec: { command: ["sleep","5"] } } }     # let the LB stop sending traffic first
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits:   { memory: 256Mi }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: api }
+spec:
+  selector: { app: api }
+  ports: [{ port: 80, targetPort: http, name: http }]
+```
+
+```bash
+kubectl apply -f 04-api.yaml
+kubectl rollout status deploy/api
+kubectl get pods -o wide                       # three pods spread across workers
+kubectl get endpointslices -l kubernetes.io/service-name=api
+kubectl run tmp --rm -it --image=curlimages/curl --restart=Never -- curl -s api/api/hit
+```
+
+Run the last command several times: the `pod` field changes as the Service load balances connections, and `hits` increases in the database.
+
+**Checkpoint:** three Ready pods, three endpoints, and a JSON response with an increasing count.
+
+## Step 5: Ingress
+
+```yaml
+# 05-ingress.yaml
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: shop
+  annotations: { nginx.ingress.kubernetes.io/proxy-read-timeout: "30" }
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: shop.localtest.me            # resolves to 127.0.0.1 automatically
+      http:
+        paths:
+          - { path: /api, pathType: Prefix, backend: { service: { name: api, port: { number: 80 } } } }
+```
+
+```bash
+kubectl apply -f 05-ingress.yaml
+curl -s http://shop.localtest.me/api/hit
+```
+
+The request path: your machine, port 80 mapped into the kind node, the ingress-nginx controller (a pod running nginx), the `api` Service, a ready API pod, then Postgres ([networking deep dive](/containers/kubernetes-networking-deep-dive)).
+
+## Step 6: Autoscaling
+
+```yaml
+# 06-hpa.yaml
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata: { name: api }
+spec:
+  scaleTargetRef: { apiVersion: apps/v1, kind: Deployment, name: api }
+  minReplicas: 3
+  maxReplicas: 8
+  metrics:
+    - type: Resource
+      resource: { name: cpu, target: { type: Utilization, averageUtilization: 60 } }
+  behavior:
+    scaleDown: { stabilizationWindowSeconds: 120 }
+```
+
+```bash
+kubectl apply -f 06-hpa.yaml
+kubectl top pods                                 # needs metrics-server
+# generate load (hey, wrk, or a loop)
+kubectl run load --rm -it --image=busybox --restart=Never -- sh -c 'while true; do wget -q -O- http://api/api/hit >/dev/null; done'
+kubectl get hpa -w
+```
+
+Utilisation is measured against the CPU **request** (100m), which is why requests must be realistic ([autoscaling](/containers/autoscaling-and-scheduling)). Watch replicas climb, then stop the load and watch the slow, deliberate scale-down.
+
+## Step 7: Rolling update and rollback
+
+Change the app's reported version (rebuild as 1.1) and roll it out:
+
+```bash
+docker build -t lab-api:1.1 . && kind load docker-image lab-api:1.1 --name lab
+kubectl set image deploy/api api=lab-api:1.1
+kubectl rollout status deploy/api
+kubectl get rs                                   # old ReplicaSet scaled down, new one up
+```
+
+While it rolls, hammer the endpoint in a second terminal and confirm **no failed requests** (because of `maxUnavailable: 0`, readiness probes and `preStop`):
+
+```bash
+while true; do curl -s -o /dev/null -w "%{http_code}\n" http://shop.localtest.me/api/hit; sleep 0.2; done | sort | uniq -c
+```
+
+Now ship a **bad** version: an image that does not exist.
+
+```bash
+kubectl set image deploy/api api=lab-api:does-not-exist
+kubectl rollout status deploy/api --timeout=60s     # stuck
+kubectl get pods                                     # new pod ErrImagePull / ImagePullBackOff; old pods still serving
+kubectl rollout undo deploy/api
+```
+
+The old pods never went away because the new pod never became Ready: **the readiness gate protected production**. That is the whole point of rolling updates with probes ([pods](/containers/pods-and-workloads)).
+
+## Step 8: NetworkPolicy
+
+kind's default CNI (kindnet) does not enforce policies in older versions. Install Calico or use `kind` with `disableDefaultCNI` and Cilium for this step, or just study the YAML:
+
+```yaml
+# 08-netpol.yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: postgres-only-from-api }
+spec:
+  podSelector: { matchLabels: { app: postgres } }
+  policyTypes: [Ingress]
+  ingress:
+    - from: [{ podSelector: { matchLabels: { app: api } } }]
+      ports: [{ port: 5432 }]
+```
+
+```bash
+kubectl apply -f 08-netpol.yaml
+kubectl run intruder --rm -it --image=postgres:16 --restart=Never -- psql -h postgres -U shop -d shop   # should hang or be refused
+```
+
+## Step 9: Break it on purpose (the real learning)
+
+Do each exercise, predict the symptom first, then diagnose using only `kubectl`. Hints are in [Kubernetes troubleshooting](/containers/kubernetes-troubleshooting).
+
+| # | Break it | Expected symptom | Tools to diagnose |
+| --- | --- | --- | --- |
+| 1 | Set the Service selector to `app: apii` | `kubectl get endpoints api` shows none; requests fail | `get endpointslices`, `describe svc` |
+| 2 | Wrong `DB_PASSWORD` in the Secret, then `rollout restart` | Pods run but never Ready (readiness 503); logs show auth errors | `logs`, `describe`, readiness events |
+| 3 | Set memory limit to `20Mi` | `OOMKilled`, `CrashLoopBackOff` | `describe pod` Last State, `logs --previous` |
+| 4 | Request `cpu: 100` | Pod `Pending`: insufficient CPU | `describe pod` scheduling event |
+| 5 | Liveness probe pointing at `/nope` | Containers restart forever | `describe` events, restart count |
+| 6 | `kubectl cordon` two nodes then scale to 8 | Some pods Pending (no capacity) | `get pods`, `describe node` |
+| 7 | Delete `postgres-0` during traffic | API readiness flaps, then recovers with the same data | `get pods -w`, `logs` |
+| 8 | Change the Ingress `ingressClassName` | 404 from the default backend | `describe ingress`, controller logs |
+| 9 | Stop the CoreDNS pods | Name lookups fail inside pods | `kubectl -n kube-system get pods`, `nslookup` from a debug pod |
+| 10 | Taint all workers `NoSchedule` and delete an API pod | Replacement Pending (untolerated taint) | `describe pod`, `get nodes -o json` |
+
+For each, write a one-line postmortem: **symptom, cause, fix, how you would detect it earlier**. That is the habit that makes you good in on-call.
+
+## Step 10: Reflection and next steps
+
+You have now touched nearly every core object: Namespace, ConfigMap, Secret, Deployment, ReplicaSet, Pod, StatefulSet, PVC, Service, Ingress, HPA and NetworkPolicy. Extend the lab:
+
+1. Package it as a **Helm chart** or **Kustomize overlays** for dev and prod ([Helm and Kustomize](/containers/helm-and-kustomize)).
+2. Install **kube-prometheus-stack** and build an RED dashboard ([observability](/containers/kubernetes-observability)).
+3. Move deployment into **Argo CD** with the manifests in a Git repo ([GitOps](/containers/gitops-and-progressive-delivery)).
+4. Add a **canary** with Argo Rollouts and a Prometheus analysis.
+5. Add a **CronJob** that backs up Postgres and a restore drill ([operations](/containers/cluster-operations-and-upgrades)).
+6. Replace the hand-rolled database with an **operator** (CloudNativePG) ([operators](/containers/crds-and-operators)).
+7. Deploy the same manifests to a managed cluster (EKS) and compare ([EKS](/aws/eks-in-depth)).
+
+## Cleanup
+
+```bash
+kind delete cluster --name lab
+```
+
+<Interview>
+<QA q="Walk me through deploying a three-tier app to Kubernetes." level="medium">
+Containerise each component and push images to a registry. Create a namespace, ConfigMaps and Secrets for configuration. Deploy the database as a StatefulSet with a headless Service and PVCs (or use a managed database), the API and web as Deployments with probes, requests and limits, expose them with ClusterIP Services and an Ingress, add HPAs, PDBs and NetworkPolicies, and ship manifests through Helm or Kustomize with GitOps.
+</QA>
+<QA q="Why does a rolling update with a bad image not cause downtime?" level="medium">
+The Deployment creates a new ReplicaSet and adds pods one at a time (maxSurge) without removing old ones until new pods become Ready (maxUnavailable 0). A pod that cannot pull its image never becomes Ready, so the rollout stalls while old pods keep serving; you then run rollout undo.
+</QA>
+<QA q="How do you verify a StatefulSet keeps data across pod restarts?" level="easy">
+Write data, delete the pod, and confirm the replacement has the same name and re-attaches the same PVC created from volumeClaimTemplates, with the data intact. The PVC outlives the pod.
+</QA>
+<QA q="Why must CPU requests be set for HPA to work?" level="medium">
+Resource-based HPA computes utilisation as a percentage of the pod's CPU request, so without a request there is no baseline and the HPA reports unknown. Unrealistic requests make scaling too eager or too late.
+</QA>
+<QA q="How do you get a local image into a kind cluster?" level="easy">
+Run `kind load docker-image name:tag --name cluster` to copy it into each node's container runtime, then use a non-latest tag so imagePullPolicy defaults to IfNotPresent and the node does not try to pull from a registry.
+</QA>
+</Interview>
+
+<KeyPoints>
+- kind gives a free, realistic multi-node cluster; load images with `kind load`, install ingress and metrics-server.
+- A full stack uses Namespace, ConfigMap, Secret, Deployment, StatefulSet with PVCs, Services, Ingress, HPA and NetworkPolicy.
+- Probes, requests, `maxUnavailable: 0` and `preStop` make rolling updates safe; a bad image stalls without downtime and is undone with `rollout undo`.
+- Practise by breaking things deliberately and diagnosing with `get`, `describe`, `logs --previous` and events.
+- Extend the lab with Helm, observability, GitOps, canaries, backups and operators.
+</KeyPoints>
