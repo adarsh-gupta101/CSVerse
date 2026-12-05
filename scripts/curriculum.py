@@ -194,6 +194,15 @@ track("web", "Web Development", "HTML, CSS, browsers, React, Node, APIs, auth, s
   ("Quality", ["web-security", "web-performance", "accessibility"]),
 ])
 
+track("nodejs", "Node.js Backend Engineering", "Express APIs, async and streams, databases, real-time, queues, testing and production.",
+  "Build and run backend services in Node.js: Express APIs with validation and error handling, async patterns, streams and performance, databases and ORMs, WebSockets and job queues, event-driven services, testing, Docker and Kubernetes deployment.",
+  "server", "#5fa04e", "Web & Cloud", 18.5, [
+  ("Building APIs", ["express-rest-api-from-scratch", "nodejs-databases-and-orms"]),
+  ("Async and Performance", ["nodejs-async-streams-and-performance", "nodejs-realtime-queues-and-microservices"]),
+  ("Production", ["nodejs-testing-deployment-and-production"]),
+  ("Interview Prep", ["nodejs-interview-questions"]),
+])
+
 track("devops", "DevOps & Cloud", "Linux, Git, Docker, Kubernetes, CI/CD, cloud and infrastructure as code.",
   "Shipping and running software: Linux and the shell, Git internals, Docker and containers, Kubernetes, CI/CD pipelines, cloud fundamentals, infrastructure as code, and monitoring.",
   "cloud", "#0ea5e9", "Web & Cloud", 19, [

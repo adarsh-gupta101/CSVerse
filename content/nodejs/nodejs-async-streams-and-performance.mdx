@@ -1,0 +1,196 @@
+---
+title: Node.js Async Patterns, Streams, Workers & Performance
+description: Keep the event loop healthy. Callbacks, promises and async iteration, concurrency control, streams and backpressure, file and network I/O, worker threads, clustering, child processes, memory leaks, profiling with clinic and the inspector, and caching.
+difficulty: intermediate
+tags: [nodejs, streams, backpressure, worker threads, cluster, event loop, performance, profiling, memory leaks, async, concurrency]
+---
+
+Node handles thousands of concurrent connections on **one thread** by never blocking it. Performance work in Node is mostly about two things: not blocking the event loop, and moving data efficiently. (Background: [event loop](/javascript/event-loop), [promises](/javascript/promises-and-async-await), [Node internals](/javascript/nodejs-internals), [V8](/javascript/v8-engine-internals).)
+
+## Keeping the event loop free
+
+Any synchronous work delays **every** request. Typical blockers: CPU-heavy loops, large `JSON.parse` or `JSON.stringify`, synchronous fs calls (`readFileSync`), catastrophic regexes (ReDoS), crypto like `pbkdf2Sync`, huge array sorting.
+
+```javascript
+// Detect blocked loops: measure event loop delay
+import { monitorEventLoopDelay } from 'node:perf_hooks';
+const h = monitorEventLoopDelay({ resolution: 20 }); h.enable();
+setInterval(() => { console.log('p99 loop delay ms', h.percentile(99) / 1e6); h.reset(); }, 5000);
+```
+
+Rules: use async APIs, **chunk** long work (`setImmediate` between batches), offload CPU to **worker threads**, and keep per-request work small. If p99 loop delay climbs, latency for everyone climbs.
+
+## Async patterns
+
+```javascript
+// Sequential vs parallel
+const a = await getUser(id);                     // sequential: total = t1 + t2
+const b = await getOrders(id);
+const [user, orders] = await Promise.all([getUser(id), getOrders(id)]);   // parallel: max(t1, t2)
+
+// Partial failure tolerance
+const results = await Promise.allSettled(ids.map(fetchItem));
+const ok = results.filter(r => r.status === 'fulfilled').map(r => r.value);
+
+// First success / timeout
+const res = await Promise.race([fetch(url), sleep(2000).then(() => { throw new Error('timeout'); })]);
+```
+
+Better: `AbortController` cancels the underlying work, not just the waiting.
+
+```javascript
+const ac = new AbortController();
+const t = setTimeout(() => ac.abort(), 2000);
+try { const r = await fetch(url, { signal: ac.signal }); /* ... */ } finally { clearTimeout(t); }
+// or: AbortSignal.timeout(2000)
+```
+
+### Controlling concurrency
+
+`Promise.all` over 10,000 items opens 10,000 sockets and crashes dependencies. Limit it:
+
+```javascript
+import pLimit from 'p-limit';
+const limit = pLimit(10);
+const out = await Promise.all(urls.map(u => limit(() => fetch(u).then(r => r.json()))));
+```
+
+Also: retries with exponential backoff and jitter, circuit breakers (`opossum`), and queues for background work (BullMQ on Redis) ([resilience](/system-design/reliability-patterns)).
+
+### Unhandled rejections and process-level safety
+
+```javascript
+process.on('unhandledRejection', (e) => { logger.fatal(e); process.exit(1); });
+process.on('uncaughtException',  (e) => { logger.fatal(e); process.exit(1); });
+```
+
+Log and **exit**: after an uncaught exception state is unknown. Let the orchestrator restart a clean process.
+
+## Streams
+
+A stream processes data **in chunks** instead of loading everything into memory. Four kinds: **Readable**, **Writable**, **Duplex**, **Transform**.
+
+```javascript
+// BAD: reads a 4 GB file into memory
+const data = await fs.promises.readFile('big.csv');
+
+// GOOD: constant memory, with backpressure handled for you
+import { pipeline } from 'node:stream/promises';
+import { createReadStream, createWriteStream } from 'node:fs';
+import { createGzip } from 'node:zlib';
+import { Transform } from 'node:stream';
+
+const upper = new Transform({
+  transform(chunk, enc, cb) { cb(null, chunk.toString().toUpperCase()); },
+});
+
+await pipeline(createReadStream('big.csv'), upper, createGzip(), createWriteStream('big.csv.gz'));
+```
+
+Always use **`pipeline`** (not manual `.pipe()`): it propagates errors and cleans up on failure.
+
+### Backpressure
+
+If a producer is faster than a consumer, data piles up in memory. `write()` returns `false` when the buffer is full; the producer must wait for `'drain'`. `pipeline` and `for await` do this automatically.
+
+```javascript
+for await (const chunk of readable) {          // async iteration respects backpressure
+  if (!writable.write(transform(chunk))) await once(writable, 'drain');
+}
+```
+
+Streaming HTTP responses and uploads:
+
+```javascript
+app.get('/export', async (req, res) => {
+  res.setHeader('Content-Type', 'text/csv');
+  await pipeline(db.queryStream('SELECT * FROM events'), toCsv(), res);   // stream rows, never buffer a million
+});
+```
+
+`Readable.from(asyncGenerator)`, web streams (`ReadableStream`, `fetch` bodies) and `stream/promises` are the modern APIs. **Never buffer unbounded uploads**; stream to object storage with size limits ([upload safety](/security/injection-xss-csrf-and-ssrf-deep-dive)).
+
+## Worker threads and processes
+
+| Tool | Use | Memory |
+| --- | --- | --- |
+| **worker_threads** | CPU-bound JS (image processing, parsing, hashing) within one process | Separate V8 isolates, can share `SharedArrayBuffer` |
+| **cluster** | Use all cores for an HTTP server: multiple processes share a port | Separate processes |
+| **child_process** | Run external programs or isolated scripts | Separate processes |
+| **Container replicas** | Scale out (usual choice in Kubernetes) | One process per pod |
+
+```javascript
+// main.js
+import { Worker } from 'node:worker_threads';
+const run = (data) => new Promise((resolve, reject) => {
+  const w = new Worker(new URL('./hash-worker.js', import.meta.url), { workerData: data });
+  w.once('message', resolve); w.once('error', reject);
+});
+// hash-worker.js
+import { parentPort, workerData } from 'node:worker_threads';
+import { pbkdf2Sync } from 'node:crypto';
+parentPort.postMessage(pbkdf2Sync(workerData.pw, workerData.salt, 310000, 32, 'sha256').toString('hex'));
+```
+
+Use a **worker pool** (piscina) rather than spawning per request. In Kubernetes, prefer one process per container and scale replicas rather than `cluster` ([autoscaling](/containers/autoscaling-and-scheduling)). I/O-bound work does **not** need workers; async I/O already scales.
+
+## Memory and leaks
+
+Heap grows steadily and never returns to baseline, then the process is OOM-killed. Common causes: unbounded caches and Maps, listeners never removed (`MaxListenersExceededWarning`), closures capturing large objects, global arrays of requests, timers never cleared, unbounded queues.
+
+Diagnose:
+1. Watch `process.memoryUsage()` and RSS; graph in Prometheus ([metrics](/cicd-tools/prometheus-and-grafana)).
+2. Take **heap snapshots** (`node --inspect`, Chrome DevTools Memory tab, or `v8.writeHeapSnapshot()`) at intervals and compare retained objects.
+3. Use `--heapsnapshot-signal=SIGUSR2` in production-like environments.
+4. Fix, add bounds (LRU caches via `lru-cache`, queue limits), and tune `--max-old-space-size` to fit the container limit rather than exceeding it ([limits](/containers/containers-from-scratch)).
+
+## Profiling CPU and latency
+
+```bash
+node --prof app.js && node --prof-process isolate*.log      # built-in sampling profiler
+npx clinic doctor -- node app.js                            # detects event-loop, I/O, GC issues
+npx clinic flame  -- node app.js                            # flame graph
+npx autocannon -c 100 -d 30 http://localhost:3000/api       # load generator
+node --cpu-prof app.js                                      # .cpuprofile for DevTools
+```
+
+Read flame graphs for wide frames (hot functions); look for JSON serialisation, regex, synchronous crypto and excessive object allocation. Verify with a load test before and after ([performance testing](/software-engineering/integration-contract-and-e2e-testing)).
+
+## Practical speedups
+
+- **Caching**: in-process LRU for tiny hot data; **Redis** for shared caches with TTLs and stampede protection; HTTP caching headers and CDNs ([caching](/system-design/caching)).
+- **Database**: connection pooling sized to the DB, indexes, avoid N+1 queries, batch with `IN` or DataLoader ([indexing](/databases/indexing)).
+- **Serialisation**: Fastify's schema serialiser, avoid giant JSON, `pino` async logging.
+- **Compression** at the proxy (Nginx) not in Node ([Nginx](/cicd-tools/nginx-and-reverse-proxies)).
+- **Keep-alive** and HTTP agent pooling for outbound calls (`undici`).
+- Upgrade Node LTS: V8 and runtime improvements are free speed.
+
+<Interview>
+<QA q="What does it mean to block the event loop and how do you avoid it?" level="easy">
+Running long synchronous work on the single JavaScript thread stalls all other requests. Avoid synchronous APIs and heavy CPU in handlers, chunk work, and offload CPU-bound tasks to worker threads or separate services.
+</QA>
+<QA q="What is backpressure?" level="medium">
+A mechanism for a slow consumer to signal a fast producer to pause so buffers do not grow unbounded. In Node, write returns false and emits drain; pipeline and async iteration handle it automatically.
+</QA>
+<QA q="Why prefer stream.pipeline over pipe?" level="medium">
+Pipeline forwards errors across all streams, destroys them on failure to avoid leaks, and supports promises, whereas pipe leaves error handling and cleanup to you.
+</QA>
+<QA q="Worker threads versus cluster versus child processes?" level="medium">
+Workers run JS in parallel threads in the same process for CPU-bound tasks; cluster forks processes sharing a server port to use multiple cores; child processes run separate programs. In containerised deployments scaling replicas often replaces cluster.
+</QA>
+<QA q="How do you find a memory leak in Node?" level="hard">
+Track heap growth over time, take and diff heap snapshots to find retained objects and their retainers, then fix causes such as unbounded caches, forgotten listeners or timers, and add bounds.
+</QA>
+<QA q="Promise.all with 10,000 requests, what is wrong?" level="medium">
+It starts everything at once, exhausting sockets, memory and downstream capacity. Limit concurrency with a pool or p-limit, add retries with backoff and handle partial failures with allSettled.
+</QA>
+</Interview>
+
+<KeyPoints>
+- One thread serves all requests; measure event loop delay and never block it.
+- Use Promise.all for independent work, concurrency limits for large batches, and AbortController for real cancellation.
+- Streams give constant-memory processing; use pipeline and rely on backpressure.
+- CPU-bound work goes to worker pools; I/O-bound work does not need threads. In Kubernetes scale replicas.
+- Hunt leaks with heap snapshots; bound caches, queues and listeners.
+- Profile with flame graphs, cache wisely and tune pooling before micro-optimising.
+</KeyPoints>
