@@ -1,5 +1,5 @@
 // Fast content validation: compiles every MDX file, checks curriculum + learning-path references.
-// Usage: node scripts/check-content.mjs [track]
+// Usage: node scripts/check-content.mjs [track] [--missing]
 import fs from "node:fs";
 import path from "node:path";
 import { compile } from "@mdx-js/mdx";
@@ -8,7 +8,8 @@ import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 
 const root = path.join(process.cwd(), "content");
-const only = process.argv[2];
+const args = process.argv.slice(2);
+const only = args.find((arg) => !arg.startsWith("--"));
 let errors = 0, missing = [], ok = 0, words = 0;
 const known = new Set();
 for (const t of fs.readdirSync(root)) {
@@ -54,5 +55,5 @@ for (const t of tracks) {
 const pf = path.join(root, "paths.json");
 if (fs.existsSync(pf)) for (const p of JSON.parse(fs.readFileSync(pf, "utf8"))) for (const s of p.steps) for (const r of s.items) if (!known.has(r)) { console.log(`✗ paths.json: unknown ref ${r}`); errors++; }
 console.log(`\n${ok} compiled, ${errors} errors, ${missing.length} not yet written, ~${Math.round(words / 1000)}k words`);
-if (process.argv.includes("--missing")) console.log(missing.join("\n"));
-process.exit(errors ? 1 : 0);
+if (args.includes("--missing") && missing.length) console.log(missing.join("\n"));
+process.exit(errors || missing.length ? 1 : 0);

@@ -122,6 +122,7 @@ track("distributed-systems", "Distributed Systems", "Consistency, consensus, clo
   ("Foundations", ["why-distributed-is-hard", "cap-and-pacelc", "consistency-models"]),
   ("Time & Agreement", ["clocks-and-ordering", "consensus-and-raft", "leader-election-and-coordination"]),
   ("Data", ["distributed-transactions", "crdts-and-eventual-consistency", "stream-processing"]),
+  ("Hands-On", ["replication-and-failure-lab"]),
 ])
 
 track("java", "Java", "The complete Java guide — syntax to the JVM, collections, streams, concurrency, tooling and interviews.",
@@ -193,6 +194,7 @@ track("web", "Web Development", "HTML, CSS, browsers, React, Node, APIs, auth, s
   ("React in Depth", ["react-performance-and-rendering-internals", "react-data-fetching-forms-and-routing", "nextjs-app-router-in-practice"]),
   ("Backend", ["backend-fundamentals", "rest-and-graphql", "authentication"]),
   ("Quality", ["web-security", "web-performance", "accessibility"]),
+  ("Hands-On", ["frontend-support-search-capstone"]),
 ])
 
 track("nodejs", "Node.js Backend Engineering", "Express APIs, async and streams, databases, real-time, queues, testing and production.",
@@ -263,6 +265,7 @@ track("aws", "AWS", "EC2, S3, Lambda, VPC, IAM, DynamoDB, RDS and how to archite
   ("Operations", ["cloudformation-and-cdk", "cloudwatch-and-observability", "aws-security", "cost-optimization", "well-architected-and-architectures"]),
   ("Tooling & Delivery", ["aws-cli-and-sdks", "aws-developer-tools-cicd"]),
   ("Architect Practice", ["aws-architecture-scenarios"]),
+  ("Hands-On", ["private-serverless-deployment-capstone"]),
 ])
 
 track("c", "C Programming", "Pointers, memory, structs, the preprocessor, system calls and undefined behaviour.",
