@@ -124,11 +124,12 @@ track("networks", "Computer Networks", "From cables to HTTP/3: how data crosses 
   "How the internet works, layer by layer: the OSI and TCP/IP models, Ethernet and ARP, IP addressing and routing, TCP and UDP in depth, DNS, HTTP/1.1–3, TLS, WebSockets, and what happens when you type a URL.",
   "network", "#0891b2", "Systems", 9, [
   ("Foundations", ["how-the-internet-works", "osi-and-tcp-ip-models"]),
-  ("Lower Layers", ["physical-and-data-link", "ip-addressing-and-subnetting", "routing"]),
-  ("Transport", ["tcp", "udp-and-quic", "congestion-control", "tcp-internals-tuning-and-troubleshooting", "sockets-programming-and-server-architectures"]),
-  ("Application Layer", ["dns", "http", "http2-http3-and-modern-web-protocols", "https-and-tls", "websockets-and-realtime", "what-happens-when-you-type-a-url"]),
-  ("The Wider Internet", ["bgp-and-internet-routing", "nat-vpn-firewalls-and-overlay-networks"]),
-  ("Operations", ["network-security-basics", "network-tools"]),
+  ("Link Layer & Access Networks", ["physical-and-data-link", "ethernet-switching-vlans-and-stp", "wifi-and-wireless-networking", "mobile-networks-4g-and-5g"]),
+  ("Network Layer", ["ip-addressing-and-subnetting", "ipv6-in-depth", "dhcp-icmp-and-neighbor-discovery", "routing", "bgp-and-internet-routing"]),
+  ("Transport", ["tcp", "udp-and-quic", "congestion-control", "tcp-internals-tuning-and-troubleshooting", "sockets-programming-and-server-architectures", "network-performance-latency-bandwidth-and-bufferbloat"]),
+  ("Application Layer", ["dns", "http", "http2-http3-and-modern-web-protocols", "https-and-tls", "websockets-and-realtime", "email-protocols-smtp-imap-and-deliverability", "what-happens-when-you-type-a-url"]),
+  ("Network Infrastructure", ["nat-vpn-firewalls-and-overlay-networks", "load-balancers-and-reverse-proxies-in-depth", "cdns-anycast-and-edge-networking", "datacenter-and-cloud-networking", "linux-networking-stack-ebpf-and-kernel-bypass"]),
+  ("Operations & Interviews", ["network-security-basics", "network-tools", "packet-analysis-with-tcpdump-and-wireshark", "network-troubleshooting-scenarios-lab", "networking-interview-questions"]),
 ])
 
 track("databases", "Databases", "SQL, indexing, transactions, isolation, NoSQL, replication and sharding.",

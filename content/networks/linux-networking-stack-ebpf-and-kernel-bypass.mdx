@@ -1,0 +1,165 @@
+---
+title: "The Linux Networking Stack, eBPF & Kernel Bypass"
+description: "What happens to a packet inside Linux: NIC rings, interrupts and NAPI, RSS and multiqueue, sk_buffs, netfilter and iptables/nftables hooks, conntrack, routing and qdiscs, socket buffers; network namespaces, veth and bridges (how containers network); eBPF with XDP and tc for fast packet processing; offloads (TSO, GRO); and kernel bypass with DPDK, AF_XDP and RDMA."
+difficulty: advanced
+tags: [linux networking, ebpf, xdp, netfilter, iptables, nftables, conntrack, network namespaces, dpdk, kernel bypass]
+---
+
+Containers, Kubernetes networking, firewalls, load balancers and service meshes on Linux all build on the kernel's networking stack. Knowing the path a packet takes, and where you can hook into it, explains performance limits ("why does this server top out at 1M packets per second?"), mysterious drops (conntrack table full) and how tools like Cilium and Katran work. Socket-level programming is in [Sockets](/networks/sockets-programming-and-server-architectures).
+
+## Receive path: wire to socket
+
+```text
+NIC ──DMA──► RX ring buffer (in RAM)
+     └─IRQ─► CPU: hard interrupt → schedule NAPI poll (softirq)
+                  │  (XDP hook here — earliest, before sk_buff allocation)
+                  ▼
+             build sk_buff ─► GRO (merge segments) ─► tc ingress (eBPF hook)
+                  ▼
+             netfilter PREROUTING (conntrack, DNAT) ─► routing decision
+                  ├─ for this host: netfilter INPUT ─► TCP/UDP ─► socket receive buffer ─► app recv()
+                  └─ forward: netfilter FORWARD ─► POSTROUTING ─► egress
+```
+
+Key mechanisms:
+
+- **Ring buffers**: the NIC DMAs packets into memory rings. If the CPU can't drain them fast enough, packets drop at the NIC (`ethtool -S` shows `rx_missed` / `rx_no_buffer`).
+- **NAPI**: under load, the kernel **polls** the NIC in batches instead of taking an interrupt per packet.
+- **RSS** (receive side scaling): the NIC hashes flows to **multiple queues**, each with its own interrupt and CPU, spreading load across cores. RPS and RFS do the same in software. Check `/proc/interrupts` and `ethtool -l` for queue counts.
+- **sk_buff**: the kernel's packet structure. Allocating and processing one per packet is a big part of the per-packet cost.
+- **Offloads**: **TSO/GSO** (the stack hands the NIC 64 KB "super-packets" to segment), **GRO/LRO** (merge received segments), and checksum offload. They massively cut per-packet CPU work, but tcpdump then shows "impossible" huge packets ([Packet Analysis](/networks/packet-analysis-with-tcpdump-and-wireshark)).
+
+## Transmit path
+
+```text
+app send() ─► socket send buffer ─► TCP (segmentation, congestion control) ─► IP routing
+   ─► netfilter OUTPUT / POSTROUTING (SNAT/masquerade) ─► qdisc (queueing discipline) ─► driver TX ring ─► NIC
+```
+
+- **qdiscs** decide transmit order and rate: `fq_codel` (the default on many distros), `fq` (pacing, needed for BBR), `htb` for shaping, and `netem` for testing ([Bufferbloat](/networks/network-performance-latency-bandwidth-and-bufferbloat)).
+
+```bash
+tc qdisc show dev eth0
+ethtool -k eth0 | grep -E "segmentation|offload"
+ethtool -l eth0          # RX/TX queue counts;  ethtool -g eth0: ring sizes
+cat /proc/net/softnet_stat    # per-CPU drops/time-squeeze (softirq overload)
+```
+
+## Netfilter: iptables and nftables
+
+**Netfilter** provides hooks (PREROUTING, INPUT, FORWARD, OUTPUT, POSTROUTING) where rules filter and rewrite packets. **iptables** organises them into tables (filter, nat, mangle, raw) and chains. **nftables** is the modern replacement, with a single framework, sets and maps, and better performance.
+
+```bash
+# nftables: allow SSH and HTTPS, drop other inbound
+nft add table inet fw
+nft add chain inet fw input '{ type filter hook input priority 0; policy drop; }'
+nft add rule inet fw input ct state established,related accept
+nft add rule inet fw input iif lo accept
+nft add rule inet fw input tcp dport '{ 22, 443 }' accept
+nft list ruleset
+
+# iptables equivalents you'll still see everywhere
+iptables -A INPUT -p tcp --dport 443 -j ACCEPT
+iptables -t nat -A POSTROUTING -s 10.0.0.0/24 -o eth0 -j MASQUERADE    # NAT for a private subnet
+```
+
+([Firewalls](/networks/nat-vpn-firewalls-and-overlay-networks), [Linux Firewalls](/linux))
+
+### Connection tracking
+
+**conntrack** tracks every flow's state (NEW, ESTABLISHED, RELATED). It's what makes stateful firewalls and NAT work.
+
+- The table has a **maximum size** (`nf_conntrack_max`). When it's full, new connections are **dropped** with `nf_conntrack: table full, dropping packet` in dmesg. That's a classic outage on busy NAT gateways, proxies and Kubernetes nodes.
+- Inspect it with `conntrack -L` and `conntrack -S`. Tune the max and the timeouts, or bypass tracking for high-volume stateless traffic (`notrack` in the raw table).
+- Kubernetes Services via kube-proxy in iptables mode create **thousands of rules** evaluated linearly, which is one reason for IPVS and eBPF modes.
+
+## Network namespaces: how containers network
+
+A **network namespace** gives a process its own interfaces, routes, firewall rules and sockets. Containers are processes in their own namespaces ([Container Internals](/containers)):
+
+```bash
+ip netns add red
+ip link add veth-host type veth peer name veth-red          # a virtual cable with two ends
+ip link set veth-red netns red
+ip addr add 10.10.0.1/24 dev veth-host && ip link set veth-host up
+ip netns exec red ip addr add 10.10.0.2/24 dev veth-red
+ip netns exec red ip link set veth-red up && ip netns exec red ip link set lo up
+ip netns exec red ping -c1 10.10.0.1                         # works
+# Docker's default: each container's veth plugs into the docker0 bridge; outbound uses MASQUERADE;
+# published ports (-p 8080:80) are DNAT rules in iptables
+```
+
+Other building blocks: **bridges** (software switches), **macvlan/ipvlan** (containers directly on the parent network), **VXLAN interfaces** (overlays), **WireGuard** (`wg0`, an in-kernel VPN) and **tun/tap** (userspace VPNs, VMs).
+
+## eBPF: programmable kernel networking
+
+**eBPF** lets you load small, verified programs into the kernel at many hook points, without kernel modules. For networking:
+
+| Hook | Where | Use |
+|---|---|---|
+| **XDP** | in the driver, before sk_buff allocation | DDoS dropping, L4 load balancing at tens of millions of pps per server (Katran, Cloudflare) |
+| **tc** (ingress/egress) | after sk_buff creation | container networking, policy, NAT, encapsulation (Cilium) |
+| Socket and cgroup hooks | connect, sendmsg, sockops | transparent service load balancing at connect time, without per-packet NAT |
+| kprobes / tracepoints | anywhere | observability: per-connection latency, drops with reasons |
+
+```c
+// XDP sketch: drop all UDP to port 9999, pass everything else
+SEC("xdp")
+int drop_udp_9999(struct xdp_md *ctx) {
+    void *data = (void *)(long)ctx->data, *end = (void *)(long)ctx->data_end;
+    struct ethhdr *eth = data;            if ((void *)(eth + 1) > end) return XDP_PASS;
+    if (eth->h_proto != bpf_htons(ETH_P_IP)) return XDP_PASS;
+    struct iphdr *ip = (void *)(eth + 1); if ((void *)(ip + 1) > end) return XDP_PASS;
+    if (ip->protocol != IPPROTO_UDP) return XDP_PASS;
+    struct udphdr *udp = (void *)ip + ip->ihl * 4; if ((void *)(udp + 1) > end) return XDP_PASS;
+    return udp->dest == bpf_htons(9999) ? XDP_DROP : XDP_PASS;
+}
+```
+
+The verifier rejects unsafe programs, which is why bounds checks like `(eth + 1) > end` are mandatory. **Cilium** replaces kube-proxy and iptables with eBPF maps (O(1) service lookup) and adds identity-based policy and observability (Hubble). Debugging tools built on eBPF (`bpftrace`, BCC's `tcpretrans`, `tcplife`, and `pwru` for tracing a packet through the kernel) are invaluable ([Linux Performance](/linux)).
+
+## Kernel bypass
+
+When even XDP isn't enough, or applications need microsecond latency, bypass the kernel stack entirely:
+
+- **DPDK**: userspace drivers poll NIC queues on dedicated cores, with huge pages and batched processing. That gives tens of millions of packets per second per core. It's used in telecom (5G UPFs), virtual switches, firewalls and load balancers. The cost is dedicated cores spinning at 100%, and you implement your own stack ([Mobile Networks](/networks/mobile-networks-4g-and-5g)).
+- **AF_XDP**: a socket type that delivers packets from XDP straight to userspace with zero copies. Bypass speeds, while the kernel keeps the NIC.
+- **RDMA** (InfiniBand, RoCE): NICs move data directly between application memory on different machines. Used in storage and AI clusters ([Data Centre Networking](/networks/datacenter-and-cloud-networking)).
+- **io_uring** and kernel TLS (kTLS) reduce syscall and copy overhead while staying in the kernel ([io_uring](/os/io-multiplexing-select-epoll-and-io-uring)).
+- **SmartNICs/DPUs** offload whole datapaths (vSwitching, encryption, storage) to the NIC.
+
+## Troubleshooting drops
+
+```bash
+ip -s link                    # interface RX/TX drops and errors
+ethtool -S eth0 | grep -i -E "drop|miss|err"
+nstat -az | grep -i -E "drop|overflow|retrans"   # kernel SNMP counters (ListenOverflows = accept queue full)
+dmesg | grep -i conntrack     # table full
+ss -lnt                       # Recv-Q vs Send-Q on listeners: backlog filling
+perf / dropwatch / pwru       # where in the kernel packets are dropped
+```
+
+Common culprits: RX ring overflow (enlarge rings, add RSS queues, spread IRQs), softirq overload (`time_squeeze`), full **accept queues** (raise `somaxconn` and the listen backlog, or speed up `accept()`), conntrack exhaustion, reverse-path filtering (`rp_filter`) dropping asymmetric traffic, and firewall rules ([TCP Internals](/networks/tcp-internals-tuning-and-troubleshooting)).
+
+<Interview>
+<QA q="Describe the path of an incoming packet through the Linux kernel." level="hard">
+The NIC DMAs the frame into an RX ring and raises an interrupt; NAPI polling in softirq context processes packets in batches (XDP can act here first), builds sk_buffs, applies GRO, runs tc ingress and netfilter PREROUTING (conntrack, DNAT), makes a routing decision, then either passes INPUT to TCP/UDP, which queue data on the socket receive buffer for recv(), or forwards it through FORWARD and POSTROUTING to an egress interface and qdisc.
+</QA>
+<QA q="What happens when the conntrack table fills up?" level="medium">
+New connections can't be tracked, so the kernel drops their packets and logs "nf_conntrack: table full". Existing connections continue. It typically hits NAT gateways, proxies and busy Kubernetes nodes. Fixes include raising nf_conntrack_max, lowering timeouts, or disabling tracking for stateless high-volume traffic.
+</QA>
+<QA q="What is XDP, and why is it fast?" level="hard">
+eXpress Data Path runs eBPF programs in the NIC driver's receive path, before the kernel allocates an sk_buff or runs the network stack. Programs can drop, pass, redirect or retransmit packets at very high rates with little per-packet overhead, which makes it ideal for DDoS filtering and L4 load balancing, while remaining safe through the eBPF verifier.
+</QA>
+<QA q="How does a Docker container on the default bridge reach the internet?" level="medium">
+The container's network namespace has one end of a veth pair; the other end is attached to the docker0 bridge on the host. The container's default route points to the bridge IP, the host routes the packet out, and an iptables MASQUERADE rule SNATs it to the host's address. Published ports are DNAT rules mapping host ports to the container IP.
+</QA>
+</Interview>
+
+<KeyPoints>
+- RX path: NIC ring → IRQ/NAPI → (XDP) → sk_buff → GRO → tc → netfilter → routing → TCP/UDP → socket buffer; RSS spreads queues across CPUs; offloads (TSO, GRO) cut per-packet cost.
+- TX path: socket → TCP → routing → netfilter → qdisc (fq_codel, fq, htb, netem) → NIC.
+- Netfilter (iptables, nftables) and conntrack implement firewalls and NAT; a full conntrack table silently drops new connections.
+- Network namespaces, veth pairs, bridges and NAT rules are how containers and Kubernetes network.
+- eBPF (XDP, tc, socket hooks) enables fast programmable datapaths (Cilium, Katran) and deep observability; DPDK, AF_XDP and RDMA bypass the kernel for extreme performance.
+</KeyPoints>
