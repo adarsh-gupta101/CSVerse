@@ -1,0 +1,145 @@
+---
+title: Multi-GPU Systems & Interconnects
+description: "Scaling beyond one GPU: PCIe, NVLink and NVSwitch, InfiniBand and RoCE, GPUDirect RDMA, collective operations (all-reduce, all-gather, reduce-scatter) and ring/tree algorithms, NCCL, data parallelism, ZeRO/FSDP, tensor, pipeline, sequence and expert parallelism, overlapping communication, topology awareness, and GPU sharing with MIG and MPS."
+difficulty: advanced
+tags: [multi-gpu, nvlink, nccl, all-reduce, data parallelism, tensor parallelism, pipeline parallelism, fsdp, infiniband, distributed training]
+---
+
+The largest AI models are trained on tens of thousands of GPUs, and even serving one large model may need several GPUs because the weights don't fit in one GPU's memory. Scaling out turns GPU programming into **distributed systems** programming: the bottleneck moves from FLOPs to **moving data between GPUs**. This lesson covers the hardware links, the communication primitives, and the parallelism strategies built on them ([Distributed Systems](/distributed-systems)).
+
+## Interconnects
+
+| Link | Typical bandwidth (per direction) | Scope |
+|---|---|---|
+| PCIe 4.0 / 5.0 x16 | ~32 / ~64 GB/s | CPU ↔ GPU, GPU ↔ GPU without NVLink |
+| **NVLink** (recent generations) | ~450–900 GB/s per GPU | GPUs within a server (or rack) |
+| **NVSwitch** | all-to-all NVLink fabric across 8 GPUs, up to 72 in rack-scale systems | intra-node / intra-rack |
+| AMD Infinity Fabric (xGMI) | hundreds of GB/s | AMD GPUs within a node |
+| **InfiniBand** NDR/XDR, or **RoCE** Ethernet | 400–800 Gb/s per NIC (~50–100 GB/s), often 1 NIC per GPU | between servers |
+| NVLink-C2C | ~450 GB/s per direction | CPU ↔ GPU coherent link on superchips |
+
+Important pieces:
+
+- **GPUDirect P2P**: GPUs in the same node read and write each other's memory over NVLink or PCIe without staging through the CPU.
+- **GPUDirect RDMA**: NICs read and write GPU memory directly. Inter-node traffic bypasses host memory and the CPU.
+- **Topology matters**: GPUs and NICs hang off specific PCIe switches and CPU sockets. Check it with `nvidia-smi topo -m`, and pair each GPU with its nearest NIC ([NUMA](/cpu-gpu/numa-and-memory-bandwidth)).
+- Data-centre networks for training use **rail-optimised**, non-blocking fat-tree topologies, because collectives are synchronised and the slowest link sets the pace ([Networks](/networks)).
+
+## Collective operations
+
+Distributed training communicates through **collectives**: every GPU (rank) participates.
+
+| Collective | Result |
+|---|---|
+| **Broadcast** | one rank's buffer copied to all |
+| **Reduce** | element-wise sum (or max) of all ranks' buffers, to one rank |
+| **All-reduce** | the sum, delivered to every rank (gradient averaging) |
+| **Reduce-scatter** | the sum, with each rank receiving a different 1/N shard |
+| **All-gather** | each rank contributes a shard; everyone receives the full concatenation |
+| **All-to-all** | each rank sends a distinct chunk to every other rank (expert parallelism) |
+
+All-reduce = reduce-scatter + all-gather.
+
+### Ring all-reduce
+
+Arrange N GPUs in a ring and split the buffer into N chunks. In N−1 steps of reduce-scatter, each GPU passes a chunk to its neighbour and adds; in N−1 steps of all-gather, the reduced chunks circulate.
+
+```text
+data sent per GPU ≈ 2 × (N−1)/N × buffer size   → nearly independent of N!
+time ≈ 2 × buffer / link bandwidth  (+ latency × 2(N−1))
+```
+
+Bandwidth-optimal, but latency grows with N. **Tree** and hierarchical algorithms (reduce within the node over NVLink, then across nodes over InfiniBand) cut latency at scale. Switches with in-network reduction (NVLink SHARP, InfiniBand SHARP) can perform the sums inside the network.
+
+### NCCL
+
+**NCCL** (NVIDIA Collective Communications Library; RCCL on AMD) implements these collectives with topology-aware ring and tree algorithms over NVLink, PCIe, InfiniBand and RoCE. Frameworks call it under the hood:
+
+```python
+import torch, torch.distributed as dist
+dist.init_process_group("nccl")                     # launched with torchrun --nproc_per_node=8
+rank = dist.get_rank(); torch.cuda.set_device(rank % torch.cuda.device_count())
+t = torch.ones(1 << 20, device="cuda") * rank
+dist.all_reduce(t, op=dist.ReduceOp.SUM)            # every rank now holds the sum
+```
+
+`NCCL_DEBUG=INFO` shows the chosen transports and topology. `nccl-tests` (`all_reduce_perf`) measures achievable bus bandwidth.
+
+## Parallelism strategies
+
+### Data parallelism (DP / DDP)
+
+Each GPU holds a **full copy of the model**, processes a different slice of the batch, and **all-reduces gradients** each step.
+
+- Simple and efficient while the model fits on one GPU.
+- PyTorch **DDP** buckets gradients and **overlaps** all-reduce with the backward pass: as soon as the last layers' gradients are ready, they're sent while earlier layers are still computing.
+- Scaling limit: the global batch size grows with the number of GPUs, and communication per step is the size of all the gradients.
+
+### Sharded data parallelism (ZeRO / FSDP)
+
+Model memory isn't just weights. With Adam in mixed precision, each parameter needs ~16 bytes (FP32 master weights, two optimizer moments, BF16 weights and gradients). A 70B model needs ~1.1 TB, far beyond one GPU. **ZeRO** (DeepSpeed) and PyTorch **FSDP** shard optimizer states, gradients and even parameters across data-parallel ranks:
+
+- Before using a layer, **all-gather** its parameters. After backward, **reduce-scatter** the gradients so each rank keeps only its shard.
+- Memory per GPU falls roughly as 1/N, at the cost of more communication (overlapped with compute via prefetching).
+
+### Tensor (intra-layer) parallelism
+
+Split individual weight matrices across GPUs. For example, in a transformer MLP (Megatron-LM style), split the first matmul by columns and the second by rows, so only **one all-reduce per block** is needed in forward:
+
+```text
+Y = GeLU(X · A) · B      A split column-wise [A1 | A2], B split row-wise [B1 ; B2]
+GPU i computes GeLU(X · Ai) · Bi   → all-reduce partial outputs → Y
+```
+
+This needs very high bandwidth (it communicates every layer, on the critical path), so tensor parallelism stays **within an NVLink domain** (typically 8 GPUs).
+
+### Pipeline (inter-layer) parallelism
+
+Split the model's layers into **stages** on different GPUs, and pass activations between them. To avoid idle "bubbles", split each batch into **micro-batches** and interleave forward and backward passes (GPipe, 1F1B schedules). It needs only point-to-point communication of activations, so it works **across nodes**. The bubble fraction is roughly (stages − 1) / micro-batches.
+
+### Sequence / context and expert parallelism
+
+- **Sequence / context parallelism**: split long sequences across GPUs (ring attention passes K and V blocks around a ring) for very long contexts.
+- **Expert parallelism** for **mixture-of-experts** models: different experts live on different GPUs, and tokens are routed to them with **all-to-all** communication. Load balancing across experts matters.
+
+### 3D / 4D parallelism
+
+Large training runs combine them: **tensor parallelism within a node** (NVLink), **pipeline parallelism across nodes**, and **data parallelism (with sharding) across replicas**, plus context and expert parallelism. Frameworks: Megatron-LM, DeepSpeed, PyTorch FSDP2 + DTensor, JAX with sharding annotations (GSPMD).
+
+## Making it efficient
+
+- **Overlap communication with compute** everywhere (DDP buckets, FSDP prefetch, async tensor-parallel collectives).
+- **Measure MFU** and the communication share of step time in profiler traces ([GPU Profiling](/cpu-gpu/gpu-profiling-and-optimization)).
+- **Stragglers and failures**: one slow GPU or link slows every synchronous step. At large scale, hardware failures are routine, so checkpoint frequently and support elastic restarts.
+- **Gradient compression and lower-precision communication** (BF16/FP8 all-reduce) reduce bytes.
+
+## Sharing a GPU
+
+The opposite problem: workloads too small for one GPU.
+
+- **MIG** (Multi-Instance GPU) partitions a data-centre GPU into up to 7 isolated instances, each with dedicated SMs, L2 and memory. That gives hard isolation for multi-tenant inference.
+- **MPS** (Multi-Process Service) lets several processes' kernels run concurrently on one GPU with less isolation.
+- **Time-slicing** (e.g. Kubernetes device plugin settings) offers no isolation and is the simplest option ([Kubernetes](/containers)).
+
+<Interview>
+<QA q="Explain ring all-reduce and why it scales well." level="hard">
+GPUs form a ring and split the buffer into N chunks. In N−1 reduce-scatter steps each GPU sends one chunk to its neighbour and accumulates, so every GPU ends up owning one fully reduced chunk. N−1 all-gather steps then circulate those chunks. Each GPU sends about 2(N−1)/N times the buffer size, which is nearly constant in N, so it is bandwidth-optimal. Latency grows with N, which tree or hierarchical algorithms address.
+</QA>
+<QA q="Compare data, tensor and pipeline parallelism." level="hard">
+Data parallelism replicates the model and splits the batch, all-reducing gradients: simple, but every GPU must hold the model (unless sharded with ZeRO/FSDP). Tensor parallelism splits individual layers' matrices, which needs collectives every layer, so it stays within high-bandwidth NVLink domains. Pipeline parallelism splits layers into stages and passes activations point to point, which works across nodes but introduces bubbles reduced by micro-batching. Large runs combine all three.
+</QA>
+<QA q="What do ZeRO and FSDP do?" level="medium">
+They shard optimizer states, gradients and optionally parameters across data-parallel ranks instead of replicating them, all-gathering parameters just before each layer is used and reduce-scattering gradients afterwards. Memory per GPU drops roughly linearly with the number of ranks, enabling much larger models, at the cost of extra (overlappable) communication.
+</QA>
+<QA q="Why does GPU interconnect topology matter?" level="medium">
+Collectives are synchronous, so the slowest link limits every step. GPUs connected by NVLink exchange data an order of magnitude faster than over PCIe or the network, and GPUs and NICs attached to different PCIe switches or sockets suffer extra hops. Parallelism plans place the most communication-heavy dimension (tensor parallelism) on the fastest links and pin processes to nearby NICs and CPUs.
+</QA>
+</Interview>
+
+<KeyPoints>
+- Interconnects range from PCIe (~32–64 GB/s) to NVLink/NVSwitch (hundreds of GB/s per GPU) to InfiniBand or RoCE between nodes; GPUDirect P2P and RDMA bypass the CPU.
+- Collectives (all-reduce = reduce-scatter + all-gather, all-to-all) are implemented by NCCL/RCCL with topology-aware ring and tree algorithms.
+- Data parallelism all-reduces gradients with overlap; ZeRO/FSDP shard states to fit huge models.
+- Tensor parallelism splits layers within NVLink domains; pipeline parallelism splits stages across nodes with micro-batches; context and expert parallelism handle long sequences and MoE.
+- Overlap communication, watch stragglers and topology, and share small workloads with MIG, MPS or time-slicing.
+</KeyPoints>

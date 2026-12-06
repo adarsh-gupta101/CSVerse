@@ -1,0 +1,175 @@
+---
+title: GPU Memory Hierarchy & Coalescing
+description: "Getting data to thousands of GPU threads efficiently: global memory transactions and coalescing, strided and misaligned access, AoS vs SoA on the GPU, shared memory as a scratchpad with bank conflicts and padding, registers and local-memory spills, constant and texture/read-only caches, L2 residency control, vectorised loads, asynchronous copies, and a matrix transpose case study."
+difficulty: advanced
+tags: [gpu, cuda, memory coalescing, shared memory, bank conflicts, global memory, l2 cache, transpose, performance]
+---
+
+Most GPU kernels are limited by memory, not arithmetic ([Roofline](/cpu-gpu/roofline-model-and-arithmetic-intensity)). A GPU can deliver several TB/s, but only if accesses follow its rules. Break them and the same kernel runs 10–30× slower. This lesson covers the rules for each level of the GPU memory hierarchy ([GPU Architecture](/cpu-gpu/gpu-architecture-in-depth)).
+
+## The memory spaces
+
+| Space | Declared as | Scope / lifetime | Cached? | Speed |
+|---|---|---|---|---|
+| Registers | local variables | thread | — | fastest |
+| Local memory | spilled registers, large local arrays | thread | L1/L2 | slow (global memory) |
+| Shared memory | `__shared__` | block | on-chip SRAM | ~registers × 10–30 latency, very high bandwidth |
+| Global memory | `cudaMalloc`, `__device__` | grid / application | L2 (+ L1) | HBM/GDDR: high bandwidth, ~500 cycles latency |
+| Constant memory | `__constant__` (64 KB) | application | constant cache | fast when all lanes read the same address |
+| Texture / read-only | `const __restrict__`, `__ldg`, texture objects | application | read-only/texture cache | good for 2D locality, filtering |
+
+## Coalescing: the most important rule
+
+When a warp executes a load, the hardware gathers its 32 addresses and turns them into as few **memory transactions** (32-byte sectors of 128-byte lines) as possible.
+
+```text
+Coalesced (ideal): thread k reads a[base + k]  (4-byte floats)
+  32 threads × 4 B = 128 B contiguous → 4 sectors, 1 line → 100% efficiency
+
+Strided: thread k reads a[base + 2k]
+  spans 256 B → twice the sectors, half of each wasted → 50%
+
+Stride 32+ (e.g. walking a column of a row-major matrix):
+  each thread hits a different line → 32 transactions for 128 useful bytes → ~3–12%
+
+Random (gather): up to 32 separate sectors → bandwidth wasted, latency exposed
+```
+
+**Rule: consecutive threads (threadIdx.x) should access consecutive addresses.** Misalignment (starting mid-sector) costs an extra transaction. It's usually minor on modern GPUs, but `cudaMalloc` returns 256-byte-aligned pointers, so keep row pitches aligned (`cudaMallocPitch`).
+
+### AoS vs SoA on the GPU
+
+```cuda
+struct Particle { float x, y, z, w; };            // AoS
+// thread i reads p[i].x → stride 16 B → 25% efficiency for this field
+// SoA: float *x, *y, *z, *w → thread i reads x[i] → fully coalesced
+```
+
+The same lesson as on the CPU ([Cache-Friendly Programming](/cpu-gpu/cache-friendly-programming)), but the penalty is larger. An exception is a small struct read whole with a **vector load**, below.
+
+### Vectorised loads
+
+```cuda
+// Each thread loads 16 bytes in one instruction: fewer instructions, better bandwidth
+float4 v = reinterpret_cast<const float4*>(in)[i];    // requires 16-byte alignment
+```
+
+Using `float4`/`int4` loads often gets memory-bound kernels from ~80% to ~90%+ of peak bandwidth.
+
+## Shared memory: the programmable cache
+
+Shared memory is on-chip SRAM (tens to ~228 KB per SM) visible to all threads in a block. Typical uses:
+
+- **Data reuse**: load a tile from global memory once, and let every thread read it many times ([Tiled Matrix Multiplication](/cpu-gpu/tiled-matrix-multiplication-on-gpu)).
+- **Reordering accesses**: read coalesced, write transposed (see the case study below).
+- **Communication** within a block: reductions, scans, histograms ([Parallel Patterns](/cpu-gpu/gpu-parallel-patterns-reduction-and-scan)).
+
+```cuda
+__global__ void k(const float* in, float* out) {
+    __shared__ float tile[256];                // static size; or extern __shared__ for dynamic size
+    int t = threadIdx.x;
+    tile[t] = in[blockIdx.x * 256 + t];        // coalesced load
+    __syncthreads();                           // all writes visible before anyone reads
+    out[blockIdx.x * 256 + t] = tile[255 - t]; // reversed: any access pattern is fine in shared memory... mostly
+}
+```
+
+### Bank conflicts
+
+Shared memory is split into **32 banks**, each 4 bytes wide; consecutive 4-byte words go to consecutive banks. Each bank serves one address per cycle:
+
+- All 32 lanes hit **different banks**: one cycle.
+- Several lanes hit **the same bank at different addresses**: an **n-way conflict**, serialised into n cycles.
+- Several lanes read the **same address**: a broadcast, with no conflict.
+
+```cuda
+__shared__ float s[32][32];
+float v = s[threadIdx.x][0];   // column access: addresses 32 words apart → all in bank 0 → 32-way conflict!
+// Fix: pad each row by one element
+__shared__ float s2[32][33];   // now element [r][c] is in bank (r*33 + c) % 32 → all different
+```
+
+Padding (or XOR "swizzling" of indices, used by CUTLASS) removes conflicts. Nsight Compute reports shared-memory bank conflicts per kernel.
+
+## Registers and spills
+
+- Registers are the fastest storage, and the compiler keeps scalars and small fixed-size arrays in them.
+- **Dynamically indexed local arrays** (`float a[16]; a[j] = ...` with runtime `j`) usually go to **local memory**, which is slow. Unroll loops so indices are compile-time constants.
+- **Spills**: if a kernel needs more registers than allowed, values spill to local memory. Check `nvcc -Xptxas -v` for "spill stores/loads" ([Occupancy](/cpu-gpu/warps-divergence-and-occupancy)).
+
+## Read-only data paths
+
+- **Constant memory** (`__constant__`, 64 KB): best when **all lanes read the same address** (filter coefficients, parameters). The value is broadcast. Divergent addresses serialise.
+- **Read-only cache**: mark pointers `const float* __restrict__`, or use `__ldg()`, so loads can use the non-coherent read-only path. Good for irregular reads of read-only data.
+- **Texture objects**: 2D/3D spatial locality, hardware interpolation, and boundary handling (clamp, wrap). Useful for image and volume processing.
+
+## L2 cache and persistence
+
+The L2 (tens of MB on modern GPUs) is shared by all SMs:
+
+- Data reused across kernels or blocks may hit in L2. Order block execution so that blocks sharing data run together (**block swizzling** / tile rasterisation in GEMMs).
+- Recent CUDA versions allow setting an **access policy window** to make a region **persisting** in L2 (e.g. a lookup table or embedding cache).
+- **Kernel fusion** keeps intermediates in registers or shared memory instead of round-tripping through global memory. It's the biggest lever for chains of memory-bound operations ([Tensor Cores & Mixed Precision](/cpu-gpu/tensor-cores-and-mixed-precision)).
+
+## Asynchronous copies
+
+Newer GPUs can copy global → shared **asynchronously**, so threads compute on one tile while the next loads:
+
+- `cp.async` / `cuda::memcpy_async` (Ampere+) with **multi-stage pipelines** (double or triple buffering).
+- **Tensor Memory Accelerator (TMA)** (Hopper+): a hardware unit copies whole multi-dimensional tiles with one instruction, freeing threads entirely.
+
+These are the backbone of high-performance GEMM and attention kernels such as FlashAttention.
+
+## Case study: matrix transpose
+
+```cuda
+// Naive: reads coalesced (row), writes strided (column) → slow writes
+__global__ void transposeNaive(float* out, const float* in, int n) {
+    int x = blockIdx.x * 32 + threadIdx.x, y = blockIdx.y * 32 + threadIdx.y;
+    if (x < n && y < n) out[x * n + y] = in[y * n + x];
+}
+
+// Tiled through shared memory: both global reads and writes coalesced; padding avoids bank conflicts
+__global__ void transposeTiled(float* out, const float* in, int n) {
+    __shared__ float tile[32][33];
+    int x = blockIdx.x * 32 + threadIdx.x, y = blockIdx.y * 32 + threadIdx.y;
+    if (x < n && y < n) tile[threadIdx.y][threadIdx.x] = in[y * n + x];        // coalesced read
+    __syncthreads();
+    x = blockIdx.y * 32 + threadIdx.x;  y = blockIdx.x * 32 + threadIdx.y;      // swap block coords
+    if (x < n && y < n) out[y * n + x] = tile[threadIdx.x][threadIdx.y];       // coalesced write
+}
+// launch: dim3 block(32, 32), grid((n+31)/32, (n+31)/32)
+```
+
+Typical results: the naive version reaches ~20–30% of bandwidth, the tiled version without padding ~60%, and with padding ~85–95%, approaching a plain copy.
+
+<Problems items={[
+  {name:"Measure effective bandwidth of copy kernels with stride 1, 2, 4, ... 32", level:"easy"},
+  {name:"Convert an AoS particle kernel to SoA and compare bandwidth", level:"medium"},
+  {name:"Implement the tiled transpose with and without padding; profile bank conflicts", level:"medium"},
+  {name:"Use float4 vectorised loads in a memory-bound kernel", level:"medium"},
+  {name:"Double-buffer tiles with cuda::memcpy_async", level:"hard"}
+]} />
+
+<Interview>
+<QA q="What is memory coalescing?" level="medium">
+The hardware combines the 32 addresses of a warp's load or store into as few memory transactions (32-byte sectors) as possible. When consecutive threads access consecutive addresses, a warp's 128 bytes need about four sectors. Strided or random patterns need many more transactions and waste bandwidth, often by 10× or more.
+</QA>
+<QA q="What are shared memory bank conflicts, and how do you avoid them?" level="hard">
+Shared memory has 32 banks of 4-byte words. If several lanes in a warp access different addresses in the same bank, the accesses serialise. Column-wise access to a 32-wide array causes 32-way conflicts. Pad the rows (for example 32×33) or swizzle indices so lanes map to different banks; same-address reads are broadcast and don't conflict.
+</QA>
+<QA q="How does a tiled transpose improve on the naive version?" level="medium">
+The naive transpose reads rows coalesced but writes columns with a large stride, so the writes are uncoalesced. The tiled version loads a 32×32 tile coalesced into shared memory, synchronises, then writes it out transposed with coalesced row writes. Reading the tile in transposed order from shared memory is cheap, especially with padding to avoid bank conflicts.
+</QA>
+<QA q="What causes local memory usage, and why is it bad?" level="medium">
+Register spills when a kernel exceeds its register budget, and local arrays indexed dynamically (or too large for registers). Local memory physically lives in global memory, cached in L1/L2, so it is far slower than registers. Reduce live variables, unroll loops to make indices constant, or adjust launch bounds.
+</QA>
+</Interview>
+
+<KeyPoints>
+- Global memory needs coalescing: consecutive threads on consecutive addresses; strided, AoS and random access waste transactions; vectorised float4 loads help.
+- Shared memory is a block-wide scratchpad for reuse, reordering and communication; avoid 32-bank conflicts with padding or swizzling.
+- Keep data in registers; dynamic indexing and spills push it to slow local memory.
+- Constant memory suits uniform reads; the read-only and texture caches suit irregular or 2D reads; L2 persistence and fusion keep data on chip.
+- Async copies (cp.async, TMA) pipeline loads with compute; the tiled transpose shows coalescing plus shared memory reaching near-copy bandwidth.
+</KeyPoints>

@@ -94,6 +94,20 @@ track("coa", "Computer Architecture", "Logic gates to multicore CPUs — how har
   ("Beyond the Core", ["io-and-interrupts", "parallelism-and-multicore", "gpus-and-accelerators"]),
 ])
 
+track("cpu-gpu", "CPUs & GPUs", "Inside modern CPUs and GPUs — microarchitecture, caches, SIMD, CUDA, tensor cores and accelerators.",
+  "How today's processors really execute code, and how to write software that is fast on them: CPU microarchitecture, out-of-order and speculative execution, branch prediction, caches, TLBs and NUMA, SIMD, coherence and memory ordering, power and hybrid cores, profiling with hardware counters, then GPU architecture, the graphics pipeline, CUDA programming, memory coalescing, parallel patterns, tensor cores, multi-GPU systems and AI accelerators.",
+  "cpu", "#f97316", "Systems", 7, [
+  ("Start Here", ["cpu-vs-gpu-latency-vs-throughput", "roofline-model-and-arithmetic-intensity"]),
+  ("Inside a Modern CPU Core", ["modern-cpu-microarchitecture", "out-of-order-and-speculative-execution", "branch-prediction-in-depth", "instruction-latency-throughput-and-ilp"]),
+  ("The CPU Memory System", ["cpu-caches-in-depth", "cache-friendly-programming", "tlbs-huge-pages-and-prefetching", "numa-and-memory-bandwidth"]),
+  ("Parallel CPUs", ["simd-and-vectorization", "cache-coherence-and-false-sharing", "memory-ordering-and-atomics-on-hardware", "smt-hybrid-cores-and-power-management"]),
+  ("CPUs in Practice", ["x86-arm-and-risc-v-compared", "cpu-performance-counters-and-profiling", "spectre-meltdown-and-cpu-side-channels"]),
+  ("Inside a GPU", ["gpu-architecture-in-depth", "the-graphics-pipeline", "warps-divergence-and-occupancy"]),
+  ("CUDA Programming", ["cuda-programming-fundamentals", "gpu-memory-hierarchy-and-coalescing", "gpu-parallel-patterns-reduction-and-scan", "tiled-matrix-multiplication-on-gpu", "cuda-streams-and-asynchronous-execution"]),
+  ("GPUs for AI & Scale", ["tensor-cores-and-mixed-precision", "gpu-profiling-and-optimization", "gpu-programming-ecosystem", "multi-gpu-and-interconnects", "ai-accelerators-tpus-and-npus"]),
+  ("Interviews", ["cpu-and-gpu-interview-questions"]),
+])
+
 track("os", "Operating Systems", "Processes, threads, scheduling, memory, file systems and concurrency.",
   "What the operating system does for every program you run: processes and threads, CPU scheduling, synchronisation and deadlocks, virtual memory and paging, file systems, I/O, and virtualisation.",
   "terminal", "#22c55e", "Systems", 8, [

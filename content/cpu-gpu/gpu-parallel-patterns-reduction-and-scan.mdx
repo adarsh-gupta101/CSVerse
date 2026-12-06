@@ -1,0 +1,206 @@
+---
+title: "GPU Parallel Patterns: Map, Reduce, Scan, Histogram & More"
+description: "The building blocks of GPU algorithms: map and stencil, parallel reduction (from naive to warp-shuffle and grid-level), prefix sum (Hillis-Steele vs Blelloch work-efficient scan, decoupled look-back), stream compaction, histograms with privatised atomics, radix sort, and when to use CUB and Thrust instead of writing your own."
+difficulty: advanced
+tags: [gpu, parallel algorithms, reduction, prefix sum, scan, histogram, stream compaction, radix sort, cuda, cub]
+---
+
+Most GPU programs are compositions of a handful of **parallel patterns**. Learn to implement them well and to recognise them in problems, and you can map almost any data-parallel algorithm onto a GPU. The same patterns appear in CPU SIMD code, MapReduce and Spark ([Data Systems](/infra-internals)). The examples assume [CUDA Fundamentals](/cpu-gpu/cuda-programming-fundamentals) and [GPU Memory](/cpu-gpu/gpu-memory-hierarchy-and-coalescing).
+
+## Map and stencil
+
+- **Map**: `out[i] = f(in[i])`. Trivially parallel, one thread per element, and memory-bound unless `f` is expensive. **Fuse** consecutive maps into one kernel.
+- **Stencil**: `out[i] = f(in[i-1], in[i], in[i+1])` (blurs, convolutions, PDE solvers). Neighbouring threads share inputs, so load a tile **plus a halo** into shared memory once, then compute from shared memory.
+
+## Reduction (sum, max, min, ...)
+
+Combine n values into one with an associative operator. Sequentially it's O(n) steps. In parallel it's a **tree** of O(log n) steps with O(n) total work.
+
+```text
+level 0:  3  1  7  0  4  1  6  3
+level 1:   4     7     5     9
+level 2:      11          14
+level 3:            25
+```
+
+### Step by step to a fast reduction
+
+```cuda
+// Version A: shared-memory tree, sequential addressing (no divergence within active warps,
+// no bank conflicts)
+__global__ void reduceShared(const float* in, float* out, int n) {
+    extern __shared__ float s[];
+    int t = threadIdx.x, i = blockIdx.x * blockDim.x * 2 + t;
+    float v = 0;
+    if (i < n) v = in[i];
+    if (i + blockDim.x < n) v += in[i + blockDim.x];      // each thread adds 2 elements on load
+    s[t] = v;
+    __syncthreads();
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (t < stride) s[t] += s[t + stride];
+        __syncthreads();
+    }
+    if (t == 0) out[blockIdx.x] = s[0];                    // one partial sum per block
+}
+```
+
+```cuda
+// Version B: grid-stride accumulation in registers + warp shuffles + one atomic per block
+__inline__ __device__ float warpSum(float v) {
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffff, v, o);
+    return v;
+}
+__global__ void reduceFast(const float* in, float* out, int n) {
+    float v = 0;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += blockDim.x * gridDim.x)
+        v += in[i];                                        // many elements per thread: coalesced, ILP
+    v = warpSum(v);
+    __shared__ float warpSums[32];
+    int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    if (lane == 0) warpSums[warp] = v;
+    __syncthreads();
+    if (warp == 0) {
+        v = (lane < blockDim.x / 32) ? warpSums[lane] : 0;
+        v = warpSum(v);
+        if (lane == 0) atomicAdd(out, v);                  // combine blocks (out must start at 0)
+    }
+}
+```
+
+Key optimisations (from a classic NVIDIA case study that took a reduction from ~2 GB/s to near peak bandwidth):
+
+1. Avoid **divergent** "interleaved" addressing (`if (t % (2*stride) == 0)`).
+2. Use **sequential addressing** to avoid bank conflicts.
+3. **Do more work per thread** while loading (grid-stride loops), so fewer threads sit idle in the tree.
+4. Use **warp shuffles** for the last 32 elements: no shared memory, no `__syncthreads`.
+5. Combine blocks with a second kernel or one **atomic per block**.
+
+Floating-point reductions in parallel give slightly **different results** from sequential ones, and atomics make them non-deterministic run to run. Deterministic variants use a fixed tree ([ILP](/cpu-gpu/instruction-latency-throughput-and-ilp)).
+
+## Prefix sum (scan)
+
+**Inclusive scan**: `out[i] = in[0] + ... + in[i]`. **Exclusive scan** shifts it by one (starting at 0). Scan looks inherently sequential, yet it parallelises, and it's the hidden engine behind **stream compaction, radix sort, sparse matrix formats, allocation, and run-length encoding**.
+
+### Hillis–Steele (simple, not work-efficient)
+
+```text
+for d = 1, 2, 4, ...:  x[i] += x[i - d]  (for i >= d), all in parallel
+log n steps, but O(n log n) total additions
+```
+
+### Blelloch (work-efficient, O(n) work)
+
+Two phases over a balanced tree:
+
+```text
+Up-sweep (reduce):   build partial sums up the tree      → root holds the total
+Down-sweep:          set root = 0; push prefixes down:   left' = parent, right' = parent + old left
+Result: exclusive scan in 2·log n steps, ~2n additions
+```
+
+### Scanning large arrays
+
+1. Each block scans its chunk and records its block total.
+2. Scan the block totals.
+3. Add each block's prefix to its elements.
+
+Modern libraries do this in **one pass** with **decoupled look-back**: each block publishes its aggregate, and later blocks look back at their predecessors' published values. This reaches nearly the bandwidth of a plain copy.
+
+## Stream compaction (filter)
+
+Keep the elements satisfying a predicate, densely packed:
+
+```text
+in:     [5, 2, 8, 1, 9, 3]     predicate: > 4
+flags:  [1, 0, 1, 0, 1, 0]
+scan:   [0, 1, 1, 2, 2, 3]     exclusive scan of flags → output positions
+out:    [5, 8, 9]              each kept element writes to out[scan[i]]
+```
+
+Within a warp you can do this with `__ballot_sync` and `__popc` (count kept lanes before me), then one atomic per warp to reserve space in the output.
+
+## Histogram
+
+Counting occurrences into bins with `atomicAdd(&hist[bin], 1)` on global memory suffers from **contention** when many threads hit the same popular bins (for example, the dark pixels of an image).
+
+**Privatisation**: each block builds a histogram in **shared memory** (fast shared atomics), then merges it into the global histogram once:
+
+```cuda
+__global__ void histogram256(const unsigned char* data, int n, unsigned int* hist) {
+    __shared__ unsigned int local[256];
+    for (int b = threadIdx.x; b < 256; b += blockDim.x) local[b] = 0;
+    __syncthreads();
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += blockDim.x * gridDim.x)
+        atomicAdd(&local[data[i]], 1);
+    __syncthreads();
+    for (int b = threadIdx.x; b < 256; b += blockDim.x)
+        if (local[b]) atomicAdd(&hist[b], local[b]);
+}
+```
+
+Further steps: per-warp sub-histograms, or aggregating identical bins within a warp before the atomic (`__match_any_sync`).
+
+## Sorting
+
+- **Radix sort** is the GPU workhorse for integer and float keys: for each digit (e.g. 8 bits), compute a histogram, **scan** it to get output offsets, then scatter. It runs in O(n·k) work and sorts billions of keys per second.
+- **Merge sort** and **bitonic sort** (fixed comparison networks, good for small arrays in shared memory) are alternatives.
+- **Segmented** variants sort many small arrays at once.
+
+## Other patterns
+
+- **Gather / scatter**: indexed reads and writes. Scatter with conflicts needs atomics or sorting first.
+- **Sparse matrix-vector multiply** (CSR, ELL formats): assign rows to threads or warps depending on row length (load balancing).
+- **Graph traversal** (BFS): frontier-based, with compaction of the next frontier.
+- **Matrix multiply**: tiling and reuse, the most important pattern of all ([Tiled Matrix Multiplication](/cpu-gpu/tiled-matrix-multiplication-on-gpu)).
+
+## Use the libraries
+
+| Library | Provides |
+|---|---|
+| **CUB** | block-, warp- and device-wide reduce, scan, sort, histogram, select (the state of the art, used by everything) |
+| **Thrust** | STL-like `thrust::reduce`, `inclusive_scan`, `sort`, `copy_if`, `transform` on device vectors |
+| **CuPy / PyTorch** | `cumsum`, `sort`, `bincount`, `nonzero` implemented with these |
+| **libcu++ / CCCL** | modern C++ parallel primitives and atomics |
+
+```cpp
+#include <thrust/device_vector.h>
+#include <thrust/scan.h>
+#include <thrust/sort.h>
+thrust::device_vector<int> v = /* ... */;
+thrust::sort(v.begin(), v.end());                           // radix sort on the GPU
+thrust::inclusive_scan(v.begin(), v.end(), v.begin());
+int total = thrust::reduce(v.begin(), v.end());
+```
+
+Write your own only for learning, or when **fusing** a pattern into a larger kernel.
+
+<Problems items={[
+  {name:"Implement and benchmark the reduction versions; compare with thrust::reduce", level:"medium"},
+  {name:"Implement a block-level Blelloch scan in shared memory", level:"hard"},
+  {name:"Stream compaction with warp ballots", level:"hard"},
+  {name:"Privatised 256-bin histogram of an image", level:"medium"},
+  {name:"One pass of LSD radix sort using histogram + scan + scatter", level:"hard"}
+]} />
+
+<Interview>
+<QA q="How do you sum an array on a GPU efficiently?" level="medium">
+Have each thread accumulate many elements in a register with a coalesced grid-stride loop, reduce within each warp using shuffles, combine warp results in shared memory, then combine blocks with a second kernel or one atomic per block. In practice, call CUB or Thrust.
+</QA>
+<QA q="Why is prefix sum important in parallel computing?" level="medium">
+Scan turns per-element counts or flags into output positions, which lets independent threads write to the right place without coordination. It underlies stream compaction, radix sort, sparse matrix construction, memory allocation, and many graph and string algorithms.
+</QA>
+<QA q="Compare Hillis–Steele and Blelloch scans." level="hard">
+Hillis–Steele does log n steps where every element adds the value d positions back: simple and low-depth, but O(n log n) total work. Blelloch uses an up-sweep (reduction tree) and a down-sweep to produce an exclusive scan with O(n) work and 2 log n steps. It is work-efficient and preferred for large arrays.
+</QA>
+<QA q="How do you avoid atomic contention in a GPU histogram?" level="medium">
+Privatise: each block (or warp) accumulates into its own histogram in shared memory, where atomics are fast and contention is local, then merges into the global histogram once per block. Aggregating identical bins within a warp before updating reduces contention further.
+</QA>
+</Interview>
+
+<KeyPoints>
+- Map and stencil are the simplest patterns: fuse maps, and tile stencils with halos in shared memory.
+- Reduction is a tree; make it fast with sequential addressing, many elements per thread, warp shuffles and one atomic per block.
+- Scan (Hillis–Steele or work-efficient Blelloch, with decoupled look-back for big arrays) drives compaction, radix sort and allocation.
+- Histograms need privatised shared-memory atomics; radix sort is histogram + scan + scatter.
+- Use CUB, Thrust and CCCL in production; hand-write patterns for learning or kernel fusion.
+</KeyPoints>

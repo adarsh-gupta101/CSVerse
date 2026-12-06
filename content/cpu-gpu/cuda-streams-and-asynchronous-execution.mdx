@@ -1,0 +1,154 @@
+---
+title: CUDA Streams & Asynchronous Execution
+description: "Keeping the CPU, the copy engines and the GPU busy at the same time: CUDA streams and their ordering rules, the default stream pitfalls, async memcpy with pinned memory, overlapping transfers with compute, events for timing and dependencies, callbacks, CUDA Graphs to cut launch overhead, stream-ordered memory allocation, and concurrency in PyTorch."
+difficulty: advanced
+tags: [cuda, streams, asynchronous, overlap, pinned memory, events, cuda graphs, launch overhead, pytorch, gpu]
+---
+
+A naive CUDA program does one thing at a time: copy in, compute, copy out, with the CPU waiting at each step. A real GPU can run kernels, **copy host→device**, **copy device→host** and let the CPU prepare the next batch, **all at once**. **Streams** express that concurrency. For many real workloads, overlapping work matters as much as kernel speed. This lesson assumes [CUDA Fundamentals](/cpu-gpu/cuda-programming-fundamentals).
+
+## Streams
+
+A **stream** is a queue of GPU operations (kernels, copies, memsets) that execute **in order within the stream**. Operations in **different streams** may run concurrently, overlap or interleave.
+
+```cuda
+cudaStream_t s1, s2;
+cudaStreamCreate(&s1); cudaStreamCreate(&s2);
+kernelA<<<grid, block, 0, s1>>>(...);     // 4th launch parameter = stream
+kernelB<<<grid, block, 0, s2>>>(...);     // may run concurrently with kernelA
+cudaStreamSynchronize(s1);                // wait for s1 only
+cudaStreamDestroy(s1); cudaStreamDestroy(s2);
+```
+
+### The default stream trap
+
+Work launched without a stream goes to the **legacy default stream** (stream 0), which **synchronises with all other blocking streams**. One stray `cudaMemcpy` or default-stream kernel serialises everything. Fixes:
+
+- Always pass explicit streams, and create them with `cudaStreamNonBlocking`.
+- Or compile with `nvcc --default-stream per-thread`, which gives each host thread its own ordinary default stream.
+
+## Asynchronous copies need pinned memory
+
+`cudaMemcpyAsync` returns immediately, and the copy is done by a **copy engine** (DMA) while SMs run kernels. It's only truly asynchronous from **pinned (page-locked)** host memory. From pageable memory, the driver first copies through a staging buffer synchronously.
+
+```cuda
+float* hbuf;
+cudaMallocHost(&hbuf, bytes);                                   // pinned
+cudaMemcpyAsync(dbuf, hbuf, bytes, cudaMemcpyHostToDevice, s1);
+```
+
+Don't pin gigabytes casually: pinned memory can't be swapped and reduces what the OS has available.
+
+## Overlapping transfer and compute
+
+Split the data into chunks and pipeline them across streams:
+
+```cuda
+const int nStreams = 4;
+cudaStream_t st[nStreams];
+for (int i = 0; i < nStreams; i++) cudaStreamCreateWithFlags(&st[i], cudaStreamNonBlocking);
+int chunk = n / nStreams;
+for (int i = 0; i < nStreams; i++) {
+    int off = i * chunk;
+    cudaMemcpyAsync(d_in + off, h_in + off, chunk * sizeof(float), cudaMemcpyHostToDevice, st[i]);
+    process<<<(chunk + 255) / 256, 256, 0, st[i]>>>(d_in + off, d_out + off, chunk);
+    cudaMemcpyAsync(h_out + off, d_out + off, chunk * sizeof(float), cudaMemcpyDeviceToHost, st[i]);
+}
+cudaDeviceSynchronize();
+```
+
+```text
+time →
+stream 0: [H2D 0][kernel 0][D2H 0]
+stream 1:        [H2D 1][kernel 1][D2H 1]
+stream 2:               [H2D 2][kernel 2][D2H 2]
+stream 3:                      [H2D 3][kernel 3][D2H 3]
+```
+
+With separate H2D and D2H copy engines (on most discrete GPUs), up to three operations overlap. If transfer and compute times are similar, total time approaches **max(copy, compute)** instead of their sum. Verify on a timeline in **Nsight Systems** ([GPU Profiling](/cpu-gpu/gpu-profiling-and-optimization)).
+
+## Events: timing and cross-stream dependencies
+
+```cuda
+cudaEvent_t start, stop;
+cudaEventCreate(&start); cudaEventCreate(&stop);
+cudaEventRecord(start, s1);
+myKernel<<<g, b, 0, s1>>>(...);
+cudaEventRecord(stop, s1);
+cudaEventSynchronize(stop);
+float ms; cudaEventElapsedTime(&ms, start, stop);       // GPU-side timing (don't time async work with CPU clocks)
+
+// Dependency: s2 waits for work recorded in s1, without blocking the CPU
+cudaEvent_t ready; cudaEventCreateWithFlags(&ready, cudaEventDisableTiming);
+producer<<<g, b, 0, s1>>>(...);
+cudaEventRecord(ready, s1);
+cudaStreamWaitEvent(s2, ready, 0);
+consumer<<<g, b, 0, s2>>>(...);
+```
+
+Also available: `cudaLaunchHostFunc` (run a CPU callback when the stream reaches that point) and **stream priorities** (latency-critical work preempts at block boundaries).
+
+## Launch overhead and CUDA Graphs
+
+Each kernel launch costs ~3–10 µs of CPU and driver time. A workload of thousands of tiny kernels (common in ML inference with small batches) becomes **CPU-bound on launches**: the GPU sits idle between kernels.
+
+**CUDA Graphs** capture a sequence of operations once and replay it with a single launch:
+
+```cuda
+cudaGraph_t graph; cudaGraphExec_t exec;
+cudaStreamBeginCapture(s1, cudaStreamCaptureModeGlobal);
+for (int layer = 0; layer < L; layer++) layerKernel<<<g, b, 0, s1>>>(layer, ...);
+cudaStreamEndCapture(s1, &graph);
+cudaGraphInstantiate(&exec, graph, 0);
+for (int step = 0; step < steps; step++) cudaGraphLaunch(exec, s1);   // one launch per step
+```
+
+Graphs cut CPU overhead and let the driver optimise the whole DAG. PyTorch exposes them as `torch.cuda.CUDAGraph` and `torch.compile(mode="reduce-overhead")`, and LLM inference servers use them heavily. Constraint: shapes and pointers are baked in at capture. Update the graph, or capture one per shape bucket.
+
+Other ways to reduce launch counts: **kernel fusion** and **persistent kernels** (a long-running kernel that pulls work from a queue).
+
+## Stream-ordered memory allocation
+
+`cudaMalloc` and `cudaFree` are synchronising and slow. Use **`cudaMallocAsync` / `cudaFreeAsync`** with memory pools, which are ordered within a stream and reuse memory cheaply. Frameworks have their own caching allocators. PyTorch's is why `nvidia-smi` shows memory "in use" after tensors are freed (`torch.cuda.empty_cache()` releases it).
+
+## Concurrent kernels
+
+Kernels in different streams run concurrently **only if resources allow**. A big kernel that fills every SM leaves no room. Concurrency helps most with **many small kernels** or when overlapping copies. For sharing a GPU between processes, see **MPS** (Multi-Process Service) and **MIG** partitions ([Multi-GPU](/cpu-gpu/multi-gpu-and-interconnects)).
+
+## In PyTorch
+
+```python
+import torch
+s = torch.cuda.Stream()
+x_cpu = torch.randn(1 << 24).pin_memory()            # pinned for async copies
+with torch.cuda.stream(s):
+    x = x_cpu.to("cuda", non_blocking=True)            # async H2D on stream s
+    y = (x * 2).sum()
+torch.cuda.current_stream().wait_stream(s)             # dependency before using y elsewhere
+# DataLoader(pin_memory=True, num_workers=...) overlaps CPU data loading with GPU compute
+```
+
+Common performance bugs in PyTorch are **hidden synchronisations**: `.item()`, `.cpu()`, `print(tensor)`, and Python control flow on GPU values all force the CPU to wait for the GPU, which breaks the pipeline.
+
+<Interview>
+<QA q="What is a CUDA stream, and why use multiple streams?" level="medium">
+A stream is an in-order queue of GPU operations. Operations in different streams can run concurrently, so multiple streams let you overlap host-device transfers (on the copy engines) with kernel execution and run independent small kernels side by side, keeping the GPU and the PCIe link busy.
+</QA>
+<QA q="Why might cudaMemcpyAsync not overlap with a kernel?" level="medium">
+The host memory isn't pinned, so the copy is staged synchronously. Or the copy and kernel are in the same stream, or one of them uses the legacy default stream, which synchronises with other streams. Or a synchronous call in between serialises everything. Use pinned memory, separate non-blocking streams and events for dependencies.
+</QA>
+<QA q="What problem do CUDA Graphs solve?" level="hard">
+CPU-side launch overhead: each kernel launch costs microseconds, so workloads with many small kernels leave the GPU idle waiting for the CPU. A graph captures the whole sequence of kernels and copies once and replays it with a single launch, with lower overhead and whole-graph optimisation. It is widely used for ML inference loops with fixed shapes.
+</QA>
+<QA q="How should you time GPU kernels?" level="easy">
+With CUDA events recorded in the stream around the work (or a profiler), not CPU timers around asynchronous launches. If using CPU timers, synchronise before stopping, and warm up first to exclude one-time costs like context creation and JIT compilation.
+</QA>
+</Interview>
+
+<KeyPoints>
+- Streams are in-order queues; different streams may run concurrently; avoid the legacy default stream (use non-blocking streams or per-thread default streams).
+- cudaMemcpyAsync is only asynchronous with pinned memory; chunk the data across streams to overlap H2D, compute and D2H.
+- Events provide GPU-side timing and cross-stream dependencies without blocking the CPU.
+- CUDA Graphs (and fusion or persistent kernels) remove per-launch CPU overhead for many small kernels.
+- Use stream-ordered allocation (cudaMallocAsync); in PyTorch, pin memory, use non_blocking copies, and avoid hidden syncs like .item().
+</KeyPoints>

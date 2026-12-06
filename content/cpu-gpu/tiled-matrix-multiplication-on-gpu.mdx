@@ -1,0 +1,154 @@
+---
+title: Tiled Matrix Multiplication on the GPU
+description: "The most important kernel in computing, optimised step by step: naive GEMM and why it's memory-bound, shared-memory tiling and arithmetic intensity, register tiling (thread-level blocking), vectorised loads, double buffering, block swizzling for L2, tensor-core MMA, how cuBLAS and CUTLASS are organised, and the same blocking ideas on CPUs."
+difficulty: advanced
+tags: [gemm, matrix multiplication, tiling, cuda, shared memory, register blocking, cublas, cutlass, tensor cores, performance]
+---
+
+Matrix multiplication (**GEMM**, general matrix multiply) is the core of deep learning, scientific computing, graphics and signal processing. Transformers spend most of their FLOPs in it. It's also the best case study in GPU optimisation, because a naive kernel and a tuned one differ by **10–50×**, and every step teaches a general principle. Prerequisites: [GPU Memory & Coalescing](/cpu-gpu/gpu-memory-hierarchy-and-coalescing) and [Roofline](/cpu-gpu/roofline-model-and-arithmetic-intensity).
+
+The task: C (M×N) = A (M×K) · B (K×N). That's 2·M·N·K FLOPs. For M = N = K = 4096, it's ~137 GFLOP.
+
+## Step 0: naive, one thread per output element
+
+```cuda
+__global__ void sgemmNaive(int M, int N, int K, const float* A, const float* B, float* C) {
+    int row = blockIdx.y * blockDim.y + threadIdx.y;
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row < M && col < N) {
+        float acc = 0.f;
+        for (int k = 0; k < K; k++)
+            acc += A[row * K + k] * B[k * N + col];
+        C[row * N + col] = acc;
+    }
+}
+```
+
+Each thread reads 2K floats to do 2K FLOPs: **0.25 FLOP/byte**, so it's memory-bound ([Roofline](/cpu-gpu/roofline-model-and-arithmetic-intensity)). Caches help some, since neighbouring threads share rows of A and columns of B. Still, this typically reaches only ~2–10% of peak. (If `threadIdx.x` mapped to rows instead, B's reads would be uncoalesced and it would be even worse.)
+
+## Step 1: shared-memory tiling
+
+Split the computation into **tiles**. A block computes a TILE×TILE patch of C. It loops over K in steps of TILE, loading one tile of A and one of B into shared memory, then every thread uses them TILE times:
+
+```cuda
+#define TILE 32
+__global__ void sgemmTiled(int M, int N, int K, const float* A, const float* B, float* C) {
+    __shared__ float As[TILE][TILE];
+    __shared__ float Bs[TILE][TILE];
+    int row = blockIdx.y * TILE + threadIdx.y, col = blockIdx.x * TILE + threadIdx.x;
+    float acc = 0.f;
+    for (int t = 0; t < K; t += TILE) {
+        As[threadIdx.y][threadIdx.x] = (row < M && t + threadIdx.x < K) ? A[row * K + t + threadIdx.x] : 0.f;
+        Bs[threadIdx.y][threadIdx.x] = (t + threadIdx.y < K && col < N) ? B[(t + threadIdx.y) * N + col] : 0.f;
+        __syncthreads();                               // tile fully loaded
+        for (int k = 0; k < TILE; k++)
+            acc += As[threadIdx.y][k] * Bs[k][threadIdx.x];
+        __syncthreads();                               // done using this tile before overwriting
+    }
+    if (row < M && col < N) C[row * N + col] = acc;
+}
+```
+
+Each global element is now loaded once per tile instead of once per thread, which cuts global traffic by a factor of TILE. Arithmetic intensity rises to ~TILE/4 FLOP/byte. Typical result: **3–5× faster** than naive. But now the inner loop does 2 shared-memory loads per FMA, so **shared-memory bandwidth** becomes the limit.
+
+## Step 2: register tiling (more work per thread)
+
+Let each thread compute a small **TM×TN micro-tile** of C (e.g. 8×8 = 64 outputs) held in **registers**. In the inner loop, a thread loads TM values of A and TN values of B from shared memory into registers, then does TM×TN FMAs: an **outer product**.
+
+```text
+per k step, per thread:
+  load a[0..7] from As (8 loads), b[0..7] from Bs (8 loads)
+  acc[i][j] += a[i] * b[j]  for all 64 (i, j)   → 64 FMAs per 16 shared loads (vs 1 per 2)
+```
+
+```cuda
+// Sketch of the inner loop (block tile 128x128, thread tile 8x8, 256 threads)
+float acc[8][8] = {0}, a[8], b[8];
+for (int k = 0; k < BK; k++) {
+    #pragma unroll
+    for (int i = 0; i < 8; i++) a[i] = As[k][threadRow * 8 + i];   // A tile stored transposed
+    #pragma unroll
+    for (int j = 0; j < 8; j++) b[j] = Bs[k][threadCol * 8 + j];
+    #pragma unroll
+    for (int i = 0; i < 8; i++)
+        #pragma unroll
+        for (int j = 0; j < 8; j++) acc[i][j] += a[i] * b[j];
+}
+```
+
+`#pragma unroll` with compile-time sizes keeps `acc` in registers ([Occupancy & Registers](/cpu-gpu/warps-divergence-and-occupancy)). This kernel uses many registers and has **lower occupancy, but far more ILP and reuse**. It's typically **another 3–5×**, reaching ~60–80% of FP32 peak.
+
+## Step 3: the remaining polish
+
+- **Vectorised loads** (`float4`) for global → shared copies, and for shared → register loads.
+- **Store A transposed in shared memory**, so that per-thread reads of a column of As become contiguous and vectorisable.
+- **Avoid bank conflicts** with padding or swizzled layouts.
+- **Double buffering / multi-stage pipelines**: load tile t+1 (with `cp.async` or TMA) while computing on tile t, which hides global memory latency ([GPU Memory](/cpu-gpu/gpu-memory-hierarchy-and-coalescing)).
+- **Warp tiling**: organise threads so each warp computes a sub-tile, matching the tensor-core shapes in the next step.
+- **Block swizzling**: launch blocks in an order where neighbours share A rows and B columns, so tiles hit in **L2**.
+- **Split-K** for tall-skinny shapes (small M and N, large K): several blocks compute partial sums over K, followed by a reduction. That gives more parallelism.
+
+## Step 4: tensor cores
+
+Tensor cores execute warp-wide matrix multiply-accumulate on small tiles (e.g. 16×8×16) in one instruction, providing **8–16× the FLOPs** of FP32 lanes at lower precision ([Tensor Cores](/cpu-gpu/tensor-cores-and-mixed-precision)):
+
+```cuda
+#include <mma.h>
+using namespace nvcuda;
+// WMMA API: one warp computes a 16x16 tile of C with FP16 inputs and FP32 accumulation
+wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> a;
+wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> b;
+wmma::fragment<wmma::accumulator, 16, 16, 16, float> c;
+wmma::fill_fragment(c, 0.0f);
+for (int k = 0; k < K; k += 16) {
+    wmma::load_matrix_sync(a, A + row * K + k, K);
+    wmma::load_matrix_sync(b, B + col * K + k, K);
+    wmma::mma_sync(c, a, b, c);
+}
+wmma::store_matrix_sync(C + row * N + col, c, N, wmma::mem_row_major);
+```
+
+Peak tensor-core kernels use the lower-level `mma.sync` / `wgmma` (warpgroup MMA, Hopper+) PTX instructions with TMA and carefully swizzled shared-memory layouts. That's the domain of CUTLASS, cuBLAS and compiler-generated kernels.
+
+## The hierarchy of tiling
+
+```text
+Grid    → C split into block tiles      (e.g. 128×128)    — reuse via L2 / swizzling
+Block   → K loop of shared-memory tiles (e.g. 128×32)     — reuse via shared memory
+Warp    → warp tiles                    (e.g. 64×64)      — maps to tensor-core MMAs
+Thread  → register micro-tiles          (e.g. 8×8)        — reuse via registers
+Instruction → FMA or MMA
+```
+
+Every level exists to **raise data reuse at that level of the memory hierarchy**. **CUTLASS** is literally a C++ template library of these levels, and **cuBLAS** picks among hundreds of pre-tuned kernels by shape and precision. Libraries routinely reach 70–90%+ of peak. Beating them is hard.
+
+## The same idea on CPUs
+
+High-performance CPU BLAS (OpenBLAS, BLIS, MKL, Apple Accelerate) uses the same structure. Block for **L3, L2 and L1**, pack panels of A and B into contiguous buffers, and run a hand-written **micro-kernel** that keeps a register tile of C (e.g. 6×16 floats in AVX2 or 14×32 in AVX-512) and does outer-product FMAs ([Cache-Friendly Programming](/cpu-gpu/cache-friendly-programming), [SIMD](/cpu-gpu/simd-and-vectorization)). Intel AMX and Arm SME add CPU "tensor cores" for BF16/INT8 tiles.
+
+## Practical advice
+
+- **Call cuBLAS** (or `torch.matmul`, `cupy.matmul`) unless you're learning or fusing extra work into the kernel (bias, activation, quantisation). Use **cuBLASLt epilogues** or **CUTLASS** for fusion.
+- **Shapes matter**: dimensions that are multiples of 8 or 16 (for FP16/BF16) map cleanly onto tensor cores. Pad awkward sizes.
+- Many small GEMMs? Use **batched / grouped GEMM** APIs instead of a loop of launches.
+- **Triton** lets you write tiled GEMMs in Python with performance close to cuBLAS ([GPU Ecosystem](/cpu-gpu/gpu-programming-ecosystem)).
+
+<Interview>
+<QA q="Why is naive GPU matrix multiplication slow?" level="medium">
+Each thread reads a full row of A and column of B from global memory for one output, giving about 0.25 FLOP per byte, which is deeply memory-bound, even though the matrices offer huge potential reuse. Tiling loads sub-blocks into shared memory and registers so each loaded element is used many times, raising arithmetic intensity until the kernel becomes compute-bound.
+</QA>
+<QA q="What does register tiling add on top of shared-memory tiling?" level="hard">
+With shared-memory tiling alone, each FMA needs about two shared-memory loads, so shared-memory bandwidth limits throughput. Computing a micro-tile of outputs per thread (outer products of register-held A and B fragments) reuses each loaded value many times, so 64 FMAs need only 16 shared loads, for example. It trades occupancy for much higher ILP and reuse.
+</QA>
+<QA q="Describe the tiling hierarchy of a high-performance GEMM." level="hard">
+Block tiles of C exploit L2 reuse (with swizzled block order); within a block, K is traversed in shared-memory tiles (double-buffered with async copies); warps compute warp tiles mapped to tensor-core MMA instructions; threads hold register micro-tiles. Each level maximises reuse at its level of the memory hierarchy. CPU BLAS mirrors this with cache blocking, packing and register micro-kernels.
+</QA>
+</Interview>
+
+<KeyPoints>
+- GEMM does 2MNK FLOPs with O(n²) data, so huge reuse is possible; naive kernels miss it and are memory-bound.
+- Shared-memory tiling cuts global traffic by the tile size; register micro-tiles (outer products) cut shared-memory traffic and add ILP.
+- Polish with float4 loads, transposed and swizzled shared layouts, double buffering via cp.async/TMA, warp tiling, block swizzling and split-K.
+- Tensor cores (WMMA, mma.sync, wgmma) multiply throughput at FP16/BF16/FP8; CUTLASS and cuBLAS encode the full tiling hierarchy.
+- CPU BLAS uses the same blocking plus packing and SIMD micro-kernels; in practice, call the libraries and fuse via epilogues or Triton.
+</KeyPoints>

@@ -1,0 +1,162 @@
+---
+title: Cache Coherence & False Sharing
+description: "How multicore CPUs keep private caches consistent: the coherence problem, snooping vs directory protocols, MESI, MOESI and MESIF states, read-for-ownership and invalidations, the cost of contended cache lines, false sharing and padding, true sharing and contention, scalable counters and locks, and measuring with perf c2c."
+difficulty: advanced
+tags: [cache coherence, mesi, false sharing, multicore, contention, cpu, concurrency, perf c2c, atomics]
+---
+
+Each core has its own L1 and L2 caches. If core 0 and core 1 both cache the variable `x`, and core 0 writes it, core 1's copy is stale. **Cache coherence** protocols make the hardware behave as if there were one copy of each memory location. They're invisible for correctness, but **very visible for performance**: coherence traffic is why "adding threads" sometimes makes a program slower. Background on multicore is in [Parallelism & Multicore](/coa/parallelism-and-multicore).
+
+## What coherence guarantees
+
+For **each single memory location**:
+
+1. A read returns the most recent write to that location (in some order all cores agree on).
+2. Writes to the same location are **serialised**: every core sees them in the same order.
+
+Coherence says nothing about the ordering *between different locations*. That's the **memory consistency model**, covered in [Memory Ordering & Atomics](/cpu-gpu/memory-ordering-and-atomics-on-hardware).
+
+The unit of coherence is the **cache line** (64 bytes), not the variable. That detail causes false sharing.
+
+## The MESI protocol
+
+Each cached line is in one of four states:
+
+| State | Meaning | Can read? | Can write? |
+|---|---|---|---|
+| **M**odified | only this cache has it, and it's dirty | yes | yes, silently |
+| **E**xclusive | only this cache has it, clean | yes | yes, silently becomes M |
+| **S**hared | other caches may have it too, clean | yes | no: must invalidate the others first |
+| **I**nvalid | not present or stale | no | no |
+
+Key transitions:
+
+```text
+Core 0 reads x (no one has it)           → core 0: E
+Core 1 reads x                           → both: S (core 0 downgrades)
+Core 0 writes x                          → core 0 sends invalidate ("RFO"); core 1: I; core 0: M
+Core 1 reads x again                     → miss! core 0 supplies the data, writes back or shares; both: S
+```
+
+A write to a line held by others requires a **read-for-ownership (RFO)** or invalidation round trip across the chip: tens of nanoseconds, and over a hundred across sockets.
+
+Variants:
+
+- **MOESI** (AMD) adds **Owned**: a dirty line can be shared, and the owner supplies it without writing back to memory first.
+- **MESIF** (Intel) adds **Forward**: one designated sharer responds to requests, avoiding duplicate replies.
+
+## Snooping vs directories
+
+- **Snooping**: every cache watches (snoops) a shared bus for requests. Simple, but broadcast doesn't scale past a handful of cores.
+- **Directory-based**: a directory (often distributed with the L3 slices, or "snoop filters") records which cores hold each line, so requests go only to the relevant caches. All modern many-core and multi-socket systems use directories or snoop filters.
+
+## The cost of sharing written data
+
+Reading shared data is cheap: everyone holds an S copy. **Writing shared data is expensive**, because the line **ping-pongs** between cores:
+
+```text
+Core 0: write counter → owns line (M)
+Core 1: write counter → invalidate core 0, transfer line → core 1 owns (M)
+Core 0: write counter → invalidate core 1, transfer line → ...
+each transfer ≈ 40–100 ns within a socket, 100–300 ns across sockets
+```
+
+A single atomic counter incremented by all 64 cores can be **slower than one core doing all the increments**. This is **true sharing**: threads really do need the same data.
+
+### Fixes for true sharing
+
+- **Per-thread or per-core counters**, summed when read (Java's `LongAdder`, the Linux kernel's per-CPU counters).
+- **Batch updates**: accumulate locally and publish occasionally.
+- **Shard data structures** (striped locks, per-core queues, sharded maps).
+- **Scalable locks**: MCS and queue-based locks spin on *local* lines instead of all hammering one line ([Synchronization](/os/synchronization)).
+- **Read-mostly techniques**: RCU and seqlocks let readers proceed without writing shared lines.
+
+## False sharing
+
+**False sharing** happens when threads write **different variables that happen to share a cache line**. Logically independent data still ping-pongs, because coherence works per line:
+
+```cpp
+struct Counters { long a; long b; };   // a and b in the same 64-byte line
+Counters c;
+// thread 1: for (...) c.a++;      thread 2: for (...) c.b++;
+// → the line bounces between cores on every increment: often 5–20× slower than separate lines
+```
+
+### The fix: padding and alignment
+
+<CodeTabs>
+
+```cpp
+#include <new>
+struct alignas(std::hardware_destructive_interference_size) PaddedCounter {
+    std::atomic<long> value{0};
+};                                   // each counter gets its own cache line (64 B; some use 128)
+PaddedCounter counters[NUM_THREADS];
+```
+
+```java
+// Java: @Contended (jdk.internal.vm.annotation, needs -XX:-RestrictContended for user code),
+// or manual padding fields; LongAdder uses padded cells internally.
+@jdk.internal.vm.annotation.Contended
+volatile long value;
+```
+
+```go
+type paddedCounter struct {
+    n int64
+    _ [56]byte // pad to 64 bytes
+}
+```
+
+```rust
+use crossbeam_utils::CachePadded;
+let counters: Vec<CachePadded<AtomicU64>> = (0..n).map(|_| CachePadded::new(AtomicU64::new(0))).collect();
+```
+
+</CodeTabs>
+
+Some code pads to **128 bytes**, because Intel's adjacent-line prefetcher fetches pairs of lines, and Apple chips use 128-byte lines.
+
+### Where false sharing hides
+
+- Arrays of per-thread structs (`results[thread_id]`) that are small and adjacent.
+- A lock right next to the data it protects, or to an unrelated hot field.
+- Queue `head` and `tail` indices in the same line (producer writes one, consumer writes the other). Ring buffers like the LMAX Disruptor pad them apart.
+- Memory allocators handing adjacent small objects to different threads.
+
+## Measuring coherence problems
+
+```bash
+perf c2c record -g ./app       # "cache to cache": finds contended lines, which offsets, which code
+perf c2c report --stdio        # look for HITM (hit-modified) loads: reading a line modified in another core
+perf stat -e mem_load_l3_hit_retired.xsnp_hitm ./app   # Intel-specific counter example
+```
+
+Symptoms: throughput falls as threads are added, high CPU time in simple increments or locks, and a high HITM count. Intel VTune's "memory access" analysis and AMD uProf also report it ([Performance Counters](/cpu-gpu/cpu-performance-counters-and-profiling)).
+
+## GPUs
+
+GPU L1 caches are generally **not coherent** with each other during a kernel. Writes become visible to other blocks through L2 and memory, and correctness relies on atomics, fences and kernel boundaries, not hardware coherence. CPU-GPU coherence over NVLink-C2C or CXL is an emerging exception ([GPU Memory Hierarchy](/cpu-gpu/gpu-memory-hierarchy-and-coalescing)).
+
+<Interview>
+<QA q="What is false sharing, and how do you fix it?" level="medium">
+Threads writing to different variables that reside on the same cache line force the line to bounce between their caches, because coherence operates per line, even though the data is logically independent. Fix it by padding or aligning each frequently written per-thread variable to its own line (64 or 128 bytes), or by restructuring so each thread's data is contiguous and separate.
+</QA>
+<QA q="Explain the MESI states." level="medium">
+Modified: the only copy, dirty, writable. Exclusive: the only copy, clean; a write silently upgrades it to M. Shared: possibly in several caches, read-only; writing requires invalidating the others. Invalid: not usable. Transitions occur on local reads and writes and on snooped or directory-forwarded requests from other cores.
+</QA>
+<QA q="Why can a shared atomic counter scale negatively with thread count?" level="hard">
+Every increment needs exclusive ownership of the counter's cache line, so the line migrates between cores on each operation with tens to hundreds of nanoseconds of coherence latency, serialising all threads. Per-thread or striped counters summed on read (like LongAdder or per-CPU counters) avoid the contention.
+</QA>
+<QA q="Snooping vs directory coherence?" level="medium">
+Snooping broadcasts coherence requests to all caches, which watch a shared interconnect. That's simple but doesn't scale. Directory protocols track which caches hold each line and send messages only to them, which scales to many cores and sockets. Modern chips use directories or snoop filters.
+</QA>
+</Interview>
+
+<KeyPoints>
+- Coherence keeps per-location views consistent across private caches, at cache-line granularity; ordering across locations is the consistency model's job.
+- MESI (plus MOESI and MESIF) tracks line states; writes to shared lines need invalidations or RFOs costing tens to hundreds of ns.
+- Contended writes ping-pong lines: use per-core counters, batching, sharding, MCS locks and RCU for true sharing.
+- False sharing comes from independent hot variables on one line; pad or align to 64 or 128 bytes (alignas, @Contended, CachePadded).
+- Find it with perf c2c (HITM), VTune or uProf; GPU L1s are not coherent within a kernel.
+</KeyPoints>
