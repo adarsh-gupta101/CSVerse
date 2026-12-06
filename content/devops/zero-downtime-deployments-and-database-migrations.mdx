@@ -1,0 +1,188 @@
+---
+title: Zero-Downtime Deployments & Database Migrations
+description: "Shipping without maintenance windows: graceful shutdown and connection draining, readiness checks, backward-compatible APIs, the expand–migrate–contract pattern for schema changes, safe vs dangerous DDL in PostgreSQL and MySQL (locks, rewrites, lock_timeout, CONCURRENTLY, NOT VALID), batched backfills, online schema change tools, migration tooling and CI checks."
+difficulty: advanced
+tags: [zero downtime, database migrations, expand contract, schema changes, postgresql, graceful shutdown, backfill, flyway, deployments]
+---
+
+Rolling, blue/green and canary deployments ([Deployment Strategies](/cicd-tools/deployment-strategies-and-release-engineering)) mean that for some time **old and new versions run side by side**, against the **same database**. Zero downtime is only possible if every change tolerates that overlap. The hard part is rarely the code. It's **connections in flight** and **schema changes**.
+
+## Part 1: the application side
+
+### Graceful shutdown
+
+When an instance or pod is replaced, it must finish in-flight work before exiting:
+
+<Steps>
+1. The orchestrator marks the instance as terminating and **stops routing new traffic**: it is removed from the Service endpoints or load balancer target group.
+2. The process receives **SIGTERM**.
+3. The app stops accepting new connections, finishes in-flight requests and background jobs (or returns them to the queue), closes database and broker connections, and flushes logs and metrics.
+4. It exits before the grace period ends. Otherwise it gets SIGKILL (Kubernetes default `terminationGracePeriodSeconds: 30`).
+</Steps>
+
+```javascript
+// Node.js: graceful shutdown
+const server = app.listen(8080);
+process.on('SIGTERM', () => {
+  console.log('SIGTERM: draining');
+  server.close(async () => {          // stop accepting, wait for open requests
+    await db.end();                   // close pool
+    process.exit(0);
+  });
+  setTimeout(() => process.exit(1), 25_000).unref();   // hard limit below grace period
+});
+```
+
+Endpoint removal and SIGTERM happen **concurrently** in Kubernetes, so a few requests can still arrive after SIGTERM. A short `preStop` sleep (5–10 s) lets load balancers catch up before shutdown begins ([Pods & Workloads](/containers/pods-and-workloads)). Make sure your process is PID 1 or uses an init (`tini`, `exec` in the entrypoint), so it actually receives the signal ([Dockerfile Best Practices](/containers/dockerfile-best-practices)).
+
+Also configure **connection draining** (deregistration delay) on load balancers. For long-lived connections (WebSockets, gRPC streams), clients must reconnect gracefully.
+
+### Readiness and startup
+
+New instances must only receive traffic when truly ready: warmed caches, connection pools established, migrations done. Use **readiness probes** separate from liveness probes, and rollouts with `maxUnavailable: 0` and `maxSurge: 25%`, so capacity never drops during a deploy.
+
+### Backward and forward compatibility
+
+During a rollout, v1 and v2 serve traffic together, and either may be rolled back:
+
+- **APIs**: add fields, never remove or rename them in one step. Old clients (including mobile apps you can't force-update) must keep working ([API Design](/architecture/api-design-best-practices)).
+- **Messages and events**: consumers must accept both old and new formats. Use schema evolution rules (Avro or protobuf compatibility) ([Event-Driven Architecture](/architecture/event-driven-architecture-and-event-sourcing)).
+- **Caches and sessions**: v2 must read entries written by v1, and vice versa.
+- **Feature flags** decouple deploying code from enabling behaviour.
+
+## Part 2: the database side
+
+### The core rule: expand, migrate, contract
+
+Never make a change that breaks the currently running code. Split breaking changes into compatible steps across **multiple deploys**.
+
+Example: rename `users.fullname` to `users.display_name`.
+
+```text
+Deploy 1 (EXPAND)    add column display_name (nullable)
+                     app writes BOTH fullname and display_name, reads fullname
+Backfill             copy fullname -> display_name in batches
+Deploy 2 (MIGRATE)   app reads display_name (falls back to fullname), still writes both
+Deploy 3             app reads and writes only display_name
+Deploy 4 (CONTRACT)  drop column fullname (after confirming nothing reads it)
+```
+
+At every step, the version before and the version after both work with the schema, so you can roll back the app at any point. The same pattern applies to splitting tables, changing types, moving data to a new service and changing enums.
+
+### Migrations run separately from app start
+
+- Run migrations as a **separate pipeline step or job** before rolling out the app version that needs them. Don't run them from every replica at boot, where they race and slow startup.
+- **Schema changes must be compatible with the currently deployed code** (the expand phase). Then deploy code. The contract phase comes in a later release.
+- Migrations are **forward-only** in practice. "Down" migrations that drop data are rarely safe in production. Roll forward with a fix instead.
+
+### Locks: why "simple" DDL causes outages
+
+Most DDL needs a lock on the table. In PostgreSQL, `ALTER TABLE` usually takes an **ACCESS EXCLUSIVE** lock, which blocks *all* reads and writes. Even a fast statement can cause an outage through the **lock queue**:
+
+```text
+1. A long-running query (or open transaction) holds a lock on `orders` (e.g. analytics query, 5 min).
+2. Your migration requests ACCESS EXCLUSIVE -> waits behind it.
+3. Every new SELECT/INSERT on `orders` queues behind your waiting migration.
+4. Within seconds all connections are blocked -> site down, though the ALTER itself is instant.
+```
+
+Always set a **lock timeout**, so the migration fails fast and retries instead of blocking everything:
+
+```sql
+SET lock_timeout = '3s';
+SET statement_timeout = '15s';
+ALTER TABLE orders ADD COLUMN gift_message text;   -- retry with backoff if it times out
+```
+
+### Safe and dangerous operations (PostgreSQL)
+
+| Operation | Risk | Safer approach |
+|---|---|---|
+| `ADD COLUMN` nullable, or with a constant default (PG 11+) | metadata-only, fast | fine — still use lock_timeout |
+| `ADD COLUMN ... DEFAULT now()` / volatile default | **rewrites table** | add nullable, backfill, then set default |
+| `CREATE INDEX` | blocks writes for the whole build | `CREATE INDEX CONCURRENTLY` (not inside a transaction; check for INVALID index on failure) |
+| `DROP INDEX` | exclusive lock | `DROP INDEX CONCURRENTLY` |
+| `ADD FOREIGN KEY` / `CHECK` | scans table under lock | `ADD CONSTRAINT ... NOT VALID`, then `VALIDATE CONSTRAINT` (weaker lock) |
+| `SET NOT NULL` | full scan under exclusive lock | add `CHECK (col IS NOT NULL) NOT VALID`, validate, then `SET NOT NULL` (PG 12+ skips the scan) |
+| change column type (e.g. `int` → `bigint`) | **rewrites table** | new column + dual-write + backfill + swap (expand/contract) |
+| rename column / table | breaks running code | expand/contract (or a view as a compatibility shim) |
+| `DROP COLUMN` | fast, but breaks code still using it | remove all code references first (contract phase); ORMs may need the column ignored first |
+| `UNIQUE` constraint | builds an index under lock | `CREATE UNIQUE INDEX CONCURRENTLY`, then `ADD CONSTRAINT ... USING INDEX` |
+
+```sql
+-- Foreign key without a long blocking scan
+ALTER TABLE orders ADD CONSTRAINT orders_user_fk
+  FOREIGN KEY (user_id) REFERENCES users(id) NOT VALID;      -- quick: new rows checked from now on
+ALTER TABLE orders VALIDATE CONSTRAINT orders_user_fk;       -- scans existing rows, allows reads/writes
+
+-- Index without blocking writes
+CREATE INDEX CONCURRENTLY idx_orders_created_at ON orders (created_at);
+```
+
+See [MVCC & Postgres Internals](/databases/mvcc-and-postgres-internals) and [PostgreSQL Internals](/infra-internals/postgresql-internals) for how locks and rewrites work.
+
+**MySQL**: MySQL 8 supports `ALGORITHM=INSTANT` for adding columns, and `ALGORITHM=INPLACE, LOCK=NONE` for many index changes. For large tables, online schema change tools such as **gh-ost** (GitHub) and **pt-online-schema-change** (Percona) copy the table in the background and swap it in atomically.
+
+### Backfilling data safely
+
+Never run `UPDATE big_table SET new_col = old_col` in one statement. It locks rows for a long time, bloats the table, floods replication and may time out:
+
+```sql
+-- Batch by primary key; run from a job, with pauses
+UPDATE users
+SET display_name = fullname
+WHERE id > :last_id AND id <= :last_id + 5000
+  AND display_name IS NULL;
+-- loop: advance last_id, sleep 100–500 ms, watch replica lag & DB load, resume on failure
+```
+
+- Make backfills **idempotent and resumable** (`WHERE display_name IS NULL`).
+- Throttle based on **replication lag** and database CPU.
+- Run them as background jobs, not in the migration transaction.
+
+### Tooling and guardrails
+
+- **Migration tools**: Flyway, Liquibase (JVM), Alembic (Python/SQLAlchemy), Prisma Migrate, Django and Rails migrations, golang-migrate, Atlas (declarative). Version every change in Git, apply it in order, and record what has been applied.
+- **Linters** catch dangerous DDL in CI: **squawk** (PostgreSQL), Atlas lint, **strong_migrations** (Rails), django-migration-linter.
+- **Test migrations against production-sized data** (an anonymised snapshot) to measure duration and locks.
+- **Review**: treat schema changes as high-risk changes, with a DBA or owner review for large tables.
+- **Observe** during migrations: lock waits (`pg_locks`, `pg_stat_activity`), replication lag, error rates.
+
+## Part 3: putting it together
+
+A safe release with a schema change:
+
+```text
+PR 1: migration (expand) + code tolerant of both schemas  ──► deploy, run migration job, verify
+Job:  batched backfill                                      ──► monitor lag, completes
+PR 2: code switches to the new schema (behind a flag?)      ──► canary → full rollout
+PR 3: contract migration (drop old column)                  ──► only after a safe period
+```
+
+That is more PRs than a single "rename column" change, and that is the point. Each step is small, reversible and safe while old and new code coexist ([Branching Strategies](/git/branching-strategies-in-depth)).
+
+<Interview>
+<QA q="How do you rename a database column with zero downtime?" level="medium">
+Use expand and contract. Add the new column; deploy code that writes both and reads the old one; backfill in batches; switch reads to the new column; stop writing the old one; finally drop it in a later release. Every intermediate state works with both the old and new app versions.
+</QA>
+<QA q="Why can an instant ALTER TABLE still take down a PostgreSQL database?" level="hard">
+It needs an ACCESS EXCLUSIVE lock. If a long query holds a conflicting lock, the ALTER waits in the lock queue, and all subsequent queries on that table queue behind it, exhausting connections. Setting lock_timeout makes the migration fail fast and retry instead.
+</QA>
+<QA q="How do you add an index to a large Postgres table in production?" level="medium">
+CREATE INDEX CONCURRENTLY, which builds without blocking writes. It can't run inside a transaction, takes longer, and if it fails leaves an INVALID index that must be dropped and retried.
+</QA>
+<QA q="What does a graceful shutdown involve for a web service?" level="medium">
+Stop receiving new traffic (deregister from the load balancer, fail readiness), handle SIGTERM by refusing new connections while finishing in-flight requests and jobs, close pools and flush telemetry, and exit before the grace period ends. A short preStop delay covers load balancer propagation.
+</QA>
+<QA q="Should migrations run when the application starts?" level="medium">
+Generally no. Run them as a separate, single deploy step before rolling out code that depends on them. Running them from every replica at startup causes races, slow and failing startups, and couples schema and code releases.
+</QA>
+</Interview>
+
+<KeyPoints>
+- During rollouts old and new versions run together, so every change (API, events, cache, schema) must be backward- and forward-compatible.
+- Implement graceful shutdown: deregister, handle SIGTERM, drain in-flight work, close resources; use readiness probes and surge-based rollouts.
+- Make breaking schema changes with expand → migrate → contract across several deploys; run migrations as a separate step.
+- Use lock_timeout, CREATE INDEX CONCURRENTLY, NOT VALID + VALIDATE, and new-column swaps instead of rewrites; use gh-ost or pt-osc for MySQL.
+- Backfill in small, idempotent, throttled batches; lint migrations in CI and test them on production-sized data.
+</KeyPoints>

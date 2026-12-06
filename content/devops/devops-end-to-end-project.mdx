@@ -1,0 +1,316 @@
+---
+title: "Hands-On Project: An End-to-End DevOps Pipeline"
+description: "Build the whole delivery chain for a small web service: a containerised app with health endpoints and metrics, a GitHub Actions pipeline (test, lint, scan, build, push by digest), Kubernetes manifests with probes and resources, GitOps deployment with Argo CD, Prometheus metrics and an SLO alert, and the exercises that turn it into a portfolio project."
+difficulty: intermediate
+tags: [devops, project, github actions, docker, kubernetes, argo cd, gitops, prometheus, ci/cd, portfolio]
+---
+
+This project ties the track together. You'll take a tiny service from `git push` to running in Kubernetes with monitoring, the same shape as real production pipelines. It needs only free tools: GitHub, Docker, and a local cluster with **kind** or **k3d**. Each step links to the in-depth lesson.
+
+```text
+ developer ─► git push ─► GitHub Actions: test · lint · scan · build · push image (ghcr.io)
+                                │
+                                └─► update image tag in deploy repo (GitOps)
+                                                │
+                    Argo CD (in cluster) syncs ─┘─► Kubernetes: Deployment, Service, Ingress
+                                                          │
+                                   Prometheus scrapes /metrics ─► Grafana dashboard + SLO alert
+```
+
+## Step 1: a service built for operations
+
+A small Python (FastAPI) service with the three things every production service needs: **health endpoints**, **metrics**, and **config from the environment** ([Twelve-Factor](/architecture/cloud-native-and-twelve-factor)).
+
+```python
+# app/main.py
+import os, time, random
+from fastapi import FastAPI, Response
+from prometheus_client import Counter, Histogram, generate_latest, CONTENT_TYPE_LATEST
+
+app = FastAPI()
+VERSION = os.getenv("APP_VERSION", "dev")
+REQUESTS = Counter("http_requests_total", "Requests", ["path", "code"])
+LATENCY = Histogram("http_request_duration_seconds", "Latency", ["path"],
+                    buckets=[0.05, 0.1, 0.25, 0.5, 1, 2.5])
+
+@app.middleware("http")
+async def metrics_mw(request, call_next):
+    start = time.perf_counter()
+    response = await call_next(request)
+    path = request.url.path
+    LATENCY.labels(path).observe(time.perf_counter() - start)
+    REQUESTS.labels(path, str(response.status_code)).inc()
+    return response
+
+@app.get("/api/quote")
+def quote():
+    return {"quote": random.choice(["Ship small.", "Measure it.", "Automate toil."]), "version": VERSION}
+
+@app.get("/healthz")          # liveness: process is alive
+def healthz():
+    return {"status": "ok"}
+
+@app.get("/readyz")           # readiness: dependencies ready (DB, cache...) — here trivially true
+def readyz():
+    return {"status": "ready"}
+
+@app.get("/metrics")
+def metrics():
+    return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
+```
+
+```python
+# tests/test_main.py
+from fastapi.testclient import TestClient
+from app.main import app
+
+client = TestClient(app)
+
+def test_quote():
+    r = client.get("/api/quote")
+    assert r.status_code == 200 and "quote" in r.json()
+
+def test_health():
+    assert client.get("/healthz").json() == {"status": "ok"}
+```
+
+## Step 2: a production-grade Dockerfile
+
+Multi-stage, slim, non-root, with a pinned base image ([Dockerfile Best Practices](/containers/dockerfile-best-practices)):
+
+```dockerfile
+# Dockerfile
+FROM python:3.12-slim AS build
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install --no-cache-dir --prefix=/install -r requirements.txt
+
+FROM python:3.12-slim
+RUN useradd --create-home --uid 10001 appuser
+WORKDIR /app
+COPY --from=build /install /usr/local
+COPY app/ app/
+USER 10001
+EXPOSE 8000
+ENV PYTHONUNBUFFERED=1
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+```
+
+```bash
+docker build -t quote-api:dev . && docker run --rm -p 8000:8000 quote-api:dev
+curl localhost:8000/api/quote && curl -s localhost:8000/metrics | head
+```
+
+## Step 3: the CI pipeline
+
+GitHub Actions runs tests and linting, scans for vulnerabilities, builds, and pushes to GitHub Container Registry. The image is tagged with the commit SHA and never with a mutable tag alone ([GitHub Actions](/cicd-tools/github-actions)).
+
+```yaml
+# .github/workflows/ci.yml
+name: ci
+on:
+  push: { branches: [main] }
+  pull_request:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12", cache: pip }
+      - run: pip install -r requirements.txt -r requirements-dev.txt
+      - run: ruff check . && pytest -q
+
+  build:
+    needs: test
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: push
+        uses: docker/build-push-action@v6
+        with:
+          push: true
+          tags: ghcr.io/${{ github.repository }}:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Scan image
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ghcr.io/${{ github.repository }}:${{ github.sha }}
+          severity: CRITICAL,HIGH
+          exit-code: "1"
+          ignore-unfixed: true
+```
+
+<Callout type="tip">
+Pin third-party actions to a full commit SHA in real projects, not a tag, so a compromised tag can't inject code into your pipeline ([Git Security](/git/git-security-signing-and-secrets)). Tags are used above for readability.
+</Callout>
+
+Branch protection on `main` should require the `test` job to pass before merging ([Collaboration](/git/git-collaboration-and-github-workflows)).
+
+## Step 4: Kubernetes manifests
+
+Create a cluster with `kind create cluster` (or `k3d cluster create`). The manifests live in a separate **deploy repo** (or a `deploy/` folder) ([Pods & Workloads](/containers/pods-and-workloads)):
+
+```yaml
+# deploy/base/deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: quote-api
+  labels: { app: quote-api }
+spec:
+  replicas: 3
+  strategy:
+    rollingUpdate: { maxUnavailable: 0, maxSurge: 1 }
+  selector:
+    matchLabels: { app: quote-api }
+  template:
+    metadata:
+      labels: { app: quote-api }
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8000"
+    spec:
+      securityContext: { runAsNonRoot: true }
+      containers:
+        - name: app
+          image: ghcr.io/OWNER/quote-api:SHA      # updated by CI
+          ports: [{ containerPort: 8000, name: http }]
+          env:
+            - { name: APP_VERSION, value: "SHA" }
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits:   { memory: 256Mi }
+          readinessProbe:
+            httpGet: { path: /readyz, port: http }
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 10
+          lifecycle:
+            preStop: { exec: { command: ["sleep", "5"] } }   # let endpoints update before shutdown
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: quote-api
+  labels: { app: quote-api }
+spec:
+  selector: { app: quote-api }
+  ports: [{ port: 80, targetPort: http, name: http }]
+```
+
+Add a PodDisruptionBudget (`minAvailable: 2`) and, optionally, an HPA on CPU ([Autoscaling](/containers/autoscaling-and-scheduling)). Use Kustomize overlays for `staging` and `prod` differences ([Helm & Kustomize](/containers/helm-and-kustomize)).
+
+## Step 5: GitOps with Argo CD
+
+Instead of CI running `kubectl apply` with cluster credentials, **Argo CD** runs inside the cluster and pulls the desired state from Git ([GitOps & Argo CD](/cicd-tools/gitops-and-argocd)):
+
+```bash
+kubectl create namespace argocd
+kubectl apply -n argocd -f https://raw.githubusercontent.com/argoproj/argo-cd/stable/manifests/install.yaml
+```
+
+```yaml
+# argocd/quote-api.yaml
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: quote-api
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/OWNER/quote-deploy.git
+    targetRevision: main
+    path: deploy/overlays/staging
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: quote
+  syncPolicy:
+    automated: { prune: true, selfHeal: true }
+    syncOptions: [CreateNamespace=true]
+```
+
+Close the loop: add a final CI job that updates the image tag in the deploy repo. For example, run `kustomize edit set image` and commit, using a token scoped to that repo only, or let **Argo CD Image Updater** do it. Every production change is now a Git commit: auditable, reviewable and revertible.
+
+## Step 6: observability and an SLO alert
+
+Install the Prometheus stack with Helm ([Prometheus & Grafana](/cicd-tools/prometheus-and-grafana)):
+
+```bash
+helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
+helm install monitoring prometheus-community/kube-prometheus-stack -n monitoring --create-namespace
+```
+
+Scrape the service with a ServiceMonitor, then add an availability SLO burn-rate alert ([SLOs & Error Budgets](/devops/slos-and-error-budgets-in-practice)):
+
+```yaml
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: quote-api-slo
+  namespace: monitoring
+  labels: { release: monitoring }
+spec:
+  groups:
+    - name: quote-api
+      rules:
+        - alert: QuoteApiFastBurn
+          expr: |
+            (sum(rate(http_requests_total{job="quote-api",code=~"5.."}[1h]))
+              / sum(rate(http_requests_total{job="quote-api"}[1h]))) > (14.4 * 0.001)
+            and
+            (sum(rate(http_requests_total{job="quote-api",code=~"5.."}[5m]))
+              / sum(rate(http_requests_total{job="quote-api"}[5m]))) > (14.4 * 0.001)
+          labels: { severity: page }
+          annotations:
+            summary: "quote-api is burning its 99.9% error budget 14x too fast"
+            runbook_url: "https://github.com/OWNER/quote-deploy/blob/main/runbooks/quote-api.md"
+```
+
+Build a Grafana dashboard with request rate, error rate, p50/p95/p99 latency from the histogram, and pod restarts ([Observability](/devops/monitoring-and-sre)).
+
+## Step 7: verify the whole loop
+
+1. Change the quote list, open a PR, and watch the tests run.
+2. Merge. CI builds and scans the image and updates the deploy repo; Argo CD syncs; pods roll with zero unavailable.
+3. Generate traffic with a quick k6 script and watch the dashboard ([Load Testing](/devops/load-testing-and-capacity-planning)).
+4. Break it: add a route that returns 500 half the time, deploy, and watch the burn-rate alert fire.
+5. Roll back with `git revert` in the deploy repo. Argo CD restores the previous version.
+
+## Extensions for a portfolio
+
+- **Infrastructure as code**: provision a managed cluster (EKS, GKE or AKS) and registry with Terraform ([Terraform on AWS](/terraform/terraform-aws-hands-on-project)).
+- **Progressive delivery**: Argo Rollouts canaries with automated analysis on the error-rate metric ([Progressive Delivery](/containers/gitops-and-progressive-delivery)).
+- **Supply chain**: generate an SBOM, sign images with cosign, and verify signatures with an admission policy ([Container Security](/containers/container-security)).
+- **Secrets**: External Secrets Operator pulling from Vault or a cloud secret manager.
+- **Tracing**: OpenTelemetry auto-instrumentation and Tempo or Jaeger ([OpenTelemetry](/cicd-tools/opentelemetry-and-distributed-tracing)).
+- **Chaos**: kill pods with Chaos Mesh during a load test and confirm the SLO holds ([Chaos Engineering](/devops/chaos-engineering-and-resilience-testing)).
+- **Write it up**: an architecture diagram, the decisions you made and why, and what you'd do next ([Resume & Portfolio](/career/resume-and-portfolio)).
+
+<KeyPoints>
+- Build services for operations: health and readiness endpoints, Prometheus metrics and environment-based configuration.
+- Use multi-stage, non-root Docker images, tagged immutably by commit SHA and scanned in CI.
+- The pipeline tests and lints on every PR, and builds, scans and pushes on main; branch protection requires green checks.
+- Deploy with GitOps: CI updates manifests in Git and Argo CD syncs the cluster, so rollbacks are git reverts.
+- Close the loop with dashboards and SLO burn-rate alerts, then extend with IaC, canaries, signing, secrets, tracing and chaos.
+</KeyPoints>

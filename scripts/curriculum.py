@@ -228,9 +228,11 @@ track("nodejs", "Node.js Backend Engineering", "Express APIs, async and streams,
 track("devops", "DevOps & Cloud", "Linux, Git, Docker, Kubernetes, CI/CD, cloud and infrastructure as code.",
   "Shipping and running software: Linux and the shell, Git internals, Docker and containers, Kubernetes, CI/CD pipelines, cloud fundamentals, infrastructure as code, and monitoring.",
   "cloud", "#0ea5e9", "Web & Cloud", 19, [
-  ("Tools", ["linux-essentials", "git", "docker"]),
-  ("Platforms", ["kubernetes", "cloud-fundamentals", "serverless-and-edge"]),
-  ("Delivery", ["ci-cd", "infrastructure-as-code", "monitoring-and-sre"]),
+  ("Culture & Tools", ["devops-culture-and-principles", "linux-essentials", "git", "docker"]),
+  ("Platforms", ["kubernetes", "cloud-fundamentals", "aws-azure-and-gcp-compared", "serverless-and-edge"]),
+  ("Delivery", ["ci-cd", "infrastructure-as-code", "immutable-infrastructure-and-golden-images", "zero-downtime-deployments-and-database-migrations", "platform-engineering-and-developer-portals"]),
+  ("Reliability Engineering", ["monitoring-and-sre", "slos-and-error-budgets-in-practice", "incident-management-and-on-call", "backup-and-disaster-recovery", "chaos-engineering-and-resilience-testing", "load-testing-and-capacity-planning"]),
+  ("Cost, Practice & Interviews", ["finops-and-cloud-cost-management", "devops-end-to-end-project", "devops-interview-questions"]),
 ])
 
 track("linux", "Linux & Shell", "Filesystem and core commands, permissions, packages, processes, systemd, bash, text tools, SSH, firewalls, boot, hardening, networking and performance troubleshooting.",
