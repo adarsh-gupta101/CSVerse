@@ -26,6 +26,7 @@ track("dsa", "Data Structures", "Arrays to tries — how data is laid out, and w
   ("Advanced", ["segment-and-fenwick-trees", "probabilistic-structures", "skip-lists", "lru-cache", "lfu-cache-and-eviction-policies"]),
   ("Specialised Structures", ["advanced-heaps-and-priority-queues", "interval-trees-and-range-structures", "suffix-arrays-and-suffix-structures", "spatial-indexes-kd-trees-quadtrees-rtrees", "persistent-and-immutable-data-structures", "text-editor-structures-ropes-gap-buffers-piece-tables"]),
   ("Putting It Together", ["choosing-the-right-data-structure", "data-structures-interview-questions"]),
+  ("Last-Minute Cheat Sheets", ["dsa-cheatsheet-complexity-and-constraints", "dsa-cheatsheet-pattern-recognition", "dsa-cheatsheet-code-templates", "dsa-cheatsheet-trees-graphs-and-dp", "dsa-last-minute-interview-guide"]),
 ])
 
 track("algorithms", "Algorithms", "Complexity, sorting, searching, greedy, DP, graphs, strings and math.",
