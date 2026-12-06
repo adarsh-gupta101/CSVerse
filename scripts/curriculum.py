@@ -361,9 +361,10 @@ track("cryptography", "Cryptography & Security", "Hashing, AES, RSA, ECC, signat
 track("security", "Application & Systems Security", "Threat modeling, OWASP, web attacks, authentication, secure coding, testing and incident response.",
   "A practical security curriculum for developers: threat modeling, the OWASP Top 10 in depth, injection, XSS, CSRF and SSRF, authentication and sessions, secure coding and secrets, the software supply chain, security testing, cloud security and incident response.",
   "shield", "#ef4444", "AI & Security", 22.5, [
-  ("Foundations", ["security-fundamentals-and-threat-modeling", "owasp-top-10-in-depth"]),
-  ("Attacks and Defences", ["injection-xss-csrf-and-ssrf-deep-dive", "authentication-and-session-security", "secure-coding-secrets-and-supply-chain"]),
-  ("Testing and Operations", ["application-security-testing", "cloud-and-infrastructure-security", "incident-response-and-security-operations"]),
+  ("Foundations", ["security-fundamentals-and-threat-modeling", "owasp-top-10-in-depth", "web-security-headers-cors-and-csp"]),
+  ("Attacks and Defences", ["injection-xss-csrf-and-ssrf-deep-dive", "authentication-and-session-security", "oauth2-oidc-and-jwt-deep-dive", "authorization-models-rbac-abac-rebac", "api-security", "secure-coding-secrets-and-supply-chain"]),
+  ("Systems and Emerging Threats", ["memory-safety-and-binary-exploitation", "ddos-bot-and-abuse-protection", "llm-and-ai-application-security"]),
+  ("Testing and Operations", ["application-security-testing", "penetration-testing-methodology", "devsecops-and-secure-sdlc", "cloud-and-infrastructure-security", "incident-response-and-security-operations", "privacy-engineering-and-compliance"]),
   ("Interview Prep", ["security-interview-questions"]),
 ])
 
