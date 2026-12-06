@@ -1,0 +1,124 @@
+---
+title: "Parquet, ORC & Arrow: Columnar File Formats"
+description: "How columnar file formats make data lakes fast: Parquet's layout of row groups, column chunks and pages, encodings (dictionary, RLE, bit-packing, delta), compression, statistics and predicate pushdown, nested data with repetition and definition levels, ORC's stripes, Apache Arrow as the in-memory columnar standard, and practical tuning for file and row-group sizes."
+difficulty: intermediate
+tags: [parquet, orc, arrow, columnar storage, data lake, big data, file formats]
+---
+
+When analytics data lives in object storage (a data lake), the **file format** decides query speed and cost. CSV and JSON make engines read and parse everything. **Parquet** stores data by column, compressed, with statistics that let engines skip most of the file. It's the default format for Spark, Trino, DuckDB, Snowflake external tables, BigQuery exports and lakehouse table formats. Background: [OLAP and columnar storage](/databases/olap-columnar-storage-and-data-warehouses), [ClickHouse](/infra-internals/clickhouse-and-columnar-olap-engines).
+
+## Why not CSV or JSON?
+
+| | CSV / JSON lines | Parquet |
+|---|---|---|
+| Layout | row by row, text | column by column, binary |
+| Read 2 of 50 columns | read and parse everything | read only those 2 columns |
+| Types | strings; parsing guesses | typed schema (int32, decimal, timestamp, nested) |
+| Compression | whole-file gzip (not splittable) | per column, highly effective |
+| Skipping | none | min/max statistics per row group and page |
+| Size | 1x | often 5–10x smaller |
+
+## Parquet layout
+
+```text
+file
+├── "PAR1" magic
+├── row group 1 (e.g. ~128 MB of rows)
+│   ├── column chunk: user_id   → pages (data pages, optional dictionary page)
+│   ├── column chunk: country   → pages
+│   └── column chunk: amount    → pages
+├── row group 2 …
+└── footer: schema, row group metadata (offsets, sizes, min/max/null-count stats per column chunk), "PAR1"
+```
+
+- **Row groups** split the file horizontally; each is independently readable, so engines parallelise across them.
+- Inside a row group, each column is stored contiguously as a **column chunk** made of **pages** (~1 MB), the unit of encoding and compression.
+- The **footer** is read first (it's at the end, so writers can stream data and write metadata last). It tells readers where every column chunk is and gives their statistics.
+
+## Encodings
+
+Before general compression, Parquet applies type-aware **encodings**:
+
+- **Dictionary encoding:** build a dictionary of distinct values per column chunk and store small integer codes. Massive wins for low-cardinality columns (country, status). Falls back to plain encoding if the dictionary grows too large.
+- **Run-length encoding + bit-packing (RLE/bit-packed hybrid):** store dictionary codes and levels in as few bits as needed, with runs of repeated values collapsed.
+- **Delta encodings** for sorted or slowly changing integers and timestamps (`DELTA_BINARY_PACKED`), and for strings with shared prefixes (`DELTA_BYTE_ARRAY`).
+- **Byte stream split** for floating-point data, improving compression.
+
+Then a **codec** compresses each page: **Snappy** (fast, the traditional default), **ZSTD** (smaller, still fast, increasingly the default), gzip, LZ4.
+
+Sorting data by commonly filtered or low-cardinality columns before writing makes runs longer and statistics tighter, which improves both compression and skipping.
+
+## Statistics and predicate pushdown
+
+For each column chunk (and optionally each page, through the **column index** and **offset index**), Parquet stores min, max and null count.
+
+```sql
+SELECT sum(amount) FROM sales WHERE country = 'NZ' AND sold_at >= '2026-11-01';
+```
+
+The engine reads footers, skips every row group whose `sold_at` max is before November or whose country range can't contain `NZ`, then reads only the `amount`, `country` and `sold_at` columns of the remaining row groups, and within them skips pages using the column index. This combination of **projection pushdown** (only needed columns) and **predicate pushdown** (skip by statistics) is where most of the speedup comes from.
+
+Optional **Bloom filters** per column chunk help with equality filters on high-cardinality columns (`user_id = 42`), where min/max ranges are useless.
+
+## Nested data: repetition and definition levels
+
+Parquet stores nested and repeated fields (structs, lists, maps) **fully columnar** using the Dremel encoding. For each leaf value it records:
+
+- **Definition level:** how many optional/repeated fields along the path are actually present (to represent nulls at any depth).
+- **Repetition level:** at which repeated field in the path a new list element starts (to rebuild list boundaries).
+
+```text
+schema: user { optional group address { optional string city } ; repeated string tags }
+record 1: tags = ["a", "b"]        → tags column: (r=0, d=1, "a"), (r=1, d=1, "b")
+record 2: tags = []                → tags column: (r=0, d=0, null)
+```
+
+You rarely compute these by hand, but they explain why nested Parquet can be read column by column without reading whole records.
+
+## ORC
+
+**ORC** (Optimized Row Columnar), from the Hive ecosystem, has the same core ideas with different names: **stripes** (like row groups, ~64–256 MB) containing streams per column, lightweight **indexes** every 10,000 rows with min/max, optional Bloom filters, and a file footer. It has strong support for ACID tables in Hive. Parquet won broader ecosystem adoption; ORC remains common in Hive-centric stacks.
+
+## Avro: the row-oriented counterpart
+
+**Avro** is a row-based binary format with a schema stored in the file header and strong **schema evolution** rules. It's great for writing records one at a time (Kafka messages with a schema registry, landing raw data) and poor for analytics. A common pipeline: Avro or JSON in Kafka → compacted into Parquet in the lake ([batch and stream pipelines](/infra-internals/batch-and-stream-pipelines)).
+
+## Apache Arrow: columnar in memory
+
+Parquet is optimised for **storage** (compressed, encoded). **Apache Arrow** is a standard **in-memory** columnar format optimised for **processing**:
+
+- Fixed layout: contiguous value buffers, validity bitmaps for nulls, offsets for variable-length data, aligned for SIMD.
+- **Zero-copy** sharing between processes and languages: pandas/Polars, DuckDB, Spark (for Python UDFs), and database drivers can hand data over without serialising.
+- **Arrow Flight** moves Arrow data over the network at high speed (Flight SQL for databases).
+
+Typical stack: read Parquet from S3 → decode into Arrow batches → process with a vectorized engine (DuckDB, Polars, DataFusion, Velox).
+
+```python
+import pyarrow.parquet as pq, pyarrow.compute as pc
+
+table = pq.read_table("s3://lake/sales/", columns=["country", "amount"],
+                      filters=[("country", "=", "NZ")])          # pushdown into Parquet
+print(pc.sum(table["amount"]))
+```
+
+## Practical tuning
+
+| Knob | Guidance |
+|---|---|
+| File size | 128 MB–1 GB; thousands of tiny files (the "small files problem") kill performance through per-file overhead |
+| Row group size | 64–512 MB; larger groups compress better, smaller ones skip more finely and use less writer memory |
+| Page size | ~1 MB default is fine |
+| Compression | ZSTD for storage efficiency, Snappy/LZ4 for fastest decode |
+| Sort order | sort by frequently filtered columns (date, tenant) within files |
+| Partitioning | directory partitioning by date or tenant (`dt=2026-12-06/`), but not so fine that files get tiny |
+| Schema evolution | add nullable columns; avoid renaming or changing types without a table format ([Iceberg and Delta](/infra-internals/iceberg-delta-and-table-formats)) |
+
+Periodic **compaction** jobs rewrite many small files into fewer large, sorted ones; table formats automate this.
+
+<KeyPoints>
+- Parquet stores data in row groups of per-column chunks made of pages, with a footer holding schema, offsets and statistics.
+- Dictionary, RLE, bit-packing and delta encodings plus Snappy or ZSTD compression make files several times smaller than CSV or JSON.
+- Engines read only needed columns and skip row groups and pages using min/max statistics and optional Bloom filters.
+- Repetition and definition levels store nested data columnarly; ORC is a similar format, Avro is row-oriented for record streams.
+- Arrow is the in-memory columnar standard for zero-copy processing; tune file and row-group sizes, sort order and partitioning, and compact small files.
+</KeyPoints>

@@ -1,0 +1,131 @@
+---
+title: ClickHouse & Columnar OLAP Engines
+description: "Why analytical databases are so fast: columnar storage, compression codecs and vectorized execution, ClickHouse's MergeTree family with parts, sparse primary indexes, granules and skip indexes, background merges, materialized views and projections, distributed tables and replication, and how ClickHouse compares with DuckDB, Druid, Pinot and cloud warehouses."
+difficulty: advanced
+tags: [clickhouse, olap, columnar storage, analytics, vectorized execution, databases]
+---
+
+"Count events by country for the last 30 days over 10 billion rows" takes minutes in a row-store and well under a second in ClickHouse on one server. The difference isn't magic: it's columnar storage, aggressive compression, vectorized execution and a table design built for append-heavy analytical data. Background: [OLAP and columnar storage](/databases/olap-columnar-storage-and-data-warehouses), [data warehouses and lakehouses](/infra-internals/data-warehouse-and-lakehouse).
+
+## Why columns
+
+Analytical queries read **few columns across many rows**:
+
+```sql
+SELECT country, count() FROM events WHERE ts >= now() - INTERVAL 30 DAY GROUP BY country;
+```
+
+```text
+Row store:     [ts|user|country|url|ua|…] [ts|user|country|url|ua|…] …   → reads every column of every row
+Column store:  ts: [….]   country: [….]   url: [….]   ua: [….]          → reads only ts and country
+```
+
+Benefits multiply:
+
+1. **Less I/O:** only referenced columns are read.
+2. **Better compression:** values in one column are similar (same type, often sorted or repetitive), so 10x compression is common.
+3. **Vectorized execution:** process columns in batches of thousands of values with tight loops and SIMD instructions instead of row-at-a-time interpretation ([CPU and SIMD](/cpu-gpu/simd-and-vectorization)).
+
+The cost: single-row inserts, updates and point lookups are expensive. OLAP engines expect **batched inserts** and mostly immutable data.
+
+## The MergeTree engine
+
+ClickHouse's main table engine family:
+
+```sql
+CREATE TABLE events
+(
+    ts        DateTime,
+    user_id   UInt64,
+    country   LowCardinality(String),
+    url       String CODEC(ZSTD(3)),
+    duration  UInt32 CODEC(Delta, ZSTD)
+)
+ENGINE = MergeTree
+PARTITION BY toYYYYMM(ts)
+ORDER BY (country, ts)
+TTL ts + INTERVAL 13 MONTH;
+```
+
+### Parts
+
+Each `INSERT` writes a new immutable **part**: a directory with one compressed file per column, sorted by the `ORDER BY` key. Background threads **merge** small parts into bigger ones (like LSM compaction, hence the name). Consequence: insert in **batches** (thousands to millions of rows), not row by row; too many small inserts produce "too many parts" errors. Async inserts or a buffer in front (Kafka engine, batching in the app) solve this.
+
+### Sparse primary index and granules
+
+Data in a part is divided into **granules** of 8,192 rows. The primary index stores the `ORDER BY` key of the **first row of each granule** only, so it's tiny and always in memory.
+
+```text
+granule 0: (DE, 2026-01-01 …)   granule 1: (DE, 2026-03-04 …)   granule 2: (FR, …)  …
+WHERE country = 'FR' AND ts > … → binary search marks → read only granules that can match
+```
+
+This is **not** a unique index and not a B-tree: it lets ClickHouse skip ranges of granules. Choosing `ORDER BY` well is the most important schema decision: put low-cardinality columns that you filter on first, then time.
+
+### Skip indexes
+
+Secondary **data-skipping indexes** store per-block summaries to skip granules for other columns: `minmax`, `set(N)`, `bloom_filter` (for equality on high-cardinality columns like `user_id`), `ngrambf_v1` and `tokenbf_v1` (for `LIKE` and text search).
+
+### Partitions
+
+`PARTITION BY` groups parts by month (or day). Partitions make dropping old data instant (`ALTER TABLE … DROP PARTITION`) and let queries skip whole partitions. Don't over-partition: thousands of partitions mean many small parts.
+
+### Compression codecs
+
+Per-column codecs stack specialised transforms before general compression: `Delta` and `DoubleDelta` for timestamps and counters, `Gorilla` for floats, `T64`, plus `LZ4` (fast, default) or `ZSTD` (smaller). `LowCardinality(String)` dictionary-encodes repetitive strings, which also speeds up `GROUP BY`.
+
+## MergeTree variants
+
+| Engine | Behaviour during merges |
+|---|---|
+| `ReplacingMergeTree` | keeps the latest row per sorting key (eventual deduplication / upserts) |
+| `SummingMergeTree` | sums numeric columns for rows with the same key |
+| `AggregatingMergeTree` | merges partial aggregate states (`uniqState`, `quantileState`) |
+| `CollapsingMergeTree` / `VersionedCollapsingMergeTree` | cancels rows with sign −1 against +1 to represent updates |
+
+Merges happen **eventually**, so queries may still see duplicates; use `FINAL` (slower) or aggregate in the query.
+
+## Pre-aggregation: materialized views and projections
+
+```sql
+CREATE TABLE daily_country (day Date, country LowCardinality(String), hits UInt64)
+ENGINE = SummingMergeTree ORDER BY (country, day);
+
+CREATE MATERIALIZED VIEW mv_daily_country TO daily_country AS
+SELECT toDate(ts) AS day, country, count() AS hits FROM events GROUP BY day, country;
+```
+
+A ClickHouse materialized view is an **insert trigger**: each block inserted into `events` is transformed and written to the target table. Dashboards then query a tiny pre-aggregated table. **Projections** store alternative sort orders or aggregates inside the same table, chosen automatically by the optimizer.
+
+## Query execution
+
+- Vectorized: operators process **blocks** of column chunks.
+- Highly parallel: a query uses all cores, each processing different granules.
+- Rich SQL plus specialised functions: approximate distinct counts (`uniq`, HyperLogLog-based), quantiles (t-digest), array and map functions, window functions.
+- Joins: the right side is built into an in-memory hash table by default, so put the **smaller** table on the right, or denormalise; large-large joins are a known weak spot compared with MPP warehouses.
+
+## Distribution and replication
+
+- **ReplicatedMergeTree:** replicas coordinate through ClickHouse Keeper (a Raft-based ZooKeeper replacement); inserted parts are fetched by other replicas; merges are coordinated.
+- **Distributed tables:** a virtual table that fans queries out to shards and merges partial results; inserts are routed by a sharding key.
+- **ClickHouse Cloud** and SharedMergeTree separate storage (object storage) from compute.
+
+## Use cases and alternatives
+
+ClickHouse excels at event analytics, observability (logs, traces, metrics at scale), product analytics and real-time dashboards.
+
+| System | Model | Sweet spot |
+|---|---|---|
+| ClickHouse | columnar, MergeTree, self-managed or cloud | fast ad-hoc analytics on huge event tables |
+| DuckDB | embedded, in-process columnar | local analytics, data science, querying Parquet files |
+| Apache Druid / Pinot | real-time ingestion, pre-segmented, indexes | user-facing analytics with high concurrency |
+| Snowflake, BigQuery, Redshift | managed MPP warehouses, separated storage | enterprise BI, large joins, governance |
+| StarRocks / Doris | MPP with strong join performance | warehouse-style joins with low latency |
+
+<KeyPoints>
+- Columnar storage reads only needed columns, compresses similar values well and enables vectorized SIMD execution, at the cost of slow point updates.
+- MergeTree tables write immutable sorted parts per insert and merge them in the background, so inserts must be batched.
+- A sparse primary index over 8,192-row granules skips data based on ORDER BY, which is the key schema decision; skip indexes cover other columns.
+- Replacing, Summing and Aggregating MergeTree variants and insert-triggered materialized views provide deduplication and pre-aggregation.
+- Replicated and Distributed tables scale out; choose between ClickHouse, DuckDB, Druid, Pinot and cloud warehouses by workload.
+</KeyPoints>

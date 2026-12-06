@@ -1,0 +1,147 @@
+---
+title: etcd & ZooKeeper Internals
+description: "How coordination services keep small amounts of critical data consistent: the role of etcd in Kubernetes and ZooKeeper in Kafka and Hadoop, Raft in etcd and ZAB in ZooKeeper, the MVCC key-value store and revisions, watches, leases and ephemeral nodes, implementing leader election, locks and service discovery, consistency guarantees, and operating them safely."
+difficulty: advanced
+tags: [etcd, zookeeper, coordination, raft, consensus, kubernetes, distributed systems]
+---
+
+Most distributed systems need a small, extremely reliable source of truth: who is the leader, which nodes are alive, what's the current configuration, which shard lives where. **Coordination services** provide exactly that: a tiny, strongly consistent, highly available key-value store with notifications. etcd stores all of Kubernetes' state; ZooKeeper coordinated Kafka, HBase and Hadoop for a decade. Background: [consensus and Raft](/distributed-systems/consensus-and-raft), [leader election](/distributed-systems/leader-election-and-coordination), [distributed locks](/distributed-systems/distributed-locks-leases-and-fencing).
+
+## What they're for (and not for)
+
+| Good fit | Bad fit |
+|---|---|
+| configuration and feature switches | large blobs, files |
+| leader election, locks, leases | high-throughput application data |
+| service discovery and membership | analytics or queries |
+| cluster metadata (Kubernetes objects, shard maps) | anything over a few GB in total |
+
+Both keep **all data in memory** (plus disk for durability) and replicate every write through consensus, so writes are relatively slow (milliseconds, bounded by disk fsync and network round trips) and the dataset must stay small. etcd's default storage limit is 2 GB (8 GB recommended maximum).
+
+## etcd
+
+### Raft underneath
+
+An etcd cluster (3 or 5 members) runs **Raft**: one leader; every write is appended to the leader's log, replicated to a majority, committed, then applied to the key-value state machine. A 3-member cluster tolerates one failure; 5 tolerates two. More members means **slower** writes (bigger majorities) without better read scaling, so clusters are rarely larger than 5. Build Raft yourself in [the Raft project](/projects/project-build-raft-consensus).
+
+### The MVCC store
+
+etcd keeps a **revision** counter that increases with every change across the whole keyspace. Every key stores its history:
+
+```text
+key          create_revision  mod_revision  version  value
+/config/a    5                12            3        "v3"
+```
+
+- Data lives in **bbolt** (a B+tree file) keyed by revision, with an in-memory index from key to revisions.
+- You can read a key **at a past revision** and get consistent snapshots of the whole keyspace.
+- **Compaction** discards history older than a chosen revision (the API server compacts every 5 minutes); **defragmentation** returns freed space to the filesystem.
+
+### Watches
+
+Clients **watch** a key or prefix from a revision and receive an ordered stream of changes. Because changes are tied to revisions, a client that disconnects can resume exactly where it left off (unless that revision was compacted, in which case it must re-list). This list-then-watch pattern is how every Kubernetes controller and informer works ([API server, etcd and controllers](/containers/api-server-etcd-and-controllers)).
+
+### Leases
+
+A **lease** has a TTL; keys attached to it are deleted when it expires unless the client keeps sending keep-alives. That's how etcd represents "this process is alive":
+
+```bash
+etcdctl lease grant 10                         # lease 694d… with 10s TTL
+etcdctl put /services/api/10.0.1.5 up --lease=694d…
+etcdctl lease keep-alive 694d…                 # stop this → key disappears in ~10s
+```
+
+### Transactions
+
+Atomic compare-and-swap across keys:
+
+```bash
+etcdctl txn <<'EOF'
+mod("/leader") = "0"
+
+put /leader "node-a"
+
+get /leader
+EOF
+```
+
+`If (compare) Then (ops) Else (ops)` is the primitive for leader election and locks: "create `/leader` only if it doesn't exist, attached to my lease".
+
+### Recipes
+
+The `concurrency` package in the Go client implements:
+
+- **Election:** candidates create keys under a prefix with their lease; the key with the lowest create revision is the leader; others watch the key just before theirs.
+- **Mutex:** the same idea for locks.
+
+**Fencing:** a lock holder can be paused (GC, network) past its lease expiry while another process takes the lock. Use the lock key's **revision as a fencing token** and have the protected resource reject requests with older tokens.
+
+## ZooKeeper
+
+### Data model: znodes
+
+A hierarchical namespace like a filesystem, where every node (znode) can hold small data and children:
+
+```text
+/
+├── kafka/brokers/ids/1        (ephemeral)
+├── election/
+│   ├── n_0000000007           (ephemeral sequential)
+│   └── n_0000000009
+└── config/app                 (persistent)
+```
+
+Node types:
+
+- **Persistent:** stays until deleted.
+- **Ephemeral:** deleted automatically when the creating client's **session** ends (session timeout after missed heartbeats).
+- **Sequential:** ZooKeeper appends a monotonically increasing counter to the name.
+
+**Watches** are one-shot notifications (re-register after each trigger; newer versions add persistent watches).
+
+### ZAB
+
+ZooKeeper replicates with **ZAB** (ZooKeeper Atomic Broadcast), similar in spirit to Raft: a leader orders all writes with a **zxid** (epoch + counter), followers acknowledge, a quorum commits. Writes go through the leader; **reads are served locally by any server**, so they're fast but can be **stale**. Call `sync` before a read when you need the latest value.
+
+### Recipes with ephemeral sequential nodes
+
+**Leader election:**
+
+1. Each candidate creates `/election/n_` as ephemeral sequential.
+2. The smallest sequence number is the leader.
+3. Every other candidate watches **only the node just before its own** (not the leader), avoiding a herd of notifications when the leader dies.
+4. When that node disappears, re-check: if you're now smallest, you lead.
+
+Locks, barriers and queues follow the same pattern; Apache Curator packages them.
+
+## Guarantees compared
+
+| | etcd | ZooKeeper |
+|---|---|---|
+| Consensus | Raft | ZAB |
+| Writes | linearizable | linearizable |
+| Reads | linearizable by default (serializable optional, faster) | sequentially consistent per client; `sync` for latest |
+| Liveness primitive | leases (TTL, keep-alive) | sessions + ephemeral znodes |
+| Notifications | streaming watches with revisions | one-shot (and persistent) watches |
+| API | gRPC, flat keyspace with prefixes | custom protocol, hierarchical znodes |
+| Main users | Kubernetes, CoreDNS, many Go systems | Hadoop, HBase, Solr, older Kafka |
+
+The trend is toward **embedding** consensus instead of depending on an external service: Kafka replaced ZooKeeper with **KRaft** (its own Raft metadata quorum), and ClickHouse built Keeper ([Kafka internals](/infra-internals/kafka-internals)).
+
+## Operating them safely
+
+- **Odd member counts** (3 or 5) across failure domains (availability zones).
+- **Fast disks:** every write waits for fsync on a majority. etcd is very sensitive to disk latency; watch `wal_fsync_duration_seconds` (p99 under ~10 ms) and keep etcd on dedicated SSDs.
+- **Network latency** between members drives write latency; don't stretch a cluster across distant regions.
+- **Backups:** regular snapshots (`etcdctl snapshot save`); practise restores. Losing quorum permanently means restoring from a snapshot.
+- **Keep it small:** compaction and defragmentation for etcd; for Kubernetes, avoid storing huge objects or thousands of events.
+- **Monitor:** leader changes (frequent changes mean an unhealthy cluster), proposal failures, database size, request latency.
+- **Upgrade and replace members one at a time**, never losing quorum.
+
+<KeyPoints>
+- Coordination services store small, critical, strongly consistent data for leader election, locks, configuration, discovery and cluster metadata.
+- etcd replicates a revisioned MVCC key-value store with Raft, offers resumable watches, leases and compare-and-swap transactions.
+- ZooKeeper offers hierarchical znodes with ephemeral and sequential types and one-shot watches, replicated with ZAB; local reads can be stale without sync.
+- Elections and locks use the lowest sequence or create revision, watch only the predecessor, and need fencing tokens to be safe.
+- Run three or five members on fast disks across zones, back up snapshots and watch fsync latency, leader changes and database size.
+</KeyPoints>

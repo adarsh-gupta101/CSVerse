@@ -1,0 +1,156 @@
+---
+title: Iceberg, Delta Lake & Open Table Formats
+description: "How open table formats turn folders of Parquet files into reliable database tables: the problems with plain data lakes, Apache Iceberg's metadata tree of snapshots, manifest lists and manifests, atomic commits with optimistic concurrency, hidden partitioning and partition evolution, schema evolution, time travel, row-level deletes, Delta Lake's transaction log, Apache Hudi, catalogs, and table maintenance."
+difficulty: advanced
+tags: [iceberg, delta lake, hudi, lakehouse, data lake, table formats, big data]
+---
+
+A data lake of Parquet files in S3 is cheap and open, but it isn't a database: two jobs writing at once corrupt it, readers see half-written results, and changing a partition scheme means rewriting everything. **Open table formats** (Apache Iceberg, Delta Lake, Apache Hudi) add a metadata layer that gives lake tables **ACID transactions, schema evolution and time travel**, which is the foundation of the "lakehouse". Background: [data warehouses and lakehouses](/infra-internals/data-warehouse-and-lakehouse), [Parquet](/infra-internals/parquet-and-columnar-file-formats).
+
+## Problems with "a table is a directory"
+
+The Hive-style convention treats a table as all files under a path, partitioned by directories (`dt=2026-12-06/`). That breaks down:
+
+1. **No atomicity:** a job writing 200 files fails after 120; readers see partial data.
+2. **No isolation:** concurrent writers overwrite each other; readers see in-progress writes.
+3. **Slow planning:** listing millions of objects in S3 to find a table's files takes minutes.
+4. **Rigid partitioning:** queries must filter on the partition column explicitly (`WHERE dt = …`, not on the timestamp), and changing the scheme means rewriting the table.
+5. **Schema changes** are fragile: renames and reorders silently misalign columns.
+6. **Updates and deletes** (GDPR erasure, CDC upserts) require rewriting whole partitions.
+
+## Apache Iceberg's design
+
+Iceberg tracks **exactly which files belong to the table** in a tree of metadata files, rather than relying on directory listings:
+
+```text
+catalog: db.events → current metadata pointer
+          │
+          ▼
+metadata.json (v42): schema(s), partition spec(s), sort order, snapshots list, current snapshot id
+          │
+          ▼  snapshot 8812 (a consistent table state)
+manifest list (avro): one entry per manifest + partition summary stats
+          │
+          ▼
+manifests (avro): list of data files + per-file partition values, row counts, column min/max, null counts
+          │
+          ▼
+data files (Parquet/ORC/Avro) + delete files
+```
+
+### Atomic commits
+
+A writer:
+
+1. Writes new data files.
+2. Writes new manifests and a new manifest list describing the resulting snapshot.
+3. Writes a new `metadata.json` that adds the snapshot.
+4. **Atomically swaps the catalog pointer** from the old metadata file to the new one (compare-and-swap).
+
+If another writer committed first, the swap fails; the writer re-reads, checks for conflicts (did they touch the same files or partitions?), and retries. That's **optimistic concurrency** ([concurrency control](/databases/concurrency-control)). Readers always read through one snapshot, so they see either all of a commit or none of it: **snapshot isolation** on object storage.
+
+### Fast planning and file skipping
+
+Query planning reads the manifest list and manifests (small Avro files), not S3 listings. Partition summaries skip whole manifests; per-file column statistics skip files; Parquet statistics then skip row groups inside files. Planning a query over millions of files takes seconds.
+
+### Hidden partitioning and partition evolution
+
+Partitioning is defined as **transforms of columns** in table metadata:
+
+```sql
+CREATE TABLE lake.events (id bigint, ts timestamp, user_id bigint, payload string)
+USING iceberg
+PARTITIONED BY (days(ts), bucket(16, user_id));
+```
+
+- Queries filter on `ts` naturally (`WHERE ts > …`); Iceberg derives which partitions to read. Users never write `WHERE dt = …`.
+- **Partition evolution:** change to `hours(ts)` later; old data keeps its old layout, new data uses the new one, and planning handles both. No rewrite.
+
+### Schema evolution
+
+Columns are tracked by **ID**, not name or position, so add, drop, rename, reorder and widen types (int → long) are safe metadata changes that never resurrect old data under a new name.
+
+### Time travel and rollback
+
+Every commit is a snapshot:
+
+```sql
+SELECT * FROM lake.events FOR TIMESTAMP AS OF '2026-12-01 00:00:00';
+SELECT * FROM lake.events FOR VERSION AS OF 8790;
+CALL system.rollback_to_snapshot('lake.events', 8790);       -- undo a bad write
+```
+
+Useful for reproducible ML training sets, audits and recovering from bad jobs. Branches and tags let you write to an isolated branch and publish atomically (write-audit-publish).
+
+### Row-level updates and deletes
+
+Two strategies, chosen per table and workload:
+
+| Strategy | Write | Read |
+|---|---|---|
+| **Copy-on-write** | rewrite affected data files | fast: just read data files |
+| **Merge-on-read** | write small **delete files** (position deletes or equality deletes; deletion vectors in newer versions) | readers apply deletes while scanning, until compaction merges them |
+
+```sql
+MERGE INTO lake.customers t
+USING updates s ON t.id = s.id
+WHEN MATCHED AND s.op = 'delete' THEN DELETE
+WHEN MATCHED THEN UPDATE SET *
+WHEN NOT MATCHED THEN INSERT *;
+```
+
+Merge-on-read suits frequent small updates (CDC streams); copy-on-write suits read-heavy tables with occasional large updates.
+
+## Delta Lake
+
+Delta Lake (from Databricks, now a Linux Foundation project) reaches similar goals with a **transaction log**:
+
+```text
+table/
+  _delta_log/
+    00000000000000000000.json   {"add": file1}, {"add": file2}, {"metaData": …}
+    00000000000000000001.json   {"remove": file1}, {"add": file3}
+    …
+    00000000000000000010.checkpoint.parquet   (periodic compacted state)
+  part-0000….parquet
+```
+
+- Each commit is a numbered JSON file listing files added and removed; committing means creating the next number **atomically** (put-if-absent, or a coordinating service on object stores without it).
+- The table state is replayed from the latest checkpoint plus subsequent JSON files.
+- Features: ACID, time travel, schema enforcement and evolution, `MERGE`, deletion vectors, **liquid clustering** (adaptive data layout replacing static partitioning), change data feed.
+- **UniForm** writes Iceberg-compatible metadata alongside, so Iceberg readers can read Delta tables.
+
+## Apache Hudi
+
+Hudi (from Uber) focuses on **incremental processing and upserts**: record-level indexes to find which file holds a key, copy-on-write and merge-on-read table types, and incremental queries ("give me records changed since commit X"), making it popular for CDC-heavy pipelines.
+
+## Catalogs
+
+A **catalog** maps table names to current metadata and performs the atomic pointer swap: Hive Metastore, AWS Glue, Nessie (git-like branches for data), JDBC, and the **Iceberg REST catalog** spec, implemented by Polaris, Unity Catalog, Gravitino, Snowflake and others. Catalogs increasingly also handle access control and credential vending.
+
+## Engines
+
+Iceberg and Delta tables are read and written by many engines: Spark, Flink, Trino/Presto, Dremio, DuckDB, ClickHouse, Snowflake, BigQuery, Athena, Redshift, Databricks. That **engine independence** (one copy of data, many engines) is the core promise of the lakehouse.
+
+## Table maintenance
+
+Tables need housekeeping, which managed platforms automate:
+
+- **Compaction:** rewrite small files into larger, sorted ones (streaming ingestion creates many small files).
+- **Expire snapshots:** drop old snapshots (limits time travel) so unreferenced files can be deleted.
+- **Remove orphan files** left by failed writes.
+- **Rewrite manifests** to keep planning fast.
+- **Sort / cluster / Z-order** data by common filter columns to tighten statistics.
+
+```sql
+CALL system.rewrite_data_files(table => 'lake.events', strategy => 'sort', sort_order => 'user_id');
+CALL system.expire_snapshots(table => 'lake.events', older_than => TIMESTAMP '2026-11-01 00:00:00');
+```
+
+<KeyPoints>
+- Plain directory-based lake tables lack atomic commits, isolation, fast planning, flexible partitioning and safe schema changes.
+- Iceberg tracks files in a metadata tree of snapshots, manifest lists and manifests, committing by atomically swapping a catalog pointer with optimistic concurrency.
+- Hidden partitioning with transforms, partition evolution, ID-based schema evolution and time travel come from metadata rather than rewrites.
+- Row-level changes use copy-on-write or merge-on-read delete files; Delta Lake uses a numbered transaction log and Hudi focuses on upserts and incremental reads.
+- Catalogs coordinate commits across engines, and tables need compaction, snapshot expiry, orphan cleanup and clustering.
+</KeyPoints>

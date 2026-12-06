@@ -1,0 +1,154 @@
+---
+title: MySQL & InnoDB Internals
+description: "How MySQL's InnoDB storage engine works: clustered B+tree indexes and secondary indexes, pages and the buffer pool, the redo log and doublewrite buffer, undo logs and MVCC read views, locking with record, gap and next-key locks, the binlog and two-phase commit, replication modes and Group Replication, and the tuning knobs that matter."
+difficulty: advanced
+tags: [mysql, innodb, databases, mvcc, b-tree, replication, internals]
+---
+
+MySQL powers a large share of the web (Facebook, Shopify, GitHub, Uber's early stack), and nearly all of it runs on the **InnoDB** storage engine. InnoDB makes different design choices from PostgreSQL, especially **clustered indexes** and **undo-based MVCC**, and those choices explain much of MySQL's performance behaviour. Compare with [PostgreSQL internals](/infra-internals/postgresql-internals); background: [storage engines](/databases/storage-engines), [MVCC](/databases/mvcc-and-postgres-internals).
+
+## Architecture in one picture
+
+```text
+client ─► connection thread ─► parser ─► optimizer ─► executor
+                                                        │  handler API
+                                                        ▼
+                                  ┌──────────── InnoDB ─────────────────┐
+                                  │ buffer pool (pages, adaptive hash,  │
+                                  │ change buffer) │ lock system │ MVCC │
+                                  │ redo log │ undo logs │ doublewrite  │
+                                  └──────────────────────────────────────┘
+                                  tablespace files (.ibd), redo files
+server layer: binlog (replication, point-in-time recovery)
+```
+
+MySQL separates the **server layer** (SQL parsing, optimisation, the binlog) from pluggable **storage engines**. InnoDB is the default and the only one most people should use.
+
+## Clustered indexes
+
+In InnoDB, **the table is the primary key B+tree**: leaf pages store full rows ordered by primary key.
+
+```text
+PRIMARY KEY B+tree                         secondary index on (email)
+ [  10 | 20  ]                               [ "m…" ]
+  /     |     \                              /       \
+rows 1-9 10-19 20-29  (full rows in leaves)  ("ada@…", pk=12) ("zed@…", pk=3)
+```
+
+Consequences:
+
+- Lookups and range scans by primary key are very fast (one tree traversal, row data right there).
+- **Secondary indexes store the primary key**, not a physical row pointer. A secondary lookup is two traversals: find the PK in the secondary index, then look up the row in the clustered index (a "bookmark lookup"). **Covering indexes** that include all queried columns skip the second step.
+- A **large primary key** (UUID strings) bloats every secondary index.
+- **Random primary keys** (UUIDv4) insert into random leaf pages, causing page splits, poor buffer pool locality and fragmentation. Prefer auto-increment or time-ordered IDs (UUIDv7, ULID) ([unique IDs](/system-design/unique-id-generation)).
+
+Postgres, by contrast, stores rows in an unordered heap and every index points to a physical tuple location.
+
+## Pages and the buffer pool
+
+Data lives in 16 KB **pages** grouped into extents and segments inside tablespace files (one `.ibd` per table by default). The **buffer pool** caches pages in memory with an LRU list split into "young" and "old" sublists, so a single large table scan doesn't evict the hot working set (new pages enter the old sublist and are promoted only if accessed again after a delay).
+
+Size it generously: `innodb_buffer_pool_size` is commonly 50–75% of RAM on a dedicated server. The single most important number to watch is the **buffer pool hit rate**.
+
+Two other memory structures:
+
+- **Change buffer:** changes to secondary index pages that aren't in memory are buffered and merged later, avoiding random reads on write-heavy workloads.
+- **Adaptive hash index:** InnoDB builds hash indexes over hot B+tree pages automatically for faster equality lookups (sometimes disabled under heavy contention).
+
+## Durability: redo log and doublewrite
+
+InnoDB follows **write-ahead logging**:
+
+1. A change modifies the page in the buffer pool (now dirty) and writes a compact **redo record** describing the change to the redo log buffer.
+2. At commit, the redo log is flushed to disk (`innodb_flush_log_at_trx_commit=1` fsyncs on every commit; `2` writes to the OS but fsyncs once a second; `0` is fastest and least safe).
+3. Dirty pages are written to tablespaces later by background flushing (**checkpointing**), which lets the redo log be reused.
+4. After a crash, recovery **replays** redo from the last checkpoint.
+
+**Torn pages:** a 16 KB page write can be interrupted halfway on 4 KB-sector disks. Redo records describe changes, not whole pages, so they can't repair a half-written page. The **doublewrite buffer** writes pages to a separate area first; if a page in the tablespace is torn, recovery restores it from the doublewrite copy. (Postgres solves the same problem with full-page writes in its WAL.)
+
+## MVCC with undo logs
+
+InnoDB keeps the **latest** version of each row in the clustered index; older versions are reconstructed from **undo logs**:
+
+```text
+clustered index row: (id=7, balance=50, trx_id=105, roll_ptr) ──► undo: balance was 80 (trx 98) ──► undo: balance was 100 (trx 90)
+```
+
+Each row has hidden columns: the ID of the transaction that last modified it, and a **roll pointer** to the undo record. A consistent read creates a **read view** (which transactions were active when it started) and follows the undo chain back to the newest version visible to it.
+
+Differences from Postgres:
+
+| | InnoDB | PostgreSQL |
+|---|---|---|
+| Where old versions live | undo logs (separate) | in the table heap as dead tuples |
+| Cleanup | **purge** threads remove undo when no read view needs it | VACUUM removes dead tuples |
+| Cost of long transactions | undo history grows ("history list length"), slowing reads | dead tuples accumulate, table bloat |
+| Updates | in place (plus undo) | new tuple version (HOT updates help) |
+
+Watch **History list length** in `SHOW ENGINE INNODB STATUS`: a long-running transaction (often an idle session in a forgotten `BEGIN`) prevents purge and slowly degrades the whole server.
+
+## Isolation and locking
+
+InnoDB's default isolation level is **REPEATABLE READ** (Postgres defaults to READ COMMITTED). Plain `SELECT`s use the read view (no locks). Locking reads (`SELECT … FOR UPDATE`), updates and deletes take **row locks on index records**:
+
+- **Record lock:** locks an index entry.
+- **Gap lock:** locks the gap between index entries, preventing inserts into it.
+- **Next-key lock:** record plus the gap before it, the default for locking reads in REPEATABLE READ. This is how InnoDB prevents **phantoms**.
+- **Insert intention locks** let concurrent inserts into the same gap at different positions proceed.
+
+```sql
+-- Session A (REPEATABLE READ)
+BEGIN;
+SELECT * FROM orders WHERE amount BETWEEN 100 AND 200 FOR UPDATE;   -- next-key locks on the range
+-- Session B
+INSERT INTO orders (amount) VALUES (150);                           -- blocks until A commits
+```
+
+Practical consequences:
+
+- Locks are taken on **index entries scanned**, so an `UPDATE` with a `WHERE` on an unindexed column scans and locks the whole table. Index your predicates.
+- Gap locks make **deadlocks** more common than in Postgres; InnoDB detects them and rolls back the cheaper transaction. Retry on deadlock errors (1213) and access rows in a consistent order ([deadlocks](/os/deadlocks), [concurrency control](/databases/concurrency-control)).
+- Switching to READ COMMITTED disables most gap locking (fewer deadlocks, phantoms become possible), which many high-throughput users do.
+
+## The binlog and two-phase commit
+
+The **binary log** records changes at the server layer for replication and point-in-time recovery. Formats: `STATEMENT` (SQL text, unsafe for non-deterministic statements), `ROW` (before/after row images, the safe default) and `MIXED`.
+
+Because the redo log (InnoDB) and the binlog (server) are separate, MySQL coordinates them with an internal **two-phase commit**: prepare in InnoDB, write and fsync the binlog, then commit in InnoDB. Recovery uses the binlog to decide whether prepared transactions commit. With `sync_binlog=1` and `innodb_flush_log_at_trx_commit=1` ("double 1"), committed transactions survive crashes and replicas never get ahead of the primary's durable state. **Group commit** batches many transactions' fsyncs together to keep throughput high.
+
+## Replication
+
+- **Asynchronous** (classic): replicas pull binlog events into a relay log and apply them. Fast; a failover can lose the last few transactions.
+- **Semi-synchronous:** commit waits until at least one replica has **received** the event.
+- **GTIDs** (global transaction IDs) identify every transaction, making failover and re-pointing replicas reliable.
+- **Parallel replication** applies independent transactions concurrently on replicas, reducing lag.
+- **Group Replication / InnoDB Cluster:** Paxos-based group communication with automatic failover and optional multi-primary mode ([replication](/databases/replication)).
+
+Large-scale MySQL is often sharded with **Vitess** (YouTube, Slack, GitHub), which adds routing, resharding and connection pooling on top ([sharding](/databases/sharding-and-partitioning)).
+
+## Online schema changes
+
+`ALTER TABLE` on a big table can lock or rebuild it. Options:
+
+- **Instant DDL** (MySQL 8): adding a column at the end or changing defaults is a metadata change.
+- **Online DDL** (`ALGORITHM=INPLACE, LOCK=NONE`) for many index operations.
+- **gh-ost / pt-online-schema-change:** build a shadow table, copy rows in chunks, replay changes from the binlog (gh-ost) or triggers (pt-osc), then swap atomically. The standard tools for large production tables.
+
+## Tuning checklist
+
+| Setting | Why |
+|---|---|
+| `innodb_buffer_pool_size` | biggest lever; fit the working set in memory |
+| `innodb_redo_log_capacity` | larger redo allows smoother checkpointing under heavy writes |
+| `innodb_flush_log_at_trx_commit`, `sync_binlog` | durability versus write latency |
+| `innodb_io_capacity` | match the storage's IOPS so flushing keeps up |
+| `max_connections` + a pooler | each connection is a thread; use ProxySQL or app-side pools |
+| slow query log + `EXPLAIN ANALYZE` | find missing indexes and bad plans ([query optimisation](/databases/query-optimization-and-explain)) |
+
+<KeyPoints>
+- InnoDB stores tables as clustered primary-key B+trees; secondary indexes hold the primary key, so keep keys small and ordered.
+- The buffer pool caches 16 KB pages with a midpoint LRU; the change buffer and adaptive hash index speed up writes and lookups.
+- Durability comes from the redo log with configurable flushing, plus the doublewrite buffer against torn pages.
+- MVCC reconstructs old versions from undo logs; long transactions block purge and grow the history list.
+- REPEATABLE READ uses next-key and gap locks to prevent phantoms, raising deadlock risk; the binlog with two-phase commit drives replication and point-in-time recovery.
+</KeyPoints>

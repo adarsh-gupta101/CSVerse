@@ -1,0 +1,169 @@
+---
+title: Apache Flink & Stateful Stream Processing
+description: "How Apache Flink processes unbounded streams with low latency and exactly-once state: the dataflow model of operators and parallel tasks, keyed state and state backends (heap and RocksDB), event time, watermarks and late data, windows, checkpoints with barrier alignment, savepoints and rescaling, exactly-once sinks with two-phase commit, Flink SQL, and operating Flink in production."
+difficulty: advanced
+tags: [flink, stream processing, event time, watermarks, checkpoints, exactly once, big data]
+---
+
+Batch jobs answer questions about yesterday. **Stream processors** answer them continuously: fraud scores within milliseconds of a card swipe, live dashboards, real-time feature pipelines. Apache Flink is the leading open-source engine for **stateful** stream processing, and its core ideas (event time, watermarks, consistent checkpoints) are the vocabulary of the whole field. Background: [stream processing](/distributed-systems/stream-processing), [batch and stream pipelines](/infra-internals/batch-and-stream-pipelines), [Kafka internals](/infra-internals/kafka-internals).
+
+## The dataflow model
+
+A Flink job is a graph of **operators**: sources, transformations and sinks. Each operator runs as many parallel **subtasks** across **TaskManagers**; a **JobManager** coordinates scheduling, checkpoints and recovery.
+
+```java
+DataStream<Payment> payments = env.fromSource(kafkaSource, watermarks, "payments");
+
+payments
+    .keyBy(Payment::cardId)                                  // partition by key across subtasks
+    .window(TumblingEventTimeWindows.of(Duration.ofMinutes(1)))
+    .aggregate(new SumAmount())                              // per card, per minute
+    .filter(total -> total.amount() > 10_000)
+    .sinkTo(alertsSink);
+```
+
+`keyBy` **shuffles** the stream so all events for one key reach the same subtask, which can keep **state** for that key. Operators that don't need a shuffle are **chained** into the same thread to avoid serialisation.
+
+## State
+
+Stateful operators remember things between events: counts, running sums, the last seen value, open windows, a machine-learning feature vector.
+
+```java
+public class FraudDetector extends KeyedProcessFunction<String, Payment, Alert> {
+    private ValueState<Boolean> sawSmallPayment;
+
+    @Override
+    public void open(OpenContext ctx) {
+        sawSmallPayment = getRuntimeContext().getState(
+            new ValueStateDescriptor<>("small", Types.BOOLEAN));
+    }
+
+    @Override
+    public void processElement(Payment p, Context ctx, Collector<Alert> out) throws Exception {
+        if (Boolean.TRUE.equals(sawSmallPayment.value()) && p.amount() > 500) {
+            out.collect(new Alert(p.cardId()));          // small test charge followed by a large one
+        }
+        sawSmallPayment.update(p.amount() < 1);
+        ctx.timerService().registerEventTimeTimer(p.timestamp() + 60_000);   // forget after 1 minute
+    }
+
+    @Override
+    public void onTimer(long ts, OnTimerContext ctx, Collector<Alert> out) {
+        sawSmallPayment.clear();
+    }
+}
+```
+
+State is **scoped to the current key** automatically. **State backends** decide where it lives:
+
+| Backend | Storage | Good for |
+|---|---|---|
+| HashMap (heap) | Java objects in memory | small state, lowest latency |
+| RocksDB (embedded) | local disk via an LSM tree | large state (hundreds of GB per job), incremental checkpoints |
+
+Flink jobs at large companies keep terabytes of state in RocksDB ([RocksDB](/infra-internals/rocksdb-and-lsm-engines)). Configure **state TTL** so per-key state for inactive keys doesn't grow forever.
+
+## Event time and watermarks
+
+Events arrive **out of order**: mobile devices reconnect, partitions lag, networks delay. Grouping by arrival time (processing time) gives wrong, non-reproducible answers. Flink can use **event time**, the timestamp inside the event.
+
+But how long should a window "08:00–08:01" wait for stragglers? **Watermarks** answer that: a watermark `W(t)` flowing through the stream asserts "no more events with timestamp ≤ t are expected".
+
+```java
+WatermarkStrategy<Payment> watermarks = WatermarkStrategy
+    .<Payment>forBoundedOutOfOrderness(Duration.ofSeconds(10))   // tolerate 10s of disorder
+    .withTimestampAssigner((p, ts) -> p.timestamp())
+    .withIdleness(Duration.ofMinutes(1));                         // idle partitions don't stall progress
+```
+
+```text
+events:     08:00:05  08:00:42  08:00:31  08:01:03  08:00:58 …
+watermark:                        07:59:55 … 08:00:53 … 08:01:00 → window [08:00, 08:01) fires
+```
+
+When the watermark passes a window's end, the window **fires**. Operators with several inputs take the **minimum** watermark of their inputs, so one slow or idle partition holds everything back (hence `withIdleness`).
+
+### Late data
+
+Events behind the watermark are **late**. Options: drop them (default), allow lateness so windows update with corrections (`allowedLateness`), or route them to a **side output** for separate handling. Choosing the out-of-orderness bound is a latency/completeness trade-off.
+
+## Windows
+
+| Window | Example |
+|---|---|
+| Tumbling | fixed, non-overlapping: per minute |
+| Sliding | size 10 min, every 1 min: moving averages |
+| Session | per user, closes after 30 min of inactivity |
+| Global + custom trigger | arbitrary logic, e.g. every 100 events |
+
+Use incremental aggregation (`reduce`, `aggregate`) so windows keep one accumulator rather than buffering every event.
+
+## Checkpoints: exactly-once state
+
+Flink's fault tolerance is based on the **Chandy-Lamport** distributed snapshot algorithm ([distributed snapshots](/distributed-systems/distributed-snapshots-and-global-state)):
+
+1. The JobManager injects a **checkpoint barrier** with ID n into every source. Sources record their position (for example Kafka offsets).
+2. Barriers flow with the data. When an operator has received barrier n on **all** its inputs (alignment), it snapshots its state asynchronously to durable storage (S3/HDFS) and forwards the barrier.
+3. When all sinks acknowledge, checkpoint n is complete.
+
+```text
+source ──[e5][e4][|n|][e3][e2]──► operator    events before the barrier are in snapshot n, after it are not
+```
+
+On failure, Flink restarts the job, restores every operator's state from the latest completed checkpoint and rewinds the sources to the recorded offsets. Each event's effect on **state** is counted exactly once.
+
+Refinements: **incremental checkpoints** (RocksDB uploads only new SST files), **unaligned checkpoints** (barriers overtake buffered data under backpressure, storing in-flight data in the snapshot), and **generic log-based incremental checkpoints** for faster, smaller snapshots.
+
+## Exactly-once end to end
+
+State is exactly-once, but **external effects** (writes to Kafka, databases) can be repeated after a restart. Two approaches:
+
+- **Idempotent sinks:** upserts keyed by a deterministic ID (writing the same row twice is harmless).
+- **Transactional sinks with two-phase commit:** the Kafka sink writes into a Kafka transaction that's **committed only when the checkpoint completes**; on failure, the transaction is aborted. Downstream consumers must read with `isolation.level=read_committed`, and output latency becomes at least the checkpoint interval.
+
+## Savepoints, upgrades and rescaling
+
+A **savepoint** is a manually triggered, portable checkpoint. Workflow for deploying a new version: take a savepoint, stop the job, start the new version from the savepoint. State is organised in **key groups** (the maximum parallelism), so a job can restart with a different parallelism and key groups are redistributed: that's how Flink jobs scale up and down without losing state. Give operators stable **UIDs** so state maps to the right operator after code changes.
+
+## Flink SQL and the Table API
+
+Much streaming logic is easier in SQL:
+
+```sql
+CREATE TABLE payments (
+  card_id STRING, amount DECIMAL(10, 2), ts TIMESTAMP(3),
+  WATERMARK FOR ts AS ts - INTERVAL '10' SECOND
+) WITH ('connector' = 'kafka', 'topic' = 'payments', 'format' = 'json', …);
+
+SELECT card_id, window_start, SUM(amount) AS total
+FROM TABLE(TUMBLE(TABLE payments, DESCRIPTOR(ts), INTERVAL '1' MINUTE))
+GROUP BY card_id, window_start, window_end
+HAVING SUM(amount) > 10000;
+```
+
+Flink SQL supports streaming joins (interval joins, temporal joins against versioned tables), deduplication, top-N and change-data-capture sources, and the same queries can run in batch mode over bounded data.
+
+## Operating Flink
+
+- **Backpressure:** slow operators propagate pressure upstream through bounded buffers; the web UI shows busy and backpressured tasks. Fix the bottleneck operator (often an external call: use async I/O) or add parallelism.
+- **Checkpoint health:** duration, size and alignment time; failing checkpoints mean failing recovery guarantees.
+- **State size growth:** missing TTLs or unbounded keys.
+- **Deployment:** the Flink Kubernetes Operator manages jobs as custom resources, including savepoint-based upgrades.
+- **Kafka lag** on sources tells you whether the job keeps up.
+
+## Flink versus alternatives
+
+| | Model | Notes |
+|---|---|---|
+| Flink | true streaming, event time, large state | the most complete open-source option |
+| Spark Structured Streaming | micro-batches (plus continuous mode) | great if you already run Spark ([Spark](/infra-internals/spark-fundamentals)) |
+| Kafka Streams | library inside your app, state in RocksDB + changelog topics | no cluster to run; Kafka-only |
+| Materialize / RisingWave | streaming SQL databases with incrementally maintained views | SQL-first |
+
+<KeyPoints>
+- Flink runs dataflow graphs of parallel operators; keyBy shuffles events so each key's state lives in one subtask.
+- Keyed state lives on the heap or in RocksDB for large state, with TTLs to bound growth.
+- Event time with watermarks handles out-of-order data; windows fire when the watermark passes, and late data is dropped, updated or side-output.
+- Checkpoint barriers create consistent distributed snapshots, giving exactly-once state; transactional or idempotent sinks extend it end to end.
+- Savepoints enable upgrades and rescaling via key groups; monitor backpressure, checkpoint health, state size and source lag.
+</KeyPoints>

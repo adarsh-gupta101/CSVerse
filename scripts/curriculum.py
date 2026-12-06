@@ -348,9 +348,11 @@ track("go", "Go", "Simple, fast, concurrent: slices, interfaces, goroutines, cha
 track("infra-internals", "Data Systems Internals", "How Redis, Kafka, Postgres, MongoDB, Cassandra, Elasticsearch and Spark work inside.",
   "Under the hood of the systems you use every day: Redis data structures and persistence, Kafka logs and consumer groups, RabbitMQ, PostgreSQL MVCC and tuning, MongoDB, Cassandra, Elasticsearch, Spark and the warehouse and lakehouse.",
   "database", "#dc382d", "Systems", 11.5, [
-  ("Caching & Messaging", ["redis-internals", "redis-patterns-and-use-cases", "kafka-internals", "kafka-in-practice", "rabbitmq-and-message-brokers"]),
-  ("Databases", ["postgresql-internals", "postgresql-performance-tuning", "mongodb-internals", "cassandra-and-wide-column-stores", "elasticsearch-internals"]),
-  ("Big Data", ["spark-fundamentals", "data-warehouse-and-lakehouse", "batch-and-stream-pipelines"]),
+  ("Caching & Messaging", ["redis-internals", "redis-patterns-and-use-cases", "kafka-internals", "kafka-in-practice", "rabbitmq-and-message-brokers", "pulsar-and-nats"]),
+  ("Databases", ["postgresql-internals", "postgresql-performance-tuning", "mongodb-internals", "cassandra-and-wide-column-stores", "elasticsearch-internals", "mysql-innodb-internals", "sqlite-internals", "rocksdb-and-lsm-engines", "dynamodb-internals", "vector-database-internals"]),
+  ("Coordination", ["etcd-and-zookeeper-internals"]),
+  ("Big Data", ["spark-fundamentals", "data-warehouse-and-lakehouse", "batch-and-stream-pipelines", "clickhouse-and-columnar-olap-engines", "flink-and-stateful-stream-processing", "parquet-and-columnar-file-formats", "iceberg-delta-and-table-formats"]),
+  ("Interview Prep", ["data-systems-internals-interview-questions"]),
 ])
 
 track("architecture", "Software Architecture", "Clean architecture, DDD, microservices, API design, gRPC and GraphQL.",
