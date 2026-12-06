@@ -18,10 +18,11 @@ track("dsa", "Data Structures", "Arrays to tries — how data is laid out, and w
   "Every data structure you need, from arrays to segment trees: how it is laid out in memory, what each operation costs, when to use it, and implementations in Java, Python and TypeScript.",
   "boxes", "#6366f1", "Core CS", 2, [
   ("Linear Structures", ["arrays", "strings", "linked-lists", "stacks", "queues-and-deques"]),
-  ("Hashing", ["hash-tables"]),
+  ("Hashing", ["hash-tables", "hash-table-variants-and-collision-strategies"]),
   ("Trees", ["trees", "binary-search-trees", "balanced-trees", "heaps", "tries"]),
   ("Graphs & Sets", ["graphs", "union-find"]),
   ("Advanced", ["segment-and-fenwick-trees", "probabilistic-structures", "lru-cache"]),
+  ("Specialised Structures", ["advanced-heaps-and-priority-queues", "interval-trees-and-range-structures", "suffix-arrays-and-suffix-structures", "spatial-indexes-kd-trees-quadtrees-rtrees", "persistent-and-immutable-data-structures", "text-editor-structures-ropes-gap-buffers-piece-tables"]),
 ])
 
 track("algorithms", "Algorithms", "Complexity, sorting, searching, greedy, DP, graphs, strings and math.",
@@ -39,12 +40,15 @@ track("patterns", "Coding Patterns", "The 20+ patterns behind nearly every codin
   "puzzle", "#f97316", "Interview Prep", 4, [
   ("Start Here", ["how-to-recognize-patterns", "pattern-cheat-sheet"]),
   ("Array & String Patterns", ["two-pointers", "fast-and-slow-pointers", "sliding-window", "prefix-sum", "merge-intervals", "cyclic-sort", "monotonic-stack", "monotonic-deque", "modified-binary-search", "binary-search-on-answer", "line-sweep", "matrix-traversal", "string-and-palindrome-patterns", "math-and-geometry-patterns"]),
-  ("Linked List Patterns", ["in-place-linked-list-reversal"]),
+  ("Array Technique Variations", ["hashing-and-frequency-patterns", "sorting-and-partition-patterns", "sliding-window-advanced-variants", "array-invariants-kadane-and-voting-patterns", "stack-parsing-and-expression-patterns", "simulation-and-implementation-patterns"]),
+  ("Linked List Patterns", ["in-place-linked-list-reversal", "linked-list-patterns-beyond-reversal"]),
   ("Tree & Graph Patterns", ["tree-bfs", "tree-dfs", "graph-patterns", "topological-sort", "union-find-pattern", "trie-pattern", "shortest-path-pattern", "tree-construction-and-bst-patterns"]),
-  ("Heap Patterns", ["two-heaps", "top-k-elements", "k-way-merge"]),
-  ("Search Space Patterns", ["subsets-and-backtracking", "backtracking-permutations-and-constraints", "bitwise-xor", "greedy-pattern"]),
-  ("Design & Randomisation", ["design-data-structure-patterns", "sampling-and-randomization"]),
-  ("Dynamic Programming Patterns", ["knapsack-dp", "dp-on-sequences", "dp-on-grids-and-intervals", "bitmask-dp", "dp-on-trees-and-state-machines"]),
+  ("Advanced Tree & Graph Variations", ["graph-search-variations", "graph-cycles-bipartite-and-connectivity", "advanced-shortest-path-and-mst-variants", "tree-lca-diameter-and-path-patterns", "union-find-advanced-variants"]),
+  ("Heap Patterns", ["two-heaps", "top-k-elements", "k-way-merge", "heap-scheduling-and-greedy-heap-patterns"]),
+  ("Search Space Patterns", ["subsets-and-backtracking", "backtracking-permutations-and-constraints", "bitwise-xor", "greedy-pattern", "greedy-variations-and-exchange-arguments", "bit-manipulation-patterns", "divide-and-conquer-patterns", "game-theory-and-minimax-patterns"]),
+  ("Math, Ranges & Strings", ["number-theory-and-combinatorics-patterns", "range-query-and-offline-patterns", "string-matching-kmp-z-and-automata-patterns"]),
+  ("Design & Randomisation", ["design-data-structure-patterns", "sampling-and-randomization", "concurrency-interview-problems"]),
+  ("Dynamic Programming Patterns", ["knapsack-dp", "dp-on-sequences", "dp-on-grids-and-intervals", "bitmask-dp", "dp-on-trees-and-state-machines", "dp-subsequence-partition-and-decision-patterns", "dp-string-matching-and-edit-patterns", "dp-optimization-techniques"]),
 ])
 
 track("design-patterns", "Design Patterns & OOP", "OOP, SOLID and all the GoF patterns with real-world code.",
