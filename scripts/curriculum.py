@@ -94,10 +94,11 @@ track("system-design", "System Design", "Scale from one server to millions of us
 track("coa", "Computer Architecture", "Logic gates to multicore CPUs — how hardware executes your code.",
   "Computer Organization & Architecture from the transistor up: logic and arithmetic circuits, number formats, instruction sets and assembly, the datapath, pipelining, caches, virtual memory, I/O and parallel hardware.",
   "chip", "#ef4444", "Systems", 7, [
-  ("Digital Logic", ["logic-gates-and-circuits", "sequential-circuits", "computer-arithmetic", "floating-point"]),
-  ("The Processor", ["cpu-architecture", "instruction-set-architecture", "assembly-language", "datapath-and-control", "pipelining"]),
-  ("Memory", ["memory-hierarchy", "cache-memory", "virtual-memory-hardware"]),
+  ("Digital Logic", ["number-systems-and-data-representation", "boolean-algebra-and-karnaugh-maps", "logic-gates-and-circuits", "sequential-circuits", "computer-arithmetic", "floating-point", "verilog-and-hardware-description"]),
+  ("The Processor", ["cpu-architecture", "instruction-set-architecture", "assembly-language", "risc-v-assembly-programming", "datapath-and-control", "pipelining", "pipeline-hazards-in-depth", "performance-metrics-and-benchmarking"]),
+  ("Memory", ["memory-hierarchy", "cache-memory", "main-memory-and-dram", "virtual-memory-hardware", "storage-devices-hdd-and-ssd"]),
   ("Beyond the Core", ["io-and-interrupts", "parallelism-and-multicore", "gpus-and-accelerators"]),
+  ("Practice", ["coa-numerical-problems", "coa-interview-questions"]),
 ])
 
 track("cpu-gpu", "CPUs & GPUs", "Inside modern CPUs and GPUs — microarchitecture, caches, SIMD, CUDA, tensor cores and accelerators.",
