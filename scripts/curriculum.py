@@ -112,13 +112,13 @@ track("cpu-gpu", "CPUs & GPUs", "Inside modern CPUs and GPUs — microarchitectu
 track("os", "Operating Systems", "Processes, threads, scheduling, memory, file systems and concurrency.",
   "What the operating system does for every program you run: processes and threads, CPU scheduling, synchronisation and deadlocks, virtual memory and paging, file systems, I/O, and virtualisation.",
   "terminal", "#22c55e", "Systems", 8, [
-  ("Basics", ["what-is-an-os", "system-calls-and-kernel"]),
+  ("Basics", ["what-is-an-os", "system-calls-and-kernel", "kernel-architectures-monolithic-micro-and-unikernels"]),
   ("Processes & Threads", ["processes", "threads", "cpu-scheduling", "inter-process-communication"]),
-  ("Concurrency", ["synchronization", "classic-sync-problems", "deadlocks"]),
+  ("Concurrency", ["synchronization", "classic-sync-problems", "deadlocks", "kernel-synchronization-rcu-and-lock-free"]),
   ("Memory", ["memory-management", "paging-and-virtual-memory", "page-replacement"]),
   ("Unix in Practice", ["signals-pipes-and-the-unix-process-model", "memory-allocators-malloc-and-slab"]),
-  ("Storage & I/O", ["file-systems", "io-systems-and-disks", "mmap-page-cache-and-file-io", "io-multiplexing-select-epoll-and-io-uring"]),
-  ("Modern OS", ["virtualization-and-containers", "linux-internals"]),
+  ("Storage & I/O", ["file-systems", "io-systems-and-disks", "mmap-page-cache-and-file-io", "io-multiplexing-select-epoll-and-io-uring", "crash-consistency-and-journaling"]),
+  ("Modern OS", ["virtualization-and-containers", "linux-internals", "os-security-protection-and-sandboxing", "real-time-and-embedded-operating-systems"]),
 ])
 
 track("networks", "Computer Networks", "From cables to HTTP/3: how data crosses the internet.",

@@ -1,0 +1,142 @@
+---
+title: Kernel Synchronization, RCU & Lock-Free Techniques
+description: "How kernels and high-performance systems synchronise on many cores: spinlocks vs sleeping locks, interrupt context, per-CPU data, reader-writer locks and their scaling problems, seqlocks, Read-Copy-Update (RCU) in depth, atomic operations and compare-and-swap, lock-free stacks and the ABA problem, safe memory reclamation, and futexes."
+difficulty: advanced
+tags: [operating systems, kernel, synchronization, rcu, spinlock, lock-free, cas, aba problem, futex, per-cpu]
+---
+
+User-space programs usually reach for a mutex. A kernel running on 128 cores, with interrupts arriving at any moment and some code paths that must never sleep, needs a wider toolbox. The same techniques now appear in databases, runtimes and high-performance user-space libraries. This lesson builds on [Synchronization](/os/synchronization) and [Memory Ordering & Atomics on Hardware](/cpu-gpu/memory-ordering-and-atomics-on-hardware).
+
+## Contexts: who can sleep?
+
+Kernel code runs in different contexts:
+
+- **Process context** (a system call on behalf of a task): may **sleep**, by blocking on I/O or waiting for a mutex.
+- **Interrupt context** (hard IRQ handlers, softirqs, tasklets): must **not sleep**, because there is no task to put to sleep and nothing would wake it.
+
+This splits locks into two families:
+
+| Lock | Waiting strategy | Usable in interrupt context | Use when |
+|---|---|---|---|
+| **Spinlock** | busy-waits on the CPU | yes (with interrupts disabled if the IRQ handler takes it too) | critical sections are very short, or sleeping is not allowed |
+| **Mutex / semaphore** | sleeps; the scheduler runs something else | no | sections may be long or may block |
+
+A classic deadlock: process code holds spinlock L, an interrupt arrives on the same CPU, and its handler tries to take L, spinning forever. Hence `spin_lock_irqsave()`, which disables local interrupts while holding the lock. The rule is also never to sleep while holding a spinlock.
+
+## Avoid sharing: per-CPU data
+
+The fastest lock is no lock. Kernels keep many counters and caches **per CPU**: each core updates its own copy with preemption disabled, and readers sum the copies when needed (statistics, slab allocator caches, network counters). It's the same idea as sharded counters in user space ([Cache Coherence & False Sharing](/cpu-gpu/cache-coherence-and-false-sharing)).
+
+## Reader-writer locks and why they disappoint
+
+A reader-writer lock allows many concurrent readers or one writer. That sounds perfect for read-mostly data, but every reader still **writes** to the lock word (to increment the reader count). That cache line bounces between cores, so on many-core machines rwlocks can scale *worse* than you'd expect, even with zero writers. Writers can also starve.
+
+## Seqlocks: optimistic readers
+
+For small data that's read often and written rarely (the kernel's time-of-day, for example):
+
+```c
+// writer
+write_seqlock(&lock);     // seq becomes odd
+update_data();
+write_sequnlock(&lock);   // seq becomes even again
+
+// reader: never blocks the writer, retries if a write overlapped
+unsigned seq;
+do {
+    seq = read_seqbegin(&lock);       // wait for even, remember it
+    copy = data;                      // may read a torn value…
+} while (read_seqretry(&lock, seq));  // …so retry if seq changed
+```
+
+Readers write nothing shared, so they scale perfectly. But data read during a write may be inconsistent, so it must be safe to read garbage and discard it. Seqlocks can't protect pointers that might be freed mid-read.
+
+## RCU: Read-Copy-Update
+
+**RCU** is the Linux kernel's signature technique for read-mostly data structures (routing tables, the dentry cache, module lists). There are tens of thousands of uses in the kernel.
+
+- **Readers** take no locks and write nothing shared. They just mark a read-side critical section, which on non-preemptible kernels compiles to *nothing*.
+- **Writers** never modify data in place. They **copy** the element, modify the copy, and atomically **publish** the new pointer. Readers see either the old version or the new one, never a mix.
+- The old version can't be freed immediately, because readers might still hold it. The writer waits for a **grace period**: until every CPU has passed through a quiescent state (a context switch, for instance), which proves no pre-existing reader remains. Then the old version is freed.
+
+```c
+struct config { int timeout; char name[32]; };
+struct config __rcu *global_cfg;
+
+// Reader: extremely cheap
+rcu_read_lock();
+struct config *c = rcu_dereference(global_cfg);   // includes the needed memory-ordering
+use(c->timeout);
+rcu_read_unlock();
+
+// Writer (writers still serialise among themselves with a normal lock)
+struct config *newc = kmalloc(sizeof *newc, GFP_KERNEL);
+spin_lock(&cfg_lock);
+struct config *old = rcu_dereference_protected(global_cfg, lockdep_is_held(&cfg_lock));
+*newc = *old;  newc->timeout = 30;                 // copy + update
+rcu_assign_pointer(global_cfg, newc);              // publish (release semantics)
+spin_unlock(&cfg_lock);
+synchronize_rcu();                                 // wait for pre-existing readers to finish
+kfree(old);                                        // or call_rcu() to free asynchronously
+```
+
+```text
+time ─────────────────────────────────────────────────────────────►
+reader 1:  [── sees old ──]
+reader 2:          [──── sees old ────]
+publish new ptr:        ▲
+reader 3:                   [── sees new ──]
+grace period:           |───────────────────| ← ends when readers 1,2 are done
+free old:                                    ▲
+```
+
+The trade-offs:
+
+- Writes are expensive (copying, plus waiting or deferring frees), and memory use is temporarily higher.
+- Readers may see slightly stale data, which is fine for routing tables, not for bank balances.
+- User-space RCU (liburcu) exists, and similar ideas (epoch-based reclamation, hazard pointers) power concurrent data structures in databases and in Rust crates like crossbeam.
+
+## Atomics and compare-and-swap
+
+Lock-free algorithms are built on atomic read-modify-write instructions: fetch-and-add and **compare-and-swap (CAS)**: "if the value is still X, set it to Y, atomically; tell me whether it worked".
+
+```c
+// Lock-free stack push (Treiber stack)
+void push(struct stack *s, struct node *n) {
+    struct node *old;
+    do {
+        old = atomic_load(&s->top);
+        n->next = old;
+    } while (!atomic_compare_exchange_weak(&s->top, &old, n));   // retry if someone else changed top
+}
+```
+
+**Lock-free** means that some thread always makes progress, even if others are paused (a preempted thread can't block everyone, unlike a lock holder). **Wait-free** means every thread finishes in a bounded number of steps, which is stronger and rarer.
+
+### The ABA problem
+
+A pop reads `top = A` (with `A->next = B`) and gets preempted. Another thread pops A, pops B, then pushes A back. Now top is A again, but `A->next` is no longer B. The first thread's CAS(top, A, B) **succeeds** because top "still" equals A, and the stack is corrupted. Fixes:
+
+- **Tagged pointers / version counters**: CAS a (pointer, counter) pair with double-width CAS, so a reused pointer has a different tag.
+- **Safe memory reclamation**: don't reuse or free a node while any thread might hold a reference. That means hazard pointers, epoch-based reclamation or RCU, or a garbage collector (the ABA problem largely disappears in Java and Go).
+- **LL/SC** (load-linked/store-conditional on ARM and RISC-V) fails if the location was written at all, even with the same value.
+
+Lock-free code is notoriously hard to get right: memory ordering, reclamation and progress all interact. Prefer proven libraries (java.util.concurrent, crossbeam, folly, liburcu) and test with model checkers (Loom, CDSChecker, TLA+).
+
+## Futexes: how user-space locks become cheap
+
+User-space mutexes (pthread, Go and Rust locks) are built on the Linux **futex** ("fast user-space mutex"):
+
+- **Uncontended**: acquire and release with a single atomic CAS on a user-space integer, with **no system call**.
+- **Contended**: the waiter calls `futex(FUTEX_WAIT, addr, expected)`, and the kernel puts it to sleep only if the value is still `expected` (avoiding lost wake-ups). The releaser calls `FUTEX_WAKE`.
+- Adaptive mutexes **spin briefly** before sleeping, betting the holder will release soon.
+
+That's why uncontended locks cost about 20 ns and contended ones microseconds. **Contention** is the real cost, not locking itself ([Threads](/os/threads)).
+
+<KeyPoints>
+- Kernel code in interrupt context can't sleep, so it uses spinlocks (with IRQs disabled when shared with handlers); sleeping mutexes are for process context.
+- Avoid sharing with per-CPU data; reader-writer locks scale poorly because readers still write the lock's cache line.
+- Seqlocks give optimistic, retry-on-conflict readers for small, rarely written data; they can't protect freed pointers.
+- RCU readers take no locks; writers copy, update, publish a pointer, and free the old version after a grace period, ideal for read-mostly kernel structures.
+- CAS-based lock-free structures guarantee progress but face ABA and reclamation problems (tags, hazard pointers, epochs, RCU); futexes make uncontended user-space locks syscall-free.
+</KeyPoints>

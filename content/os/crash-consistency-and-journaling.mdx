@@ -1,0 +1,122 @@
+---
+title: Crash Consistency & Journaling
+description: "What happens when power fails mid-write: the crash-consistency problem, fsck, journaling (data vs ordered vs metadata modes in ext4), copy-on-write file systems (ZFS, Btrfs), log-structured designs, fsync semantics and the rename trick, write barriers and disk caches, and how applications and databases achieve durability."
+difficulty: advanced
+tags: [operating systems, file systems, journaling, crash consistency, fsync, ext4, zfs, btrfs, durability, copy-on-write]
+---
+
+Appending one block to a file touches several on-disk structures: the **data block**, the **inode** (size, block pointers) and the **free-space bitmap**. The disk writes them one at a time, in an order the OS doesn't fully control. If power fails between writes, the file system is left **inconsistent**. Every serious file system needs a strategy for this, and every application that cares about its data needs to understand the guarantees it actually gets. Background: [File Systems](/os/file-systems), [I/O Systems & Disks](/os/io-systems-and-disks).
+
+## The crash-consistency problem
+
+Appending a block requires three writes: the bitmap (B), the inode (I) and the data block (D). With a crash after only some of them:
+
+| Persisted | Result |
+|---|---|
+| D only | data written but unreachable: as if the write never happened (fine) |
+| I only | inode points to a block containing **garbage** (old data, possibly someone else's), and the bitmap says it's free |
+| B only | a block is marked used but nothing references it: a **space leak** |
+| I + B | metadata consistent, but the block contains garbage |
+| I + D | the inode points to the data, but the bitmap says free, so the block could be **allocated twice** later |
+| B + D | an orphan block: leak |
+
+## Approach 1: fsck
+
+Let inconsistencies happen, then repair them at boot with a **file system checker** that scans all metadata: rebuild bitmaps from inodes, fix link counts, move orphans to `lost+found`. Problems:
+
+- It's **slow**: proportional to the size of the file system, which means hours for multi-terabyte volumes.
+- It can make metadata *consistent*, but it can't tell whether the data is *correct* (the "inode points to garbage" case).
+
+## Approach 2: journaling (write-ahead logging)
+
+Before updating structures in place, write a description of the update to a **journal** (a log area). After a crash, **replay** committed transactions and discard incomplete ones. This is the same idea as a database WAL ([Storage Engines](/databases/storage-engines)).
+
+```text
+1. Journal write:   TxBegin | I' | B' | D'      (write to the log)
+2. Journal commit:  TxEnd                       (only after step 1 is durable — this makes the tx atomic)
+3. Checkpoint:      write I', B', D' to their real locations
+4. Free:            mark the journal space reusable
+
+Crash before TxEnd is durable → transaction ignored on replay (as if it never happened)
+Crash after TxEnd             → replay copies I', B', D' to their locations (idempotent)
+```
+
+Recovery is fast, because it reads only the journal. The commit block must not reach disk before the rest of the transaction, so file systems use **write barriers or cache flushes** between steps 1 and 2. (Newer designs checksum the transaction so the commit can be written together with the rest.)
+
+### Journaling modes (ext4)
+
+Writing every data block twice (journal and then real location) halves write bandwidth, so most systems journal only **metadata**:
+
+| Mode | Journaled | Guarantee | Cost |
+|---|---|---|---|
+| `data=journal` | metadata + data | strongest | data written twice |
+| `data=ordered` (**default**) | metadata only, but **data blocks are written before** the metadata commits | no pointers to garbage after a crash | moderate |
+| `data=writeback` | metadata only, no ordering | metadata consistent, but files may contain stale data after a crash | fastest |
+
+Ordered mode's rule, "write the data, then commit the metadata that points to it", fixes the dangerous "inode points to garbage" case without double-writing data. NTFS, XFS and ext4 all journal metadata. XFS and ext4 also use **delayed allocation**, which choose block locations at flush time. That helps performance but famously widened the window in which newly written files could appear empty after a crash, until applications learned to fsync.
+
+## Approach 3: copy-on-write (CoW)
+
+ZFS, Btrfs, APFS and WAFL **never overwrite live data**. An update writes new copies of the changed blocks, then new copies of every pointer block up to the root, and finally atomically switches the **superblock or uberblock** to point at the new tree:
+
+```text
+old root ──► A ──► [d1] [d2]                 new root ──► A' ──► [d1] [d2']
+                                         (atomic root switch; old tree still intact until freed)
+```
+
+- The file system is always consistent on disk, so there's no fsck and no journal replay for metadata.
+- **Snapshots are nearly free**: keep the old root.
+- **Checksums** in parent pointers detect silent corruption (bit rot), and ZFS can self-heal from redundant copies.
+- The costs are fragmentation and write amplification for random small overwrites, which matters for databases on CoW file systems. ZFS adds an intent log (ZIL) for fast synchronous writes.
+
+Log-structured file systems (LFS, and F2FS for flash) take the idea further: all writes are appended sequentially to a log, which needs cleaning (garbage collection). That's similar to [LSM trees](/projects/project-lsm-tree-key-value-store).
+
+## What applications actually get: fsync
+
+The file system keeps *itself* consistent. **Your file's contents** are another matter. `write()` only copies data into the [page cache](/os/mmap-page-cache-and-file-io); the kernel flushes it seconds later. To make data durable:
+
+- `fsync(fd)` flushes the file's data **and** metadata to stable storage, and asks the device to flush its volatile cache.
+- `fdatasync(fd)` skips metadata not needed to read the data (such as mtime), which makes it cheaper.
+- A **new file's directory entry** is in the directory, not the file, so you must also `fsync` the **directory** for the creation or rename to be durable.
+
+### The atomic-replace pattern
+
+```python
+import os
+
+def atomic_write(path, data: bytes):
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    try:
+        os.write(fd, data)
+        os.fsync(fd)                      # 1. the new contents are durable
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)                 # 2. rename is atomic: readers see old or new, never partial
+    dfd = os.open(os.path.dirname(path) or ".", os.O_RDONLY)
+    try:
+        os.fsync(dfd)                     # 3. the rename itself is durable
+    finally:
+        os.close(dfd)
+```
+
+Skipping step 1 risks the "zero-length file after a crash" problem. Skipping step 3 risks the old file coming back after a crash.
+
+### fsync is harder than it looks
+
+- **"fsyncgate" (2018)**: PostgreSQL discovered that on Linux, if writeback fails (an I/O error), the kernel may mark the dirty pages clean and report the error only once. A *retried* fsync then succeeds even though the data was lost. The fix in Postgres was to **panic and recover from the WAL** on fsync failure, rather than retry.
+- Some devices **lie** about flushing (consumer SSDs and USB enclosures without power-loss protection, or a disabled cache flush). Enterprise SSDs have capacitors to flush on power loss.
+- macOS `fsync` doesn't flush the drive cache; use `fcntl(F_FULLFSYNC)`.
+- `O_DIRECT` bypasses the page cache but still needs fsync or `O_DSYNC` for durability.
+
+## How databases do it
+
+Databases don't trust file-system journaling for their own consistency. They run their **own WAL**: append log records, fsync the log at commit (group commit batches many transactions into one fsync), and write data pages lazily. On recovery they replay the log (the ARIES-style redo/undo approach). Torn-page protection handles 8 KB database pages straddling 4 KB device atomicity: PostgreSQL writes full page images to the WAL after each checkpoint, and InnoDB uses a doublewrite buffer ([Transactions & ACID](/databases/transactions-and-acid)).
+
+<KeyPoints>
+- One logical update touches several blocks (data, inode, bitmap); a crash between writes leaves leaks, double allocations or pointers to garbage.
+- fsck repairs after the fact but is slow and can't validate data; journaling writes intent to a log, commits it, then checkpoints, so recovery just replays the log.
+- ext4's default ordered mode journals metadata but writes data first, avoiding garbage pointers without double-writing data.
+- Copy-on-write file systems (ZFS, Btrfs, APFS) never overwrite live blocks and switch roots atomically, giving cheap snapshots and checksums at some write-amplification cost.
+- Applications must fsync files and directories (write tmp, fsync, rename, fsync dir); fsync errors are subtle, so databases use their own WAL, group commit and torn-page protection.
+</KeyPoints>
