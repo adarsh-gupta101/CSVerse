@@ -385,10 +385,11 @@ track("theory", "Math & Theory", "Discrete math, probability, automata, computab
 track("git", "Git & GitHub", "From your first commit to internals, branching, recovery, team workflows, hooks and large repositories.",
   "Master Git end to end: fundamentals, how Git stores data (objects, refs, the index), branching, merging and rebasing, undoing mistakes and recovering lost work, pull requests and GitHub workflows, hooks and automation, bisect, worktrees, submodules, LFS and monorepos, plus interview scenarios.",
   "git", "#f05133", "Engineering Practice", 24.5, [
-  ("Getting Started", ["git-fundamentals-hands-on", "git-internals-objects-and-refs"]),
-  ("Everyday Git", ["branching-merging-and-rebasing", "undoing-changes-and-recovering-work"]),
-  ("Teams and Automation", ["git-collaboration-and-github-workflows", "git-hooks-and-automation"]),
-  ("Advanced", ["advanced-git-bisect-worktrees-submodules-and-lfs", "git-interview-questions"]),
+  ("Getting Started", ["git-fundamentals-hands-on", "git-configuration-aliases-and-productivity", "git-internals-objects-and-refs"]),
+  ("Everyday Git", ["branching-merging-and-rebasing", "git-log-diff-and-history-search", "undoing-changes-and-recovering-work"]),
+  ("History & Merging in Depth", ["interactive-rebase-and-clean-history", "resolving-merge-conflicts-in-depth", "how-git-merge-and-diff-work"]),
+  ("Teams and Automation", ["git-collaboration-and-github-workflows", "git-remotes-fetch-push-and-refspecs", "branching-strategies-in-depth", "git-hooks-and-automation", "git-security-signing-and-secrets"]),
+  ("Advanced", ["advanced-git-bisect-worktrees-submodules-and-lfs", "monorepos-and-scaling-git", "git-troubleshooting-scenarios-lab", "git-interview-questions"]),
 ])
 
 track("software-engineering", "Engineering Practice", "SDLC, agile, testing, code review, versioning and debugging.",
