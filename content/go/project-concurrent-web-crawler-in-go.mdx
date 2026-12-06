@@ -1,0 +1,357 @@
+---
+title: "Project: A Concurrent Web Crawler in Go"
+description: "Build a polite, concurrent web crawler step by step: a bounded worker pool with a shared frontier, URL normalisation and deduplication, HTML link extraction, depth limits, per-host rate limiting and robots.txt, context-based cancellation and timeouts, graceful shutdown, collecting results, testing with httptest, and extensions toward a distributed crawler."
+difficulty: intermediate
+tags: [go, project, web crawler, concurrency, worker pool, rate limiting, goroutines, channels]
+---
+
+A web crawler is a classic Go project because it exercises everything Go's concurrency is good at: many slow network calls in parallel, a shared work queue, deduplication, rate limiting, cancellation and clean shutdown. We'll build a crawler that stays within one site, respects limits, and stops cleanly. Background: [Go Concurrency Patterns](/go/go-concurrency-patterns), [HTTP Clients & Resilience](/go/http-clients-and-resilience-in-go). For the large-scale design see [Design a Web Crawler](/system-design/design-web-crawler).
+
+## Requirements
+
+- Start from a seed URL, follow links on the **same host**, up to a maximum **depth** and **page count**.
+- Fetch pages **concurrently** with at most N workers.
+- Never fetch the same URL twice.
+- Be polite: limit requests per second, respect robots.txt, set a User-Agent, and use timeouts.
+- Stop on Ctrl-C or when limits are reached, without leaking goroutines.
+- Output each page's URL, status and title.
+
+## Design
+
+```text
+             ┌──────────── frontier (channel of tasks) ◄────────────┐
+seed ──►     │                                                      │ new links
+             ▼                                                      │
+     [worker 1] [worker 2] ... [worker N]  ── fetch ── parse ── filter/dedupe
+             │
+             └──► results channel ──► printer
+```
+
+The tricky part is knowing when the crawl is **finished**: workers both consume and produce tasks, so the queue being momentarily empty doesn't mean we're done. We track **outstanding tasks** with a counter (a `sync.WaitGroup`): incremented when a task is queued, decremented when it's fully processed. When it reaches zero, no more work can appear.
+
+## Core types
+
+```go
+package crawler
+
+type Task struct {
+    URL   string
+    Depth int
+}
+
+type Result struct {
+    URL    string
+    Status int
+    Title  string
+    Links  int
+    Err    error
+}
+
+type Config struct {
+    Workers   int
+    MaxDepth  int
+    MaxPages  int
+    RatePerSec float64
+    UserAgent string
+}
+```
+
+## URL normalisation and deduplication
+
+Different strings can name the same page (`HTTP://Example.com/a/`, `http://example.com/a/#top`). Normalise before deduplicating:
+
+```go
+func normalize(base *url.URL, href string) (string, bool) {
+    u, err := base.Parse(strings.TrimSpace(href))     // resolves relative links
+    if err != nil {
+        return "", false
+    }
+    if u.Scheme != "http" && u.Scheme != "https" {
+        return "", false                              // skip mailto:, javascript:, etc.
+    }
+    u.Fragment = ""
+    u.Host = strings.ToLower(u.Host)
+    if u.Path == "" {
+        u.Path = "/"
+    }
+    return u.String(), true
+}
+
+func sameHost(base *url.URL, raw string) bool {
+    u, err := url.Parse(raw)
+    return err == nil && strings.EqualFold(u.Host, base.Host)
+}
+
+func mustParse(raw string) *url.URL {
+    u, err := url.Parse(raw)
+    if err != nil {
+        panic(err)                                    // only called on URLs we produced ourselves
+    }
+    return u
+}
+
+type seenSet struct {
+    mu   sync.Mutex
+    seen map[string]struct{}
+}
+
+// add returns true if the URL was not seen before
+func (s *seenSet) add(u string) bool {
+    s.mu.Lock()
+    defer s.mu.Unlock()
+    if _, ok := s.seen[u]; ok {
+        return false
+    }
+    s.seen[u] = struct{}{}
+    return true
+}
+```
+
+## Extracting links
+
+Use a real HTML tokenizer, not regexes:
+
+```go
+import "golang.org/x/net/html"
+
+func extract(r io.Reader) (title string, links []string) {
+    z := html.NewTokenizer(r)
+    inTitle := false
+    for {
+        switch z.Next() {
+        case html.ErrorToken:
+            return title, links                      // io.EOF or a parse error: done
+        case html.StartTagToken, html.SelfClosingTagToken:
+            name, hasAttr := z.TagName()
+            switch string(name) {
+            case "a":
+                for hasAttr {
+                    var key, val []byte
+                    key, val, hasAttr = z.TagAttr()
+                    if string(key) == "href" {
+                        links = append(links, string(val))
+                    }
+                }
+            case "title":
+                inTitle = true
+            }
+        case html.TextToken:
+            if inTitle {
+                title = strings.TrimSpace(string(z.Text()))
+                inTitle = false
+            }
+        }
+    }
+}
+```
+
+## The crawler
+
+```go
+type Crawler struct {
+    cfg     Config
+    client  *http.Client
+    limiter *rate.Limiter                 // golang.org/x/time/rate
+    seen    *seenSet
+    pages   atomic.Int64
+}
+
+func New(cfg Config) *Crawler {
+    return &Crawler{
+        cfg:     cfg,
+        client:  &http.Client{Timeout: 10 * time.Second},
+        limiter: rate.NewLimiter(rate.Limit(cfg.RatePerSec), 1),
+        seen:    &seenSet{seen: map[string]struct{}{}},
+    }
+}
+
+func (c *Crawler) Run(ctx context.Context, seed string) (<-chan Result, error) {
+    base, err := url.Parse(seed)
+    if err != nil {
+        return nil, err
+    }
+    ctx, cancel := context.WithCancel(ctx)
+
+    tasks := make(chan Task, 1024)
+    results := make(chan Result)
+    var pending sync.WaitGroup                         // outstanding tasks
+
+    // accept applies the filters synchronously; it never blocks
+    accept := func(t Task) bool {
+        if t.Depth > c.cfg.MaxDepth || !c.seen.add(t.URL) {
+            return false
+        }
+        return c.pages.Add(1) <= int64(c.cfg.MaxPages)  // page budget
+    }
+    // send delivers an accepted task; pending was already incremented by the caller
+    send := func(t Task) {
+        select {
+        case tasks <- t:
+        case <-ctx.Done():
+            pending.Done()                             // dropped because we're shutting down
+        }
+    }
+
+    var workers sync.WaitGroup
+    for range c.cfg.Workers {
+        workers.Go(func() {                             // Go 1.25; use Add/Done on older versions
+            for t := range tasks {
+                res, links := c.fetch(ctx, t)
+                select {
+                case results <- res:
+                case <-ctx.Done():
+                }
+                for _, href := range links {
+                    u, ok := normalize(mustParse(t.URL), href)
+                    if !ok || !sameHost(base, u) {
+                        continue
+                    }
+                    if next := (Task{URL: u, Depth: t.Depth + 1}); accept(next) {
+                        pending.Add(1)                 // BEFORE this task's Done below
+                        go send(next)                  // never block a worker on a full queue
+                    }
+                }
+                pending.Done()
+            }
+        })
+    }
+
+    go func() {
+        defer close(results)
+        if seedTask := (Task{URL: base.String(), Depth: 0}); accept(seedTask) {
+            pending.Add(1)
+            go send(seedTask)
+        }
+        allDone := make(chan struct{})
+        go func() { pending.Wait(); close(allDone) }()
+        select {
+        case <-allDone:                                // all work finished
+        case <-ctx.Done():                             // cancelled: let in-flight tasks drain quickly
+            <-allDone
+        }
+        cancel()
+        close(tasks)                                   // safe: no send can still be pending
+        workers.Wait()
+    }()
+    return results, nil
+}
+```
+
+A few design decisions explained:
+
+- **Termination detection**: `pending` counts tasks that are queued or being processed. A worker increments it for each new child task **before** marking its own task done, so the count can't touch zero while work is still being discovered. When it reaches zero, nothing can produce more work.
+- **Sending in a separate goroutine** avoids a deadlock: if every worker blocked trying to push into a full `tasks` channel, no worker would be left to drain it. (An alternative is an unbounded in-memory queue owned by one coordinator goroutine.)
+- **Closing `tasks` only after `pending` reaches zero** guarantees no goroutine is still trying to send, so there's no "send on closed channel" panic, and workers exit naturally via `range`. On cancellation, workers drain the remaining tasks quickly because `fetch` fails immediately on a cancelled context, and pending senders give up via `ctx.Done()`.
+
+## Fetching politely
+
+```go
+func (c *Crawler) fetch(ctx context.Context, t Task) (Result, []string) {
+    res := Result{URL: t.URL}
+    if err := c.limiter.Wait(ctx); err != nil {        // rate limit across all workers
+        res.Err = err
+        return res, nil
+    }
+    req, err := http.NewRequestWithContext(ctx, http.MethodGet, t.URL, nil)
+    if err != nil {
+        res.Err = err
+        return res, nil
+    }
+    req.Header.Set("User-Agent", c.cfg.UserAgent)
+    resp, err := c.client.Do(req)
+    if err != nil {
+        res.Err = err
+        return res, nil
+    }
+    defer resp.Body.Close()
+    res.Status = resp.StatusCode
+    if resp.StatusCode != http.StatusOK || !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/html") {
+        io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+        return res, nil
+    }
+    title, links := extract(io.LimitReader(resp.Body, 5<<20))   // cap page size at 5 MB
+    res.Title, res.Links = title, len(links)
+    return res, links
+}
+```
+
+**robots.txt**: fetch `/robots.txt` once per host before crawling, parse it (for example with `github.com/temoto/robotstxt`), and skip disallowed paths. Honour `Crawl-delay` by adjusting the limiter. For multi-host crawls, keep a **limiter per host** in a map so you're polite to each site independently.
+
+## main: printing results and handling Ctrl-C
+
+```go
+func main() {
+    seed := flag.String("url", "https://example.com", "seed URL")
+    workers := flag.Int("workers", 8, "concurrent fetchers")
+    flag.Parse()
+
+    ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+    defer stop()
+
+    c := crawler.New(crawler.Config{Workers: *workers, MaxDepth: 3, MaxPages: 500,
+        RatePerSec: 5, UserAgent: "csverse-crawler/1.0 (+https://example.com/bot)"})
+    results, err := c.Run(ctx, *seed)
+    if err != nil {
+        log.Fatal(err)
+    }
+    for r := range results {
+        if r.Err != nil {
+            fmt.Fprintf(os.Stderr, "ERR  %s: %v\n", r.URL, r.Err)
+            continue
+        }
+        fmt.Printf("%d  %-60s  %q (%d links)\n", r.Status, r.URL, r.Title, r.Links)
+    }
+}
+```
+
+## Testing
+
+Use `httptest.NewServer` to build a small fake site with known links, including cycles, broken links and off-host links, then assert which URLs were crawled ([Testing in Depth](/go/testing-in-depth-in-go)):
+
+```go
+func TestCrawlerVisitsEachPageOnce(t *testing.T) {
+    mux := http.NewServeMux()
+    page := func(body string) http.HandlerFunc {
+        return func(w http.ResponseWriter, r *http.Request) {
+            w.Header().Set("Content-Type", "text/html")
+            fmt.Fprint(w, body)
+        }
+    }
+    mux.HandleFunc("/", page(`<title>Home</title><a href="a">a</a><a href="b">b</a>`))
+    mux.HandleFunc("/a", page(`<a href="/">home</a><a href="b#x">b</a>`))      // cycle and fragment
+    mux.HandleFunc("/b", page(`<a href="https://other.example/">off-site</a>`))
+    ts := httptest.NewServer(mux)
+    defer ts.Close()
+
+    c := New(Config{Workers: 4, MaxDepth: 5, MaxPages: 100, RatePerSec: 1000, UserAgent: "test"})
+    results, _ := c.Run(context.Background(), ts.URL+"/")
+    var got []string
+    for r := range results {
+        got = append(got, strings.TrimPrefix(r.URL, ts.URL))
+    }
+    slices.Sort(got)
+    if want := []string{"/", "/a", "/b"}; !slices.Equal(got, want) {
+        t.Fatalf("crawled %v, want %v", got, want)
+    }
+}
+```
+
+Run it with `go test -race` and add `goleak.VerifyNone(t)` to prove no goroutines leak after the crawl.
+
+## Extensions
+
+1. Per-host rate limiters and robots.txt caching for multi-site crawls.
+2. Persist the frontier and seen set (SQLite or Redis) so crawls can resume after a restart.
+3. Use a Bloom filter for the seen set to bound memory ([Probabilistic Structures](/dsa/probabilistic-structures)).
+4. Detect near-duplicate pages with content hashing (SimHash).
+5. Export Prometheus metrics: pages per second, errors by type, queue depth ([Observability in Go](/go/observability-in-go)).
+6. Distribute across machines: partition URLs by host hash, with a shared queue such as Kafka.
+7. Feed pages into the indexer from [Build a Search Engine](/projects/project-search-engine).
+
+<KeyPoints>
+- A crawler combines a shared frontier, a bounded worker pool, deduplication, depth and page limits, politeness and cancellation.
+- Track outstanding tasks with a counter to know when the crawl is truly finished, then close the task channel so workers exit.
+- Avoid deadlocks where workers block producing into a queue only they consume; enqueue asynchronously or use a coordinator.
+- Normalise URLs before deduplicating, parse HTML with a tokenizer, cap body sizes, check content types, rate-limit and respect robots.txt.
+- Test against an httptest fake site with cycles and off-site links under the race detector and goleak.
+</KeyPoints>

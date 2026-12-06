@@ -327,10 +327,11 @@ track("cpp", "C++", "RAII, move semantics, templates, the STL, concurrency and m
 track("go", "Go", "Simple, fast, concurrent: slices, interfaces, goroutines, channels and the runtime.",
   "Go for backend and infrastructure work: the type system, slices and maps, structs and interfaces, error handling and defer, goroutines and channels, sync and context, the scheduler and garbage collector, generics, testing and building web services.",
   "zap", "#00add8", "Languages & Runtimes", 16.3, [
-  ("The Language", ["go-basics", "slices-maps-and-strings-in-go", "structs-interfaces-and-methods", "errors-defer-and-panic"]),
+  ("The Language", ["go-basics", "slices-maps-and-strings-in-go", "structs-interfaces-and-methods", "errors-defer-and-panic", "reflection-and-type-assertions-in-go", "modern-go-iterators-and-new-features", "go-project-structure-and-idioms"]),
+  ("Standard Library & Tooling", ["go-modules-and-dependency-management", "go-standard-library-tour", "io-readers-writers-and-files-in-go", "json-and-serialization-in-go", "building-cli-tools-in-go"]),
   ("Concurrency", ["goroutines-and-channels", "sync-and-context", "go-concurrency-patterns", "go-runtime-scheduler-and-gc"]),
-  ("Production Go", ["generics-and-testing-in-go", "go-web-services", "go-databases-grpc-and-service-architecture", "go-performance-profiling-and-optimization"]),
-  ("Interview Prep", ["go-interview-questions"]),
+  ("Production Go", ["generics-and-testing-in-go", "testing-in-depth-in-go", "go-web-services", "http-clients-and-resilience-in-go", "go-databases-grpc-and-service-architecture", "observability-in-go", "go-performance-profiling-and-optimization"]),
+  ("Projects & Interview Prep", ["project-concurrent-web-crawler-in-go", "go-interview-questions"]),
 ])
 
 track("infra-internals", "Data Systems Internals", "How Redis, Kafka, Postgres, MongoDB, Cassandra, Elasticsearch and Spark work inside.",

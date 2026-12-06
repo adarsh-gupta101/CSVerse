@@ -1,0 +1,224 @@
+---
+title: "Observability in Go: Logs, Metrics & Traces"
+description: "Making Go services observable: structured logging with slog (handlers, levels, context, redaction), Prometheus metrics (counters, gauges, histograms, labels and cardinality, RED metrics middleware), OpenTelemetry tracing and context propagation, correlating logs and traces, health and readiness endpoints, runtime metrics, and continuous profiling with pprof."
+difficulty: intermediate
+tags: [go, observability, logging, slog, prometheus, metrics, opentelemetry, tracing, pprof]
+---
+
+When a Go service misbehaves in production, you need to answer "what happened?" without attaching a debugger. That requires three complementary signals: **logs** (discrete events), **metrics** (aggregated numbers over time) and **traces** (the path of one request across services), plus **profiles** for performance. Go's standard library and ecosystem make all of these straightforward. Background: [Observability](/system-design/observability), [Go Web Services](/go/go-web-services).
+
+## Structured logging with slog
+
+```go
+func newLogger(env string) *slog.Logger {
+    level := slog.LevelInfo
+    if env == "dev" {
+        level = slog.LevelDebug
+    }
+    opts := &slog.HandlerOptions{Level: level, AddSource: env == "dev"}
+    if env == "dev" {
+        return slog.New(slog.NewTextHandler(os.Stderr, opts))   // human-readable locally
+    }
+    return slog.New(slog.NewJSONHandler(os.Stdout, opts))       // machine-readable in production
+}
+```
+
+### Request-scoped loggers
+
+Attach request IDs and user IDs once, in middleware, and use that logger downstream:
+
+```go
+type ctxKey struct{}
+
+func WithLogger(ctx context.Context, l *slog.Logger) context.Context { return context.WithValue(ctx, ctxKey{}, l) }
+func Logger(ctx context.Context) *slog.Logger {
+    if l, ok := ctx.Value(ctxKey{}).(*slog.Logger); ok {
+        return l
+    }
+    return slog.Default()
+}
+
+func requestLogging(base *slog.Logger, next http.Handler) http.Handler {
+    return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        reqID := r.Header.Get("X-Request-ID")
+        if reqID == "" {
+            reqID = rand.Text()
+        }
+        l := base.With("request_id", reqID, "method", r.Method, "path", r.URL.Path)
+        rw := &statusRecorder{ResponseWriter: w, status: 200}
+        start := time.Now()
+        next.ServeHTTP(rw, r.WithContext(WithLogger(r.Context(), l)))
+        l.Info("request completed", "status", rw.status, "duration_ms", time.Since(start).Milliseconds())
+    })
+}
+
+type statusRecorder struct {
+    http.ResponseWriter
+    status int
+}
+
+func (s *statusRecorder) WriteHeader(code int) { s.status = code; s.ResponseWriter.WriteHeader(code) }
+```
+
+### Logging well
+
+- Use **consistent keys** (`user_id`, `order_id`, `err`, `duration_ms`) across services so queries work everywhere.
+- Log at boundaries (requests, jobs, external calls) and on errors with context; avoid logging in tight loops.
+- Log an error **once**, where it's handled, rather than at every layer that returns it.
+- **Never log secrets or personal data.** Implement `slog.LogValuer` to redact sensitive types:
+
+```go
+type Email string
+
+func (e Email) LogValue() slog.Value {
+    s := string(e)
+    if i := strings.IndexByte(s, '@'); i > 1 {
+        return slog.StringValue(s[:1] + "***" + s[i:])
+    }
+    return slog.StringValue("***")
+}
+```
+
+## Metrics with Prometheus
+
+Metrics answer "how many, how fast, how full" cheaply over long periods. The Prometheus client is the de facto standard:
+
+```go
+var (
+    httpRequests = promauto.NewCounterVec(prometheus.CounterOpts{
+        Name: "http_requests_total",
+        Help: "HTTP requests by route, method and status class.",
+    }, []string{"route", "method", "code"})
+
+    httpDuration = promauto.NewHistogramVec(prometheus.HistogramOpts{
+        Name:    "http_request_duration_seconds",
+        Help:    "HTTP request latency.",
+        Buckets: []float64{.005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5},
+    }, []string{"route", "method"})
+
+    queueDepth = promauto.NewGauge(prometheus.GaugeOpts{
+        Name: "jobs_queue_depth", Help: "Jobs waiting to be processed.",
+    })
+)
+
+func metrics(route string, next http.Handler) http.Handler {
+    return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        rw := &statusRecorder{ResponseWriter: w, status: 200}
+        start := time.Now()
+        next.ServeHTTP(rw, r)
+        httpDuration.WithLabelValues(route, r.Method).Observe(time.Since(start).Seconds())
+        httpRequests.WithLabelValues(route, r.Method, fmt.Sprintf("%dxx", rw.status/100)).Inc()
+    })
+}
+
+// expose for scraping
+mux.Handle("GET /metrics", promhttp.Handler())
+```
+
+| Type | Use |
+|---|---|
+| **Counter** | things that only go up: requests, errors, bytes sent (query with `rate()`) |
+| **Gauge** | values that go up and down: queue depth, in-flight requests, cache size |
+| **Histogram** | distributions: latency, payload size; compute percentiles in queries |
+
+Rules:
+
+- Measure the **RED** metrics for every service (Rate, Errors, Duration) and **USE** metrics for resources (Utilisation, Saturation, Errors).
+- **Label cardinality**: each unique label combination is a separate time series. Use the route **pattern** (`/users/{id}`), never the raw path, and never user IDs or request IDs as labels; they can create millions of series and take down your monitoring.
+- The client automatically exports **Go runtime metrics**: goroutines, GC pauses, heap size and more. Alerts on goroutine count growth catch leaks early.
+
+Base alerts on SLOs, such as error rate and latency percentiles over a window ([Monitoring & SRE](/devops/monitoring-and-sre)).
+
+## Distributed tracing with OpenTelemetry
+
+A trace follows one request through many services as a tree of **spans**. OpenTelemetry (OTel) is the vendor-neutral standard, exporting to Jaeger, Tempo, Honeycomb, Datadog and others.
+
+```go
+// setup (once, in main)
+exp, _ := otlptracegrpc.New(ctx)                       // send to an OTel collector
+tp := sdktrace.NewTracerProvider(
+    sdktrace.WithBatcher(exp),
+    sdktrace.WithResource(resource.NewWithAttributes(semconv.SchemaURL, semconv.ServiceName("orders"))),
+    sdktrace.WithSampler(sdktrace.ParentBased(sdktrace.TraceIDRatioBased(0.1))),   // sample 10% of new traces
+)
+otel.SetTracerProvider(tp)
+otel.SetTextMapPropagator(propagation.TraceContext{})  // W3C traceparent headers
+defer tp.Shutdown(ctx)
+
+// incoming HTTP: automatic server spans
+handler := otelhttp.NewHandler(mux, "http.server")
+
+// outgoing HTTP: automatic client spans and header propagation
+client := &http.Client{Transport: otelhttp.NewTransport(http.DefaultTransport)}
+
+// custom spans in business logic
+var tracer = otel.Tracer("orders")
+
+func (s *Service) PlaceOrder(ctx context.Context, o Order) error {
+    ctx, span := tracer.Start(ctx, "PlaceOrder")
+    defer span.End()
+    span.SetAttributes(attribute.String("order.id", o.ID), attribute.Int("order.items", len(o.Items)))
+
+    if err := s.reserveStock(ctx, o); err != nil {
+        span.RecordError(err)
+        span.SetStatus(codes.Error, "reserve stock failed")
+        return err
+    }
+    return s.charge(ctx, o)            // ctx carries the span: child spans nest automatically
+}
+```
+
+**Passing `ctx` everywhere** is what makes tracing work in Go: the current span lives in the context, and instrumented libraries (HTTP, gRPC, database drivers such as otelsql and pgx tracers, Kafka clients) create child spans from it.
+
+### Correlating signals
+
+Add the trace ID to every log line so you can jump from a log to its trace:
+
+```go
+if sc := trace.SpanContextFromContext(ctx); sc.IsValid() {
+    l = l.With("trace_id", sc.TraceID().String(), "span_id", sc.SpanID().String())
+}
+```
+
+Metrics can carry **exemplars** linking a latency bucket to an example trace.
+
+## Health checks
+
+```go
+mux.HandleFunc("GET /livez", func(w http.ResponseWriter, r *http.Request) {
+    w.WriteHeader(http.StatusOK)             // process is alive; don't check dependencies here
+})
+mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
+    ctx, cancel := context.WithTimeout(r.Context(), time.Second)
+    defer cancel()
+    if err := db.PingContext(ctx); err != nil || shuttingDown.Load() {
+        http.Error(w, "not ready", http.StatusServiceUnavailable)
+        return
+    }
+    w.WriteHeader(http.StatusOK)
+})
+```
+
+Liveness failures make Kubernetes **restart** the container, so keep liveness checks simple; readiness failures only remove the pod from load balancing ([Pods & Workloads](/containers/pods-and-workloads)).
+
+## Continuous profiling
+
+Expose `net/http/pprof` on an **internal** port (never the public one) to capture CPU, heap, goroutine, mutex and block profiles from live processes:
+
+```go
+import _ "net/http/pprof"
+
+go func() { log.Println(http.ListenAndServe("localhost:6060", nil)) }()
+// go tool pprof http://localhost:6060/debug/pprof/profile?seconds=30
+// curl http://localhost:6060/debug/pprof/goroutine?debug=2   — every goroutine's stack: great for leaks and deadlocks
+```
+
+Continuous profilers (Pyroscope, Parca, cloud profilers) sample production constantly so you can compare profiles before and after a deploy. See [Go Performance & Profiling](/go/go-performance-profiling-and-optimization).
+
+<KeyPoints>
+- Use slog with JSON in production, request-scoped loggers carrying request and trace IDs, consistent keys, one log per handled error and LogValuer for redaction.
+- Export Prometheus counters, gauges and histograms for RED metrics, keep label cardinality low with route patterns, and watch Go runtime metrics such as goroutine counts.
+- OpenTelemetry traces follow requests across services; pass ctx everywhere, use otelhttp and instrumented drivers, and add custom spans with attributes and errors.
+- Correlate signals by logging trace IDs and using exemplars.
+- Keep liveness checks trivial and readiness checks dependency-aware, and expose pprof only internally for live and continuous profiling.
+</KeyPoints>

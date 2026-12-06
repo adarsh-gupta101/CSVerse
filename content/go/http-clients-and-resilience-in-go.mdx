@@ -1,0 +1,212 @@
+---
+title: HTTP Clients & Resilience in Go
+description: "Calling other services reliably from Go: why the default http.Client is dangerous (no timeout), configuring timeouts at each layer, Transport connection pooling and keep-alives, always closing and draining response bodies, contexts per request, retries with backoff and jitter, idempotency keys, circuit breakers and rate limiting, hedged requests, and writing a typed API client."
+difficulty: intermediate
+tags: [go, http client, timeouts, connection pooling, retries, circuit breaker, resilience, net/http]
+---
+
+Most Go services spend their time calling other services: databases, internal APIs, payment providers. Outages often start with a slow dependency that makes callers pile up goroutines and connections until they fail too. Go's `net/http` client is excellent but has defaults that are unsafe for production. Background: [Go Web Services](/go/go-web-services), [Reliability Patterns](/system-design/reliability-patterns).
+
+## The default client has no timeout
+
+```go
+resp, err := http.Get(url)    // uses http.DefaultClient: Timeout is zero = wait forever
+```
+
+If the server accepts the connection and never responds, this call hangs **indefinitely**, holding a goroutine and a connection. Under load, these accumulate until the service runs out of memory or file descriptors. Always configure a client:
+
+```go
+var client = &http.Client{
+    Timeout: 10 * time.Second,          // overall limit: dial, TLS, headers and reading the body
+    Transport: &http.Transport{
+        Proxy:                 http.ProxyFromEnvironment,
+        DialContext:           (&net.Dialer{Timeout: 3 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+        TLSHandshakeTimeout:   3 * time.Second,
+        ResponseHeaderTimeout: 5 * time.Second,     // time to first response byte after sending the request
+        ExpectContinueTimeout: 1 * time.Second,
+        MaxIdleConns:          200,                 // across all hosts
+        MaxIdleConnsPerHost:   50,                  // default is only 2!
+        MaxConnsPerHost:       100,                 // cap concurrency to one dependency
+        IdleConnTimeout:       90 * time.Second,
+        ForceAttemptHTTP2:     true,
+    },
+}
+```
+
+Create clients **once** and reuse them; they're safe for concurrent use. Creating a new `Transport` per request defeats connection pooling and leaks connections.
+
+## Timeouts at every layer
+
+| Layer | Setting |
+|---|---|
+| whole request including body | `Client.Timeout`, or a context deadline per request |
+| TCP connect | `Dialer.Timeout` |
+| TLS handshake | `TLSHandshakeTimeout` |
+| waiting for response headers | `ResponseHeaderTimeout` |
+| per-call budget from the caller | `context.WithTimeout` passed via `http.NewRequestWithContext` |
+
+Prefer **per-request contexts**, so the deadline flows from the incoming request: if your handler has 2 seconds left, the outgoing call shouldn't wait 10 ([sync & context](/go/sync-and-context)).
+
+```go
+func (c *Client) GetUser(ctx context.Context, id string) (*User, error) {
+    ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+    defer cancel()
+
+    req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/users/"+url.PathEscape(id), nil)
+    if err != nil {
+        return nil, err
+    }
+    req.Header.Set("Authorization", "Bearer "+c.token)
+
+    resp, err := c.http.Do(req)
+    if err != nil {
+        return nil, fmt.Errorf("get user %s: %w", id, err)
+    }
+    defer resp.Body.Close()
+
+    if resp.StatusCode != http.StatusOK {
+        body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+        return nil, &APIError{Status: resp.StatusCode, Body: string(body)}
+    }
+    var u User
+    if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&u); err != nil {
+        return nil, fmt.Errorf("decode user: %w", err)
+    }
+    return &u, nil
+}
+```
+
+## Always close (and drain) the body
+
+- **Not closing** `resp.Body` leaks the connection and its goroutines.
+- **Closing without reading to the end** prevents connection reuse for HTTP/1.1; the transport must discard the connection. When you stop reading early, drain a bounded amount: `io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))` before closing.
+- A non-2xx status is **not** an error from `Do`: check `StatusCode` yourself.
+- Limit how much you read from untrusted responses with `io.LimitReader`.
+
+## Connection pooling
+
+`http.Transport` keeps idle keep-alive connections per host for reuse, avoiding TCP and TLS handshakes on every request. The default `MaxIdleConnsPerHost` of **2** means a service making many concurrent calls to one host constantly opens and closes connections, filling the machine with `TIME_WAIT` sockets. Raise it for hot dependencies. HTTP/2 multiplexes many requests over one connection per host. See [Load Balancing](/system-design/load-balancing) for how long-lived connections interact with load balancers.
+
+## Retries
+
+Retry only **transient** failures (connection errors, timeouts, 429, 502, 503, 504) and only **idempotent** requests, or non-idempotent ones carrying an **idempotency key** the server deduplicates ([Exactly-Once & Idempotency](/distributed-systems/exactly-once-idempotency-and-delivery-semantics)).
+
+```go
+func doWithRetry(ctx context.Context, c *http.Client, newReq func() (*http.Request, error)) (*http.Response, error) {
+    const maxAttempts = 4
+    backoff := 100 * time.Millisecond
+    for attempt := 1; ; attempt++ {
+        req, err := newReq()                       // a fresh request each time: bodies can't be re-read
+        if err != nil {
+            return nil, err
+        }
+        resp, err := c.Do(req.WithContext(ctx))
+        retryable := err != nil || resp.StatusCode == 429 || resp.StatusCode >= 502
+        if !retryable || attempt == maxAttempts {
+            return resp, err
+        }
+        if resp != nil {
+            io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+            resp.Body.Close()
+        }
+        sleep := time.Duration(rand.Int64N(int64(backoff)))   // full jitter
+        select {
+        case <-time.After(sleep):
+        case <-ctx.Done():
+            return nil, ctx.Err()
+        }
+        backoff = min(backoff*2, 5*time.Second)
+    }
+}
+```
+
+Points to remember:
+
+- Respect the context: stop retrying when the caller's deadline is near.
+- Honour `Retry-After` headers.
+- **Retry budgets**: across a fleet, unlimited retries multiply load during an outage (a "retry storm"). Limit retries to a fraction of total requests, and retry at **one** layer of the call stack, not every layer.
+- Libraries like `hashicorp/go-retryablehttp` package these behaviours.
+
+## Circuit breakers and rate limiting
+
+A **circuit breaker** stops calling a dependency that keeps failing, failing fast instead of waiting on timeouts, and periodically lets a trial request through to detect recovery:
+
+```text
+CLOSED ──(failure rate over threshold)──► OPEN ──(cool-down elapsed)──► HALF-OPEN
+   ▲                                                                     │
+   └──────────────(trial requests succeed)───────────────────────────────┘
+                                        (trial fails) → back to OPEN
+```
+
+`sony/gobreaker` is a common implementation. Pair it with a fallback (cached data, a degraded response) where possible.
+
+Client-side **rate limiting** keeps you within a provider's quota and protects fragile dependencies:
+
+```go
+limiter := rate.NewLimiter(rate.Limit(50), 10)   // golang.org/x/time/rate: 50 req/s, bursts of 10
+if err := limiter.Wait(ctx); err != nil {
+    return err
+}
+```
+
+Bounding concurrency to a dependency (a semaphore, or `MaxConnsPerHost`) acts as a **bulkhead**, so one slow dependency can't consume every goroutine ([Go Concurrency Patterns](/go/go-concurrency-patterns)).
+
+## Hedged requests
+
+For latency-critical reads, send a second request to another replica if the first hasn't answered within, say, the 95th-percentile latency, and use whichever answers first, cancelling the other via context. This cuts tail latency at the cost of a few percent extra load. Only hedge idempotent reads.
+
+## A typed API client
+
+Wrap all of this in a small client package so callers get typed methods and errors rather than raw HTTP:
+
+```go
+type Client struct {
+    baseURL string
+    token   string
+    http    *http.Client
+}
+
+type APIError struct {
+    Status int
+    Body   string
+}
+
+func (e *APIError) Error() string { return fmt.Sprintf("api error %d: %s", e.Status, e.Body) }
+
+// callers can branch on status
+var apiErr *APIError
+if errors.As(err, &apiErr) && apiErr.Status == http.StatusNotFound { ... }
+```
+
+Add instrumentation in a custom `RoundTripper` (logging, metrics, tracing headers) so every call is observable ([Observability in Go](/go/observability-in-go)):
+
+```go
+type instrumented struct{ next http.RoundTripper }
+
+func (t instrumented) RoundTrip(r *http.Request) (*http.Response, error) {
+    start := time.Now()
+    resp, err := t.next.RoundTrip(r)
+    status := 0
+    if resp != nil { status = resp.StatusCode }
+    slog.Info("outbound request", "host", r.URL.Host, "method", r.Method, "status", status,
+        "duration_ms", time.Since(start).Milliseconds(), "err", err)
+    return resp, err
+}
+```
+
+<KeyPoints>
+- The default http.Client has no timeout; always configure Client.Timeout or per-request context deadlines, plus dial, TLS and response-header timeouts.
+- Reuse one client and transport; raise MaxIdleConnsPerHost (default 2) for busy dependencies and cap MaxConnsPerHost as a bulkhead.
+- Always close response bodies, drain them to reuse connections, check status codes yourself and limit how much you read.
+- Retry only transient failures of idempotent requests, with jittered exponential backoff, Retry-After, context awareness and retry budgets.
+- Use circuit breakers, client-side rate limiting, hedged reads and a typed client with an instrumented RoundTripper.
+</KeyPoints>
+
+<Interview>
+<QA q="What's wrong with using http.Get in a production service?" level="medium">
+It uses http.DefaultClient, which has no timeout, so a server that never responds can hang the call forever, accumulating goroutines and connections. Use a configured client with timeouts and pass a context with a deadline.
+</QA>
+<QA q="Why might a Go service open far too many connections to one backend?" level="hard">
+http.Transport keeps only two idle connections per host by default. Under high concurrency, extra connections are opened and then closed after each request, causing handshake overhead and many TIME_WAIT sockets. Bodies that aren't fully read and closed also prevent reuse. Raise MaxIdleConnsPerHost and drain and close bodies.
+</QA>
+</Interview>
