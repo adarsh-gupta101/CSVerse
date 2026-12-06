@@ -1,0 +1,266 @@
+---
+title: Tokio in Practice
+description: "Writing real async services with Tokio: runtime flavours and #[tokio::main], spawning tasks and JoinSet, the 'static and Send requirements, async channels (mpsc, oneshot, broadcast, watch), select! and cancellation safety, timeouts, graceful shutdown with CancellationToken, async Mutex vs std Mutex, blocking work with spawn_blocking, backpressure, and debugging with tokio-console."
+difficulty: advanced
+tags: [rust, tokio, async, tasks, channels, select, cancellation, graceful shutdown, backpressure]
+---
+
+[Async Rust](/rust/async-rust) explained futures, polling and executors. This lesson is about **using Tokio** to build services: structuring tasks, communicating between them, cancelling safely and shutting down cleanly. Tokio is the dominant async runtime, underlying axum, tonic, reqwest, sqlx and most networked Rust.
+
+## The runtime
+
+```rust
+#[tokio::main]                              // multi-threaded work-stealing runtime by default
+async fn main() -> anyhow::Result<()> {
+    run().await
+}
+
+#[tokio::main(flavor = "current_thread")]   // single-threaded: CLIs, tests, simple tools
+async fn main() { ... }
+
+#[tokio::test]                              // an async test with its own runtime
+async fn fetches_user() { ... }
+```
+
+The multi-threaded runtime runs tasks on a pool of worker threads (one per core by default) and **steals** work between them, similar to Go's scheduler ([Go Runtime](/go/go-runtime-scheduler-and-gc)). The key difference: Tokio tasks are **cooperatively** scheduled, switching only at `.await` points. A task that computes for 100 ms without awaiting blocks its worker thread for 100 ms.
+
+## Spawning tasks
+
+```rust
+let handle = tokio::spawn(async move {
+    fetch_and_store(id).await
+});
+let result = handle.await?;                 // JoinError if the task panicked or was aborted
+```
+
+`tokio::spawn` requires the future to be **`Send + 'static`**:
+
+- `'static`: the task may outlive the current function, so it can't borrow locals. Move owned data in (`async move`), clone it, or share it with `Arc` ([Lifetimes in Depth](/rust/lifetimes-in-depth)).
+- `Send`: the task may move between threads at any `.await`. Holding a non-Send value (like `Rc` or a `std::sync::MutexGuard`) **across** an await makes the whole future non-Send.
+
+```rust
+// error: future is not Send — the MutexGuard is held across .await
+let guard = state.lock().unwrap();
+do_io().await;
+drop(guard);
+
+// fix: limit the guard's scope so it's dropped before awaiting
+{
+    let mut s = state.lock().unwrap();
+    s.counter += 1;
+}
+do_io().await;
+```
+
+### JoinSet: managing many tasks
+
+```rust
+use tokio::task::JoinSet;
+
+let mut set = JoinSet::new();
+for url in urls {
+    let client = client.clone();
+    set.spawn(async move { client.get(&url).send().await.map(|r| r.status()) });
+}
+while let Some(res) = set.join_next().await {   // results in completion order
+    match res {
+        Ok(Ok(status)) => println!("{status}"),
+        Ok(Err(e)) => eprintln!("request failed: {e}"),
+        Err(e) => eprintln!("task panicked: {e}"),
+    }
+}
+// dropping a JoinSet aborts any tasks still running
+```
+
+### Bounding concurrency
+
+Spawning one task per item is cheap, but hitting a server with 100,000 simultaneous requests isn't. Limit with a semaphore or a buffered stream:
+
+```rust
+use futures::stream::{self, StreamExt};
+
+let results: Vec<_> = stream::iter(urls)
+    .map(|url| { let c = client.clone(); async move { c.get(url).send().await } })
+    .buffer_unordered(16)                    // at most 16 in flight
+    .collect()
+    .await;
+
+let sem = Arc::new(tokio::sync::Semaphore::new(16));
+let permit = sem.clone().acquire_owned().await?;   // move the permit into the task; released on drop
+```
+
+## Channels
+
+| Channel | Shape | Use |
+|---|---|---|
+| `mpsc` | many producers, one consumer, bounded | work queues, actor mailboxes |
+| `oneshot` | one value, once | returning a result to a requester |
+| `broadcast` | many producers, many consumers, each gets every message | events, pub/sub |
+| `watch` | many consumers see the latest value only | config reloads, shutdown signals, state |
+
+### The actor pattern
+
+Give a piece of state to **one task**, and talk to it through messages. No locks needed, and the owner can do async work safely:
+
+```rust
+enum Cmd {
+    Get { key: String, reply: oneshot::Sender<Option<String>> },
+    Set { key: String, value: String },
+}
+
+async fn store_actor(mut rx: mpsc::Receiver<Cmd>) {
+    let mut data = HashMap::new();
+    while let Some(cmd) = rx.recv().await {           // ends when every sender is dropped
+        match cmd {
+            Cmd::Get { key, reply } => { let _ = reply.send(data.get(&key).cloned()); }
+            Cmd::Set { key, value } => { data.insert(key, value); }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct StoreHandle { tx: mpsc::Sender<Cmd> }
+
+impl StoreHandle {
+    async fn get(&self, key: &str) -> Option<String> {
+        let (reply, rx) = oneshot::channel();
+        self.tx.send(Cmd::Get { key: key.into(), reply }).await.ok()?;
+        rx.await.ok().flatten()
+    }
+}
+
+let (tx, rx) = mpsc::channel(1024);                   // bounded: send waits when full → backpressure
+tokio::spawn(store_actor(rx));
+let store = StoreHandle { tx };
+```
+
+Always prefer **bounded** channels: an unbounded channel hides overload until memory runs out ([Concurrency & Functional Patterns](/design-patterns/concurrency-and-functional-patterns)).
+
+## select! and cancellation
+
+`tokio::select!` waits on several futures and runs the branch of whichever completes first, **dropping the others**:
+
+```rust
+loop {
+    tokio::select! {
+        Some(msg) = rx.recv() => handle(msg).await,
+        _ = interval.tick() => flush().await,
+        _ = shutdown.cancelled() => break,
+    }
+}
+```
+
+In Rust, **dropping a future cancels it**: it simply stops being polled at its last `.await`. That makes cancellation easy but introduces **cancellation safety**: if a branch's future is dropped halfway, is any data lost?
+
+- `mpsc::Receiver::recv` is cancellation-safe: if it's dropped, no message is lost.
+- `AsyncReadExt::read_exact` is **not**: bytes already read into its buffer are lost if it's cancelled mid-way.
+- Your own futures that perform several steps (read a message, then update state) may leave things half-done.
+
+Guidelines: in a `select!` loop, use cancellation-safe operations, or create the future once outside the loop and poll it by `&mut` reference so it isn't restarted:
+
+```rust
+let mut long_job = std::pin::pin!(do_long_job());
+loop {
+    tokio::select! {
+        res = &mut long_job => { println!("done: {res:?}"); break; }
+        _ = progress.tick() => println!("still working..."),
+    }
+}
+```
+
+### Timeouts
+
+```rust
+use tokio::time::{timeout, Duration};
+
+match timeout(Duration::from_secs(2), fetch_user(id)).await {
+    Ok(Ok(user)) => Some(user),
+    Ok(Err(e)) => { tracing::warn!(?e, "fetch failed"); None }
+    Err(_elapsed) => { tracing::warn!("fetch timed out"); None }   // the inner future was dropped
+}
+```
+
+## Graceful shutdown
+
+```rust
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let token = CancellationToken::new();
+    let tracker = TaskTracker::new();
+
+    for id in 0..4 {
+        let token = token.clone();
+        tracker.spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = token.cancelled() => break,              // stop taking new work
+                    job = next_job() => process(id, job).await,  // finish the current job
+                }
+            }
+        });
+    }
+
+    tokio::signal::ctrl_c().await?;          // or listen for SIGTERM via tokio::signal::unix
+    tracing::info!("shutting down");
+    token.cancel();
+    tracker.close();
+    if tokio::time::timeout(Duration::from_secs(30), tracker.wait()).await.is_err() {
+        tracing::warn!("tasks did not finish in time");
+    }
+    Ok(())
+}
+```
+
+Web frameworks integrate the same idea: axum's `serve(...).with_graceful_shutdown(signal)` stops accepting connections and waits for in-flight requests ([Web Services with Axum](/rust/web-services-with-axum)).
+
+## Mutexes in async code
+
+- Use **`std::sync::Mutex`** (or `parking_lot`) when the critical section is short and contains **no `.await`**. It's faster, and the guard can't accidentally be held across an await if you keep scopes tight.
+- Use **`tokio::sync::Mutex`** only when you must hold the lock **across** an `.await` (for example, serialising access to a connection). It's slower.
+- Often an actor or a channel is cleaner than either.
+- `RwLock`, `Semaphore`, `Notify` and `OnceCell` exist in `tokio::sync` too.
+
+## Blocking and CPU-heavy work
+
+Never block a runtime worker thread: no `std::thread::sleep`, synchronous file or network I/O, or heavy computation inside async functions. It stalls every task scheduled on that thread.
+
+```rust
+// blocking I/O or legacy sync libraries: a separate thread pool for blocking calls
+let contents = tokio::task::spawn_blocking(move || std::fs::read_to_string(path)).await??;
+
+// CPU-heavy work: use rayon (a CPU thread pool) and send the result back
+let (tx, rx) = tokio::sync::oneshot::channel();
+rayon::spawn(move || { let _ = tx.send(compute_hashes(&data)); });
+let hashes = rx.await?;
+
+// long loops in async code: yield occasionally so other tasks can run
+tokio::task::yield_now().await;
+```
+
+Tokio provides async versions of filesystem operations (`tokio::fs`), which internally use `spawn_blocking`.
+
+## Debugging and observability
+
+- **tracing** with `tracing-subscriber` for structured, span-based logs; instrument async functions with `#[tracing::instrument]` so logs carry request context across awaits.
+- **tokio-console** shows live tasks, how long they've been busy or idle, and which tasks are starved or never woken, which is invaluable for finding blocking code and leaked tasks.
+- Common symptoms: rising latency under load usually means blocked workers; tasks that never complete usually mean a lost waker, an un-dropped sender keeping a channel open, or a deadlock between actors waiting on each other.
+
+<KeyPoints>
+- Tokio's multi-threaded runtime schedules tasks cooperatively, switching only at .await, so long computations block worker threads.
+- Spawned tasks must be Send and 'static: move owned data or Arc in, and don't hold non-Send guards like std MutexGuard across .await; manage groups with JoinSet and bound concurrency with buffer_unordered or semaphores.
+- Use bounded mpsc for queues and actors, oneshot for replies, broadcast for events and watch for latest-value state.
+- select! drops losing branches, so dropping a future cancels it; use cancellation-safe operations or pinned futures polled by reference, and timeout for deadlines.
+- Shut down gracefully with CancellationToken and TaskTracker, prefer std Mutex for short non-await sections, move blocking work to spawn_blocking or rayon, and debug with tracing and tokio-console.
+</KeyPoints>
+
+<Interview>
+<QA q="Why does holding a std::sync::MutexGuard across an .await make a future non-Send?" level="hard">
+std's MutexGuard isn't Send, because it must be released on the thread that acquired it. A future stores every value alive across an await point in its state, so a guard held across .await becomes part of the future, making the future non-Send and unusable with tokio::spawn. Drop the guard before awaiting, or use tokio::sync::Mutex if the lock must span the await.
+</QA>
+<QA q="What does cancellation safety mean in tokio::select!?" level="hard">
+When one branch completes, select! drops the other futures, cancelling them at their last await point. An operation is cancellation-safe if dropping it midway loses no data or leaves no inconsistent state; recv on an mpsc channel is safe, while read_exact can lose partially read bytes.
+</QA>
+</Interview>

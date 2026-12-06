@@ -1,0 +1,326 @@
+---
+title: "Project: Build a grep-like CLI Tool in Rust"
+description: "Build 'rgrep', a fast recursive search tool, step by step: argument parsing with clap derive, a library/binary split, error handling with anyhow and thiserror, searching files with regex and line numbers, recursive directory walking that respects .gitignore, parallel search with rayon, coloured output and terminal detection, exit codes, integration tests with assert_cmd, and packaging."
+difficulty: intermediate
+tags: [rust, project, cli, clap, regex, rayon, anyhow, assert_cmd]
+---
+
+Rust is an excellent language for command-line tools: ripgrep, fd, bat, eza, delta and uv are all Rust programs prized for their speed. In this project we build **rgrep**, a small recursive search tool that ties together much of the Rust track: ownership, error handling, iterators, traits, concurrency, testing and packaging. Background: [Modules, Crates & Cargo](/rust/modules-crates-and-cargo), [Error Handling in Rust](/rust/error-handling-in-rust).
+
+## Features
+
+```text
+rgrep [OPTIONS] PATTERN [PATH]...
+
+  -i, --ignore-case      case-insensitive search
+  -n, --line-number      show line numbers
+  -c, --count            only print match counts per file
+  -F, --fixed-strings    treat PATTERN as a literal string
+      --hidden           search hidden files
+      --color WHEN       auto | always | never
+
+Exit codes: 0 = matches found, 1 = no matches, 2 = error (like grep)
+```
+
+## Project setup
+
+```bash
+cargo new rgrep && cd rgrep
+cargo add clap --features derive
+cargo add regex anyhow thiserror ignore rayon termcolor
+cargo add --dev assert_cmd predicates tempfile
+```
+
+Structure: `src/lib.rs` holds the logic (testable, reusable), `src/main.rs` parses arguments and maps results to exit codes.
+
+## Parsing arguments with clap
+
+```rust
+// src/main.rs
+use clap::{Parser, ValueEnum};
+use std::path::PathBuf;
+
+#[derive(Parser, Debug)]
+#[command(name = "rgrep", version, about = "Recursively search files for a pattern")]
+struct Cli {
+    /// Regular expression (or literal with -F) to search for
+    pattern: String,
+
+    /// Files or directories to search (default: current directory)
+    #[arg(default_value = ".")]
+    paths: Vec<PathBuf>,
+
+    #[arg(short = 'i', long)]
+    ignore_case: bool,
+
+    #[arg(short = 'n', long)]
+    line_number: bool,
+
+    #[arg(short, long)]
+    count: bool,
+
+    #[arg(short = 'F', long)]
+    fixed_strings: bool,
+
+    #[arg(long)]
+    hidden: bool,
+
+    #[arg(long, value_enum, default_value_t = ColorWhen::Auto)]
+    color: ColorWhen,
+}
+
+#[derive(Copy, Clone, Debug, ValueEnum)]
+enum ColorWhen { Auto, Always, Never }
+```
+
+clap's derive API turns the struct into a parser with `--help`, `--version`, validation and helpful error messages; doc comments become help text.
+
+## The library: configuration and matching
+
+```rust
+// src/lib.rs
+use regex::{Regex, RegexBuilder};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, thiserror::Error)]
+pub enum SearchError {
+    #[error("invalid pattern: {0}")]
+    Pattern(#[from] regex::Error),
+    #[error("cannot read {path}: {source}")]
+    Io { path: PathBuf, source: std::io::Error },
+}
+
+pub struct Config {
+    pub ignore_case: bool,
+    pub fixed_strings: bool,
+    pub hidden: bool,
+}
+
+pub struct Matcher { re: Regex }
+
+impl Matcher {
+    pub fn new(pattern: &str, cfg: &Config) -> Result<Self, SearchError> {
+        let pat = if cfg.fixed_strings { regex::escape(pattern) } else { pattern.to_string() };
+        let re = RegexBuilder::new(&pat).case_insensitive(cfg.ignore_case).build()?;
+        Ok(Matcher { re })
+    }
+
+    pub fn is_match(&self, line: &str) -> bool { self.re.is_match(line) }
+
+    /// Byte ranges of matches within a line (for highlighting)
+    pub fn find_iter<'a>(&'a self, line: &'a str) -> impl Iterator<Item = (usize, usize)> + 'a {
+        self.re.find_iter(line).map(|m| (m.start(), m.end()))
+    }
+}
+```
+
+Rust's `regex` crate guarantees **linear-time** matching (no catastrophic backtracking), like Go's RE2, which matters when patterns or inputs come from users ([Strings, Regex & Unicode](/javascript/strings-regex-and-unicode)).
+
+## Searching one file
+
+```rust
+use std::fs::File;
+use std::io::{BufRead, BufReader};
+
+pub struct LineMatch { pub line_no: usize, pub text: String }
+
+pub struct FileResult { pub path: PathBuf, pub matches: Vec<LineMatch> }
+
+pub fn search_file(path: &Path, matcher: &Matcher) -> Result<FileResult, SearchError> {
+    let file = File::open(path).map_err(|source| SearchError::Io { path: path.into(), source })?;
+    let mut reader = BufReader::new(file);
+    let mut matches = Vec::new();
+    let mut buf = Vec::new();
+    let mut line_no = 0;
+
+    loop {
+        buf.clear();                                          // reuse the buffer: no allocation per line
+        let n = reader.read_until(b'\n', &mut buf)
+            .map_err(|source| SearchError::Io { path: path.into(), source })?;
+        if n == 0 { break; }
+        line_no += 1;
+        if line_no == 1 && buf.contains(&0) {                 // NUL byte: probably binary, skip the file
+            return Ok(FileResult { path: path.into(), matches: vec![] });
+        }
+        let line = String::from_utf8_lossy(&buf);             // tolerate invalid UTF-8
+        let line = line.trim_end_matches(['\n', '\r']);
+        if matcher.is_match(line) {
+            matches.push(LineMatch { line_no, text: line.to_string() });
+        }
+    }
+    Ok(FileResult { path: path.into(), matches })
+}
+```
+
+Design notes: `read_until` with a reused buffer avoids per-line allocation ([Performance in Rust](/rust/performance-and-profiling-in-rust)); `from_utf8_lossy` returns a `Cow`, borrowing when the line is valid UTF-8; and the binary check prevents dumping garbage to the terminal.
+
+## Walking directories in parallel
+
+The `ignore` crate (from ripgrep) walks directories respecting `.gitignore`, `.ignore` and hidden-file rules. We collect paths, then search them in parallel with rayon:
+
+```rust
+use ignore::WalkBuilder;
+use rayon::prelude::*;
+
+pub fn collect_files(paths: &[PathBuf], cfg: &Config) -> Vec<PathBuf> {
+    let mut builder = WalkBuilder::new(&paths[0]);
+    for p in &paths[1..] { builder.add(p); }
+    builder.hidden(!cfg.hidden);
+    builder.build()
+        .filter_map(|entry| entry.ok())                       // skip unreadable entries
+        .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
+        .map(|e| e.into_path())
+        .collect()
+}
+
+pub fn search_all(files: &[PathBuf], matcher: &Matcher) -> Vec<Result<FileResult, SearchError>> {
+    files.par_iter()                                          // one task per file on all cores
+        .map(|p| search_file(p, matcher))
+        .collect()                                            // preserves input order
+}
+```
+
+`Matcher` is shared across threads by reference; this compiles only because `Regex` is `Sync`, which the compiler checks for us ([Fearless Concurrency](/rust/fearless-concurrency)). Collecting results in order keeps output deterministic. (ripgrep goes further, streaming results through a channel as they're found, using a parallel walker.)
+
+## Output with colour
+
+```rust
+use std::io::Write;
+use termcolor::{Color, ColorChoice, ColorSpec, StandardStream, WriteColor};
+
+fn print_results(results: &[FileResult], matcher: &Matcher, cli: &Cli) -> std::io::Result<()> {
+    let choice = match cli.color {
+        ColorWhen::Always => ColorChoice::Always,
+        ColorWhen::Never => ColorChoice::Never,
+        ColorWhen::Auto if std::io::IsTerminal::is_terminal(&std::io::stdout()) => ColorChoice::Auto,
+        ColorWhen::Auto => ColorChoice::Never,                // piped: plain text
+    };
+    let mut out = StandardStream::stdout(choice);
+    let mut path_style = ColorSpec::new(); path_style.set_fg(Some(Color::Magenta));
+    let mut hit_style = ColorSpec::new(); hit_style.set_fg(Some(Color::Red)).set_bold(true);
+
+    for r in results.iter().filter(|r| !r.matches.is_empty()) {
+        if cli.count {
+            out.set_color(&path_style)?; write!(out, "{}", r.path.display())?; out.reset()?;
+            writeln!(out, ":{}", r.matches.len())?;
+            continue;
+        }
+        for m in &r.matches {
+            out.set_color(&path_style)?; write!(out, "{}", r.path.display())?; out.reset()?;
+            if cli.line_number { write!(out, ":{}", m.line_no)?; }
+            write!(out, ":")?;
+            let mut last = 0;
+            for (start, end) in matcher.find_iter(&m.text) {  // highlight each match
+                write!(out, "{}", &m.text[last..start])?;
+                out.set_color(&hit_style)?; write!(out, "{}", &m.text[start..end])?; out.reset()?;
+                last = end;
+            }
+            writeln!(out, "{}", &m.text[last..])?;
+        }
+    }
+    Ok(())
+}
+```
+
+## main: wiring it together with exit codes
+
+```rust
+use std::process::ExitCode;
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run(&cli) {
+        Ok(true) => ExitCode::from(0),       // found matches
+        Ok(false) => ExitCode::from(1),      // no matches
+        Err(e) => {
+            eprintln!("rgrep: {e:#}");       // anyhow's alternate format prints the cause chain
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn run(cli: &Cli) -> anyhow::Result<bool> {
+    let cfg = rgrep::Config { ignore_case: cli.ignore_case, fixed_strings: cli.fixed_strings, hidden: cli.hidden };
+    let matcher = rgrep::Matcher::new(&cli.pattern, &cfg)?;
+    let files = rgrep::collect_files(&cli.paths, &cfg);
+    let mut found = false;
+    let mut ok_results = Vec::new();
+    for res in rgrep::search_all(&files, &matcher) {
+        match res {
+            Ok(r) => { found |= !r.matches.is_empty(); ok_results.push(r); }
+            Err(e) => eprintln!("rgrep: {e}"),           // report unreadable files, keep going
+        }
+    }
+    print_results(&ok_results, &matcher, cli)?;
+    Ok(found)
+}
+```
+
+Errors go to stderr and results to stdout, so `rgrep TODO src | wc -l` works. A broken pipe (when output is piped to `head`) is a normal condition for CLIs; handle `ErrorKind::BrokenPipe` by exiting quietly.
+
+## Integration tests
+
+`assert_cmd` runs the compiled binary; `tempfile` creates throwaway directories:
+
+```rust
+// tests/cli.rs
+use assert_cmd::Command;
+use predicates::prelude::*;
+use std::fs;
+
+#[test]
+fn finds_matches_with_line_numbers() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a.txt"), "hello\nworld\nhello again\n").unwrap();
+
+    Command::cargo_bin("rgrep").unwrap()
+        .args(["-n", "--color", "never", "hello"])
+        .arg(dir.path())
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("a.txt:1:hello"))
+        .stdout(predicate::str::contains("a.txt:3:hello again"));
+}
+
+#[test]
+fn exits_1_when_nothing_matches() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a.txt"), "nothing here\n").unwrap();
+    Command::cargo_bin("rgrep").unwrap().arg("zzz").arg(dir.path()).assert().code(1);
+}
+
+#[test]
+fn invalid_regex_exits_2() {
+    Command::cargo_bin("rgrep").unwrap().arg("(unclosed").assert().code(2)
+        .stderr(predicate::str::contains("invalid pattern"));
+}
+```
+
+Add unit tests in `lib.rs` for `Matcher` (case-insensitivity, fixed strings with regex metacharacters like `a.b`) ([Testing & Tooling](/rust/testing-and-tooling-in-rust)).
+
+## Benchmark and ship
+
+```bash
+cargo build --release
+hyperfine './target/release/rgrep -c fn ~/code/linux' 'grep -rc fn ~/code/linux'
+cargo install --path .              # install locally
+```
+
+Distribute with `cargo-dist` or GitHub Actions that build binaries for Linux, macOS and Windows, publish to crates.io for `cargo install rgrep`, and add shell completions generated by `clap_complete`.
+
+## Extensions
+
+1. Context lines (`-A`, `-B`, `-C`) using a small ring buffer of previous lines.
+2. Stream results through a channel as files finish, instead of collecting first.
+3. Memory-map large files and search bytes directly with `regex::bytes`.
+4. `--json` output for editor integration.
+5. File-type filters (`-t rust`) using `ignore::types`.
+6. Search inside compressed files (`.gz`) via `flate2` readers.
+
+<KeyPoints>
+- Split a CLI into a library (testable logic) and a thin binary handling arguments, output and exit codes.
+- clap's derive API generates parsing, help and validation from a struct; thiserror defines library errors and anyhow adds context in the binary.
+- Reuse buffers with read_until, tolerate invalid UTF-8 with from_utf8_lossy, and skip binary files.
+- The ignore crate walks directories respecting .gitignore; rayon's par_iter searches files on all cores, with Send and Sync checked at compile time.
+- Colour only when stdout is a terminal, send errors to stderr, use grep-style exit codes, and test the real binary with assert_cmd and tempfile.
+</KeyPoints>

@@ -206,10 +206,11 @@ track("python", "Python", "Pythonic code and CPython internals — data model, G
 track("rust", "Rust", "Ownership, borrowing, lifetimes, traits — memory safety without GC.",
   "Rust's big idea — memory safety without a garbage collector — explained from scratch: ownership, borrowing and lifetimes, structs, enums and pattern matching, traits and generics, error handling, smart pointers, fearless concurrency and async.",
   "cog", "#ce422b", "Languages & Runtimes", 16, [
-  ("Foundations", ["rust-basics", "ownership", "borrowing-and-lifetimes", "structs-enums-and-matching"]),
-  ("Abstractions", ["traits-and-generics", "error-handling-in-rust", "smart-pointers", "iterators-closures-and-zero-cost-abstractions", "macros-and-metaprogramming"]),
-  ("Concurrency", ["fearless-concurrency", "async-rust"]),
-  ("Low Level & Interviews", ["unsafe-rust-and-ffi", "rust-interview-questions"]),
+  ("Foundations", ["rust-basics", "ownership", "borrowing-and-lifetimes", "lifetimes-in-depth", "structs-enums-and-matching", "strings-and-text-in-rust", "collections-in-rust"]),
+  ("Abstractions", ["traits-and-generics", "advanced-traits-and-the-type-system", "error-handling-in-rust", "smart-pointers", "iterators-closures-and-zero-cost-abstractions", "macros-and-metaprogramming", "rust-design-patterns-and-idioms"]),
+  ("Ecosystem & Tooling", ["modules-crates-and-cargo", "testing-and-tooling-in-rust", "serde-and-serialization-in-rust", "performance-and-profiling-in-rust"]),
+  ("Concurrency & Async", ["fearless-concurrency", "async-rust", "tokio-in-practice", "web-services-with-axum"]),
+  ("Low Level, Projects & Interviews", ["unsafe-rust-and-ffi", "project-build-a-cli-tool-in-rust", "rust-interview-questions"]),
 ])
 
 track("compilers", "Compilers & Interpreters", "Lexing, parsing, ASTs, IR, optimisation, codegen and GC.",
