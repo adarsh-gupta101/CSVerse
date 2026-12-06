@@ -214,9 +214,10 @@ track("web", "Web Development", "HTML, CSS, browsers, React, Node, APIs, auth, s
 track("nodejs", "Node.js Backend Engineering", "Express APIs, async and streams, databases, real-time, queues, testing and production.",
   "Build and run backend services in Node.js: Express APIs with validation and error handling, async patterns, streams and performance, databases and ORMs, WebSockets and job queues, event-driven services, testing, Docker and Kubernetes deployment.",
   "server", "#5fa04e", "Web & Cloud", 18.5, [
-  ("Building APIs", ["express-rest-api-from-scratch", "nodejs-databases-and-orms"]),
-  ("Async and Performance", ["nodejs-async-streams-and-performance", "nodejs-realtime-queues-and-microservices"]),
-  ("Production", ["nodejs-testing-deployment-and-production"]),
+  ("Runtime Foundations", ["nodejs-runtime-fundamentals-and-modules", "nodejs-core-modules-fs-path-events-and-crypto"]),
+  ("Building APIs", ["express-rest-api-from-scratch", "nestjs-and-fastify-frameworks", "nodejs-databases-and-orms", "nodejs-authentication-and-security", "nodejs-project-structure-and-architecture"]),
+  ("Async and Performance", ["nodejs-async-streams-and-performance", "nodejs-caching-jobs-and-file-uploads", "nodejs-realtime-queues-and-microservices"]),
+  ("Production", ["nodejs-testing-deployment-and-production", "nodejs-debugging-profiling-and-memory-leaks"]),
   ("Interview Prep", ["nodejs-interview-questions"]),
 ])
 
