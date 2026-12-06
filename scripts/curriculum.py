@@ -351,9 +351,11 @@ track("architecture", "Software Architecture", "Clean architecture, DDD, microse
 track("career", "Career & Interview Toolkit", "Interview strategy, behavioural answers, CS fundamentals Q&A, offers and growth.",
   "The non-coding half of getting hired and growing: a preparation roadmap, behavioural interviews with STAR, rapid-fire CS fundamentals for OS, DBMS, networking and OOP, resumes, negotiation and career growth.",
   "trophy", "#f97316", "Interview Prep", 4.8, [
-  ("Strategy", ["interview-roadmap-and-strategy", "behavioral-interviews-star", "resume-and-portfolio"]),
+  ("Strategy & Job Search", ["interview-roadmap-and-strategy", "job-search-and-referrals", "resume-and-portfolio", "internships-and-new-grad-hiring"]),
+  ("Interview Performance", ["how-interviews-are-evaluated", "live-coding-interview-communication", "take-home-assignments-and-pair-programming-rounds", "behavioral-interviews-star"]),
   ("CS Fundamentals Q&A", ["os-interview-questions", "dbms-and-sql-interview-questions", "networking-interview-questions", "docker-and-kubernetes-interview-questions", "oop-and-core-cs-rapid-fire"]),
-  ("Growth", ["offers-and-negotiation", "engineering-career-growth"]),
+  ("Offers & Starting Out", ["offers-and-negotiation", "first-90-days-at-a-new-job"]),
+  ("Growth", ["engineering-career-growth", "performance-reviews-and-promotion-packets", "senior-staff-and-tech-lead-paths", "interviewing-candidates-as-an-engineer", "remote-work-freelancing-and-contracting", "learning-and-staying-current"]),
 ])
 
 track("projects", "Build Real Systems", "Hands-on projects: URL shortener, mini Redis, job queue, real-time chat.",
