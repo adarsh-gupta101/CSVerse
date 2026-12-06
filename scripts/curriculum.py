@@ -388,9 +388,9 @@ track("security", "Application & Systems Security", "Threat modeling, OWASP, web
   "A practical security curriculum for developers: threat modeling, the OWASP Top 10 in depth, injection, XSS, CSRF and SSRF, authentication and sessions, secure coding and secrets, the software supply chain, security testing, cloud security and incident response.",
   "shield", "#ef4444", "AI & Security", 22.5, [
   ("Foundations", ["security-fundamentals-and-threat-modeling", "owasp-top-10-in-depth", "web-security-headers-cors-and-csp"]),
-  ("Attacks and Defences", ["injection-xss-csrf-and-ssrf-deep-dive", "authentication-and-session-security", "oauth2-oidc-and-jwt-deep-dive", "authorization-models-rbac-abac-rebac", "api-security", "secure-coding-secrets-and-supply-chain"]),
-  ("Systems and Emerging Threats", ["memory-safety-and-binary-exploitation", "ddos-bot-and-abuse-protection", "llm-and-ai-application-security"]),
-  ("Testing and Operations", ["application-security-testing", "penetration-testing-methodology", "devsecops-and-secure-sdlc", "cloud-and-infrastructure-security", "incident-response-and-security-operations", "privacy-engineering-and-compliance"]),
+  ("Attacks and Defences", ["injection-xss-csrf-and-ssrf-deep-dive", "authentication-and-session-security", "oauth2-oidc-and-jwt-deep-dive", "authorization-models-rbac-abac-rebac", "access-control-bugs-idor-and-business-logic-flaws", "account-takeover-passwords-mfa-and-credential-attacks", "api-security", "secure-coding-secrets-and-supply-chain"]),
+  ("Systems and Emerging Threats", ["memory-safety-and-binary-exploitation", "network-security-firewalls-ids-and-zero-trust", "malware-ransomware-and-endpoint-security", "ddos-bot-and-abuse-protection", "llm-and-ai-application-security"]),
+  ("Testing and Operations", ["application-security-testing", "penetration-testing-methodology", "devsecops-and-secure-sdlc", "vulnerability-management-cves-and-patching", "cloud-and-infrastructure-security", "detection-engineering-logging-and-siem", "incident-response-and-security-operations", "privacy-engineering-and-compliance"]),
   ("Interview Prep", ["security-interview-questions"]),
 ])
 
