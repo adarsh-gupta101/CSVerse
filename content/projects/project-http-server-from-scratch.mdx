@@ -1,0 +1,373 @@
+---
+title: "Project: Build an HTTP Server from Scratch"
+description: "Build a working HTTP/1.1 server in Python using only sockets: accept connections, parse request lines and headers, handle bodies with Content-Length and chunked encoding, route requests, serve static files safely, support keep-alive, add concurrency with threads and then asyncio, enforce timeouts and limits, test it with curl and a load tester, and compare with production servers."
+difficulty: intermediate
+tags: [project, http, sockets, python, networking, web server, asyncio, concurrency]
+---
+
+Every web framework sits on an HTTP server that reads bytes from a socket and turns them into requests. Building one yourself makes HTTP concrete (headers, framing, keep-alive) and teaches socket programming, concurrency and defensive parsing. You'll write a server that `curl` and browsers can talk to, in about 250 lines of Python with no dependencies. Background: [HTTP](/networks/http), [TCP](/networks/tcp) and [Sockets](/networks/sockets-programming-and-server-architectures).
+
+## Goals and scope
+
+- HTTP/1.1 over TCP: GET, POST, HEAD; status codes; headers.
+- Bodies with `Content-Length` (requests) and **chunked** responses.
+- **Persistent connections** (keep-alive) and `Connection: close`.
+- A small router with path parameters, plus a static file handler that blocks path traversal.
+- Concurrency: thread per connection first, then **asyncio**.
+- Limits and timeouts so a slow or malicious client can't take the server down.
+
+Out of scope: TLS (put it behind a proxy, or use the `ssl` module), HTTP/2 and pipelining edge cases.
+
+## 1. What's on the wire
+
+```text
+GET /hello?name=Ada HTTP/1.1\r\n
+Host: localhost:8080\r\n
+User-Agent: curl/8.5.0\r\n
+Accept: */*\r\n
+\r\n                                   ← blank line ends the headers
+
+HTTP/1.1 200 OK\r\n
+Content-Type: text/plain; charset=utf-8\r\n
+Content-Length: 10\r\n
+\r\n
+Hello, Ada
+```
+
+Framing rules: headers end at `\r\n\r\n`. The body length comes from `Content-Length` or `Transfer-Encoding: chunked`. Since TCP is a **byte stream**, one `recv()` may return half a request or two requests, so we must buffer ([TCP](/networks/tcp)).
+
+## 2. Data types
+
+```python
+# server.py
+import socket, threading, os, mimetypes, urllib.parse, json, time
+from dataclasses import dataclass, field
+
+MAX_HEADER_BYTES = 16 * 1024
+MAX_BODY_BYTES = 1 * 1024 * 1024
+IDLE_TIMEOUT = 15  # seconds
+
+@dataclass
+class Request:
+    method: str
+    path: str
+    query: dict
+    version: str
+    headers: dict          # lower-cased names
+    body: bytes = b""
+    params: dict = field(default_factory=dict)
+
+@dataclass
+class Response:
+    status: int = 200
+    body: bytes | str = b""
+    headers: dict = field(default_factory=dict)
+
+REASONS = {200: "OK", 201: "Created", 204: "No Content", 400: "Bad Request", 403: "Forbidden",
+           404: "Not Found", 405: "Method Not Allowed", 408: "Request Timeout",
+           413: "Payload Too Large", 431: "Request Header Fields Too Large", 500: "Internal Server Error"}
+
+class HttpError(Exception):
+    def __init__(self, status, msg=""):
+        super().__init__(msg); self.status = status
+```
+
+## 3. Reading and parsing a request
+
+A buffered reader over the socket keeps leftover bytes between requests on the same connection:
+
+```python
+class Conn:
+    def __init__(self, sock):
+        self.sock, self.buf = sock, b""
+
+    def read_until(self, delim: bytes, limit: int) -> bytes:
+        while delim not in self.buf:
+            if len(self.buf) > limit:
+                raise HttpError(431)
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise ConnectionResetError("client closed")
+            self.buf += chunk
+        head, self.buf = self.buf.split(delim, 1)
+        return head
+
+    def read_exact(self, n: int) -> bytes:
+        while len(self.buf) < n:
+            chunk = self.sock.recv(min(65536, n - len(self.buf)))
+            if not chunk:
+                raise ConnectionResetError("client closed mid-body")
+            self.buf += chunk
+        data, self.buf = self.buf[:n], self.buf[n:]
+        return data
+
+def parse_request(conn: Conn) -> Request:
+    head = conn.read_until(b"\r\n\r\n", MAX_HEADER_BYTES).decode("iso-8859-1")
+    lines = head.split("\r\n")
+    try:
+        method, target, version = lines[0].split(" ")
+    except ValueError:
+        raise HttpError(400, "bad request line")
+    if version not in ("HTTP/1.0", "HTTP/1.1"):
+        raise HttpError(400, "unsupported version")
+
+    headers = {}
+    for line in lines[1:]:
+        name, sep, value = line.partition(":")
+        if not sep or not name or name != name.strip():
+            raise HttpError(400, "bad header")           # no whitespace before colon (smuggling defence)
+        headers[name.lower()] = value.strip()
+
+    if "transfer-encoding" in headers:
+        raise HttpError(400, "chunked request bodies not supported")   # keep framing unambiguous
+    length = headers.get("content-length", "0")
+    if not length.isdigit():
+        raise HttpError(400, "bad content-length")
+    if int(length) > MAX_BODY_BYTES:
+        raise HttpError(413)
+    body = conn.read_exact(int(length)) if int(length) else b""
+
+    url = urllib.parse.urlsplit(target)
+    query = {k: v[0] for k, v in urllib.parse.parse_qs(url.query).items()}
+    return Request(method, urllib.parse.unquote(url.path), query, version, headers, body)
+```
+
+Defensive choices worth noticing: limits on header and body size, strict header syntax, and refusing ambiguous framing (both `Content-Length` and `Transfer-Encoding`, or chunked bodies we don't parse). Ambiguity between proxies and servers is what **HTTP request smuggling** exploits ([Security](/security)).
+
+## 4. Writing responses
+
+```python
+def serialize(resp: Response, keep_alive: bool, head_only=False) -> bytes:
+    body = resp.body.encode() if isinstance(resp.body, str) else resp.body
+    headers = {"Content-Length": str(len(body)), "Server": "tinyhttp/0.1",
+               "Date": time.strftime("%a, %d %b %Y %H:%M:%S GMT", time.gmtime()),
+               "Connection": "keep-alive" if keep_alive else "close", **resp.headers}
+    headers.setdefault("Content-Type", "text/plain; charset=utf-8")
+    status_line = f"HTTP/1.1 {resp.status} {REASONS.get(resp.status, 'Unknown')}\r\n"
+    head = status_line + "".join(f"{k}: {v}\r\n" for k, v in headers.items()) + "\r\n"
+    return head.encode("iso-8859-1") + (b"" if head_only else body)
+
+def write_chunked(sock, chunks):
+    """Stream a response of unknown length: each chunk = hex size, CRLF, data, CRLF; end with 0."""
+    sock.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n")
+    for c in chunks:
+        data = c.encode() if isinstance(c, str) else c
+        if data:
+            sock.sendall(f"{len(data):x}\r\n".encode() + data + b"\r\n")
+    sock.sendall(b"0\r\n\r\n")
+```
+
+## 5. Routing
+
+```python
+class Router:
+    def __init__(self):
+        self.routes = []   # (method, pattern parts, handler)
+
+    def route(self, method, pattern):
+        def deco(fn):
+            self.routes.append((method, pattern.strip("/").split("/"), fn)); return fn
+        return deco
+
+    def dispatch(self, req: Request) -> Response:
+        parts = req.path.strip("/").split("/")
+        allowed = set()
+        for method, pat, fn in self.routes:
+            params = self.match(pat, parts)
+            if params is not None:
+                if method == req.method or (method == "GET" and req.method == "HEAD"):
+                    req.params = params
+                    return fn(req)
+                allowed.add(method)
+        if allowed:
+            return Response(405, "method not allowed", {"Allow": ", ".join(sorted(allowed))})
+        return Response(404, "not found")
+
+    @staticmethod
+    def match(pattern, parts):
+        """Return path params if pattern ['users', ':id'] matches ['users', '42'], else None."""
+        if len(pattern) != len(parts):
+            return None
+        params = {}
+        for p, v in zip(pattern, parts):
+            if p.startswith(":"):
+                params[p[1:]] = v
+            elif p != v:
+                return None
+        return params
+
+app = Router()
+
+@app.route("GET", "/hello")
+def hello(req):
+    return Response(body=f"Hello, {req.query.get('name', 'world')}\n")
+
+@app.route("GET", "/users/:id")
+def get_user(req):
+    return Response(body=json.dumps({"id": req.params["id"]}), headers={"Content-Type": "application/json"})
+
+@app.route("POST", "/echo")
+def echo(req):
+    return Response(201, req.body, {"Content-Type": req.headers.get("content-type", "application/octet-stream")})
+```
+
+## 6. Static files without path traversal
+
+```python
+STATIC_ROOT = os.path.realpath("./public")
+
+@app.route("GET", "/static/:name")
+def static(req):
+    target = os.path.realpath(os.path.join(STATIC_ROOT, req.params["name"]))
+    if os.path.commonpath([target, STATIC_ROOT]) != STATIC_ROOT:   # blocks ../../etc/passwd
+        return Response(403, "forbidden")
+    if not os.path.isfile(target):
+        return Response(404, "not found")
+    with open(target, "rb") as f:
+        data = f.read()
+    ctype = mimetypes.guess_type(target)[0] or "application/octet-stream"
+    return Response(body=data, headers={"Content-Type": ctype, "Cache-Control": "public, max-age=60"})
+```
+
+Resolving the real path and checking it stays under the root is the essential defence. Naive `"./public" + path` servers have leaked server files for decades ([OWASP](/security/owasp-top-10-in-depth)).
+
+## 7. The connection loop with keep-alive
+
+```python
+def handle_connection(sock, addr):
+    sock.settimeout(IDLE_TIMEOUT)          # slowloris defence: idle or slow clients get dropped
+    conn = Conn(sock)
+    try:
+        while True:
+            try:
+                req = parse_request(conn)
+            except HttpError as e:
+                sock.sendall(serialize(Response(e.status, str(e) or REASONS[e.status]), keep_alive=False))
+                return
+            keep_alive = (req.version == "HTTP/1.1" and req.headers.get("connection", "").lower() != "close") \
+                         or (req.version == "HTTP/1.0" and req.headers.get("connection", "").lower() == "keep-alive")
+            try:
+                resp = app.dispatch(req)
+            except Exception as e:                       # never let a handler bug kill the server
+                print("handler error:", repr(e))
+                resp = Response(500, "internal error")
+            sock.sendall(serialize(resp, keep_alive, head_only=req.method == "HEAD"))
+            print(f'{addr[0]} "{req.method} {req.path}" {resp.status}')
+            if not keep_alive:
+                return
+    except (socket.timeout, ConnectionResetError, BrokenPipeError):
+        pass
+    finally:
+        sock.close()
+
+def serve(host="0.0.0.0", port=8080):
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)    # restart without "address in use"
+    srv.bind((host, port)); srv.listen(128)
+    print(f"listening on {host}:{port}")
+    while True:
+        client, addr = srv.accept()
+        threading.Thread(target=handle_connection, args=(client, addr), daemon=True).start()
+
+if __name__ == "__main__":
+    serve()
+```
+
+## 8. Try it
+
+```bash
+python server.py
+curl -v http://localhost:8080/hello?name=Ada
+curl -v http://localhost:8080/users/42
+curl -v -X POST -H 'Content-Type: application/json' -d '{"a":1}' http://localhost:8080/echo
+curl -v http://localhost:8080/static/../../etc/passwd --path-as-is     # → 403
+curl -v http://localhost:8080/hello http://localhost:8080/users/7       # reuses ONE connection ("Re-using existing connection")
+printf 'GARBAGE\r\n\r\n' | nc localhost 8080                             # → 400
+```
+
+## 9. Concurrency: from threads to asyncio
+
+Thread-per-connection is simple, but each idle keep-alive connection holds a thread (megabytes of stack). Thousands of clients mean thousands of threads ([Concurrency](/os/threads)). Options:
+
+- A **thread pool** with a bounded queue (`concurrent.futures.ThreadPoolExecutor`), which gives backpressure.
+- An **event loop**: one thread multiplexes thousands of sockets using epoll ([I/O Multiplexing](/os/io-multiplexing-select-epoll-and-io-uring)).
+
+```python
+# async_server.py — the same protocol logic on asyncio streams
+import asyncio
+from server import app, Request, Response, serialize, HttpError, MAX_HEADER_BYTES, MAX_BODY_BYTES, IDLE_TIMEOUT
+import urllib.parse
+
+async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+    try:
+        while True:
+            try:
+                head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), IDLE_TIMEOUT)
+            except (asyncio.IncompleteReadError, asyncio.TimeoutError, asyncio.LimitOverrunError):
+                return
+            lines = head.decode("iso-8859-1").split("\r\n")
+            method, target, version = lines[0].split(" ")
+            headers = {k.lower(): v.strip() for k, _, v in (l.partition(":") for l in lines[1:] if l)}
+            n = int(headers.get("content-length", "0"))
+            if n > MAX_BODY_BYTES:
+                writer.write(serialize(Response(413), False)); return
+            body = await reader.readexactly(n) if n else b""
+            url = urllib.parse.urlsplit(target)
+            req = Request(method, url.path, dict(urllib.parse.parse_qsl(url.query)), version, headers, body)
+            resp = app.dispatch(req)          # handlers must not block! (or run them via asyncio.to_thread)
+            keep = headers.get("connection", "").lower() != "close"
+            writer.write(serialize(resp, keep, head_only=method == "HEAD"))
+            await writer.drain()               # backpressure: wait if the client reads slowly
+            if not keep:
+                return
+    finally:
+        writer.close()
+
+async def main():
+    server = await asyncio.start_server(handle, "0.0.0.0", 8081, limit=MAX_HEADER_BYTES)
+    async with server:
+        await server.serve_forever()
+
+asyncio.run(main())
+```
+
+(This version trims some validation for brevity. Port the strict parser over as an exercise.)
+
+## 10. Load testing
+
+```bash
+# wrk (or hey / oha / k6) — compare the threaded and asyncio servers
+wrk -t4 -c100 -d20s http://localhost:8080/hello
+wrk -t4 -c2000 -d20s http://localhost:8081/hello      # many concurrent keep-alive connections
+```
+
+Watch requests per second, latency percentiles, memory, and thread count (`ps -o nlwp <pid>`). The GIL limits CPU-bound Python handlers either way. Production Python servers run several **worker processes** (gunicorn, uvicorn workers) behind a reverse proxy ([Load Testing](/devops/load-testing-and-capacity-planning)).
+
+## 11. How production servers differ
+
+| Concern | Production servers (Nginx, Envoy, Go net/http, uvicorn, Netty) |
+|---|---|
+| Parsing | hardened, fuzzed parsers; strict RFC 9110/9112 compliance |
+| Protocols | HTTP/2, HTTP/3, TLS, WebSockets, compression |
+| Concurrency | event loops (epoll/kqueue/io_uring), worker processes per core |
+| Limits | header, body, connection and rate limits, plus graceful overload behaviour |
+| Ops | access logs, metrics, graceful shutdown and reload, zero-copy `sendfile` for static files |
+
+([Nginx](/cicd-tools/nginx-and-reverse-proxies), [Load Balancers](/networks/load-balancers-and-reverse-proxies-in-depth))
+
+## Extensions
+
+1. Parse **chunked request bodies** correctly (and reject smuggling attempts).
+2. Add **gzip** compression negotiated via `Accept-Encoding`.
+3. Serve static files with `os.sendfile`, plus `ETag` / `If-None-Match` → 304.
+4. Add **graceful shutdown**: on SIGTERM, stop accepting, finish in-flight requests.
+5. Add middleware (logging, timing, CORS), and a tiny WSGI adapter to run Flask apps on your server.
+6. Fuzz your parser with random and malformed input (Hypothesis, Atheris).
+
+<KeyPoints>
+- HTTP/1.1 is text framing over a TCP byte stream: buffer reads, split headers at CRLF CRLF, and frame bodies with Content-Length or chunked encoding.
+- Defensive parsing (size limits, strict syntax, rejecting ambiguous framing) prevents DoS and request smuggling.
+- Keep-alive reuses connections; idle timeouts defend against slowloris; HEAD and 405 with Allow are easy correctness wins.
+- Serve static files only after resolving real paths under the root, to block traversal.
+- Thread-per-connection is simple but scales poorly; event loops (asyncio, epoll) handle many idle connections; production servers add hardened parsers, HTTP/2 and 3, TLS and worker processes.
+</KeyPoints>

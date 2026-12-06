@@ -1,0 +1,340 @@
+---
+title: "Project: Build an LSM-Tree Key-Value Store"
+description: "Build the storage engine design behind RocksDB, LevelDB, Cassandra and many modern databases: a write-ahead log for durability, an in-memory memtable, immutable sorted SSTable files with sparse indexes, bloom filters to skip files, reads that merge levels, tombstones for deletes, compaction, crash recovery, and benchmarks comparing write and read amplification."
+difficulty: advanced
+tags: [project, lsm tree, storage engine, key value store, sstable, bloom filter, compaction, wal, databases, python]
+---
+
+Most new databases and key-value stores (RocksDB, LevelDB, Cassandra, ScyllaDB, HBase, and the storage layers of CockroachDB, TiDB and Kafka Streams) use a **log-structured merge tree (LSM tree)**. It turns random writes into sequential ones, which makes writes very fast at the cost of more complex reads and background compaction. You'll build a working LSM engine in Python (about 300 lines) and see each trade-off directly. Theory: [Database Internals](/databases), [Data Systems Internals](/infra-internals).
+
+## The design
+
+```text
+put(k, v) ──► 1. append to WAL (fsync)  ──► 2. insert into MEMTABLE (sorted, in memory)
+                                                 │ when it exceeds N bytes
+                                                 ▼
+                                       3. FLUSH to an immutable SSTable file (sorted, + index + bloom)
+get(k): memtable → newest SSTable → ... → oldest SSTable (bloom filters skip most files)
+4. COMPACTION merges SSTables, dropping overwritten values and deleted keys
+```
+
+| Operation | B-tree (in-place updates) | LSM tree |
+|---|---|---|
+| Writes | random I/O, page splits | sequential appends: very fast |
+| Reads | one tree lookup | may check several files (bloom filters help) |
+| Space | fragmentation | old versions until compaction |
+| Background work | little | compaction (CPU and I/O) |
+
+## 1. The write-ahead log
+
+Every write is appended to a log **before** being acknowledged, so a crash never loses acknowledged data ([Transactions](/databases)):
+
+```python
+# lsm.py
+import os, struct, zlib, json, bisect, hashlib, glob, threading
+
+TOMBSTONE = None  # deletes are writes of a special marker
+
+class WAL:
+    """Record format: crc32 (4) | key_len (4) | val_len (4, 0xFFFFFFFF = tombstone) | key | value"""
+    def __init__(self, path):
+        self.path = path
+        self.f = open(path, "ab")
+
+    def append(self, key: bytes, value: bytes | None):
+        vlen = 0xFFFFFFFF if value is None else len(value)
+        body = struct.pack(">II", len(key), vlen) + key + (value or b"")
+        self.f.write(struct.pack(">I", zlib.crc32(body)) + body)
+        self.f.flush()
+        os.fsync(self.f.fileno())   # durability: data is on disk before we return (slow! batch in real systems)
+
+    @staticmethod
+    def replay(path):
+        if not os.path.exists(path):
+            return
+        with open(path, "rb") as f:
+            data = f.read()
+        i = 0
+        while i + 12 <= len(data):
+            crc, klen, vlen = struct.unpack(">III", data[i:i + 12])
+            vsize = 0 if vlen == 0xFFFFFFFF else vlen
+            end = i + 12 + klen + vsize
+            if end > len(data) or zlib.crc32(data[i + 4:end]) != crc:
+                break                     # torn write at the tail after a crash: stop here
+            key = data[i + 12:i + 12 + klen]
+            yield key, (None if vlen == 0xFFFFFFFF else data[i + 12 + klen:end])
+            i = end
+
+    def close_and_delete(self):
+        self.f.close()
+        os.remove(self.path)
+```
+
+The CRC detects a partially written final record after a crash. Replay stops there, and those bytes were never acknowledged anyway. Real engines **group commit**: many writers share one fsync.
+
+## 2. The memtable
+
+A sorted in-memory structure. Real systems use skip lists (for concurrency) or red-black trees. A dict plus sorting at flush time keeps this simple:
+
+```python
+class Memtable:
+    def __init__(self):
+        self.data: dict[bytes, bytes | None] = {}
+        self.size = 0
+
+    def put(self, key, value):
+        self.data[key] = value
+        self.size += len(key) + (len(value) if value else 0) + 16
+
+    def get(self, key):
+        return self.data.get(key, "MISSING")      # None means deleted (tombstone)
+
+    def sorted_items(self):
+        return sorted(self.data.items())
+```
+
+## 3. Bloom filters
+
+A **bloom filter** answers "is this key *possibly* in this file?" with no false negatives and a tunable false-positive rate. That lets reads skip most SSTables without touching disk:
+
+```python
+class BloomFilter:
+    def __init__(self, n_items, fp_rate=0.01, bits=None, k=None):
+        import math
+        self.m = bits or max(8, int(-n_items * math.log(fp_rate) / (math.log(2) ** 2)))
+        self.k = k or max(1, round(self.m / max(1, n_items) * math.log(2)))
+        self.bits = bytearray((self.m + 7) // 8)
+
+    def _hashes(self, key: bytes):
+        h = hashlib.blake2b(key, digest_size=16).digest()
+        h1, h2 = int.from_bytes(h[:8], "big"), int.from_bytes(h[8:], "big")
+        return [(h1 + i * h2) % self.m for i in range(self.k)]   # double hashing
+
+    def add(self, key):
+        for b in self._hashes(key):
+            self.bits[b // 8] |= 1 << (b % 8)
+
+    def might_contain(self, key):
+        return all(self.bits[b // 8] & (1 << (b % 8)) for b in self._hashes(key))
+```
+
+About 10 bits per key gives ~1% false positives ([Probabilistic Data Structures](/dsa)).
+
+## 4. SSTables
+
+An **SSTable** (sorted string table) is an immutable file of sorted key/value records, plus a **sparse index** (every Nth key → file offset) and a bloom filter:
+
+```text
+[data block: records sorted by key ...][index: json][bloom: bytes][footer: index_off, bloom_off, m, k]
+```
+
+```python
+INDEX_EVERY = 16
+
+class SSTable:
+    @staticmethod
+    def write(path, items):
+        index, offset = [], 0
+        bloom = BloomFilter(len(items))
+        with open(path + ".tmp", "wb") as f:
+            for n, (key, value) in enumerate(items):
+                if n % INDEX_EVERY == 0:
+                    index.append((key.hex(), offset))
+                vlen = 0xFFFFFFFF if value is None else len(value)
+                rec = struct.pack(">II", len(key), vlen) + key + (value or b"")
+                f.write(rec); offset += len(rec)
+                bloom.add(key)
+            index_off = offset
+            idx = json.dumps(index).encode(); f.write(idx)
+            bloom_off = index_off + len(idx); f.write(bloom.bits)
+            f.write(struct.pack(">QQQQ", index_off, bloom_off, bloom.m, bloom.k))
+            f.flush(); os.fsync(f.fileno())
+        os.replace(path + ".tmp", path)   # atomic rename: readers never see a half-written file
+
+    def __init__(self, path):
+        self.path = path
+        with open(path, "rb") as f:
+            f.seek(-32, os.SEEK_END)
+            size = f.tell()
+            self.index_off, bloom_off, m, k = struct.unpack(">QQQQ", f.read(32))
+            f.seek(self.index_off)
+            raw = json.loads(f.read(bloom_off - self.index_off))
+            self.index_keys = [bytes.fromhex(k_) for k_, _ in raw]
+            self.index_offs = [o for _, o in raw]
+            self.bloom = BloomFilter(0, bits=m, k=k)
+            self.bloom.bits = bytearray(f.read(size - bloom_off))
+
+    def _scan_from(self, f, offset, end):
+        f.seek(offset)
+        while f.tell() < end:
+            klen, vlen = struct.unpack(">II", f.read(8))
+            key = f.read(klen)
+            val = None if vlen == 0xFFFFFFFF else f.read(vlen)
+            yield key, val
+
+    def get(self, key):
+        if not self.bloom.might_contain(key):
+            return "MISSING"
+        i = bisect.bisect_right(self.index_keys, key) - 1     # last indexed key <= key
+        if i < 0:
+            return "MISSING"
+        end = self.index_offs[i + 1] if i + 1 < len(self.index_offs) else self.index_off
+        with open(self.path, "rb") as f:
+            for k_, v in self._scan_from(f, self.index_offs[i], end):   # scan at most INDEX_EVERY records
+                if k_ == key:
+                    return v
+                if k_ > key:
+                    break
+        return "MISSING"
+
+    def items(self):
+        with open(self.path, "rb") as f:
+            yield from self._scan_from(f, 0, self.index_off)
+```
+
+## 5. The engine: put, get, delete, flush, recover
+
+```python
+class LSM:
+    def __init__(self, directory, memtable_limit=1 << 20, compact_at=4):
+        self.dir = directory; os.makedirs(directory, exist_ok=True)
+        self.limit, self.compact_at = memtable_limit, compact_at
+        self.lock = threading.Lock()
+        # SSTables named by increasing sequence number; newest last
+        paths = sorted(glob.glob(os.path.join(directory, "*.sst")))
+        self.tables = [SSTable(p) for p in paths]
+        self.seq = int(os.path.basename(paths[-1])[:-4]) + 1 if paths else 0
+        # recovery: rebuild the memtable from the WAL
+        self.mem = Memtable()
+        self.wal_path = os.path.join(directory, "wal.log")
+        for k, v in WAL.replay(self.wal_path):
+            self.mem.put(k, v)
+        self.wal = WAL(self.wal_path)
+
+    def put(self, key: bytes, value: bytes | None):
+        with self.lock:
+            self.wal.append(key, value)
+            self.mem.put(key, value)
+            if self.mem.size >= self.limit:
+                self._flush()
+
+    def delete(self, key: bytes):
+        self.put(key, TOMBSTONE)      # can't remove from immutable files: write a tombstone
+
+    def get(self, key: bytes):
+        with self.lock:
+            v = self.mem.get(key)
+            if v != "MISSING":
+                return v               # may be None (deleted)
+            for t in reversed(self.tables):   # newest first: newer values shadow older ones
+                v = t.get(key)
+                if v != "MISSING":
+                    return v
+            return None
+
+    def _flush(self):
+        path = os.path.join(self.dir, f"{self.seq:010d}.sst"); self.seq += 1
+        SSTable.write(path, self.mem.sorted_items())
+        self.tables.append(SSTable(path))
+        self.wal.close_and_delete()               # data is now durable in the SSTable
+        self.wal = WAL(self.wal_path)
+        self.mem = Memtable()
+        if len(self.tables) >= self.compact_at:
+            self._compact()
+
+    def _compact(self):
+        """Full merge of all SSTables into one (size-tiered style, simplified)."""
+        merged = {}
+        for t in self.tables:                     # oldest → newest, so newer values overwrite
+            for k, v in t.items():
+                merged[k] = v
+        items = [(k, v) for k, v in sorted(merged.items()) if v is not None]  # drop tombstones (safe: full merge)
+        path = os.path.join(self.dir, f"{self.seq:010d}.sst"); self.seq += 1
+        SSTable.write(path, items)
+        old = self.tables
+        self.tables = [SSTable(path)]
+        for t in old:
+            os.remove(t.path)
+
+    def scan(self, start: bytes, end: bytes):
+        """Range query: merge all sources; newest wins."""
+        with self.lock:
+            merged = {}
+            for t in self.tables:
+                for k, v in t.items():
+                    if start <= k < end:
+                        merged[k] = v
+            for k, v in self.mem.data.items():
+                if start <= k < end:
+                    merged[k] = v
+            return [(k, v) for k, v in sorted(merged.items()) if v is not None]
+```
+
+**Tombstones** may only be dropped when compaction includes *all* older files that might hold the key. Otherwise a deleted value would "resurrect". This simplified full compaction always merges everything, so it's safe.
+
+## 6. Test it, including crashes
+
+```python
+# test_lsm.py
+import os, random, shutil, subprocess, sys
+from lsm import LSM
+
+def test_basic(tmp="/tmp/lsmtest"):
+    shutil.rmtree(tmp, ignore_errors=True)
+    db = LSM(tmp, memtable_limit=4096)
+    ref = {}
+    for i in range(5000):
+        k = f"key{random.randint(0, 999):04d}".encode()
+        if random.random() < 0.1:
+            db.delete(k); ref.pop(k, None)
+        else:
+            v = os.urandom(8).hex().encode(); db.put(k, v); ref[k] = v
+    for i in range(1000):
+        k = f"key{i:04d}".encode()
+        assert db.get(k) == ref.get(k), k
+    # reopen: recovery from SSTables + WAL
+    db2 = LSM(tmp, memtable_limit=4096)
+    for k, v in ref.items():
+        assert db2.get(k) == v
+    assert db2.scan(b"key0100", b"key0200") == sorted((k, v) for k, v in ref.items() if b"key0100" <= k < b"key0200")
+    print("ok", len(db2.tables), "sstables")
+
+test_basic()
+```
+
+A **crash test** loop is even better: a child process writes keys and prints each acknowledged key, the parent kills it with SIGKILL at a random moment, reopens the store and checks every acknowledged key is present. This is how real storage engines are tested ([Testing](/software-engineering/testing)).
+
+## 7. Measure the trade-offs
+
+- **Write throughput**: compare with fsync on every write vs batched fsync (group commit). The difference is typically 10–100×.
+- **Write amplification**: total bytes written to disk ÷ bytes of user data. Every compaction rewrites data, so count bytes in `SSTable.write`.
+- **Read amplification**: SSTables checked per `get`. Compare with and without bloom filters for missing keys.
+- **Space amplification**: disk size ÷ live data size before and after compaction.
+
+These three amplifications are the central tuning knobs of RocksDB and Cassandra.
+
+## How real engines differ
+
+| Feature | Real LSM engines |
+|---|---|
+| Memtable | concurrent skip list; an immutable memtable flushes in the background while a new one takes writes |
+| SSTables | block-based with compression, checksums per block, prefix compression, block cache |
+| Compaction | **leveled** (L0 → L1 → ... each ~10× larger, non-overlapping ranges: low read and space amplification) or **size-tiered** (merge similar-sized files: low write amplification); background threads with rate limits |
+| Concurrency | MVCC snapshots with sequence numbers, lock-free reads |
+| Durability | group commit, configurable sync, manifest files tracking the live set of files |
+
+## Extensions
+
+1. **Leveled compaction** with non-overlapping key ranges per level.
+2. Flush and compact in **background threads** with an immutable memtable.
+3. **Block compression** (zlib or zstd) and a **block cache** (LRU) ([LRU Cache](/dsa)).
+4. **Snapshots / MVCC**: sequence numbers so readers see a consistent view.
+5. A network protocol (RESP) so `redis-cli` can talk to your store ([Mini Redis](/projects/project-build-a-mini-redis)).
+
+<KeyPoints>
+- An LSM tree writes to a WAL and a sorted memtable, flushes to immutable SSTables, and compacts them in the background: fast sequential writes.
+- The WAL with checksums plus fsync gives durability; replay recovers the memtable, and torn tail records are ignored.
+- SSTables are sorted files with sparse indexes and bloom filters; reads check memtable, then SSTables newest to oldest.
+- Deletes are tombstones, dropped only when compaction covers all older data; atomic renames keep files consistent.
+- Tuning balances write, read and space amplification via leveled vs size-tiered compaction, bloom filters and caching.
+</KeyPoints>

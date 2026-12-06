@@ -358,11 +358,12 @@ track("career", "Career & Interview Toolkit", "Interview strategy, behavioural a
   ("Growth", ["engineering-career-growth", "performance-reviews-and-promotion-packets", "senior-staff-and-tech-lead-paths", "interviewing-candidates-as-an-engineer", "remote-work-freelancing-and-contracting", "learning-and-staying-current"]),
 ])
 
-track("projects", "Build Real Systems", "Hands-on projects: URL shortener, mini Redis, job queue, real-time chat.",
-  "Learn by building. Four end-to-end projects that combine design, implementation, testing and operations: a production-grade URL shortener, a Redis-compatible server in Go, a reliable PostgreSQL job queue and scheduler, and a scalable WebSocket chat system.",
+track("projects", "Build Real Systems", "Hands-on projects: URL shortener, mini Redis, HTTP server, load balancer, LSM store, shell, interpreter, Git clone and more.",
+  "Learn by building. End-to-end projects that combine design, implementation, testing and operations: a URL shortener, a job queue, an API gateway with rate limiting, a search engine, a Redis-compatible server, real-time chat, an HTTP server and load balancer from scratch, an LSM-tree storage engine, a Unix shell, an interpreter and a Git clone.",
   "blocks", "#14b8a6", "Interview Prep", 4.9, [
-  ("Backend Projects", ["project-url-shortener-end-to-end", "project-job-queue-and-scheduler"]),
-  ("Systems Projects", ["project-build-a-mini-redis", "project-realtime-chat-system"]),
+  ("Backend Projects", ["project-url-shortener-end-to-end", "project-job-queue-and-scheduler", "project-api-gateway-and-rate-limiter", "project-search-engine"]),
+  ("Systems Projects", ["project-build-a-mini-redis", "project-realtime-chat-system", "project-http-server-from-scratch", "project-build-a-load-balancer", "project-lsm-tree-key-value-store"]),
+  ("Under the Hood", ["project-build-a-unix-shell", "project-build-an-interpreter", "project-build-a-git-clone"]),
 ])
 
 track("ai", "AI & Machine Learning", "From linear regression to transformers, LLMs, embeddings and RAG.",

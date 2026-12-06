@@ -1,0 +1,306 @@
+---
+title: "Project: API Gateway with Distributed Rate Limiting"
+description: "Build a small API gateway in Go: route requests to upstream services, authenticate API keys, enforce per-client rate limits with token buckets (in-memory first, then distributed with Redis and an atomic Lua script), return standard rate-limit headers and 429s, add request IDs, timeouts, a circuit breaker, structured logs and metrics, then load-test and discuss failure modes."
+difficulty: intermediate
+tags: [project, api gateway, rate limiting, token bucket, redis, lua, go, circuit breaker, middleware]
+---
+
+Public APIs need a front door that authenticates clients, protects backends from overload and abuse, and gives operators visibility. That's an **API gateway** (Kong, Envoy, AWS API Gateway, Apigee). Its signature feature is **rate limiting**. You'll build one in Go with composable middleware, starting with an in-memory token bucket and moving to a correct **distributed** limiter in Redis. Design background: [Rate Limiting](/system-design/rate-limiting) and [Design a Rate Limiter](/system-design/design-rate-limiter).
+
+## Architecture
+
+```text
+client ─► [request ID] ─► [logging/metrics] ─► [auth: API key → client] ─► [rate limit] ─► [circuit breaker] ─► reverse proxy ─► upstream
+                                                                                │
+                                                                     Redis (shared counters for all gateway instances)
+```
+
+Each concern is **middleware**: a function that wraps an `http.Handler`. This is the chain-of-responsibility pattern ([Design Patterns](/design-patterns)).
+
+## 1. Routing and proxying
+
+```go
+// gateway.go
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"log/slog"
+	"math"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/redis/go-redis/v9"
+)
+
+type Route struct {
+	Prefix   string
+	Upstream *url.URL
+	Proxy    *httputil.ReverseProxy
+}
+
+func mustURL(s string) *url.URL { u, err := url.Parse(s); if err != nil { panic(err) }; return u }
+
+func newRouter(routes []*Route) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		for _, rt := range routes { // longest-prefix-first ordering is assumed
+			if strings.HasPrefix(r.URL.Path, rt.Prefix) {
+				r.URL.Path = strings.TrimPrefix(r.URL.Path, rt.Prefix) // /orders/42 → /42 on the orders service
+				if r.URL.Path == "" { r.URL.Path = "/" }
+				rt.Proxy.ServeHTTP(w, r)
+				return
+			}
+		}
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "no route"})
+	})
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	json.NewEncoder(w).Encode(v)
+}
+```
+
+## 2. Request IDs, logging and auth middleware
+
+```go
+type ctxKey string
+
+func requestID(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id := r.Header.Get("X-Request-ID")
+		if id == "" { b := make([]byte, 8); rand.Read(b); id = hex.EncodeToString(b) }
+		r.Header.Set("X-Request-ID", id) // propagated to upstreams for tracing
+		w.Header().Set("X-Request-ID", id)
+		next.ServeHTTP(w, r)
+	})
+}
+
+type statusRecorder struct{ http.ResponseWriter; status int }
+func (s *statusRecorder) WriteHeader(c int) { s.status = c; s.ResponseWriter.WriteHeader(c) }
+
+func logging(log *slog.Logger, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		rec := &statusRecorder{ResponseWriter: w, status: 200}
+		next.ServeHTTP(rec, r)
+		log.Info("request", "id", r.Header.Get("X-Request-ID"), "method", r.Method, "path", r.URL.Path,
+			"status", rec.status, "client", r.Context().Value(ctxKey("client")), "ms", time.Since(start).Milliseconds())
+	})
+}
+
+type Client struct{ ID string; RatePerSec float64; Burst float64 }
+
+func auth(keys map[string]Client, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, ok := keys[r.Header.Get("X-API-Key")]  // in production: hashed keys in a DB, cached
+		if !ok {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid API key"})
+			return
+		}
+		r.Header.Del("X-API-Key") // don't leak credentials to upstreams
+		ctx := context.WithValue(r.Context(), ctxKey("client"), c.ID)
+		ctx = context.WithValue(ctx, ctxKey("plan"), c)
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+```
+
+([Logging](/software-engineering/logging-and-instrumenting-code), [Authentication](/security))
+
+## 3. Token bucket, in memory
+
+A **token bucket** holds up to `burst` tokens and refills at `rate` per second. Each request takes one token, and an empty bucket means reject. It allows short bursts while enforcing an average rate.
+
+```go
+type bucket struct{ tokens float64; last time.Time }
+
+type LocalLimiter struct{ mu sync.Mutex; buckets map[string]*bucket }
+
+// Allow returns whether the request is allowed, remaining tokens, and seconds until the next token.
+func (l *LocalLimiter) Allow(key string, rate, burst float64) (bool, float64, float64) {
+	l.mu.Lock(); defer l.mu.Unlock()
+	now := time.Now()
+	b, ok := l.buckets[key]
+	if !ok { b = &bucket{tokens: burst, last: now}; l.buckets[key] = b }
+	b.tokens = math.Min(burst, b.tokens+now.Sub(b.last).Seconds()*rate) // lazy refill: no background timers
+	b.last = now
+	if b.tokens >= 1 {
+		b.tokens--
+		return true, b.tokens, 0
+	}
+	return false, b.tokens, (1 - b.tokens) / rate
+}
+```
+
+This works for **one** gateway instance. With N instances behind a load balancer, each enforces the limit separately, so clients get N× their quota. We need **shared state**.
+
+## 4. Distributed token bucket with Redis + Lua
+
+The read-modify-write must be **atomic**. Two gateways reading "1 token left" at the same moment would both allow. Redis runs Lua scripts atomically:
+
+```go
+var tokenBucketLua = redis.NewScript(`
+local key   = KEYS[1]
+local rate  = tonumber(ARGV[1])
+local burst = tonumber(ARGV[2])
+local now   = tonumber(ARGV[3])          -- milliseconds, from Redis TIME would be even better
+local state = redis.call("HMGET", key, "tokens", "ts")
+local tokens = tonumber(state[1]) or burst
+local ts     = tonumber(state[2]) or now
+tokens = math.min(burst, tokens + (now - ts) / 1000 * rate)
+local allowed = 0
+if tokens >= 1 then tokens = tokens - 1; allowed = 1 end
+redis.call("HSET", key, "tokens", tokens, "ts", now)
+redis.call("PEXPIRE", key, math.ceil(burst / rate * 1000) + 1000)   -- idle buckets expire
+return {allowed, tostring(tokens)}
+`)
+
+type RedisLimiter struct{ rdb *redis.Client; local *LocalLimiter }
+
+func (l *RedisLimiter) Allow(ctx context.Context, key string, rate, burst float64) (bool, float64, float64) {
+	ctx, cancel := context.WithTimeout(ctx, 50*time.Millisecond) // the limiter must never be slower than the API
+	defer cancel()
+	res, err := tokenBucketLua.Run(ctx, l.rdb, []string{"rl:" + key}, rate, burst, time.Now().UnixMilli()).Slice()
+	if err != nil {
+		// Redis down or slow: fall back to a local limiter (fail-open-ish, still bounded per instance)
+		return l.local.Allow(key, rate, burst)
+	}
+	tokens, _ := strconv.ParseFloat(res[1].(string), 64)
+	if res[0].(int64) == 1 {
+		return true, tokens, 0
+	}
+	return false, tokens, (1 - tokens) / rate
+}
+
+func rateLimit(l *RedisLimiter, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c := r.Context().Value(ctxKey("plan")).(Client)
+		ok, remaining, retry := l.Allow(r.Context(), c.ID, c.RatePerSec, c.Burst)
+		w.Header().Set("RateLimit-Limit", strconv.Itoa(int(c.Burst)))
+		w.Header().Set("RateLimit-Remaining", strconv.Itoa(int(math.Max(0, math.Floor(remaining)))))
+		if !ok {
+			w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(retry))))
+			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "rate limit exceeded"})
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+```
+
+Design points:
+
+- **Fail open or closed?** If Redis is unavailable, rejecting everything (fail closed) turns a cache outage into an API outage. Falling back to per-instance local limits keeps limits roughly in place ([Reliability Patterns](/system-design/reliability-patterns)).
+- **Clock skew**: gateways' clocks differ slightly. Using Redis's own `TIME` inside the script avoids that.
+- **Hot keys**: one huge client hammers one Redis key. Shard per key across a Redis Cluster, or use local pre-allocation of tokens.
+- Other algorithms: fixed window (simple, but bursty at boundaries), sliding window log (exact, memory-heavy), sliding window counter (a good approximation), GCRA (token-bucket-equivalent, one timestamp).
+
+## 5. Circuit breaker
+
+Stop hammering an upstream that is failing, and fail fast instead:
+
+```go
+type Breaker struct {
+	mu sync.Mutex; failures int; state string; openedAt time.Time
+	threshold int; cooldown time.Duration
+}
+
+func (b *Breaker) Wrap(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b.mu.Lock()
+		if b.state == "open" && time.Since(b.openedAt) > b.cooldown { b.state = "half-open" } // allow a probe
+		if b.state == "open" {
+			b.mu.Unlock()
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "upstream unavailable"})
+			return
+		}
+		b.mu.Unlock()
+		rec := &statusRecorder{ResponseWriter: w, status: 200}
+		next.ServeHTTP(rec, r)
+		b.mu.Lock(); defer b.mu.Unlock()
+		if rec.status >= 500 {
+			b.failures++
+			if b.failures >= b.threshold || b.state == "half-open" { b.state, b.openedAt = "open", time.Now() }
+		} else {
+			b.failures, b.state = 0, "closed"
+		}
+	})
+}
+```
+
+(Simplified: real breakers use rolling windows of error rates and limit concurrent half-open probes.)
+
+## 6. Wiring it together
+
+```go
+func main() {
+	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	rdb := redis.NewClient(&redis.Options{Addr: "localhost:6379"})
+	limiter := &RedisLimiter{rdb: rdb, local: &LocalLimiter{buckets: map[string]*bucket{}}}
+	keys := map[string]Client{
+		"free-key-123": {ID: "acme-free", RatePerSec: 2, Burst: 5},
+		"pro-key-456":  {ID: "globex-pro", RatePerSec: 50, Burst: 100},
+	}
+	mk := func(prefix, up string) *Route {
+		u := mustURL(up); return &Route{Prefix: prefix, Upstream: u, Proxy: httputil.NewSingleHostReverseProxy(u)}
+	}
+	routes := []*Route{mk("/orders", "http://localhost:9001"), mk("/users", "http://localhost:9002")}
+	breaker := &Breaker{threshold: 5, cooldown: 10 * time.Second, state: "closed"}
+
+	var h http.Handler = newRouter(routes)
+	h = breaker.Wrap(h)
+	h = rateLimit(limiter, h)
+	h = auth(keys, h)
+	h = logging(log, h)
+	h = requestID(h) // outermost runs first
+
+	srv := &http.Server{Addr: ":8080", Handler: h, ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 120 * time.Second}
+	log.Info("gateway listening", "addr", srv.Addr)
+	if err := srv.ListenAndServe(); err != nil { log.Error("server", "err", err) }
+}
+```
+
+(One breaker for all routes keeps it short. Real gateways keep one per upstream.)
+
+## 7. Try it
+
+```bash
+docker run -d -p 6379:6379 redis:7
+go run ./backend -port 9001 &     # any small HTTP server (e.g. from the load balancer project)
+go run .
+for i in $(seq 8); do curl -s -o /dev/null -w '%{http_code} ' -H 'X-API-Key: free-key-123' localhost:8080/orders/1; done
+# → 200 200 200 200 200 429 429 429  (burst of 5, then limited)
+curl -si -H 'X-API-Key: free-key-123' localhost:8080/orders/1 | grep -i -E 'ratelimit|retry-after'
+# Run two gateway instances on different ports: the limit is shared via Redis
+```
+
+Load-test with `hey` or k6 at a rate above the limit, and check that the accepted rate matches the configured rate across **all** instances combined ([Load Testing](/devops/load-testing-and-capacity-planning)).
+
+## Extensions
+
+1. Per-route and per-plan limits, plus global limits protecting each upstream.
+2. Use Redis `TIME` in the script; add a sliding-window-counter variant and compare.
+3. JWT/OAuth validation instead of static keys, with JWKS caching ([Authentication](/security)).
+4. Prometheus metrics: requests, 429s and latency per client and route ([Prometheus](/cicd-tools/prometheus-and-grafana)).
+5. Response caching for GETs, request size limits, CORS and IP allowlists.
+6. Dynamic configuration from a file or an admin API, with hot reload.
+
+<KeyPoints>
+- A gateway composes middleware (request IDs, logging, auth, rate limiting, circuit breaking) in front of a routing reverse proxy.
+- Token buckets allow bursts while enforcing average rates, refilling lazily on each request.
+- Per-instance limits multiply with replicas; a distributed limiter needs atomic shared state, here a Redis Lua script.
+- Return 429 with Retry-After and RateLimit headers; give the limiter a tight timeout and fall back locally rather than failing the API.
+- Circuit breakers fail fast against failing upstreams; strip credentials before proxying, and propagate request IDs for tracing.
+</KeyPoints>

@@ -1,0 +1,330 @@
+---
+title: "Project: Build a Load Balancer in Go"
+description: "Build an L7 HTTP load balancer and reverse proxy in Go: backend pool with atomic state, round robin, least connections and power-of-two-choices algorithms, active health checks and passive failure detection, retries for idempotent requests, X-Forwarded-For headers, timeouts, graceful shutdown, metrics, and a test harness with fake backends."
+difficulty: intermediate
+tags: [project, load balancer, reverse proxy, go, health checks, concurrency, networking, high availability]
+---
+
+Load balancers sit in front of nearly every production service. Building a small one teaches you reverse proxying, concurrency with shared state, failure detection and the subtle questions (which requests are safe to retry? what happens when every backend is down?) that real balancers answer. You'll build an HTTP load balancer in Go in a few hundred lines. Theory: [Load Balancers in Depth](/networks/load-balancers-and-reverse-proxies-in-depth) and [Load Balancing](/system-design/load-balancing).
+
+## Goals and scope
+
+- Proxy HTTP requests to a pool of backends.
+- Pluggable algorithms: **round robin**, **least connections**, **power of two choices**.
+- **Active health checks** (`GET /healthz`) and **passive** ejection on errors.
+- **Retries** on another backend for idempotent requests.
+- Correct forwarding headers, timeouts, graceful shutdown and a metrics endpoint.
+
+## 1. Backends and the pool
+
+```go
+// lb.go
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"log"
+	"math/rand"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"os"
+	"os/signal"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+)
+
+type Backend struct {
+	URL       *url.URL
+	Proxy     *httputil.ReverseProxy
+	alive     atomic.Bool
+	active    atomic.Int64 // in-flight requests (for least-connections)
+	failures  atomic.Int64 // consecutive passive failures
+	served    atomic.Int64
+}
+
+func (b *Backend) Alive() bool       { return b.alive.Load() }
+func (b *Backend) SetAlive(v bool)   { b.alive.Store(v) }
+
+type Pool struct {
+	backends []*Backend
+	next     atomic.Uint64
+	strategy string
+}
+
+func (p *Pool) healthy() []*Backend {
+	out := make([]*Backend, 0, len(p.backends))
+	for _, b := range p.backends {
+		if b.Alive() {
+			out = append(out, b)
+		}
+	}
+	return out
+}
+```
+
+Using `sync/atomic` types means request goroutines and health-check goroutines can read and update state without locks ([Memory Ordering](/cpu-gpu/memory-ordering-and-atomics-on-hardware)).
+
+## 2. Selection algorithms
+
+```go
+var ErrNoBackends = errors.New("no healthy backends")
+
+// pick chooses a healthy backend, skipping any in `exclude` (already tried for this request).
+func (p *Pool) pick(exclude map[*Backend]bool) (*Backend, error) {
+	var cands []*Backend
+	for _, b := range p.healthy() {
+		if !exclude[b] {
+			cands = append(cands, b)
+		}
+	}
+	if len(cands) == 0 {
+		return nil, ErrNoBackends
+	}
+	switch p.strategy {
+	case "least":
+		best := cands[0]
+		for _, b := range cands[1:] {
+			if b.active.Load() < best.active.Load() {
+				best = b
+			}
+		}
+		return best, nil
+	case "p2c": // power of two random choices: near-optimal balance, no global scan
+		a, b := cands[rand.Intn(len(cands))], cands[rand.Intn(len(cands))]
+		if b.active.Load() < a.active.Load() {
+			return b, nil
+		}
+		return a, nil
+	default: // round robin
+		n := p.next.Add(1)
+		return cands[int(n-1)%len(cands)], nil
+	}
+}
+```
+
+Round robin ignores load. Least-connections adapts to slow backends but scans the whole pool. **Power of two choices** gets almost the same balance by comparing just two random candidates, which is why proxies like Envoy use it at scale.
+
+## 3. Forwarding with retries
+
+```go
+type ctxKey struct{}
+
+func isIdempotent(m string) bool {
+	switch m {
+	case http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodPut, http.MethodDelete:
+		return true
+	}
+	return false
+}
+
+func newProxy(b *Backend) *httputil.ReverseProxy {
+	rp := httputil.NewSingleHostReverseProxy(b.URL)
+	rp.Transport = &http.Transport{
+		Proxy:               nil,
+		DialContext:         (&net.Dialer{Timeout: 2 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		MaxIdleConnsPerHost: 100,             // reuse backend connections (pooling)
+		IdleConnTimeout:     90 * time.Second,
+		ResponseHeaderTimeout: 10 * time.Second,
+	}
+	orig := rp.Director
+	rp.Director = func(r *http.Request) {
+		orig(r)
+		r.Header.Set("X-Forwarded-Proto", "http")
+		r.Header.Set("X-Forwarded-Host", r.Host) // httputil already appends X-Forwarded-For
+	}
+	// Report failures back to the LB instead of writing a 502 immediately.
+	rp.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
+		if fail, ok := r.Context().Value(ctxKey{}).(*error); ok {
+			*fail = err
+			return
+		}
+		http.Error(w, "bad gateway", http.StatusBadGateway)
+	}
+	return rp
+}
+
+func (p *Pool) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	tried := map[*Backend]bool{}
+	attempts := 1
+	if isIdempotent(r.Method) && r.ContentLength == 0 {
+		attempts = 3 // retrying non-idempotent requests (POST) could charge a card twice!
+	}
+	for i := 0; i < attempts; i++ {
+		b, err := p.pick(tried)
+		if err != nil {
+			http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		tried[b] = true
+		var proxyErr error
+		ctx := context.WithValue(r.Context(), ctxKey{}, &proxyErr)
+		b.active.Add(1)
+		b.Proxy.ServeHTTP(w, r.WithContext(ctx))
+		b.active.Add(-1)
+		if proxyErr == nil {
+			b.failures.Store(0)
+			b.served.Add(1)
+			return
+		}
+		log.Printf("backend %s failed: %v", b.URL.Host, proxyErr)
+		if b.failures.Add(1) >= 3 { // passive health: eject after consecutive failures
+			b.SetAlive(false)
+			log.Printf("ejecting %s", b.URL.Host)
+		}
+		if r.Context().Err() != nil { // client went away; stop retrying
+			return
+		}
+	}
+	http.Error(w, "bad gateway", http.StatusBadGateway)
+}
+```
+
+Retries are only safe because the proxy's error handler fires **before any response bytes were written** (connection refused, dial timeout, reset before headers). Once a backend starts responding, a failure can't be retried transparently.
+
+## 4. Active health checks
+
+```go
+func (p *Pool) healthCheck(ctx context.Context, interval time.Duration) {
+	client := &http.Client{Timeout: 2 * time.Second}
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		for _, b := range p.backends {
+			go func(b *Backend) {
+				resp, err := client.Get(b.URL.String() + "/healthz")
+				ok := err == nil && resp.StatusCode == http.StatusOK
+				if resp != nil {
+					resp.Body.Close()
+				}
+				if ok != b.Alive() {
+					log.Printf("backend %s alive=%v", b.URL.Host, ok)
+				}
+				b.SetAlive(ok)
+				if ok {
+					b.failures.Store(0)
+				}
+			}(b)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
+}
+```
+
+Real balancers use **thresholds** (for example, 3 failures to mark down and 2 successes to mark up) to avoid flapping. Adding them is an exercise. Think about the **all-down** case too: many balancers "fail open" and try all backends anyway, rather than returning 503 for everything because of a bad health endpoint.
+
+## 5. Metrics, wiring and graceful shutdown
+
+```go
+func (p *Pool) metrics(w http.ResponseWriter, _ *http.Request) {
+	for _, b := range p.backends {
+		fmt.Fprintf(w, "lb_backend_up{backend=%q} %d\n", b.URL.Host, map[bool]int{true: 1, false: 0}[b.Alive()])
+		fmt.Fprintf(w, "lb_backend_active{backend=%q} %d\n", b.URL.Host, b.active.Load())
+		fmt.Fprintf(w, "lb_backend_served_total{backend=%q} %d\n", b.URL.Host, b.served.Load())
+	}
+}
+
+func main() {
+	backendsFlag := flag.String("backends", "http://localhost:9001,http://localhost:9002,http://localhost:9003", "comma-separated")
+	strategy := flag.String("strategy", "rr", "rr | least | p2c")
+	addr := flag.String("addr", ":8080", "listen address")
+	flag.Parse()
+
+	pool := &Pool{strategy: *strategy}
+	for _, s := range strings.Split(*backendsFlag, ",") {
+		u, err := url.Parse(strings.TrimSpace(s))
+		if err != nil {
+			log.Fatal(err)
+		}
+		b := &Backend{URL: u}
+		b.Proxy = newProxy(b)
+		b.SetAlive(true)
+		pool.backends = append(pool.backends, b)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	go pool.healthCheck(ctx, 5*time.Second)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/lb/metrics", pool.metrics) // Prometheus text format
+	mux.Handle("/", pool)
+	srv := &http.Server{Addr: *addr, Handler: mux, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 120 * time.Second}
+
+	go func() {
+		log.Printf("load balancer on %s (%s) -> %d backends", *addr, *strategy, len(pool.backends))
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Fatal(err)
+		}
+	}()
+	<-ctx.Done()
+	log.Println("shutting down: draining in-flight requests")
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	srv.Shutdown(shutdownCtx) // stops accepting, waits for active requests
+}
+```
+
+([Prometheus](/cicd-tools/prometheus-and-grafana))
+
+## 6. A test harness
+
+```go
+// backend/main.go — a fake backend with configurable latency and failure rate
+package main
+
+import ("flag"; "fmt"; "math/rand"; "net/http"; "time")
+
+func main() {
+	port := flag.Int("port", 9001, ""); delay := flag.Duration("delay", 20*time.Millisecond, "")
+	failRate := flag.Float64("fail", 0, "fraction of requests returning 500")
+	flag.Parse()
+	http.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok")) })
+	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(*delay)
+		if rand.Float64() < *failRate { http.Error(w, "boom", 500); return }
+		fmt.Fprintf(w, "hello from %d (XFF=%s)\n", *port, r.Header.Get("X-Forwarded-For"))
+	})
+	http.ListenAndServe(fmt.Sprintf(":%d", *port), nil)
+}
+```
+
+```bash
+go run ./backend -port 9001 & go run ./backend -port 9002 -delay 200ms & go run ./backend -port 9003 &
+go run . -strategy p2c
+for i in $(seq 6); do curl -s localhost:8080/; done          # spread across backends
+kill %3                                                       # stop one backend → health check ejects it
+hey -n 5000 -c 50 http://localhost:8080/                      # load test; compare rr vs least vs p2c latencies
+curl -s localhost:8080/lb/metrics
+```
+
+With one slow backend (200 ms), round robin's p99 suffers, while least connections and P2C route around it. That's the core lesson of load-aware balancing. Note that 5xx responses aren't treated as failures in this version (the proxy only reports transport errors). Treating 5xx as failures for **outlier detection** is a good extension.
+
+## Extensions
+
+1. Health-check **thresholds**, plus **slow start** for recovered backends.
+2. **Outlier detection** on 5xx rate and latency (eject temporarily, with exponential backoff).
+3. **Consistent hashing** on a header or cookie for session affinity ([Consistent Hashing](/system-design/consistent-hashing)).
+4. **Weighted** backends, and **dynamic configuration** reload (file watch, or an API).
+5. **TLS termination** with automatic certificates, and HTTP/2 to clients.
+6. **Circuit breakers** and **rate limiting** per client ([API Gateway Project](/projects/project-api-gateway-and-rate-limiter)).
+7. An L4 TCP mode using `io.Copy` between two `net.Conn`s.
+
+<KeyPoints>
+- An L7 balancer is a reverse proxy plus backend selection, health tracking and retries; httputil.ReverseProxy handles the HTTP plumbing.
+- Atomics let request and health-check goroutines share backend state safely without locks.
+- Round robin ignores load; least connections and power of two choices route around slow backends.
+- Retry only idempotent requests, only on a different backend, and only before any response bytes were sent.
+- Combine active health checks with passive ejection, plan for all-backends-down, set timeouts, pool connections, expose metrics, and drain gracefully on shutdown.
+</KeyPoints>
