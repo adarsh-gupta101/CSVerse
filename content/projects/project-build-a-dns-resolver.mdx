@@ -1,0 +1,278 @@
+---
+title: "Project: Build a Recursive DNS Resolver in Python"
+description: "Build a DNS resolver from raw UDP packets: the DNS message format, encoding queries and parsing responses including name compression, iterative resolution from the root servers through TLD and authoritative servers, following CNAMEs and glue records, caching with TTLs and negative caching, TCP fallback for truncated responses, serving clients on port 53, and security considerations."
+difficulty: intermediate
+tags: [project, dns, networking, python, udp, caching, protocols]
+---
+
+Every network request starts with DNS, yet most engineers have never seen a DNS packet. In this project you'll build a resolver that starts from the **root servers** and walks the hierarchy itself, parsing raw bytes off a UDP socket. It's small enough to finish in a weekend and teaches binary protocols, caching and the structure of the internet. Background: [DNS](/networks/dns), [UDP](/networks/udp-and-quic), [sockets](/networks/sockets-programming-and-server-architectures).
+
+## Goals and scope
+
+- Encode queries and parse responses by hand (no DNS libraries).
+- Resolve A, AAAA, CNAME, NS and MX records iteratively from the root.
+- Follow CNAME chains, use glue records, resolve nameserver names when glue is missing.
+- Cache positive and negative answers with TTLs.
+- Fall back to TCP when responses are truncated.
+- Serve as a local resolver on `127.0.0.1:5353` so `dig @127.0.0.1 -p 5353 example.com` works.
+
+## 1. The message format
+
+Every DNS message (query or response) has a 12-byte header and four sections:
+
+```text
++---------------------+
+| Header (12 bytes)   |  ID, flags, QDCOUNT, ANCOUNT, NSCOUNT, ARCOUNT
++---------------------+
+| Question            |  name, type, class
+| Answer              |  resource records
+| Authority           |  nameservers for the zone (referrals)
+| Additional          |  extra records, e.g. glue A records for those nameservers
++---------------------+
+```
+
+Flags include **QR** (response?), **opcode**, **AA** (authoritative), **TC** (truncated), **RD** (recursion desired), **RA**, and **RCODE** (0 = NOERROR, 3 = NXDOMAIN).
+
+Names are encoded as length-prefixed labels: `www.example.com` → `3www7example3com0`.
+
+```python
+import struct, random, socket
+
+TYPES = {"A": 1, "NS": 2, "CNAME": 5, "SOA": 6, "MX": 15, "TXT": 16, "AAAA": 28}
+TYPE_NAMES = {v: k for k, v in TYPES.items()}
+
+def encode_name(name: str) -> bytes:
+    out = b""
+    for label in name.rstrip(".").split("."):
+        out += bytes([len(label)]) + label.encode("ascii")
+    return out + b"\x00"
+
+def build_query(name: str, qtype: str) -> tuple[int, bytes]:
+    qid = random.randint(0, 0xFFFF)                 # random ID: defends against spoofing
+    flags = 0                                       # RD = 0: we do the recursion ourselves
+    header = struct.pack("!HHHHHH", qid, flags, 1, 0, 0, 0)
+    question = encode_name(name) + struct.pack("!HH", TYPES[qtype], 1)   # class IN
+    return qid, header + question
+```
+
+## 2. Parsing responses and name compression
+
+To save space, names in responses use **compression pointers**: if the top two bits of a length byte are `11`, the next 14 bits are an offset elsewhere in the message where the rest of the name continues.
+
+```python
+def decode_name(msg: bytes, offset: int) -> tuple[str, int]:
+    labels, jumped, end = [], False, offset
+    seen = set()
+    while True:
+        length = msg[offset]
+        if length & 0xC0 == 0xC0:                    # pointer
+            if offset in seen:
+                raise ValueError("compression loop")  # malicious packet protection
+            seen.add(offset)
+            ptr = struct.unpack("!H", msg[offset:offset + 2])[0] & 0x3FFF
+            if not jumped:
+                end = offset + 2
+            offset, jumped = ptr, True
+        elif length == 0:
+            if not jumped:
+                end = offset + 1
+            return ".".join(labels), end
+        else:
+            labels.append(msg[offset + 1:offset + 1 + length].decode("ascii"))
+            offset += 1 + length
+
+def parse_record(msg: bytes, offset: int):
+    name, offset = decode_name(msg, offset)
+    rtype, rclass, ttl, rdlen = struct.unpack("!HHIH", msg[offset:offset + 10])
+    offset += 10
+    rdata = msg[offset:offset + rdlen]
+    if rtype == TYPES["A"]:
+        value = socket.inet_ntop(socket.AF_INET, rdata)
+    elif rtype == TYPES["AAAA"]:
+        value = socket.inet_ntop(socket.AF_INET6, rdata)
+    elif rtype in (TYPES["NS"], TYPES["CNAME"]):
+        value, _ = decode_name(msg, offset)          # names inside rdata can be compressed too
+    elif rtype == TYPES["MX"]:
+        pref = struct.unpack("!H", rdata[:2])[0]
+        value = (pref, decode_name(msg, offset + 2)[0])
+    else:
+        value = rdata
+    return {"name": name.lower(), "type": TYPE_NAMES.get(rtype, rtype), "ttl": ttl, "value": value}, offset + rdlen
+
+def parse_response(msg: bytes):
+    qid, flags, qd, an, ns, ar = struct.unpack("!HHHHHH", msg[:12])
+    offset = 12
+    for _ in range(qd):
+        _, offset = decode_name(msg, offset)
+        offset += 4
+    sections = []
+    for count in (an, ns, ar):
+        recs = []
+        for _ in range(count):
+            rec, offset = parse_record(msg, offset)
+            recs.append(rec)
+        sections.append(recs)
+    return {"id": qid, "rcode": flags & 0xF, "tc": bool(flags & 0x0200), "aa": bool(flags & 0x0400),
+            "answers": sections[0], "authority": sections[1], "additional": sections[2]}
+```
+
+Test the parser with captured packets (`dig +noall +answer` alongside `tcpdump -w`, see [packet analysis](/networks/packet-analysis-with-tcpdump-and-wireshark)).
+
+## 3. Sending queries: UDP with TCP fallback
+
+```python
+def send_query(server_ip: str, name: str, qtype: str, timeout=2.0):
+    qid, packet = build_query(name, qtype)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.settimeout(timeout)
+        s.sendto(packet, (server_ip, 53))
+        data, addr = s.recvfrom(4096)
+    resp = parse_response(data)
+    if resp["id"] != qid or addr[0] != server_ip:
+        raise ValueError("mismatched response")      # ignore spoofed or stray packets
+    if resp["tc"]:                                   # truncated → retry over TCP
+        with socket.create_connection((server_ip, 53), timeout=timeout) as s:
+            s.sendall(struct.pack("!H", len(packet)) + packet)   # TCP adds a 2-byte length prefix
+            length = struct.unpack("!H", recv_exact(s, 2))[0]
+            resp = parse_response(recv_exact(s, length))
+    return resp
+```
+
+Classic DNS limits UDP responses to 512 bytes; larger ones set TC. EDNS0 (an OPT record in the additional section) advertises larger buffers; add it as an improvement.
+
+## 4. Iterative resolution
+
+Start at a root server and follow **referrals** down the hierarchy:
+
+```text
+query example.com A  → root (a.root-servers.net)
+   ← referral: com. NS a.gtld-servers.net …  (+ glue A records)
+query → a.gtld-servers.net
+   ← referral: example.com. NS a.iana-servers.net …
+query → a.iana-servers.net
+   ← answer: example.com. A 93.184.215.14  (AA flag set)
+```
+
+```python
+ROOT_SERVERS = ["198.41.0.4", "199.9.14.201", "192.33.4.12", "199.7.91.13"]   # a, b, c, d roots
+
+def resolve(name: str, qtype: str = "A", depth: int = 0) -> list[dict]:
+    if depth > 15:
+        raise RuntimeError("resolution too deep (loop?)")
+    name = name.lower().rstrip(".")
+    if (cached := cache.get(name, qtype)) is not None:
+        return cached
+
+    servers = closest_known_servers(name) or ROOT_SERVERS
+    while True:
+        resp = query_any(servers, name, qtype)            # try servers in turn on timeout
+        if resp["rcode"] == 3:                            # NXDOMAIN
+            cache.put_negative(name, qtype, soa_ttl(resp))
+            return []
+        answers = [r for r in resp["answers"] if r["name"] == name]
+        if any(r["type"] == qtype for r in answers):
+            records = [r for r in answers if r["type"] == qtype]
+            cache.put(name, qtype, records)
+            return records
+        cname = next((r for r in answers if r["type"] == "CNAME"), None)
+        if cname:                                         # follow the alias
+            cache.put(name, "CNAME", [cname])
+            return [cname] + resolve(cname["value"], qtype, depth + 1)
+        ns_names = [r["value"] for r in resp["authority"] if r["type"] == "NS"]
+        if not ns_names:
+            cache.put_negative(name, qtype, soa_ttl(resp))   # NODATA
+            return []
+        glue = [r["value"] for r in resp["additional"] if r["type"] == "A" and r["name"] in ns_names]
+        if glue:
+            servers = glue
+        else:                                             # no glue: resolve a nameserver's address first
+            servers = [r["value"] for r in resolve(ns_names[0], "A", depth + 1) if r["type"] == "A"]
+```
+
+Things to notice:
+
+- **Glue records** break the chicken-and-egg problem when a zone's nameservers live inside the zone (`ns1.example.com` for `example.com`).
+- Without glue, you must resolve the nameserver name separately, which can recurse.
+- Always guard against loops and excessive depth.
+- Prefer servers that answered quickly before; track RTT per server like real resolvers do.
+
+## 5. Caching
+
+Resolvers are fast because of caches. Store records keyed by `(name, type)` with an expiry from the TTL:
+
+```python
+import time
+
+class Cache:
+    def __init__(self):
+        self.store = {}
+    def get(self, name, qtype):
+        entry = self.store.get((name, qtype))
+        if not entry:
+            return None
+        expires, records = entry
+        if time.monotonic() > expires:
+            del self.store[(name, qtype)]
+            return None
+        remaining = int(expires - time.monotonic())
+        return [{**r, "ttl": remaining} for r in records]   # report decreasing TTLs
+    def put(self, name, qtype, records):
+        ttl = min(r["ttl"] for r in records)
+        self.store[(name, qtype)] = (time.monotonic() + ttl, records)
+    def put_negative(self, name, qtype, ttl):
+        self.store[(name, qtype)] = (time.monotonic() + ttl, [])
+```
+
+- **Negative caching** (RFC 2308): cache NXDOMAIN and NODATA for the SOA's minimum TTL so repeated lookups for missing names don't hammer authoritative servers.
+- Cache **NS and glue** records from referrals too, so the next lookup in `.com` skips the root (`closest_known_servers` walks up the name looking for cached NS sets).
+- Cap TTLs (for example 1 day) and cache size (LRU eviction).
+
+## 6. Serving clients
+
+Wrap the resolver in a UDP server that answers standard queries:
+
+```python
+def serve(host="127.0.0.1", port=5353):
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind((host, port))
+    while True:
+        data, client = sock.recvfrom(512)
+        try:
+            qid, name, qtype = parse_question(data)
+            records = resolve(name, qtype)
+            reply = build_response(qid, name, qtype, records, rcode=0 if records else 3)
+        except Exception:
+            reply = build_error(data, rcode=2)            # SERVFAIL
+        sock.sendto(reply, client)
+```
+
+```bash
+dig @127.0.0.1 -p 5353 www.github.com A
+dig @127.0.0.1 -p 5353 gmail.com MX
+dig @127.0.0.1 -p 5353 does-not-exist.example.com
+```
+
+Use a thread pool or `asyncio` so one slow upstream doesn't block other clients.
+
+## 7. Security considerations
+
+- **Cache poisoning:** an attacker races fake responses to your queries. Defences: random query IDs, **random source ports**, matching the question section and server address, and ignoring out-of-bailiwick records (a server for `example.com` must not be trusted for `bank.com` records in its additional section).
+- **DNSSEC** adds signatures so responses can be verified cryptographically; validating it is an advanced extension.
+- **Open resolvers** get abused for amplification attacks; only serve your own clients ([DDoS protection](/security/ddos-bot-and-abuse-protection)).
+- **Privacy:** DNS over HTTPS/TLS encrypts the client-resolver hop.
+
+## 8. Extensions
+
+- EDNS0 with larger UDP payloads and the DO bit.
+- Query minimisation (send only the next label to each server, for privacy).
+- Prefetching popular records before they expire; serve-stale during upstream outages.
+- A metrics endpoint: cache hit ratio, upstream latency, SERVFAIL rate.
+- Compare behaviour with `unbound` or `dig +trace`.
+
+<KeyPoints>
+- DNS messages have a 12-byte header and question, answer, authority and additional sections, with names as length-prefixed labels.
+- Responses use compression pointers, so the parser must follow offsets and guard against loops.
+- Iterative resolution starts at the root and follows NS referrals, using glue records or resolving nameserver names when glue is missing.
+- Follow CNAME chains, retry truncated responses over TCP, and cache positive, negative and referral data by TTL.
+- Defend against poisoning with random IDs and ports, strict response matching and bailiwick checks, and never run an open resolver.
+</KeyPoints>

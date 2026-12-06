@@ -1,0 +1,261 @@
+---
+title: "Project: Build a Memory Allocator in C"
+description: "Implement malloc, free, calloc and realloc yourself: getting memory from the OS with sbrk and mmap, block headers and alignment, an implicit free list with first fit, splitting and coalescing with boundary tags, explicit free lists, segregated size classes, large allocations via mmap, thread safety and per-thread caches, debugging aids, and benchmarking against glibc."
+difficulty: advanced
+tags: [project, c, malloc, memory management, systems programming, allocators]
+---
+
+Every `malloc` call in every C program goes through an allocator that has to be fast, use memory efficiently and never corrupt itself. Writing one is the classic systems-programming project (CS:APP's "malloc lab"): it makes pointers, alignment, fragmentation and the boundary between your program and the kernel concrete. Background: [dynamic memory](/c/dynamic-memory-and-leaks), [memory allocators](/os/memory-allocators-malloc-and-slab), [custom allocators](/c/custom-allocators-arenas-and-pools).
+
+## Goals and scope
+
+- `my_malloc`, `my_free`, `my_calloc`, `my_realloc` with the standard semantics.
+- 16-byte alignment for every returned pointer.
+- Reuse freed memory: splitting, coalescing, then explicit and segregated free lists.
+- Large allocations directly from `mmap`.
+- Thread safety, then per-thread caches.
+- Optionally interpose on real programs with `LD_PRELOAD` (run `ls` or Python on your allocator).
+
+## 1. Getting memory from the OS
+
+Two system calls ([system calls](/os/system-calls-and-kernel)):
+
+- `sbrk(n)` grows the **heap** (the program break) by n bytes. Simple and contiguous.
+- `mmap(NULL, n, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0)` maps fresh zeroed pages anywhere. Can be returned with `munmap`.
+
+Both are expensive compared with a function call, so an allocator requests memory in big chunks and carves it up.
+
+```c
+#include <unistd.h>
+#include <sys/mman.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+#define ALIGN 16
+#define ALIGN_UP(n) (((n) + (ALIGN - 1)) & ~(size_t)(ALIGN - 1))
+#define CHUNK (64 * 1024)
+```
+
+## 2. Block layout
+
+Each block carries a **header** storing its size; since sizes are multiples of 16, the low bits are free to hold flags:
+
+```text
+          header (8 bytes)                          footer (8 bytes, free blocks only)
+        ┌──────────────────────┬───────────────────────────────┬──────────────┐
+block → │ size | prev_alloc | a │  payload (returned to user) … │ size | a      │
+        └──────────────────────┴───────────────────────────────┴──────────────┘
+                               ↑ pointer returned by malloc (16-byte aligned)
+```
+
+```c
+typedef size_t word_t;
+
+static inline size_t  get_size(word_t *h)   { return *h & ~(size_t)0xF; }
+static inline int     is_alloc(word_t *h)   { return *h & 1; }
+static inline word_t  pack(size_t size, int alloc) { return size | alloc; }
+
+static inline word_t *header_of(void *p)    { return (word_t *)p - 1; }
+static inline void   *payload_of(word_t *h) { return h + 1; }
+static inline word_t *footer_of(word_t *h)  { return (word_t *)((char *)h + get_size(h)) - 1; }
+static inline word_t *next_block(word_t *h) { return (word_t *)((char *)h + get_size(h)); }
+static inline word_t *prev_block(word_t *h) { return (word_t *)((char *)h - get_size(h - 1)); }   /* uses prev footer */
+```
+
+The **footer** (a copy of the header at the end) is a **boundary tag**: it lets `free` find the previous block in O(1) to merge with it.
+
+## 3. Version 1: implicit free list, first fit
+
+The heap is a sequence of blocks; walk it to find a free one big enough. Use a **prologue** and **epilogue** block so the loops never fall off either end:
+
+```c
+static word_t *heap_start;
+
+int mm_init(void) {
+    word_t *p = sbrk(4 * sizeof(word_t));
+    if (p == (void *)-1) return -1;
+    p[0] = 0;                        /* padding so payloads are 16-byte aligned */
+    p[1] = pack(16, 1);              /* prologue header */
+    p[2] = pack(16, 1);              /* prologue footer */
+    p[3] = pack(0, 1);               /* epilogue header: size 0, allocated */
+    heap_start = &p[1];
+    return extend_heap(CHUNK) ? 0 : -1;
+}
+
+static word_t *extend_heap(size_t bytes) {
+    bytes = ALIGN_UP(bytes);
+    char *p = sbrk(bytes);
+    if (p == (void *)-1) return NULL;
+    word_t *h = (word_t *)p - 1;     /* old epilogue becomes the new block's header */
+    *h = pack(bytes, 0);
+    *footer_of(h) = pack(bytes, 0);
+    *next_block(h) = pack(0, 1);     /* new epilogue */
+    return coalesce(h);
+}
+
+static word_t *find_fit(size_t asize) {
+    for (word_t *h = heap_start; get_size(h) > 0; h = next_block(h))
+        if (!is_alloc(h) && get_size(h) >= asize) return h;
+    return NULL;
+}
+
+void *my_malloc(size_t n) {
+    if (n == 0) return NULL;
+    size_t asize = ALIGN_UP(n + 2 * sizeof(word_t));       /* header + footer overhead */
+    if (asize < 32) asize = 32;                              /* minimum block size */
+    word_t *h = find_fit(asize);
+    if (!h && !(h = extend_heap(asize > CHUNK ? asize : CHUNK))) return NULL;
+    place(h, asize);
+    return payload_of(h);
+}
+```
+
+### Splitting
+
+Don't hand out a 4 KB block for a 32-byte request; split off the remainder:
+
+```c
+static void place(word_t *h, size_t asize) {
+    size_t total = get_size(h);
+    if (total - asize >= 32) {                    /* remainder big enough to be a block */
+        *h = pack(asize, 1); *footer_of(h) = pack(asize, 1);
+        word_t *rest = next_block(h);
+        *rest = pack(total - asize, 0); *footer_of(rest) = pack(total - asize, 0);
+    } else {
+        *h = pack(total, 1); *footer_of(h) = pack(total, 1);
+    }
+}
+```
+
+### Coalescing
+
+When freeing, merge with free neighbours or the heap fragments into unusable slivers:
+
+```c
+static word_t *coalesce(word_t *h) {
+    word_t *prev = prev_block(h), *next = next_block(h);
+    int prev_alloc = is_alloc(prev), next_alloc = is_alloc(next);
+    size_t size = get_size(h);
+
+    if (!next_alloc) size += get_size(next);
+    if (!prev_alloc) { size += get_size(prev); h = prev; }
+    *h = pack(size, 0);
+    *footer_of(h) = pack(size, 0);
+    return h;
+}
+
+void my_free(void *p) {
+    if (!p) return;
+    word_t *h = header_of(p);
+    size_t size = get_size(h);
+    *h = pack(size, 0); *footer_of(h) = pack(size, 0);
+    coalesce(h);
+}
+```
+
+This version is correct but slow: `malloc` is O(number of blocks).
+
+## 4. Version 2: explicit free list
+
+Free blocks don't hold user data, so store **next/prev pointers inside the free block's payload** and keep a doubly linked list of only the free blocks:
+
+```text
+free block:  | header | next_free | prev_free | … unused … | footer |
+```
+
+`malloc` now walks only free blocks; `free` inserts at the list head (LIFO) after coalescing (removing merged neighbours from the list first). Address-ordered insertion gives less fragmentation at the cost of O(n) inserts.
+
+## 5. Version 3: segregated free lists
+
+Keep separate lists per **size class** (32, 48, 64, 96, 128, … powers of two above that). `malloc` looks in the smallest class that can fit and moves up if empty. Allocation becomes close to O(1), and first fit within a class approximates **best fit**, reducing fragmentation. This is the core design of most production allocators.
+
+```c
+#define NCLASSES 20
+static word_t *free_lists[NCLASSES];
+
+static int class_of(size_t size) {
+    int c = 0;
+    size_t limit = 32;
+    while (c < NCLASSES - 1 && size > limit) { limit <<= 1; c++; }
+    return c;
+}
+```
+
+## 6. Large allocations with mmap
+
+Requests above a threshold (glibc uses 128 KB by default) are better served directly by `mmap`: they don't fragment the heap, and `free` returns them to the OS immediately with `munmap`. Mark them with a flag bit in the header so `free` knows which path to take.
+
+## 7. calloc and realloc
+
+```c
+void *my_calloc(size_t n, size_t size) {
+    if (size && n > SIZE_MAX / size) return NULL;      /* overflow check: a classic security bug */
+    void *p = my_malloc(n * size);
+    if (p) memset(p, 0, n * size);
+    return p;
+}
+
+void *my_realloc(void *p, size_t n) {
+    if (!p) return my_malloc(n);
+    if (n == 0) { my_free(p); return NULL; }
+    word_t *h = header_of(p);
+    size_t old_payload = get_size(h) - 2 * sizeof(word_t);
+    if (n <= old_payload) return p;                    /* (could split off the tail) */
+    word_t *next = next_block(h);                      /* grow in place if the next block is free and big enough */
+    if (!is_alloc(next) && get_size(h) + get_size(next) >= ALIGN_UP(n + 2 * sizeof(word_t))) {
+        remove_free(next);
+        size_t total = get_size(h) + get_size(next);
+        *h = pack(total, 1); *footer_of(h) = pack(total, 1);
+        return p;
+    }
+    void *q = my_malloc(n);
+    if (q) { memcpy(q, p, old_payload); my_free(p); }
+    return q;
+}
+```
+
+## 8. Thread safety
+
+The simplest correct approach: one global mutex around every operation. It's safe and slow under contention. Real allocators avoid the lock on the fast path:
+
+- **Per-thread caches** (tcache in glibc, thread caches in tcmalloc/jemalloc): small freed blocks go into a thread-local list and are reused without locking.
+- **Arenas:** several independent heaps; threads are spread across them.
+- Batches of blocks move between thread caches and shared structures to bound memory blowup.
+
+Implement a small thread-local cache of a few blocks per size class (`_Thread_local`) in front of the locked allocator and measure the difference with a multithreaded benchmark ([pthreads](/c/c-concurrency-pthreads-and-sockets)).
+
+## 9. Debugging features
+
+Add a debug build that catches the classic bugs ([undefined behaviour and debugging](/c/undefined-behavior-and-debugging)):
+
+- **Heap checker** (`mm_check`): walk all blocks, verify header equals footer, alignment, no two adjacent free blocks (coalescing worked), every free block is in exactly one free list.
+- **Canaries** before and after payloads to detect overflows on free.
+- **Poisoning:** fill freed memory with `0xDD` and new memory with `0xCD` to make use-after-free and uninitialised reads obvious.
+- **Double-free detection:** freeing a block already marked free aborts with a message.
+
+## 10. Benchmarking
+
+Measure **throughput** (operations per second) and **utilisation** (peak payload bytes / heap size) on traces: many small allocations, mixed sizes, realloc-heavy patterns, producer/consumer threads.
+
+```bash
+gcc -O2 -shared -fPIC -o libmy.so mymalloc.c -lpthread
+LD_PRELOAD=./libmy.so ls -la          # export malloc/free/calloc/realloc symbols to interpose
+LD_PRELOAD=./libmy.so python3 -c "print(sum(range(10**6)))"
+```
+
+Compare against glibc, jemalloc and mimalloc. Expect your segregated-list allocator to be competitive single-threaded on simple traces and to lose badly on multithreaded ones until you add thread caches.
+
+## What production allocators add
+
+- Slab-like **size-class pages** where all blocks in a page have the same size, so no per-block headers are needed (tcmalloc, jemalloc, mimalloc).
+- Returning memory to the OS with `madvise(MADV_DONTNEED)` on idle pages.
+- Hardening against heap exploitation: pointer encryption in free lists, guard pages, randomisation ([binary exploitation](/security/memory-safety-and-binary-exploitation)).
+
+<KeyPoints>
+- Allocators request large chunks with sbrk or mmap and carve them into blocks with size and allocation bits in aligned headers.
+- Splitting avoids wasting large blocks; boundary-tag footers enable O(1) coalescing with neighbours to fight fragmentation.
+- Explicit free lists store links inside free blocks; segregated size classes make allocation near O(1) and close to best fit.
+- Large requests go straight to mmap; calloc must check for multiplication overflow and realloc should grow in place when possible.
+- Thread safety starts with a lock and scales with per-thread caches and arenas; heap checkers, canaries and poisoning catch memory bugs.
+</KeyPoints>

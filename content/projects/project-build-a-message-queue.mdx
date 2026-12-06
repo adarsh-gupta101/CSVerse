@@ -1,0 +1,300 @@
+---
+title: "Project: Build a Log-Based Message Queue in Go"
+description: "Build a small Kafka-style message broker: an append-only segmented log with an offset index, topics and partitions, a simple binary protocol over TCP, producers with batching and acknowledgements, consumer groups with committed offsets, retention and compaction, crash recovery, and benchmarks, then compare with Kafka and RabbitMQ."
+difficulty: advanced
+tags: [project, message queue, kafka, go, log, distributed systems, storage, tcp]
+---
+
+Message queues sit at the centre of most backend architectures, and the most influential design of the last decade is Kafka's: a queue that is really an **append-only log** on disk, read by consumers who track their own position. Building one teaches sequential I/O, file formats, indexing, protocols and delivery semantics. Background: [message queues](/system-design/message-queues), [stream processing](/distributed-systems/stream-processing), [delivery semantics](/distributed-systems/exactly-once-idempotency-and-delivery-semantics).
+
+## Goals and scope
+
+- Topics with N partitions; each partition is an ordered, append-only log.
+- Producers append records (optionally batched); the broker returns the **offset**.
+- Consumers fetch from an offset; **consumer groups** commit offsets so they resume after restarts.
+- Segmented storage with an index for fast lookups, time/size-based **retention**, and crash recovery.
+- A TCP protocol and a Go client. Single broker (replication is a stretch goal).
+
+```text
+mq/
+  cmd/broker/main.go
+  log/segment.go      # one data file + index file
+  log/log.go          # a partition: list of segments
+  broker/broker.go    # topics, partitions, offsets store
+  protocol/codec.go   # request/response framing
+  client/client.go    # producer and consumer
+```
+
+## 1. Why a log?
+
+A traditional queue deletes messages when they're consumed. A log **keeps** them, and each consumer remembers an offset:
+
+```text
+partition 0:  [0][1][2][3][4][5][6][7] ← producers append here
+                     ▲           ▲
+          group "billing"   group "search"   (each tracks its own offset)
+```
+
+Consequences:
+
+- Many independent consumer groups read the same data.
+- Replay is free: reset the offset.
+- Writes and reads are **sequential disk I/O**, which is fast even on spinning disks and friendly to the OS page cache.
+- Ordering is guaranteed **within a partition**; partitions give parallelism.
+
+## 2. The on-disk record format
+
+Each record is length-prefixed with a checksum so recovery can detect torn writes:
+
+```text
+| length uint32 | crc32 uint32 | timestamp int64 | keyLen int32 | key | value |
+```
+
+```go
+// log/record.go
+type Record struct {
+	Offset    uint64
+	Timestamp int64
+	Key       []byte
+	Value     []byte
+}
+
+func encode(r Record) []byte {
+	body := make([]byte, 8+4+len(r.Key)+len(r.Value))
+	binary.BigEndian.PutUint64(body[0:], uint64(r.Timestamp))
+	binary.BigEndian.PutUint32(body[8:], uint32(len(r.Key)))
+	copy(body[12:], r.Key)
+	copy(body[12+len(r.Key):], r.Value)
+
+	buf := make([]byte, 8+len(body))
+	binary.BigEndian.PutUint32(buf[0:], uint32(len(body)))
+	binary.BigEndian.PutUint32(buf[4:], crc32.ChecksumIEEE(body))
+	copy(buf[8:], body)
+	return buf
+}
+```
+
+## 3. Segments and the offset index
+
+A partition is split into **segments**: files named by their first offset (`00000000000000000000.log`, `00000000000000065536.log`). Only the newest segment is written; old ones are immutable and easy to delete for retention.
+
+Each segment has an **index** mapping relative offsets to byte positions. A sparse index (one entry every 4 KB of data) keeps it small; finding an offset means binary-searching the index, then scanning forward a little.
+
+```go
+// log/segment.go
+type Segment struct {
+	base      uint64      // first offset in this segment
+	next      uint64      // next offset to assign
+	data      *os.File
+	size      int64
+	index     []indexEntry // in memory; persisted to .index file
+	lastIndex int64
+	mu        sync.RWMutex
+}
+
+type indexEntry struct {
+	rel uint32 // offset - base
+	pos int64  // byte position in data file
+}
+
+const indexInterval = 4096
+
+func (s *Segment) Append(r Record) (uint64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	off := s.next
+	b := encode(r)
+	if _, err := s.data.Write(b); err != nil {
+		return 0, err
+	}
+	if s.size-s.lastIndex >= indexInterval || len(s.index) == 0 {
+		s.index = append(s.index, indexEntry{uint32(off - s.base), s.size})
+		s.lastIndex = s.size
+	}
+	s.size += int64(len(b))
+	s.next++
+	return off, nil
+}
+
+// position of the closest indexed record at or before off
+func (s *Segment) seek(off uint64) (pos int64, at uint64) {
+	rel := uint32(off - s.base)
+	i := sort.Search(len(s.index), func(i int) bool { return s.index[i].rel > rel }) - 1
+	if i < 0 {
+		return 0, s.base
+	}
+	return s.index[i].pos, s.base + uint64(s.index[i].rel)
+}
+```
+
+Reading from offset `off`: seek to the index position, then decode records sequentially until you reach `off`, and keep reading up to the fetch size limit.
+
+## 4. The partition log
+
+```go
+// log/log.go
+type Log struct {
+	dir         string
+	segments    []*Segment
+	maxSegBytes int64
+	mu          sync.RWMutex
+}
+
+func (l *Log) Append(r Record) (uint64, error) {
+	l.mu.Lock()
+	active := l.segments[len(l.segments)-1]
+	if active.size >= l.maxSegBytes {               // roll a new segment
+		seg, err := newSegment(l.dir, active.next)
+		if err != nil {
+			l.mu.Unlock()
+			return 0, err
+		}
+		l.segments = append(l.segments, seg)
+		active = seg
+	}
+	l.mu.Unlock()
+	return active.Append(r)
+}
+
+func (l *Log) segmentFor(off uint64) *Segment {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	i := sort.Search(len(l.segments), func(i int) bool { return l.segments[i].base > off }) - 1
+	if i < 0 {
+		return nil
+	}
+	return l.segments[i]
+}
+```
+
+## 5. Durability: when is a write "done"?
+
+`Write` puts data in the OS page cache; a power loss can lose it. Options:
+
+| Policy | Durability | Throughput |
+|---|---|---|
+| fsync every record | strongest | very low |
+| fsync every N ms or N records (group commit) | lose at most a window | high |
+| never fsync, rely on replication (Kafka's default) | needs replicas | highest |
+
+Implement a background flusher that calls `data.Sync()` every 50 ms and lets producers choose `acks=0` (don't wait), `acks=1` (written to log) or `acks=all` (wait for the next fsync). This is the same trade-off databases make with write-ahead logs ([crash consistency](/os/crash-consistency-and-journaling)).
+
+## 6. Crash recovery
+
+On startup, for each partition:
+
+1. List segment files and sort by base offset.
+2. For the **last** segment, scan records from the start, verifying length and CRC.
+3. Truncate the file at the first invalid or partial record (a torn write from the crash).
+4. Rebuild the index for that segment and set `next`.
+
+Older segments were closed cleanly and can trust their saved index files. Test this by killing the broker with `kill -9` during a write-heavy benchmark and checking that every acknowledged `acks=all` record survives.
+
+## 7. The wire protocol
+
+A simple length-prefixed binary framing over TCP, with a request type and correlation ID so clients can pipeline requests:
+
+```text
+request:  | size u32 | apiKey u16 | correlationId u32 | payload |
+response: | size u32 | correlationId u32 | errorCode u16 | payload |
+
+Produce payload: topic, partition, [records]   → baseOffset
+Fetch payload:   topic, partition, offset, maxBytes → [records], highWatermark
+Commit payload:  group, topic, partition, offset
+OffsetFetch:     group, topic, partition → committed offset
+```
+
+```go
+func (b *Broker) serve(conn net.Conn) {
+	defer conn.Close()
+	r := bufio.NewReader(conn)
+	w := bufio.NewWriter(conn)
+	for {
+		req, err := protocol.ReadRequest(r)
+		if err != nil {
+			return
+		}
+		resp := b.handle(req)            // dispatch on req.APIKey
+		protocol.WriteResponse(w, resp)
+		if r.Buffered() == 0 {           // flush when the client has no more pipelined requests
+			w.Flush()
+		}
+	}
+}
+```
+
+One goroutine per connection is fine at this scale ([Go concurrency](/go/goroutines-and-channels)); Kafka uses a reactor with a fixed pool of network and I/O threads.
+
+## 8. Producers: partitioning and batching
+
+```go
+func (p *Producer) partitionFor(key []byte, n int) int {
+	if key == nil {
+		p.rr++
+		return p.rr % n                              // round robin when no key
+	}
+	h := fnv.New32a()
+	h.Write(key)
+	return int(h.Sum32() % uint32(n))                // same key → same partition → ordered
+}
+```
+
+**Batching** is the biggest throughput lever: the producer buffers records per partition and sends when the batch reaches 64 KB or 10 ms passes (`linger`). Fewer, larger writes amortise syscalls and network round trips. Add compression per batch for another big win.
+
+For **idempotent producers**, give each producer an ID and per-partition sequence numbers; the broker rejects duplicates when a retry resends a batch that was actually written.
+
+## 9. Consumer groups and offsets
+
+A consumer group shares partitions among its members; each partition is read by **one** member at a time, so per-partition ordering is preserved.
+
+Minimal version:
+
+- Members join with a heartbeat; the broker assigns partitions (round robin over sorted members) and bumps a **generation** number on every membership change.
+- Consumers fetch, process, then **commit** offsets to an internal store (a compacted topic `__offsets` in Kafka; a small file or BoltDB here).
+- Committing **after** processing gives **at-least-once** delivery: a crash between processing and committing means reprocessing. Make consumers idempotent.
+- Committing **before** processing gives at-most-once.
+
+```go
+for {
+	recs, _ := c.Fetch(topic, part, offset, 1<<20)
+	for _, r := range recs {
+		handle(r)                       // idempotent!
+		offset = r.Offset + 1
+	}
+	c.Commit(group, topic, part, offset)
+}
+```
+
+## 10. Retention and compaction
+
+- **Time/size retention:** a background job deletes whole segments whose newest record is older than 7 days or when the partition exceeds a size limit. Deleting whole files is cheap; that's why segments exist.
+- **Log compaction:** for changelog topics (latest value per key), rewrite old segments keeping only the **last record for each key**; a record with a nil value (tombstone) deletes the key after a grace period. This is how Kafka stores consumer offsets and table state.
+
+## 11. Benchmarks
+
+Measure throughput and latency for: batch sizes (1, 100, 1000), fsync policies, record sizes (100 B, 1 KB, 10 KB), and number of partitions. Expect batching plus group fsync to give **orders of magnitude** more throughput than per-record fsync. Use `pprof` to find hot spots ([Go profiling](/go/go-performance-profiling-and-optimization)); typical wins are reusing buffers and avoiding per-record allocations.
+
+## 12. Stretch goals
+
+- **Zero-copy reads** with `sendfile` (Go's `io.Copy` from `*os.File` to `*net.TCPConn` uses it) to serve fetches straight from the page cache.
+- **Replication:** a leader per partition and followers that fetch from it; track the in-sync replica set and only advance the high watermark when followers have the data ([replication](/distributed-systems/replication-strategies), [Raft project](/projects/project-build-raft-consensus)).
+- Transactions across partitions, schema registry, exactly-once stream processing.
+
+## How real systems differ
+
+| | This project | Kafka | RabbitMQ |
+|---|---|---|---|
+| Model | log + offsets | log + offsets | queues with per-message acks, deleted on ack |
+| Ordering | per partition | per partition | per queue (single consumer) |
+| Replay | yes | yes | no (streams plugin adds it) |
+| Routing | topic/partition | topic/partition | exchanges, bindings, routing keys |
+| Replication | stretch goal | ISR, KRaft metadata quorum | quorum queues (Raft) |
+| Strength | learning | high-throughput event streaming | flexible routing, task queues |
+
+<KeyPoints>
+- A log-based queue appends records to partition logs and lets each consumer group track its own offset, enabling replay and many readers.
+- Segmented files with sparse offset indexes give fast lookups and cheap retention by deleting whole segments.
+- Length prefixes and checksums let recovery truncate torn writes; fsync policy trades durability for throughput.
+- Key hashing keeps related records ordered in one partition; batching and compression dominate throughput.
+- Committing offsets after processing gives at-least-once delivery, so consumers must be idempotent.
+</KeyPoints>

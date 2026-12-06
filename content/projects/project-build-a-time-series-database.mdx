@@ -1,0 +1,285 @@
+---
+title: "Project: Build a Time-Series Database in Go"
+description: "Build a small Prometheus-style metrics database: the series and sample data model, an inverted index from labels to series, an in-memory head block with a write-ahead log, Gorilla compression with delta-of-delta timestamps and XOR floats, immutable blocks on disk, a query engine with label matchers, rate and aggregation, retention and compaction, and a scrape loop."
+difficulty: advanced
+tags: [project, time series, database, go, compression, monitoring, prometheus]
+---
+
+Monitoring systems ingest millions of numbers per second and answer questions like "p99 latency per service over the last hour" in milliseconds. General-purpose databases struggle with that workload; **time-series databases** are built around its shape: append-only writes, recent data queried most, and highly compressible values. This project builds a small TSDB modelled on Prometheus. Background: [time-series databases](/databases/graph-time-series-and-search-databases), [designing metrics monitoring](/system-design/design-metrics-monitoring), [PromQL](/cicd-tools/promql-in-depth).
+
+## Goals and scope
+
+- Ingest samples `(labels, timestamp, value)` over HTTP and by scraping `/metrics` endpoints.
+- Index series by labels; query with matchers (`=`, `!=`, `=~`).
+- Store recent data in memory with a WAL; persist compressed 2-hour blocks to disk.
+- Queries: raw ranges, `rate`, `sum by`, `avg by`, over step-aligned ranges.
+- Retention and compaction of old blocks.
+
+## 1. Data model
+
+```text
+series = metric name + labels   http_requests_total{method="GET", status="200", instance="a:9100"}
+sample = (timestamp int64 ms, value float64)
+```
+
+```go
+type Label struct{ Name, Value string }
+type Labels []Label          // sorted by Name; __name__ holds the metric name
+
+func (ls Labels) Hash() uint64 {
+	h := xxhash.New()
+	for _, l := range ls {
+		h.WriteString(l.Name); h.Write([]byte{0xff})
+		h.WriteString(l.Value); h.Write([]byte{0xff})
+	}
+	return h.Sum64()
+}
+
+type SeriesRef uint64
+```
+
+Each unique label set gets a `SeriesRef`. **Cardinality** (the number of series) is the main scaling limit, not the number of samples.
+
+## 2. The inverted index
+
+To answer `{__name__="http_requests_total", status="500"}`, keep **postings lists**: for each `(name, value)` pair, the sorted list of series refs having it. A query intersects lists, exactly like a search engine ([search and indexing](/system-design/search-and-indexing)):
+
+```go
+type Index struct {
+	mu       sync.RWMutex
+	postings map[string]map[string][]SeriesRef // name → value → sorted refs
+	series   map[SeriesRef]Labels
+	byHash   map[uint64][]SeriesRef            // to find existing series (handle collisions)
+}
+
+func intersect(a, b []SeriesRef) []SeriesRef {
+	var out []SeriesRef
+	for i, j := 0, 0; i < len(a) && j < len(b); {
+		switch {
+		case a[i] == b[j]:
+			out = append(out, a[i]); i++; j++
+		case a[i] < b[j]:
+			i++
+		default:
+			j++
+		}
+	}
+	return out
+}
+
+func (ix *Index) Select(ms []Matcher) []SeriesRef {
+	var result []SeriesRef
+	for i, m := range ms {                       // start with the most selective equality matcher ideally
+		refs := ix.matching(m)                   // union of postings for values that match
+		if i == 0 {
+			result = refs
+		} else {
+			result = intersect(result, refs)
+		}
+	}
+	return result
+}
+```
+
+Regex matchers (`=~"5.."`) iterate the values of that label name and union the postings of matching values. Negative matchers subtract from the result. Always require at least one positive matcher, or a query scans every series.
+
+## 3. Compression: the Gorilla encoding
+
+Facebook's Gorilla paper observed two properties of metrics:
+
+1. **Timestamps** arrive at regular intervals (every 15 s), so the **delta of deltas** is usually 0.
+2. **Values** change slowly, so XOR-ing a float with the previous one gives mostly zero bits.
+
+```text
+timestamps: 1000, 16000, 31000, 46001
+deltas:          15000, 15000, 15001
+delta-of-delta:         0,     1        → encoded in 1 bit and ~9 bits
+
+values:   12.0 → 12.0 → 12.5
+XOR:            0 (1 bit: "same")
+                0x0000400000000000-ish → store only the meaningful middle bits
+```
+
+Encoding rules for delta-of-delta `D` (variable-length prefix codes):
+
+| D range | bits written |
+|---|---|
+| 0 | `0` |
+| −63…64 | `10` + 7 bits |
+| −255…256 | `110` + 9 bits |
+| −2047…2048 | `1110` + 12 bits |
+| otherwise | `1111` + 64 bits |
+
+For values: XOR with previous; if zero write `0`; otherwise write the XOR's **leading and trailing zero counts** and the meaningful bits in between (reusing the previous window when it fits).
+
+```go
+type XORChunk struct {
+	bw       bitWriter
+	n        int
+	t, tDelta int64
+	v        float64
+	leading, trailing uint8
+}
+
+func (c *XORChunk) Append(t int64, v float64) {
+	switch c.n {
+	case 0:
+		c.bw.writeBits(uint64(t), 64)
+		c.bw.writeBits(math.Float64bits(v), 64)
+	case 1:
+		c.tDelta = t - c.t
+		c.bw.writeVarint(c.tDelta)
+		c.writeValue(v)
+	default:
+		delta := t - c.t
+		dod := delta - c.tDelta
+		c.writeDoD(dod)                          // prefix codes from the table above
+		c.tDelta = delta
+		c.writeValue(v)
+	}
+	c.t, c.v = t, v
+	c.n++
+}
+```
+
+Typical result: ~1.3 bytes per sample instead of 16. Write a matching iterator and test round-trips with randomised data, including NaN, negative values and irregular timestamps.
+
+## 4. The head block and WAL
+
+New samples go to the **head**: an in-memory structure holding, per series, an open chunk (up to 120 samples, then it's cut and a new one starts).
+
+```go
+type memSeries struct {
+	mu     sync.Mutex
+	labels Labels
+	chunks []*XORChunk     // closed chunks + the open one
+	maxT   int64
+}
+
+func (h *Head) Append(ls Labels, t int64, v float64) error {
+	s := h.getOrCreate(ls)                     // creates series + index entries on first sight
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if t <= s.maxT {
+		return ErrOutOfOrder                   // reject (or support a small out-of-order window)
+	}
+	h.wal.LogSample(s.ref, t, v)               // durability first
+	open := s.openChunk()
+	if open.n >= 120 {
+		open = s.cutChunk()
+	}
+	open.Append(t, v)
+	s.maxT = t
+	return nil
+}
+```
+
+The **WAL** records new series and samples in segment files (batched writes, fsync on an interval). On restart, replay the WAL to rebuild the head. Truncate WAL segments once their data is persisted in a block ([crash consistency](/os/crash-consistency-and-journaling)).
+
+## 5. Persistent blocks
+
+Every 2 hours, the oldest data in the head becomes an **immutable block** directory:
+
+```text
+data/01JF3Q…/                  (ULID: sortable by time)
+  meta.json     { minTime, maxTime, numSeries, numSamples }
+  chunks/000001 (concatenated compressed chunks)
+  index         (symbol table, series → chunk refs, postings lists)
+```
+
+Immutability makes everything simpler: no locking for reads, easy caching via `mmap`, trivial backups, and deleting old data is deleting directories. A query covering several blocks merges their results.
+
+## 6. Compaction and retention
+
+- **Compaction** merges small adjacent blocks into larger ones (2 h → 6 h → 24 h…), reducing the number of index lookups per query and dropping deleted series.
+- **Retention**: delete whole blocks older than the limit (for example 15 days) or when total size exceeds a cap.
+- **Downsampling** (storing 5-minute and 1-hour aggregates for old data) is what systems like Thanos and Mimir add for long-term storage.
+
+## 7. The query engine
+
+Implement a mini PromQL with: selectors with matchers, range selectors (`[5m]`), `rate`, `sum by (...)`, `avg by (...)`, evaluated at each step of a range query.
+
+```go
+// rate over a window: handle counter resets, then per-second increase
+func rate(samples []Sample, window time.Duration) (float64, bool) {
+	if len(samples) < 2 {
+		return 0, false
+	}
+	var increase float64
+	for i := 1; i < len(samples); i++ {
+		d := samples[i].V - samples[i-1].V
+		if d < 0 {
+			d = samples[i].V                    // counter reset: value restarted from 0
+		}
+		increase += d
+	}
+	dt := float64(samples[len(samples)-1].T-samples[0].T) / 1000
+	return increase / dt, true                  // (Prometheus also extrapolates to window edges)
+}
+
+func evalRangeQuery(q Query, start, end, step int64) []Series {
+	var out []Series
+	for _, ref := range db.Select(q.Matchers) {
+		it := db.Iterator(ref, start-q.Window.Milliseconds(), end)
+		var points []Point
+		for ts := start; ts <= end; ts += step {
+			window := it.Window(ts-q.Window.Milliseconds(), ts)
+			if v, ok := rate(window, q.Window); ok {
+				points = append(points, Point{ts, v})
+			}
+		}
+		out = append(out, Series{Labels: db.Labels(ref), Points: points})
+	}
+	return aggregate(out, q.By, q.Agg)         // group by label subset, then sum/avg per timestamp
+}
+```
+
+Expose `/api/v1/query_range` with Prometheus-compatible JSON and point Grafana at your database: seeing your own TSDB drive real dashboards is the best demo.
+
+## 8. Ingestion: scraping
+
+```go
+func scrape(ctx context.Context, target string, db *DB, every time.Duration) {
+	t := time.NewTicker(every)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			ts := time.Now().UnixMilli()
+			resp, err := http.Get(target + "/metrics")
+			up := 1.0
+			if err != nil {
+				up = 0
+			} else {
+				for _, s := range parseExposition(resp.Body) {   // "name{labels} value" lines
+					db.Append(withInstance(s.Labels, target), ts, s.Value)
+				}
+				resp.Body.Close()
+			}
+			db.Append(Labels{{"__name__", "up"}, {"instance", target}}, ts, up)
+		}
+	}
+}
+```
+
+Spread scrapes evenly across the interval (offset each target by a hash of its URL) so they don't all fire at once.
+
+## 9. Benchmarks and tests
+
+- Ingest 1 million series × 1 sample every 15 s and measure CPU, memory per series and bytes per sample.
+- Query latency for selective (`{job="api", instance="x"}`) and broad (`sum(rate(http_requests_total[5m]))`) queries.
+- Crash test: kill during ingestion, restart, verify WAL replay loses at most the unsynced window.
+- Property tests for chunk encoding round trips and for postings intersection.
+
+## How real systems differ
+
+Prometheus's TSDB (which this mirrors) adds memory-mapped head chunks, out-of-order ingestion windows, native histograms and exemplars. VictoriaMetrics, InfluxDB IOx and TimescaleDB make different trade-offs: columnar storage, SQL, or Postgres extensions. Horizontal scale comes from sharding series across nodes and object-storage-backed long-term blocks (Thanos, Cortex, Mimir).
+
+<KeyPoints>
+- Time series are identified by sorted label sets; the number of series (cardinality) is the main scaling limit.
+- An inverted index of postings lists per label pair answers matchers by intersecting sorted series refs.
+- Gorilla compression stores timestamps as delta-of-delta prefix codes and values as XORs with the previous value, near 1.3 bytes per sample.
+- Recent data lives in an in-memory head protected by a WAL; it is periodically cut into immutable compressed blocks that are compacted and expired whole.
+- A query engine selects series, reads windows, applies reset-aware rate and aggregates by label, served through a Prometheus-compatible API.
+</KeyPoints>

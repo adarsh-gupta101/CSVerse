@@ -1,0 +1,240 @@
+---
+title: "Project: Build a Container Runtime in Go"
+description: "Build a minimal container runtime that runs commands in isolation on Linux: re-executing into new namespaces (UTS, PID, mount, network, user), pivot_root into an extracted image filesystem, mounting /proc, cgroups v2 for CPU, memory and process limits, overlay filesystems for copy-on-write layers, simple networking with veth pairs and a bridge, and comparing with runc and Docker."
+difficulty: advanced
+tags: [project, containers, linux, namespaces, cgroups, go, systems programming]
+---
+
+A container isn't a virtual machine; it's an ordinary Linux process with a restricted **view** of the system (namespaces), restricted **resources** (cgroups) and its own **filesystem** (a root filesystem from an image). In about 300 lines of Go you can build a runtime that does what `docker run` does at its core. Background: [containers from scratch](/containers/containers-from-scratch), [virtualization and containers](/os/virtualization-and-containers), [Docker architecture](/containers/docker-architecture-and-runtimes).
+
+> Run this in a disposable Linux VM as root. You'll be calling `mount`, `pivot_root` and cgroup APIs that can disrupt the host if misused.
+
+## Goals and scope
+
+```bash
+sudo ./minictr run --mem 100M --cpus 0.5 --pids 64 --rootfs ./alpine /bin/sh
+/ # hostname          # → container
+/ # ps                # PID 1 is our shell; no host processes visible
+/ # cat /sys/fs/cgroup/memory.max   # → 104857600
+```
+
+- Isolate hostname, process IDs, mounts, network and (optionally) users.
+- Use an image root filesystem with `pivot_root`.
+- Enforce memory, CPU and process-count limits with cgroups v2.
+- Copy-on-write layers with overlayfs.
+- Stretch: networking with a bridge and NAT.
+
+## 1. Getting a root filesystem
+
+Export one from an existing image:
+
+```bash
+mkdir alpine && docker export $(docker create alpine:3.20) | tar -C alpine -x
+# or without Docker: download alpine-minirootfs-*.tar.gz and extract it
+```
+
+An image is just a tarball of files (plus metadata); layers are tarballs stacked on top of each other ([image internals](/containers/image-internals-and-registries)).
+
+## 2. The re-exec trick
+
+New namespaces are created with `clone()` flags. Go can't safely call `fork()` in a multithreaded runtime, so the standard trick is: the parent **re-executes its own binary** with special arguments and namespace flags; the child then sets up the container from the inside and finally `exec`s the user's command.
+
+```go
+func main() {
+	switch os.Args[1] {
+	case "run":
+		run(os.Args[2:])
+	case "child":                         // internal: we are inside the new namespaces
+		child(os.Args[2:])
+	default:
+		log.Fatal("usage: minictr run [flags] --rootfs DIR CMD...")
+	}
+}
+
+func run(args []string) {
+	cfg := parseFlags(args)
+	cmd := exec.Command("/proc/self/exe", append([]string{"child", "--rootfs", cfg.Rootfs}, cfg.Cmd...)...)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Cloneflags: syscall.CLONE_NEWUTS |  // hostname
+			syscall.CLONE_NEWPID |          // process IDs
+			syscall.CLONE_NEWNS |           // mounts
+			syscall.CLONE_NEWNET |          // network stack
+			syscall.CLONE_NEWIPC,           // System V IPC
+		Unshareflags: syscall.CLONE_NEWNS,  // don't propagate mounts back to the host
+	}
+	must(cmd.Start())
+	cg := setupCgroup(cmd.Process.Pid, cfg)  // limits applied before the workload runs
+	defer cg.Remove()
+	must(cmd.Wait())
+}
+```
+
+## 3. Inside the child: hostname, filesystem, /proc
+
+```go
+func child(args []string) {
+	cfg := parseChildFlags(args)
+	must(syscall.Sethostname([]byte("container")))
+
+	// make all mounts private so our changes don't leak to the host
+	must(syscall.Mount("", "/", "", syscall.MS_PRIVATE|syscall.MS_REC, ""))
+
+	must(pivotRoot(cfg.Rootfs))
+
+	must(syscall.Mount("proc", "/proc", "proc", syscall.MS_NOSUID|syscall.MS_NOEXEC|syscall.MS_NODEV, ""))
+	must(syscall.Mount("tmpfs", "/dev", "tmpfs", syscall.MS_NOSUID, "mode=755"))
+	createDevices()                          // /dev/null, /dev/zero, /dev/urandom, /dev/tty …
+
+	// replace this process with the user's command: it becomes PID 1
+	must(syscall.Exec(lookPath(cfg.Cmd[0]), cfg.Cmd, containerEnv()))
+}
+```
+
+Because we're in a new PID namespace, this process is **PID 1** inside the container. Mounting a fresh `/proc` makes `ps` show only container processes.
+
+PID 1 has special duties: it must reap zombie children and doesn't get default signal handlers. That's why real containers often use a tiny init (`tini`, `docker run --init`).
+
+## 4. pivot_root versus chroot
+
+`chroot` only changes path resolution and is easy to escape with root privileges. `pivot_root` actually **swaps the root mount** for the mount namespace, after which the old root can be unmounted entirely:
+
+```go
+func pivotRoot(newRoot string) error {
+	// pivot_root requires newRoot to be a mount point: bind-mount it onto itself
+	if err := syscall.Mount(newRoot, newRoot, "", syscall.MS_BIND|syscall.MS_REC, ""); err != nil {
+		return err
+	}
+	putOld := filepath.Join(newRoot, ".oldroot")
+	if err := os.MkdirAll(putOld, 0700); err != nil {
+		return err
+	}
+	if err := syscall.PivotRoot(newRoot, putOld); err != nil {
+		return err
+	}
+	if err := os.Chdir("/"); err != nil {
+		return err
+	}
+	// detach the old root so the host filesystem is unreachable
+	if err := syscall.Unmount("/.oldroot", syscall.MNT_DETACH); err != nil {
+		return err
+	}
+	return os.RemoveAll("/.oldroot")
+}
+```
+
+## 5. Resource limits with cgroups v2
+
+On modern distributions the unified hierarchy lives at `/sys/fs/cgroup`. A cgroup is a directory; limits are files; membership is writing a PID to `cgroup.procs`:
+
+```go
+type Cgroup struct{ path string }
+
+func setupCgroup(pid int, cfg Config) *Cgroup {
+	path := filepath.Join("/sys/fs/cgroup", "minictr", cfg.ID)
+	must(os.MkdirAll(path, 0755))
+	// parent must delegate controllers to children
+	write("/sys/fs/cgroup/minictr/cgroup.subtree_control", "+cpu +memory +pids")
+
+	if cfg.MemoryBytes > 0 {
+		write(filepath.Join(path, "memory.max"), strconv.FormatInt(cfg.MemoryBytes, 10))
+		write(filepath.Join(path, "memory.swap.max"), "0")
+	}
+	if cfg.CPUs > 0 {
+		period := 100000
+		write(filepath.Join(path, "cpu.max"), fmt.Sprintf("%d %d", int(cfg.CPUs*float64(period)), period))
+	}
+	if cfg.Pids > 0 {
+		write(filepath.Join(path, "pids.max"), strconv.Itoa(cfg.Pids))   // stops fork bombs
+	}
+	write(filepath.Join(path, "cgroup.procs"), strconv.Itoa(pid))
+	return &Cgroup{path}
+}
+
+func (c *Cgroup) Remove() { os.Remove(c.path) }   // only works once no processes remain
+```
+
+Test the limits:
+
+```bash
+/ # yes > /dev/null &          # watch it capped at 50% CPU in `top` on the host
+/ # :(){ :|:& };:              # fork bomb stopped by pids.max
+/ # tail /dev/zero             # memory grows until the OOM killer ends it inside the cgroup only
+```
+
+Note there's a small race: the child starts before it's added to the cgroup. Real runtimes avoid it by creating the cgroup first and using `clone3` with `CLONE_INTO_CGROUP`, or by having the child wait on a pipe until the parent finishes setup. Implement the pipe handshake as an improvement.
+
+## 6. Copy-on-write layers with overlayfs
+
+Running directly on the extracted rootfs means every container modifies the same files. Overlayfs stacks a read-only lower layer (the image) with a writable upper layer per container:
+
+```go
+func prepareRootfs(image, id string) (string, error) {
+	base := filepath.Join("/var/lib/minictr", id)
+	upper, work, merged := base+"/upper", base+"/work", base+"/merged"
+	for _, d := range []string{upper, work, merged} {
+		if err := os.MkdirAll(d, 0755); err != nil {
+			return "", err
+		}
+	}
+	opts := fmt.Sprintf("lowerdir=%s,upperdir=%s,workdir=%s", image, upper, work)
+	return merged, syscall.Mount("overlay", merged, "overlay", 0, opts)
+}
+```
+
+Multiple image layers become a colon-separated `lowerdir` list. Deleting a container is deleting its upper directory; the image stays untouched and shared, which is why containers start instantly and share disk space.
+
+## 7. Networking (stretch)
+
+With `CLONE_NEWNET` the container has only a loopback interface, which is down. To connect it:
+
+```bash
+# on the host, after the container starts (PID = container's host PID)
+ip link add br-minictr type bridge && ip addr add 10.88.0.1/24 dev br-minictr && ip link set br-minictr up
+ip link add veth-host type veth peer name veth-ctr
+ip link set veth-host master br-minictr up
+ip link set veth-ctr netns $PID
+nsenter -t $PID -n ip addr add 10.88.0.2/24 dev veth-ctr
+nsenter -t $PID -n ip link set veth-ctr up
+nsenter -t $PID -n ip link set lo up
+nsenter -t $PID -n ip route add default via 10.88.0.1
+sysctl -w net.ipv4.ip_forward=1
+iptables -t nat -A POSTROUTING -s 10.88.0.0/24 ! -o br-minictr -j MASQUERADE
+```
+
+That's a **veth pair** (a virtual cable) from the container's namespace to a host **bridge**, plus NAT for outbound traffic, which is essentially Docker's default bridge network ([Docker networking](/containers/docker-networking-and-volumes)). Implement it in Go with the `netlink` package.
+
+## 8. Security hardening (stretch)
+
+Your runtime now isolates, but root inside is still powerful. Real runtimes also:
+
+- **Drop capabilities** to a small default set (no `CAP_SYS_ADMIN`, `CAP_NET_ADMIN`…).
+- Apply a **seccomp** filter blocking dangerous syscalls (`keyctl`, `mount`, `kexec_load`…).
+- Use a **user namespace** so container root maps to an unprivileged host user (rootless containers).
+- Mount `/proc/sys` and `/sys` read-only, mask sensitive paths like `/proc/kcore`.
+- Apply AppArmor or SELinux profiles.
+
+Each closes a known escape route ([container security](/containers/container-security)).
+
+## 9. How this compares to real runtimes
+
+```text
+docker CLI → dockerd → containerd → containerd-shim → runc → your process
+                                                        ▲
+                                           what you just built (roughly)
+```
+
+- **runc** implements the OCI runtime spec: it reads a `config.json` (namespaces, mounts, cgroups, capabilities, seccomp) and a rootfs bundle, and does exactly the steps above with far more care.
+- **containerd** manages images, snapshots (overlay layers), and container lifecycle, calling runc.
+- **Kubernetes** talks to containerd or CRI-O through the CRI.
+- **gVisor** and **Kata Containers** add stronger isolation with a user-space kernel or lightweight VMs.
+
+A good final step: make your runtime read an OCI `config.json` generated by `runc spec`, so it can run standard bundles.
+
+<KeyPoints>
+- A container is a normal process with namespaces for isolation, cgroups for limits and an image root filesystem.
+- Go runtimes re-execute themselves with clone flags, then set hostname, mounts and /proc inside before exec'ing the command as PID 1.
+- pivot_root swaps the root mount and detaches the host filesystem, unlike chroot.
+- cgroups v2 limits memory, CPU and process counts through files in /sys/fs/cgroup; overlayfs gives each container a copy-on-write layer.
+- Networking uses veth pairs, a bridge and NAT; production runtimes add capabilities, seccomp, user namespaces and LSM profiles.
+</KeyPoints>

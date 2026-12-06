@@ -1,0 +1,307 @@
+---
+title: "Project: Implement Raft Consensus in Go"
+description: "Implement the Raft consensus algorithm from the paper: node states and terms, randomized election timeouts, RequestVote and AppendEntries RPCs, log replication and the commit index, safety rules, persistence, a replicated key-value store on top, linearizable reads, snapshots, and testing with simulated network partitions and crashes."
+difficulty: advanced
+tags: [project, raft, consensus, distributed systems, go, replication, fault tolerance]
+---
+
+Raft is the consensus algorithm behind etcd, Consul, CockroachDB, TiKV and Kafka's KRaft. It keeps a **replicated log** identical across a cluster so that a group of machines behaves like one reliable machine, as long as a majority is up. Implementing it is the classic distributed-systems rite of passage: the paper fits in your head, but the bugs only appear under partitions and crashes. Theory first: [consensus and Raft](/distributed-systems/consensus-and-raft), [leader election](/distributed-systems/leader-election-and-coordination).
+
+## Goals and scope
+
+- Leader election with randomized timeouts.
+- Log replication with the consistency check, commit index and apply loop.
+- Persistence of `currentTerm`, `votedFor` and the log.
+- A replicated key-value store with linearizable reads and writes.
+- Tests: leader failure, partitions, message loss and reordering. Stretch: snapshots and membership changes.
+
+```text
+raft/
+  raft.go        # node state, timers, main loop
+  rpc.go         # RequestVote, AppendEntries types and handlers
+  persist.go
+  transport.go   # in-memory network for tests, gRPC/HTTP for real
+kv/
+  server.go      # state machine + client API
+raft_test.go     # partition/crash scenarios
+```
+
+## 1. State
+
+```go
+type Role int
+const (Follower Role = iota; Candidate; Leader)
+
+type Entry struct {
+	Term    int
+	Command []byte
+}
+
+type Raft struct {
+	mu sync.Mutex
+	id    int
+	peers []int
+
+	// persistent (must survive restarts — write before replying to RPCs)
+	currentTerm int
+	votedFor    int      // -1 if none
+	log         []Entry  // log[0] is a dummy entry with Term 0
+
+	// volatile
+	role        Role
+	commitIndex int
+	lastApplied int
+	leaderID    int
+	electionDeadline time.Time
+
+	// leader only
+	nextIndex  map[int]int
+	matchIndex map[int]int
+
+	applyCh   chan ApplyMsg
+	transport Transport
+	storage   Storage
+}
+```
+
+A dummy entry at index 0 removes a lot of edge cases (`prevLogIndex` is never negative).
+
+## 2. Terms and the golden rule
+
+Time is divided into **terms**; each term has at most one leader. Every RPC carries the sender's term, and every node applies one rule first:
+
+```go
+// called with mu held, for every RPC request and response
+func (rf *Raft) observeTerm(term int) {
+	if term > rf.currentTerm {
+		rf.currentTerm = term
+		rf.votedFor = -1
+		rf.role = Follower
+		rf.persist()
+	}
+}
+```
+
+Stale leaders discover the newer term and step down; stale messages are rejected.
+
+## 3. Leader election
+
+Followers expect heartbeats. If none arrives within a **randomized** timeout (say 300–600 ms), a follower becomes a candidate:
+
+```go
+func (rf *Raft) startElection() {
+	rf.role = Candidate
+	rf.currentTerm++
+	rf.votedFor = rf.id
+	rf.persist()
+	rf.resetElectionTimer()
+	term := rf.currentTerm
+	lastIdx := len(rf.log) - 1
+	args := RequestVoteArgs{Term: term, CandidateID: rf.id, LastLogIndex: lastIdx, LastLogTerm: rf.log[lastIdx].Term}
+
+	votes := 1
+	for _, p := range rf.peers {
+		go func(p int) {
+			reply, ok := rf.transport.RequestVote(p, args)
+			if !ok {
+				return
+			}
+			rf.mu.Lock()
+			defer rf.mu.Unlock()
+			rf.observeTerm(reply.Term)
+			if rf.role != Candidate || rf.currentTerm != term {
+				return                      // stale reply from an old election
+			}
+			if reply.VoteGranted {
+				votes++
+				if votes > (len(rf.peers)+1)/2 {
+					rf.becomeLeader()
+				}
+			}
+		}(p)
+	}
+}
+```
+
+The voter's side enforces two rules: **one vote per term**, and only for candidates whose log is **at least as up to date** as its own:
+
+```go
+func (rf *Raft) HandleRequestVote(a RequestVoteArgs) RequestVoteReply {
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+	rf.observeTerm(a.Term)
+	lastIdx := len(rf.log) - 1
+	upToDate := a.LastLogTerm > rf.log[lastIdx].Term ||
+		(a.LastLogTerm == rf.log[lastIdx].Term && a.LastLogIndex >= lastIdx)
+	grant := a.Term == rf.currentTerm && (rf.votedFor == -1 || rf.votedFor == a.CandidateID) && upToDate
+	if grant {
+		rf.votedFor = a.CandidateID
+		rf.persist()
+		rf.resetElectionTimer()         // only reset when granting!
+	}
+	return RequestVoteReply{Term: rf.currentTerm, VoteGranted: grant}
+}
+```
+
+The up-to-date rule is what guarantees a new leader already has every committed entry (the **Leader Completeness** property). Randomized timeouts make split votes rare.
+
+## 4. Log replication
+
+The leader appends client commands to its log and sends **AppendEntries** to each follower, starting from `nextIndex[peer]`:
+
+```go
+args := AppendEntriesArgs{
+	Term:         rf.currentTerm,
+	LeaderID:     rf.id,
+	PrevLogIndex: next - 1,
+	PrevLogTerm:  rf.log[next-1].Term,
+	Entries:      append([]Entry(nil), rf.log[next:]...),   // copy!
+	LeaderCommit: rf.commitIndex,
+}
+```
+
+The follower performs the **consistency check**: it accepts only if it has an entry at `PrevLogIndex` with term `PrevLogTerm`. By induction, that means the logs match up to that point.
+
+```go
+func (rf *Raft) HandleAppendEntries(a AppendEntriesArgs) AppendEntriesReply {
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+	rf.observeTerm(a.Term)
+	if a.Term < rf.currentTerm {
+		return AppendEntriesReply{Term: rf.currentTerm, Success: false}
+	}
+	rf.role, rf.leaderID = Follower, a.LeaderID
+	rf.resetElectionTimer()
+
+	if a.PrevLogIndex >= len(rf.log) || rf.log[a.PrevLogIndex].Term != a.PrevLogTerm {
+		return AppendEntriesReply{Term: rf.currentTerm, Success: false, ConflictIndex: rf.conflictHint(a.PrevLogIndex)}
+	}
+	// append new entries, truncating only on a real conflict
+	for i, e := range a.Entries {
+		idx := a.PrevLogIndex + 1 + i
+		if idx < len(rf.log) && rf.log[idx].Term == e.Term {
+			continue
+		}
+		rf.log = append(rf.log[:idx], a.Entries[i:]...)
+		break
+	}
+	rf.persist()
+	if a.LeaderCommit > rf.commitIndex {
+		rf.commitIndex = min(a.LeaderCommit, a.PrevLogIndex+len(a.Entries))
+		rf.signalApply()
+	}
+	return AppendEntriesReply{Term: rf.currentTerm, Success: true}
+}
+```
+
+Two subtle bugs avoided here: **never truncate** entries that match (a delayed, older AppendEntries would otherwise delete newer entries), and bound `commitIndex` by what this RPC actually confirmed.
+
+On failure the leader decrements `nextIndex` and retries. Use the **conflict hint** (the first index of the conflicting term) to skip back a whole term at a time instead of one entry per round trip.
+
+## 5. Committing
+
+An entry is **committed** once it's stored on a majority. The leader advances `commitIndex` to the highest N where a majority has `matchIndex ≥ N` **and** `log[N].Term == currentTerm`:
+
+```go
+func (rf *Raft) advanceCommit() {
+	for n := len(rf.log) - 1; n > rf.commitIndex; n-- {
+		if rf.log[n].Term != rf.currentTerm {
+			break                       // never commit old-term entries by counting replicas
+		}
+		count := 1
+		for _, p := range rf.peers {
+			if rf.matchIndex[p] >= n {
+				count++
+			}
+		}
+		if count > (len(rf.peers)+1)/2 {
+			rf.commitIndex = n
+			rf.signalApply()
+			break
+		}
+	}
+}
+```
+
+The current-term restriction is the famous Figure 8 subtlety from the paper: an entry from an earlier term can be replicated on a majority and still be overwritten, unless a current-term entry after it is committed.
+
+## 6. Applying to the state machine
+
+A separate goroutine applies committed entries in order:
+
+```go
+for {
+	rf.mu.Lock()
+	for rf.lastApplied >= rf.commitIndex {
+		rf.applyCond.Wait()
+	}
+	rf.lastApplied++
+	msg := ApplyMsg{Index: rf.lastApplied, Command: rf.log[rf.lastApplied].Command}
+	rf.mu.Unlock()
+	rf.applyCh <- msg                   // never send on a channel while holding the lock
+}
+```
+
+## 7. Persistence
+
+`currentTerm`, `votedFor` and the log must be on stable storage **before** responding to any RPC; otherwise a restarted node could vote twice in one term or forget entries it acknowledged. Write to a temp file, fsync, then rename for atomic updates, or append log entries to a WAL ([crash consistency](/os/crash-consistency-and-journaling)).
+
+## 8. The key-value store on top
+
+```go
+func (kv *KV) Put(key, value string) error {
+	cmd := encode(Op{Type: "put", Key: key, Value: value, ClientID: c, Seq: s})
+	idx, term, isLeader := kv.raft.Start(cmd)
+	if !isLeader {
+		return ErrWrongLeader               // client retries another node
+	}
+	return kv.waitApplied(idx, term, 2*time.Second)   // fails if a different entry lands at idx
+}
+```
+
+- The state machine is a `map[string]string` updated in the apply loop.
+- **Duplicate detection:** clients retry after timeouts, so the same command can be committed twice. Track the last sequence number per client ID and skip duplicates, giving exactly-once semantics for writes.
+- **Linearizable reads:** a leader might be deposed without knowing it. Either send reads through the log, or use **ReadIndex** (confirm leadership with a heartbeat round, then serve once `lastApplied ≥ commitIndex` at that moment). Leases are faster but depend on bounded clock drift ([clocks](/distributed-systems/clocks-and-ordering)).
+
+## 9. Testing like Jepsen (in miniature)
+
+Use an in-memory transport you control:
+
+```go
+type Network struct {
+	mu        sync.Mutex
+	connected map[int]bool
+	dropRate  float64
+	maxDelay  time.Duration
+}
+```
+
+Scenarios to automate:
+
+1. **Initial election:** exactly one leader within a few seconds; terms agree.
+2. **Leader failure:** disconnect the leader; a new one is elected; reconnecting the old one makes it step down.
+3. **No quorum:** with 2 of 5 nodes connected, no entries commit; after healing, they do.
+4. **Partition with stale leader:** the old leader in the minority accepts writes that must never commit; after healing they're overwritten.
+5. **Unreliable network:** 10% loss, random delays and reordering, while clients write concurrently.
+6. **Crash and restart:** kill nodes at random, restart from persisted state, and check committed entries are never lost.
+
+After each test, check **safety**: all nodes' applied sequences are prefixes of each other. For the KV store, record client operation histories and check linearizability with a checker such as Porcupine ([testing distributed systems](/distributed-systems/testing-and-verifying-distributed-systems)). Run each test hundreds of times with the race detector (`go test -race -count=200`): Raft bugs are often one-in-a-hundred.
+
+## 10. Snapshots (stretch)
+
+Logs grow forever. Periodically the state machine serialises itself; Raft discards log entries up to the snapshot index (keeping `lastIncludedIndex` and `lastIncludedTerm`). Followers that fall too far behind receive an **InstallSnapshot** RPC instead of entries. All index arithmetic now has an offset, which is where many implementations break.
+
+## 11. Other stretch goals
+
+- **Membership changes** with joint consensus or single-server changes.
+- **Pre-vote** to stop a partitioned node from disrupting the cluster with inflated terms when it rejoins.
+- **Batching and pipelining** AppendEntries for throughput.
+- Swap your implementation into a real service and compare with `etcd/raft` or `hashicorp/raft`.
+
+<KeyPoints>
+- Raft keeps a replicated log consistent: one leader per term, elected by majority with randomized timeouts.
+- Voters only support candidates whose logs are at least as up to date, guaranteeing new leaders hold all committed entries.
+- AppendEntries' consistency check matches logs by induction; never truncate matching entries, and use conflict hints to back up fast.
+- Leaders commit only current-term entries by counting replicas; persist term, vote and log before replying.
+- Build a KV store with duplicate detection and linearizable reads, and test under partitions, loss and crashes many times with safety checks.
+</KeyPoints>

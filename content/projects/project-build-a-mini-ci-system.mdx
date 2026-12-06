@@ -1,0 +1,285 @@
+---
+title: "Project: Build a Mini CI System in Go"
+description: "Build a small continuous integration service: receiving and verifying GitHub webhooks, a YAML pipeline format with jobs and dependencies, a job queue and scheduler, runners that execute steps in isolated containers, streaming logs, artifacts and caching, reporting commit statuses back to GitHub, secrets handling, and the security model for running untrusted code."
+difficulty: advanced
+tags: [project, ci, go, docker, webhooks, scheduling, devops]
+---
+
+CI systems look complicated from the outside: YAML, runners, caches, logs, status checks. Underneath, they're a webhook receiver, a queue, a DAG scheduler and processes running in containers. Building a small one demystifies GitHub Actions and Jenkins, and touches HTTP, concurrency, containers and security. Background: [CI/CD concepts](/devops/ci-cd), [GitHub Actions](/cicd-tools/github-actions), [self-hosted runners](/cicd-tools/self-hosted-runners-and-ci-infrastructure).
+
+## Goals and scope
+
+- Receive `push` and `pull_request` webhooks from GitHub and verify their signatures.
+- Read `.minici.yml` from the commit: jobs with steps, a container image, dependencies and artifacts.
+- Schedule jobs as a DAG across a pool of runners.
+- Run each job in a fresh Docker container with the repository checked out.
+- Stream logs live to a web page; store artifacts; cache dependencies.
+- Report pending, success and failure as GitHub commit statuses.
+
+```text
+minici/
+  cmd/server/      # webhooks, API, UI, scheduler
+  cmd/runner/      # pulls jobs, runs containers
+  pipeline/        # YAML parsing and DAG validation
+  queue/           # Postgres-backed job queue
+  runner/docker.go
+  github/          # webhook verification, status API
+```
+
+## 1. The pipeline format
+
+```yaml
+# .minici.yml
+jobs:
+  lint:
+    image: golang:1.23
+    steps:
+      - run: go vet ./...
+  test:
+    image: golang:1.23
+    cache: [/go/pkg/mod]
+    steps:
+      - run: go test -race ./...
+  build:
+    image: golang:1.23
+    needs: [lint, test]
+    steps:
+      - run: go build -o dist/app ./cmd/app
+    artifacts: [dist/app]
+```
+
+```go
+type Pipeline struct {
+	Jobs map[string]Job `yaml:"jobs"`
+}
+type Job struct {
+	Image     string   `yaml:"image"`
+	Needs     []string `yaml:"needs"`
+	Steps     []Step   `yaml:"steps"`
+	Cache     []string `yaml:"cache"`
+	Artifacts []string `yaml:"artifacts"`
+	Timeout   string   `yaml:"timeout"`
+}
+type Step struct {
+	Run string `yaml:"run"`
+}
+```
+
+Validate on load: unknown `needs`, missing images, and **cycles**. Cycle detection is a topological sort; if Kahn's algorithm can't consume every job, there's a cycle ([topological sort](/algorithms/topological-sort-and-scc)).
+
+```go
+func (p *Pipeline) Order() ([]string, error) {
+	indeg := map[string]int{}
+	for name, j := range p.Jobs {
+		indeg[name] += 0
+		for _, d := range j.Needs {
+			if _, ok := p.Jobs[d]; !ok {
+				return nil, fmt.Errorf("job %s needs unknown job %s", name, d)
+			}
+			indeg[name]++
+		}
+	}
+	var queue, order []string
+	for n, d := range indeg {
+		if d == 0 {
+			queue = append(queue, n)
+		}
+	}
+	for len(queue) > 0 {
+		n := queue[0]
+		queue = queue[1:]
+		order = append(order, n)
+		for name, j := range p.Jobs {
+			if slices.Contains(j.Needs, n) {
+				if indeg[name]--; indeg[name] == 0 {
+					queue = append(queue, name)
+				}
+			}
+		}
+	}
+	if len(order) != len(p.Jobs) {
+		return nil, errors.New("pipeline has a dependency cycle")
+	}
+	return order, nil
+}
+```
+
+## 2. Receiving webhooks
+
+GitHub signs each webhook with HMAC-SHA256 using a shared secret. **Verify before trusting anything** ([MACs](/cryptography/macs-and-authenticated-encryption)):
+
+```go
+func verify(secret, body []byte, header string) bool {
+	mac := hmac.New(sha256.New, secret)
+	mac.Write(body)
+	expected := "sha256=" + hex.EncodeToString(mac.Sum(nil))
+	return hmac.Equal([]byte(expected), []byte(header))       // constant-time comparison
+}
+
+func (s *Server) webhook(w http.ResponseWriter, r *http.Request) {
+	body, _ := io.ReadAll(io.LimitReader(r.Body, 5<<20))
+	if !verify(s.secret, body, r.Header.Get("X-Hub-Signature-256")) {
+		http.Error(w, "bad signature", http.StatusUnauthorized)
+		return
+	}
+	delivery := r.Header.Get("X-GitHub-Delivery")               // dedupe redeliveries
+	switch r.Header.Get("X-GitHub-Event") {
+	case "push":
+		var ev PushEvent
+		json.Unmarshal(body, &ev)
+		s.enqueuePipeline(r.Context(), delivery, ev.Repo.FullName, ev.After, ev.Ref)
+	case "pull_request":
+		// only for opened/synchronize actions; mark as untrusted if from a fork
+	}
+	w.WriteHeader(http.StatusAccepted)                          // respond fast; GitHub times out after 10s
+}
+```
+
+Creating the pipeline run: fetch `.minici.yml` **at that commit** via the GitHub contents API, parse it, insert a `run` row and one `job` row per job (status `waiting` or `queued` if it has no needs), and set a **pending** commit status for each job.
+
+## 3. The queue and scheduler
+
+Use PostgreSQL as the queue; `SKIP LOCKED` lets many runners claim jobs concurrently without double-claiming:
+
+```sql
+UPDATE jobs SET status = 'running', runner_id = $1, started_at = now()
+WHERE id = (
+  SELECT id FROM jobs
+  WHERE status = 'queued' AND labels <@ $2          -- runner advertises its labels
+  ORDER BY priority DESC, created_at
+  FOR UPDATE SKIP LOCKED
+  LIMIT 1
+)
+RETURNING id, run_id, spec;
+```
+
+When a job finishes, the scheduler promotes dependants whose `needs` are all successful to `queued`, and marks dependants of failed jobs as `skipped`. A **reaper** requeues jobs whose runner stopped heartbeating (crashed machine), with an attempt limit.
+
+Concurrency limits worth adding: maximum concurrent jobs per repository, and **cancelling superseded runs** when a new commit arrives on the same branch.
+
+## 4. The runner
+
+Runners pull work (outbound connections only, so they can live behind firewalls) and execute each job in a fresh container:
+
+```go
+func (r *Runner) runJob(ctx context.Context, job Job) error {
+	ctx, cancel := context.WithTimeout(ctx, job.Timeout())
+	defer cancel()
+
+	workdir, _ := os.MkdirTemp("", "minici-")
+	defer os.RemoveAll(workdir)
+	if err := gitCheckout(ctx, job.Repo, job.SHA, workdir, job.CloneToken); err != nil {
+		return err
+	}
+	restoreCaches(job, workdir)
+
+	script := "set -euo pipefail\n" + joinSteps(job.Steps)
+	cmd := exec.CommandContext(ctx, "docker", "run", "--rm",
+		"--network", "bridge",
+		"--memory", "4g", "--cpus", "2", "--pids-limit", "512",
+		"--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+		"-v", workdir+":/workspace", "-w", "/workspace",
+		"--env-file", r.writeEnvFile(job),
+		job.Image, "bash", "-c", script)
+
+	logs := r.logStream(job.ID)                    // ships lines to the server
+	cmd.Stdout, cmd.Stderr = logs, logs
+	err := cmd.Run()
+	saveCaches(job, workdir)
+	uploadArtifacts(job, workdir)
+	return err
+}
+```
+
+`set -euo pipefail` makes the script fail on the first failing command. Use the Docker Engine API (via the Go SDK) instead of the CLI for better control, and run each step separately if you want per-step timing and status.
+
+## 5. Streaming logs
+
+Users want to watch logs live:
+
+1. The runner sends log lines in small batches (every 500 ms) to the server.
+2. The server appends them to storage (a file per job, or object storage once complete) and publishes them to subscribers.
+3. The browser connects with **Server-Sent Events** and receives lines as they arrive; on connect it first receives everything so far.
+
+```go
+func (s *Server) logsSSE(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	jobID := r.PathValue("id")
+	sub := s.logs.Subscribe(jobID)                 // replays history, then live lines
+	defer s.logs.Unsubscribe(jobID, sub)
+	flusher := w.(http.Flusher)
+	for {
+		select {
+		case line, ok := <-sub:
+			if !ok {
+				return                             // job finished
+			}
+			fmt.Fprintf(w, "data: %s\n\n", line)
+			flusher.Flush()
+		case <-r.Context().Done():
+			return
+		}
+	}
+}
+```
+
+**Mask secrets** in logs: replace any occurrence of a secret value with `***` before storing or streaming.
+
+## 6. Caches and artifacts
+
+- **Caches:** after a job, tar the declared cache paths and store them keyed by `repo + job + hash(lockfile)`; restore before the next run. Caches are optimisations: a miss must still produce a correct build ([pipeline caching](/cicd-tools/ci-pipeline-performance-and-caching)).
+- **Artifacts:** upload declared paths to object storage (S3 or MinIO) under `run/job/`, list them in the UI, and pass them to dependent jobs by downloading before they start.
+
+## 7. Reporting back to GitHub
+
+```go
+func (g *GitHub) SetStatus(ctx context.Context, repo, sha, job, state, url string) error {
+	body, _ := json.Marshal(map[string]string{
+		"state": state, "context": "minici/" + job,    // pending | success | failure | error
+		"target_url": url, "description": "minici " + state,
+	})
+	req, _ := http.NewRequestWithContext(ctx, "POST",
+		fmt.Sprintf("https://api.github.com/repos/%s/statuses/%s", repo, sha), bytes.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+g.installationToken(repo))
+	req.Header.Set("Accept", "application/vnd.github+json")
+	resp, err := g.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		return fmt.Errorf("status API: %s", resp.Status)
+	}
+	return nil
+}
+```
+
+Authenticate as a **GitHub App** (short-lived installation tokens, fine-grained permissions) rather than a personal token. Branch protection can then require `minici/test` to pass before merging. The Checks API allows richer output (annotations on lines) as an extension.
+
+## 8. Secrets and security
+
+The most important part of a CI system is what happens when the code being built is **malicious**:
+
+- **Pull requests from forks are untrusted.** Never give them secrets or write tokens; run them only on isolated runners (or require a maintainer approval to start).
+- Secrets are encrypted at rest, injected as environment variables only for trusted events (pushes to protected branches), and masked in logs.
+- Each job gets a fresh container and workspace; nothing persists except explicit caches (and caches from untrusted runs must not be used by trusted ones, or they become a poisoning vector).
+- Drop capabilities, never mount the Docker socket into jobs, limit CPU, memory, PIDs and time; ideally run jobs in a VM per job (Firecracker) for strong isolation.
+- Clone tokens are short-lived and read-only.
+
+These are exactly the issues behind real CI security incidents ([supply chain security](/cicd-tools/software-supply-chain-security)).
+
+## 9. Stretch goals
+
+- Matrix jobs (`go: [1.22, 1.23]`) expanding into several jobs.
+- Re-run failed jobs, manual approval gates, scheduled pipelines.
+- Autoscaling runners on a cloud provider based on queue depth.
+- Pipeline visualisation of the DAG with live status colours.
+- OIDC tokens for jobs to authenticate to cloud providers without stored secrets.
+
+<KeyPoints>
+- A CI system is a verified webhook receiver, a pipeline parser with DAG validation, a job queue, a scheduler and runners.
+- Verify webhook HMAC signatures with constant-time comparison, deduplicate deliveries and respond quickly.
+- A Postgres queue with FOR UPDATE SKIP LOCKED lets runners claim jobs safely; a reaper requeues jobs from dead runners.
+- Run each job in a fresh, resource-limited container with strict shell options, stream logs with SSE, and store caches and artifacts.
+- Report commit statuses as a GitHub App, and treat fork pull requests as untrusted: no secrets, isolated runners and masked logs.
+</KeyPoints>

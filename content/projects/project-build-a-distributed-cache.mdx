@@ -1,0 +1,252 @@
+---
+title: "Project: Build a Distributed Cache in Go"
+description: "Build a sharded, replicated in-memory cache cluster: an LRU cache with TTLs, a node HTTP/gRPC API, consistent hashing with virtual nodes, client-side and proxy routing, cluster membership with gossip and failure detection, replication for availability, rebalancing when nodes join or leave, protecting the backend from stampedes with single-flight, hot-key handling, and benchmarks."
+difficulty: advanced
+tags: [project, distributed cache, consistent hashing, go, gossip, replication, caching]
+---
+
+A single Redis or Memcached server eventually runs out of memory or network bandwidth. A **distributed cache** spreads keys across many nodes so capacity grows with the cluster, and keeps working when nodes fail. This project builds one in Go and covers the problems every real system meets: key placement, membership, failures, rebalancing, stampedes and hot keys. Background: [distributed caching](/distributed-systems/distributed-caching-and-cache-consistency), [consistent hashing](/system-design/consistent-hashing), [designing a distributed cache](/system-design/design-distributed-cache).
+
+## Goals and scope
+
+- Each node: an in-memory LRU cache with TTLs and a memory limit.
+- `GET`, `SET`, `DELETE` over HTTP (gRPC as an extension).
+- Keys distributed across nodes with consistent hashing; any node or a smart client can route requests.
+- Membership via gossip; failed nodes detected and removed automatically.
+- Optional replication (N=2) for availability.
+- A client library with single-flight loading to protect the backing database.
+
+## 1. The local cache: LRU with TTL
+
+A hash map plus a doubly linked list gives O(1) get, set and eviction ([LRU cache](/dsa/lru-cache)):
+
+```go
+type entry struct {
+	key       string
+	value     []byte
+	expiresAt time.Time
+}
+
+type LRU struct {
+	mu       sync.Mutex
+	ll       *list.List                 // front = most recently used
+	items    map[string]*list.Element
+	bytes    int64
+	maxBytes int64
+}
+
+func (c *LRU) Get(key string) ([]byte, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	el, ok := c.items[key]
+	if !ok {
+		return nil, false
+	}
+	e := el.Value.(*entry)
+	if !e.expiresAt.IsZero() && time.Now().After(e.expiresAt) {   // lazy expiry
+		c.removeElement(el)
+		return nil, false
+	}
+	c.ll.MoveToFront(el)
+	return e.value, true
+}
+
+func (c *LRU) Set(key string, value []byte, ttl time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	exp := time.Time{}
+	if ttl > 0 {
+		exp = time.Now().Add(ttl)
+	}
+	if el, ok := c.items[key]; ok {
+		e := el.Value.(*entry)
+		c.bytes += int64(len(value) - len(e.value))
+		e.value, e.expiresAt = value, exp
+		c.ll.MoveToFront(el)
+	} else {
+		c.items[key] = c.ll.PushFront(&entry{key, value, exp})
+		c.bytes += int64(len(key) + len(value))
+	}
+	for c.bytes > c.maxBytes && c.ll.Len() > 0 {          // evict least recently used
+		c.removeElement(c.ll.Back())
+	}
+}
+```
+
+A single mutex limits throughput on many cores. **Shard** the local cache into 256 independent LRUs selected by key hash, each with its own lock. Add a background sweeper that samples keys and removes expired ones so memory isn't held by dead entries.
+
+## 2. Consistent hashing
+
+With `node = hash(key) % N`, adding one node remaps almost **every** key, a cache-wide miss storm. Consistent hashing places nodes and keys on a ring; a key belongs to the first node clockwise from it. Adding or removing a node only moves about `1/N` of keys.
+
+**Virtual nodes** (100–200 points per physical node) smooth out the distribution and spread a failed node's load across all survivors:
+
+```go
+type Ring struct {
+	mu     sync.RWMutex
+	hashes []uint32          // sorted
+	owners map[uint32]string // hash point → node address
+	vnodes int
+}
+
+func (r *Ring) Add(node string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i := 0; i < r.vnodes; i++ {
+		h := crc32.ChecksumIEEE([]byte(fmt.Sprintf("%s#%d", node, i)))
+		r.owners[h] = node
+		r.hashes = append(r.hashes, h)
+	}
+	slices.Sort(r.hashes)
+}
+
+// Get returns the first n distinct nodes clockwise from the key (primary + replicas)
+func (r *Ring) Get(key string, n int) []string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if len(r.hashes) == 0 {
+		return nil
+	}
+	h := crc32.ChecksumIEEE([]byte(key))
+	i := sort.Search(len(r.hashes), func(i int) bool { return r.hashes[i] >= h })
+	var nodes []string
+	seen := map[string]bool{}
+	for k := 0; len(nodes) < n && k < len(r.hashes); k++ {
+		node := r.owners[r.hashes[(i+k)%len(r.hashes)]]
+		if !seen[node] {
+			seen[node] = true
+			nodes = append(nodes, node)
+		}
+	}
+	return nodes
+}
+```
+
+Write a test that adds a fifth node to a four-node ring with 100,000 keys and checks that roughly 20% of keys move, and that load per node is within a few percent of even. Alternatives worth knowing: **rendezvous (HRW) hashing** and **jump consistent hash**.
+
+## 3. Routing requests
+
+Three options:
+
+1. **Any node forwards:** clients talk to any node; if it doesn't own the key, it proxies to the owner. Simple clients, one extra hop.
+2. **Smart client:** the client library holds the ring and talks directly to the owner. Fastest; clients need membership updates (this is how Memcached clients and Redis Cluster clients work).
+3. **Proxy tier:** a separate routing layer (Twemproxy, Envoy). Clients stay simple; proxies add latency and must scale too.
+
+Implement option 1 first (every node runs the ring), then add a smart client.
+
+```go
+func (n *Node) handleGet(w http.ResponseWriter, r *http.Request) {
+	key := r.PathValue("key")
+	owners := n.ring.Get(key, 1)
+	if owners[0] != n.self {
+		n.forward(w, r, owners[0])               // proxy, with a hop header to prevent loops
+		return
+	}
+	if v, ok := n.cache.Get(key); ok {
+		w.Write(v)
+		return
+	}
+	http.NotFound(w, r)
+}
+```
+
+## 4. Membership and failure detection
+
+Nodes must agree (eventually) on who's in the cluster. Use **gossip**: every second each node exchanges its membership table with a few random peers, so information spreads in O(log N) rounds. HashiCorp's `memberlist` library implements SWIM-style gossip with failure detection; using it is reasonable, writing a simple version is educational ([gossip and membership](/distributed-systems/failure-detection-gossip-and-membership)).
+
+SWIM-style detection:
+
+1. Node A pings a random member B directly.
+2. If B doesn't answer, A asks k other members to ping B indirectly (rules out A's own network problems).
+3. Still no answer: B is marked **suspect** and gossiped; if it doesn't refute within a timeout, it's declared **dead** and removed from the ring.
+
+Membership changes update every node's ring. During propagation different nodes briefly disagree about ownership; for a cache that only means some extra misses, which is acceptable (unlike a database).
+
+## 5. Replication
+
+Without replication, a dead node's keys are lost (they'll be reloaded from the database on miss). For hot data, that sudden miss wave can overload the database. Replicate each key to the next `N-1` distinct nodes on the ring:
+
+- **Writes** go to the primary, which forwards to replicas asynchronously (fast, may briefly lose the latest write) or synchronously (slower, safer).
+- **Reads** go to the primary, falling back to a replica on failure; reading from replicas also spreads hot-key load.
+- Remember: a cache is not the source of truth. Prefer simple, fast replication and **short TTLs** over complex consistency protocols ([quorums and leaderless replication](/distributed-systems/quorums-and-leaderless-replication)).
+
+## 6. Rebalancing
+
+When a node joins, keys it now owns live on other nodes. Options:
+
+- **Do nothing:** they miss and get reloaded from the database. Simplest; fine with modest traffic.
+- **Warm the newcomer:** old owners stream keys whose ownership moved, in the background, with rate limits.
+- **Two-ring reads during transition:** read from the new owner, fall back to the old owner on miss, for a few minutes after a change.
+
+When a node leaves gracefully, it can hand its keys to successors before shutting down.
+
+## 7. Protecting the backend
+
+A cache's real job is protecting the database. Classic failure modes ([caching](/system-design/caching)):
+
+**Cache stampede (thundering herd):** a popular key expires and 1,000 requests miss at once, all hitting the database. Fix with **single-flight**: only one caller loads; the others wait for its result.
+
+```go
+type Loader struct {
+	group singleflight.Group            // golang.org/x/sync/singleflight
+	cache *Client
+}
+
+func (l *Loader) Get(ctx context.Context, key string, load func() ([]byte, error)) ([]byte, error) {
+	if v, err := l.cache.Get(ctx, key); err == nil {
+		return v, nil
+	}
+	v, err, _ := l.group.Do(key, func() (any, error) {   // one load per key per process
+		data, err := load()
+		if err == nil {
+			l.cache.Set(ctx, key, data, jitter(10*time.Minute))
+		}
+		return data, err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return v.([]byte), nil
+}
+
+func jitter(d time.Duration) time.Duration {             // avoid many keys expiring together
+	return d + time.Duration(rand.Int63n(int64(d/10)))
+}
+```
+
+Also consider:
+
+- **Stale-while-revalidate:** serve the expired value while one request refreshes it.
+- **Negative caching:** cache "not found" briefly so lookups for missing IDs don't all hit the database (and to blunt enumeration attacks).
+- **Early probabilistic refresh:** refresh shortly before expiry with a probability that grows as expiry approaches.
+
+## 8. Hot keys
+
+One key (a celebrity's profile, a flash-sale item) can exceed a single node's capacity. Mitigations:
+
+- **Local near-cache** in each client for a few seconds.
+- **Replicate hot keys** under suffixed names (`item:42#0` … `item:42#7`) spread across nodes; readers pick a random suffix.
+- Detect hot keys with per-key counters (count-min sketch) and apply the above automatically ([probabilistic structures](/dsa/probabilistic-structures)).
+
+## 9. Operations and benchmarks
+
+- Metrics per node: hit ratio, evictions, memory, request latency, forwarded request ratio, gossip state.
+- Load test with a Zipfian key distribution (realistic skew) and measure throughput and p99 latency as you add nodes; it should scale nearly linearly.
+- Chaos test: kill a node under load; observe detection time, miss spike and recovery. With replication, the miss spike should mostly disappear.
+
+## How real systems compare
+
+| | This project | Memcached | Redis Cluster |
+|---|---|---|---|
+| Distribution | consistent hashing on every node | client-side consistent hashing | 16,384 hash slots assigned to primaries |
+| Membership | gossip | none (clients configured) | cluster bus gossip |
+| Replication | optional, async | none | async replicas with failover |
+| Data types | bytes | bytes | rich data structures |
+
+<KeyPoints>
+- Each node runs a sharded LRU with TTLs and a memory limit, using a hash map plus linked list for O(1) operations.
+- Consistent hashing with virtual nodes moves only about 1/N of keys when membership changes and spreads load evenly.
+- Requests are routed by forwarding nodes, smart clients or proxies; gossip with indirect pings detects failures and updates the ring.
+- Replicate to the next nodes on the ring for availability, and handle rebalancing by tolerating misses or warming new owners.
+- Protect the backend with single-flight loading, TTL jitter, stale-while-revalidate, negative caching and hot-key replication.
+</KeyPoints>

@@ -1,0 +1,357 @@
+---
+title: "Project: Build a Tiny SQL Database in Python"
+description: "Build a small relational database end to end: a tokenizer and recursive-descent parser for a SQL subset, an abstract syntax tree, a catalog of tables, a page-based storage layer with a buffer pool, a B-tree index, a Volcano-style query executor with scans, filters, projections, joins and aggregates, a simple planner that uses indexes, and transactions with a write-ahead log."
+difficulty: advanced
+tags: [project, database, sql, python, parser, b-tree, query execution, storage]
+---
+
+Databases feel like magic until you build one. This project implements a tiny SQL database in Python, layer by layer, in the same architecture as PostgreSQL and SQLite: **parse → plan → execute → storage**. It won't be fast, but every concept maps directly onto real systems. Background: [query processing](/databases/query-processing), [storage engines](/databases/storage-engines), [indexing](/databases/indexing).
+
+## Goals and scope
+
+```sql
+CREATE TABLE users (id INT PRIMARY KEY, name TEXT, age INT);
+INSERT INTO users VALUES (1, 'Ada', 36), (2, 'Linus', 54);
+CREATE INDEX idx_age ON users (age);
+SELECT name, age FROM users WHERE age > 40 ORDER BY age;
+SELECT u.name, COUNT(*) FROM users u JOIN orders o ON o.user_id = u.id GROUP BY u.name;
+BEGIN; UPDATE users SET age = 37 WHERE id = 1; COMMIT;
+```
+
+```text
+tinydb/
+  lexer.py      parser.py     ast.py
+  catalog.py    planner.py    executor.py
+  pager.py      btree.py      heap.py      wal.py
+  repl.py
+```
+
+## 1. The lexer
+
+Turn text into tokens:
+
+```python
+import re
+from dataclasses import dataclass
+
+KEYWORDS = {"SELECT", "FROM", "WHERE", "INSERT", "INTO", "VALUES", "CREATE", "TABLE", "INDEX", "ON",
+            "AND", "OR", "NOT", "ORDER", "BY", "GROUP", "JOIN", "AS", "INT", "TEXT", "PRIMARY", "KEY",
+            "UPDATE", "SET", "DELETE", "BEGIN", "COMMIT", "ROLLBACK", "ASC", "DESC", "LIMIT", "NULL"}
+
+TOKEN_RE = re.compile(r"""
+    (?P<ws>\s+) | (?P<num>\d+) | (?P<str>'(?:[^']|'')*') |
+    (?P<op><=|>=|<>|!=|[=<>*,().;+\-/]) | (?P<ident>[A-Za-z_][A-Za-z0-9_]*)
+""", re.X)
+
+@dataclass
+class Token:
+    kind: str      # KEYWORD, IDENT, NUM, STR, OP, EOF
+    value: str
+
+def tokenize(sql: str) -> list[Token]:
+    out, pos = [], 0
+    while pos < len(sql):
+        m = TOKEN_RE.match(sql, pos)
+        if not m:
+            raise SyntaxError(f"unexpected character at {pos}: {sql[pos]!r}")
+        pos = m.end()
+        kind = m.lastgroup
+        text = m.group()
+        if kind == "ws":
+            continue
+        if kind == "ident" and text.upper() in KEYWORDS:
+            out.append(Token("KEYWORD", text.upper()))
+        elif kind == "str":
+            out.append(Token("STR", text[1:-1].replace("''", "'")))
+        else:
+            out.append(Token(kind.upper(), text))
+    out.append(Token("EOF", ""))
+    return out
+```
+
+## 2. The parser and AST
+
+A **recursive-descent** parser has one function per grammar rule. Expressions use precedence climbing so `a OR b AND c > 1` parses correctly:
+
+```python
+@dataclass
+class Column:  table: str | None; name: str
+@dataclass
+class Literal: value: object
+@dataclass
+class BinOp:   op: str; left: object; right: object
+@dataclass
+class Select:
+    columns: list; table: str; alias: str | None; joins: list
+    where: object | None; group_by: list; order_by: list; limit: int | None
+
+PRECEDENCE = {"OR": 1, "AND": 2, "=": 3, "<>": 3, "!=": 3, "<": 3, ">": 3, "<=": 3, ">=": 3, "+": 4, "-": 4, "*": 5, "/": 5}
+
+class Parser:
+    def __init__(self, tokens): self.t, self.i = tokens, 0
+    def peek(self): return self.t[self.i]
+    def next(self): tok = self.t[self.i]; self.i += 1; return tok
+    def expect(self, value):
+        tok = self.next()
+        if tok.value != value:
+            raise SyntaxError(f"expected {value}, got {tok.value!r}")
+        return tok
+
+    def expr(self, min_prec=1):
+        left = self.primary()
+        while self.peek().value in PRECEDENCE and PRECEDENCE[self.peek().value] >= min_prec:
+            op = self.next().value
+            right = self.expr(PRECEDENCE[op] + 1)       # left-associative
+            left = BinOp(op, left, right)
+        return left
+
+    def primary(self):
+        tok = self.next()
+        if tok.kind == "NUM": return Literal(int(tok.value))
+        if tok.kind == "STR": return Literal(tok.value)
+        if tok.value == "NULL": return Literal(None)
+        if tok.value == "(":
+            e = self.expr(); self.expect(")"); return e
+        if tok.kind == "IDENT":
+            if self.peek().value == ".":
+                self.next(); return Column(tok.value, self.next().value)
+            if self.peek().value == "(":                 # aggregate: COUNT(*), SUM(x)
+                self.next()
+                arg = "*" if self.peek().value == "*" and self.next() else self.expr()
+                self.expect(")")
+                return ("agg", tok.value.upper(), arg)
+            return Column(None, tok.value)
+        raise SyntaxError(f"unexpected {tok.value!r}")
+
+    def select(self) -> Select:
+        self.expect("SELECT")
+        cols = [self.expr() if self.peek().value != "*" else self.next() and "*"]
+        while self.peek().value == ",":
+            self.next(); cols.append(self.expr())
+        self.expect("FROM")
+        # … table [alias], JOIN t ON expr, WHERE expr, GROUP BY, ORDER BY, LIMIT
+```
+
+Write the rest (`INSERT`, `CREATE TABLE`, `UPDATE`, `DELETE`) the same way. Test the parser alone with many small queries before going further ([parsing](/compilers/parsing)).
+
+## 3. Storage: pages and the pager
+
+Databases read and write **fixed-size pages** (4 KB here). The **pager** maps page numbers to file offsets and keeps recently used pages in a **buffer pool**:
+
+```python
+PAGE_SIZE = 4096
+
+class Pager:
+    def __init__(self, path, capacity=256):
+        self.f = open(path, "r+b" if os.path.exists(path) else "w+b")
+        self.cache: OrderedDict[int, bytearray] = OrderedDict()
+        self.dirty: set[int] = set()
+        self.capacity = capacity
+
+    def get(self, page_no: int) -> bytearray:
+        if page_no in self.cache:
+            self.cache.move_to_end(page_no)              # LRU
+            return self.cache[page_no]
+        self.f.seek(page_no * PAGE_SIZE)
+        data = bytearray(self.f.read(PAGE_SIZE).ljust(PAGE_SIZE, b"\x00"))
+        self.cache[page_no] = data
+        if len(self.cache) > self.capacity:
+            self.evict()
+        return data
+
+    def mark_dirty(self, page_no): self.dirty.add(page_no)
+
+    def evict(self):
+        page_no, data = self.cache.popitem(last=False)
+        if page_no in self.dirty:                       # write back before dropping
+            self.write(page_no, data)
+
+    def allocate(self) -> int:
+        self.f.seek(0, os.SEEK_END)
+        return self.f.tell() // PAGE_SIZE
+```
+
+Tables are **heap files**: pages holding serialised rows (a slotted-page layout stores a slot array at the start and row bytes from the end). Each row gets a **row ID** = `(page, slot)`. Serialise rows with `struct` or a simple length-prefixed format ([storage engines](/databases/storage-engines)).
+
+## 4. A B-tree index
+
+Indexes map key → row IDs and support range scans. A B+tree keeps all values in leaves, which are linked for ordered scans:
+
+```python
+class Node:
+    def __init__(self, leaf=True):
+        self.leaf = leaf
+        self.keys: list = []
+        self.children: list = []      # internal: child nodes; leaf: row-id lists
+        self.next: "Node | None" = None
+
+class BPlusTree:
+    def __init__(self, order=64):
+        self.root, self.order = Node(), order
+
+    def search_leaf(self, key) -> Node:
+        node = self.root
+        while not node.leaf:
+            i = bisect.bisect_right(node.keys, key)
+            node = node.children[i]
+        return node
+
+    def range(self, lo=None, hi=None):
+        node = self.search_leaf(lo) if lo is not None else self.leftmost()
+        while node:
+            for k, rids in zip(node.keys, node.children):
+                if lo is not None and k < lo: continue
+                if hi is not None and k > hi: return
+                yield from ((k, rid) for rid in rids)
+            node = node.next
+
+    def insert(self, key, rid):
+        split = self._insert(self.root, key, rid)
+        if split:                                        # root split: tree grows by one level
+            mid, right = split
+            new_root = Node(leaf=False)
+            new_root.keys, new_root.children = [mid], [self.root, right]
+            self.root = new_root
+
+    def _insert(self, node, key, rid):
+        if node.leaf:
+            i = bisect.bisect_left(node.keys, key)
+            if i < len(node.keys) and node.keys[i] == key:
+                node.children[i].append(rid)             # duplicate key
+            else:
+                node.keys.insert(i, key); node.children.insert(i, [rid])
+        else:
+            i = bisect.bisect_right(node.keys, key)
+            split = self._insert(node.children[i], key, rid)
+            if split:
+                mid, right = split
+                node.keys.insert(i, mid); node.children.insert(i + 1, right)
+        if len(node.keys) > self.order:
+            return self._split(node)
+        return None
+```
+
+Start in memory, then store nodes in pages through the pager. Deletion with merging is the hardest part; lazy deletion (just remove the key, never merge) is acceptable for this project.
+
+## 5. The catalog
+
+The catalog stores schemas: tables, columns, types, primary keys, indexes and their root pages. Store it in a special table (like SQLite's `sqlite_schema`) so it persists with the data.
+
+## 6. Execution: the Volcano model
+
+Each operator is an **iterator** that pulls rows from its children. Composing them builds the query plan:
+
+```python
+class SeqScan:
+    def __init__(self, table): self.table = table
+    def __iter__(self): yield from self.table.scan()                  # rows as dicts
+
+class IndexScan:
+    def __init__(self, table, index, lo, hi): ...
+    def __iter__(self):
+        for _, rid in self.index.range(self.lo, self.hi):
+            yield self.table.fetch(rid)
+
+class Filter:
+    def __init__(self, child, pred): self.child, self.pred = child, pred
+    def __iter__(self): return (r for r in self.child if evaluate(self.pred, r))
+
+class Project:
+    def __init__(self, child, exprs): self.child, self.exprs = child, exprs
+    def __iter__(self): return ({name: evaluate(e, r) for name, e in self.exprs} for r in self.child)
+
+class HashJoin:
+    def __init__(self, left, right, lkey, rkey): ...
+    def __iter__(self):
+        table = defaultdict(list)
+        for r in self.right: table[evaluate(self.rkey, r)].append(r)   # build
+        for l in self.left:                                           # probe
+            for r in table.get(evaluate(self.lkey, l), []):
+                yield {**l, **r}
+
+class HashAggregate:
+    def __init__(self, child, group_by, aggs): ...
+    def __iter__(self):
+        groups = defaultdict(lambda: [init(a) for a in self.aggs])
+        for r in self.child:
+            key = tuple(evaluate(g, r) for g in self.group_by)
+            groups[key] = [step(a, s, r) for a, s in zip(self.aggs, groups[key])]
+        for key, states in groups.items():
+            yield {**dict(zip(self.group_names, key)), **{a.name: final(a, s) for a, s in zip(self.aggs, states)}}
+
+class Sort:
+    def __iter__(self): yield from sorted(self.child, key=self.keyfn, reverse=self.desc)
+```
+
+`evaluate` walks the AST for an expression against a row. Implement SQL's **three-valued logic**: comparisons with `NULL` return unknown, and `WHERE` keeps only rows where the predicate is true.
+
+## 7. The planner
+
+Turn an AST into an operator tree, making a few smart choices:
+
+```python
+def plan_select(q: Select, catalog) -> object:
+    table = catalog.table(q.table)
+    node = choose_access_path(table, q.where)          # IndexScan if WHERE has col op const on an indexed column
+    for j in q.joins:
+        node = HashJoin(node, SeqScan(catalog.table(j.table)), *join_keys(j.on))
+    if q.where and not fully_handled_by_index(q.where):
+        node = Filter(node, q.where)
+    if q.group_by or has_aggregates(q.columns):
+        node = HashAggregate(node, q.group_by, aggregates(q.columns))
+    if q.order_by:
+        node = Sort(node, q.order_by)
+    node = Project(node, output_columns(q.columns))
+    if q.limit is not None:
+        node = Limit(node, q.limit)
+    return node
+```
+
+Add an `EXPLAIN` command that prints the tree. Then add simple **cost estimation**: with table row counts and index selectivity estimates, choose between a sequential scan and an index scan (an index is worse when the predicate matches most rows), and pick the smaller table as the hash-join build side ([query optimisation](/databases/query-optimization-and-explain)).
+
+## 8. Transactions and the WAL
+
+For atomicity and durability, log changes **before** applying them to data pages:
+
+```text
+WAL record: | lsn | txid | type (BEGIN/INSERT/UPDATE/DELETE/COMMIT) | table | rowid | before | after |
+```
+
+1. Each change appends a record to the WAL with before and after images.
+2. `COMMIT` appends a commit record and **fsyncs the WAL**. Only then report success.
+3. Dirty data pages can be written later (any time after their WAL records are durable).
+4. On startup, **recover**: redo changes of committed transactions; undo changes of transactions without a commit record.
+5. **Checkpoints** flush dirty pages and record a point recovery can start from, so the WAL can be truncated.
+
+`ROLLBACK` undoes using the before images. For isolation, start with one writer at a time (a global lock, like SQLite's default); MVCC is a great stretch goal ([MVCC](/databases/mvcc-and-postgres-internals), [crash consistency](/os/crash-consistency-and-journaling)).
+
+## 9. A REPL and tests
+
+```python
+def repl(db):
+    while True:
+        sql = input("tinydb> ")
+        try:
+            for row in db.execute(sql):
+                print(row)
+        except Exception as e:
+            print("error:", e)
+```
+
+Test every layer separately, then compare query results against **SQLite** on randomly generated data and queries: differential testing finds bugs in joins, NULL handling and aggregates quickly. For crash safety, kill the process at random points during inserts and verify recovery keeps every committed row and no uncommitted ones.
+
+## 10. Stretch goals
+
+- MVCC snapshots so readers don't block writers.
+- Sort-merge and nested-loop joins; join reordering with a cost model.
+- Secondary index maintenance on UPDATE and DELETE.
+- A network protocol (speak a subset of the PostgreSQL wire protocol so `psql` connects).
+- Columnar storage for analytical queries ([OLAP](/databases/olap-columnar-storage-and-data-warehouses)).
+
+<KeyPoints>
+- A database is layered: lexer and parser produce an AST, the planner builds an operator tree, the executor runs it over page-based storage.
+- A recursive-descent parser with precedence climbing handles SQL expressions; test it in isolation.
+- A pager with an LRU buffer pool manages fixed-size pages; heap files store rows and B+trees index them with linked leaves for range scans.
+- Volcano-style iterators compose scans, filters, projections, hash joins, aggregates and sorts, with SQL three-valued logic for NULL.
+- A write-ahead log with commit fsyncs, redo and undo recovery and checkpoints provides atomicity and durability; differential testing against SQLite finds bugs.
+</KeyPoints>

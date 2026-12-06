@@ -1,0 +1,267 @@
+---
+title: "Project: Build a Real-Time Collaborative Editor"
+description: "Build a Google Docs-style collaborative text editor in TypeScript: why naive syncing fails, operational transformation versus CRDTs, implementing a sequence CRDT with unique position identifiers, a WebSocket sync server, presence and cursors, offline editing and reconnection, persistence with snapshots and update logs, and production options like Yjs and Automerge."
+difficulty: advanced
+tags: [project, crdt, collaboration, websockets, typescript, real-time, distributed systems]
+---
+
+When two people type into the same document at the same moment, their edits must merge so that **everyone ends up with the same text** and nobody's keystrokes disappear. That's a distributed-systems problem hiding inside a text box. This project builds the core of a collaborative editor with a **CRDT**, a WebSocket server and presence. Background: [CRDTs and eventual consistency](/distributed-systems/crdts-and-eventual-consistency), [WebSockets](/networks/websockets-and-realtime), [designing a collaborative editor](/system-design/design-collaborative-editor).
+
+## Goals and scope
+
+- Multiple browsers edit the same plain-text document; changes appear in real time.
+- Concurrent edits converge to the same result on every client.
+- Edits made offline merge correctly on reconnect.
+- Live cursors and names (presence).
+- Documents persist on the server and load fast.
+
+Stack: TypeScript on both sides, a `<textarea>` (or CodeMirror) frontend, Node.js with `ws` on the server.
+
+## 1. Why naive approaches fail
+
+Suppose the document is `"cat"`. Alice inserts `"s"` at index 3 (`"cats"`); concurrently Bob deletes index 0 (`"at"`). If each applies the other's operation by index:
+
+```text
+Alice: "cats" then delete(0) → "ats"     ✓
+Bob:   "at"   then insert(3, "s") → index 3 doesn't exist (or lands in the wrong place)
+```
+
+Indices shift under concurrent edits. Sending whole documents and taking the last write loses someone's work. Two families of solutions exist:
+
+| | Operational Transformation (OT) | CRDT |
+|---|---|---|
+| Idea | transform each incoming operation against concurrent ones | give every character a unique, ordered identity so operations commute |
+| Server | usually a central server orders operations | any topology, peer-to-peer possible |
+| Offline | hard | natural |
+| Used by | Google Docs, older collaborative editors | Yjs, Automerge, Figma-style systems, many modern editors |
+
+We'll build a CRDT: it's easier to reason about and handles offline editing.
+
+## 2. A sequence CRDT
+
+Give every character an ID that never changes: `(clientId, counter)`. Instead of "insert at index 3", an insert says "insert this character **after the character with ID X**". Deletions mark characters as deleted (**tombstones**) rather than removing them, so later operations can still refer to them.
+
+This is the **RGA** (Replicated Growable Array) family of algorithms:
+
+```ts
+type ID = { client: string; clock: number };
+type Char = { id: ID; value: string; after: ID | null; deleted: boolean };
+
+const idEq = (a: ID | null, b: ID | null) =>
+  a === b || (!!a && !!b && a.client === b.client && a.clock === b.clock);
+
+// Deterministic tiebreak between concurrent inserts after the same character:
+// higher clock first, then higher client id. Every replica applies the same rule.
+const wins = (a: ID, b: ID) => a.clock > b.clock || (a.clock === b.clock && a.client > b.client);
+```
+
+### The document
+
+```ts
+type Op =
+  | { type: "insert"; char: Char }
+  | { type: "delete"; id: ID };
+
+class TextCRDT {
+  chars: Char[] = [];                 // ordered, including tombstones
+  clock = 0;
+  constructor(public client: string) {}
+
+  text() { return this.chars.filter((c) => !c.deleted).map((c) => c.value).join(""); }
+
+  // Convert a visible index (from the textarea) to the ID of the character before it
+  private idBefore(visibleIndex: number): ID | null {
+    if (visibleIndex === 0) return null;
+    let seen = 0;
+    for (const c of this.chars) {
+      if (!c.deleted && ++seen === visibleIndex) return c.id;
+    }
+    throw new Error("index out of range");
+  }
+
+  localInsert(index: number, value: string): Op {
+    const char: Char = { id: { client: this.client, clock: ++this.clock }, value, after: this.idBefore(index), deleted: false };
+    this.integrate(char);
+    return { type: "insert", char };
+  }
+
+  localDelete(index: number): Op {
+    const id = this.idBefore(index + 1)!;
+    this.applyDelete(id);
+    return { type: "delete", id };
+  }
+
+  apply(op: Op) {
+    if (op.type === "insert") {
+      this.clock = Math.max(this.clock, op.char.id.clock);   // Lamport clock
+      this.integrate(op.char);
+    } else this.applyDelete(op.id);
+  }
+
+  private integrate(char: Char) {
+    if (this.chars.some((c) => idEq(c.id, char.id))) return;   // idempotent: duplicates are ignored
+    let i = char.after ? this.chars.findIndex((c) => idEq(c.id, char.after)) + 1 : 0;
+    // skip over concurrent inserts at the same position that win the tiebreak
+    while (i < this.chars.length && idEq(this.chars[i].after, char.after) && wins(this.chars[i].id, char.id)) i++;
+    this.chars.splice(i, 0, { ...char });
+  }
+
+  private applyDelete(id: ID) {
+    const c = this.chars.find((x) => idEq(x.id, id));
+    if (c) c.deleted = true;            // tombstone
+  }
+}
+```
+
+The "skip while the neighbour wins" loop is simplified: full RGA also skips the **descendants** of winning siblings (characters typed after them). Implement it by skipping while `chars[i]` was inserted (directly or transitively) after a winning sibling, or study Yjs's YATA rules, which handle interleaving more carefully.
+
+Properties that make this a CRDT:
+
+- **Commutative:** operations can arrive in any order (with one caveat below) and produce the same sequence.
+- **Idempotent:** applying an operation twice does nothing.
+- **Deterministic tiebreaks:** concurrent inserts at the same place are ordered the same way everywhere.
+
+Caveat: an insert that refers to a character this replica hasn't seen yet must be **buffered** until its dependency arrives. Deliver operations in causal order per client (a sequence number per client is enough) and buffer anything early.
+
+### Testing convergence
+
+Property tests are perfect here: generate random edits on three replicas, deliver operations in random orders, and assert all texts are equal.
+
+```ts
+for (let trial = 0; trial < 1000; trial++) {
+  const reps = ["a", "b", "c"].map((id) => new TextCRDT(id));
+  const ops: Op[] = [];
+  for (let k = 0; k < 50; k++) {
+    const r = reps[rand(3)];
+    const len = r.text().length;
+    ops.push(len && Math.random() < 0.3 ? r.localDelete(rand(len)) : r.localInsert(rand(len + 1), randChar()));
+  }
+  for (const r of reps) for (const op of shuffleCausally(ops)) r.apply(op);
+  assert(reps.every((r) => r.text() === reps[0].text()));
+}
+```
+
+## 3. Connecting the editor
+
+The textarea reports text changes, not operations. Diff the old and new value on each input event to recover inserts and deletes (for a single cursor, the change is one contiguous region: find the common prefix and suffix).
+
+```ts
+textarea.addEventListener("input", () => {
+  const ops = diffToOps(doc, lastValue, textarea.value);   // localInsert/localDelete calls
+  lastValue = textarea.value;
+  send({ type: "ops", ops });
+});
+
+function onRemoteOps(ops: Op[]) {
+  const { selectionStart, selectionEnd } = textarea;
+  const anchor = cursorToId(selectionStart);                 // remember the cursor by character ID
+  ops.forEach((op) => doc.apply(op));
+  textarea.value = lastValue = doc.text();
+  const pos = idToIndex(anchor);                             // restore it after the text shifted
+  textarea.setSelectionRange(pos, pos + (selectionEnd - selectionStart));
+}
+```
+
+Anchoring cursors to **character IDs** rather than indices is what keeps your cursor in place while someone types above you. Rich editors (CodeMirror, ProseMirror, Monaco) expose operations directly and have CRDT bindings.
+
+## 4. The sync server
+
+The server relays operations, stores them, and brings new clients up to date:
+
+```ts
+import { WebSocketServer, WebSocket } from "ws";
+
+type Room = { doc: TextCRDT; clients: Set<WebSocket>; log: Op[] };
+const rooms = new Map<string, Room>();
+
+const wss = new WebSocketServer({ port: 8080 });
+wss.on("connection", (ws, req) => {
+  const docId = new URL(req.url!, "http://x").searchParams.get("doc")!;
+  const room = rooms.get(docId) ?? loadRoom(docId);
+  room.clients.add(ws);
+
+  ws.send(JSON.stringify({ type: "snapshot", chars: room.doc.chars }));   // initial state
+
+  ws.on("message", (raw) => {
+    const msg = JSON.parse(raw.toString());
+    if (msg.type === "ops") {
+      msg.ops.forEach((op: Op) => room.doc.apply(op));        // server keeps its own replica
+      room.log.push(...msg.ops);
+      persistAsync(docId, msg.ops);
+      for (const c of room.clients) if (c !== ws && c.readyState === WebSocket.OPEN) c.send(raw.toString());
+    } else if (msg.type === "presence") {
+      for (const c of room.clients) if (c !== ws) c.send(raw.toString());
+    }
+  });
+  ws.on("close", () => room.clients.delete(ws));
+});
+```
+
+Because the CRDT does the merging, the server doesn't need to order or transform anything; it's a relay plus storage. That's why CRDT systems can also sync peer to peer (WebRTC) or through any message bus.
+
+To scale beyond one server, route all clients of a document to the same server (consistent hashing on document ID) or fan out operations through Redis pub/sub between servers ([chat system design](/system-design/design-chat-system)).
+
+## 5. Presence and cursors
+
+Presence (who's here, where their cursor is) is **ephemeral**: it shouldn't be stored or merged forever. Send it separately, throttled to ~10 updates per second:
+
+```ts
+setInterval(() => {
+  if (cursorMoved) send({ type: "presence", user: me, color, anchorId: cursorToId(textarea.selectionStart) });
+}, 100);
+```
+
+Render remote cursors by converting their anchor IDs to indices. Remove users who haven't sent presence for a few seconds (heartbeat timeout).
+
+## 6. Offline editing and reconnection
+
+CRDTs make offline support straightforward:
+
+1. While disconnected, keep applying local edits and queue the operations.
+2. On reconnect, send the client's **state vector** (highest clock seen per client).
+3. The server replies with every operation the client is missing; the client sends what the server is missing.
+4. Both apply and converge.
+
+```ts
+// state vector: { alice: 42, bob: 17 }
+const missing = room.log.filter((op) => opClock(op) > (clientVector[opClient(op)] ?? 0));
+```
+
+Persist the local document in IndexedDB so a closed tab doesn't lose offline edits.
+
+## 7. Persistence and compaction
+
+Storing every operation forever makes loading slow. Instead:
+
+- Store an **update log** (append-only) for durability.
+- Periodically write a **snapshot** (the current CRDT state) and truncate the log before it.
+- Load = snapshot + log tail.
+- **Garbage-collect tombstones** once every replica has seen the deletion. That requires knowing all replicas' state, which is hard in open systems; many products keep tombstones but compress them heavily.
+
+Version history falls out for free: store snapshots at intervals and let users browse them.
+
+## 8. Production-grade options
+
+You'd rarely ship a hand-written CRDT. Mature libraries handle the hard parts (efficient encoding, interleaving anomalies, rich text, undo):
+
+- **Yjs:** fast, compact binary encoding, bindings for CodeMirror, ProseMirror, Monaco, Quill; providers for WebSocket, WebRTC and IndexedDB.
+- **Automerge:** JSON-like documents with full history, Rust core.
+- **Liveblocks, PartyKit, Hocuspocus:** hosted or self-hosted sync servers.
+
+Swapping your CRDT for Yjs in the same architecture is an excellent final step: the server, presence and persistence design stays the same.
+
+## 9. Stretch goals
+
+- Undo/redo that only undoes **your** changes.
+- Rich text (bold, links) as attributes on characters or formatting marks.
+- Comments anchored to character ranges.
+- Access control: viewers who can read but not send operations; validate operations server-side.
+- Load test with 50 simulated clients typing concurrently and measure end-to-end latency.
+
+<KeyPoints>
+- Index-based edits break under concurrency and last-write-wins loses work, so collaborative editors use OT or CRDTs.
+- A sequence CRDT gives each character a unique ID, inserts relative to existing IDs, deletes with tombstones and breaks ties deterministically.
+- Operations must be idempotent and delivered causally; property tests with random orderings prove convergence.
+- With a CRDT the server is a relay plus storage; cursors anchor to character IDs and presence is ephemeral.
+- State vectors enable offline sync; snapshots plus an update log keep loading fast, and libraries like Yjs and Automerge are the production choice.
+</KeyPoints>

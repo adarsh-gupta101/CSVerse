@@ -1,0 +1,233 @@
+---
+title: "Project: Build a Double-Entry Payment Ledger"
+description: "Build the money-moving core of a fintech backend in TypeScript and PostgreSQL: double-entry accounting, an immutable journal schema, integer money and currencies, atomic transfers with database constraints, idempotency keys for safe retries, concurrency control and balance consistency, holds and two-phase payments, integrating an external payment provider with webhooks, reconciliation and auditing."
+difficulty: advanced
+tags: [project, payments, ledger, postgresql, typescript, idempotency, transactions, fintech]
+---
+
+Bugs in most systems cause bad user experiences. Bugs in a ledger **create or destroy money**. Payment systems are built on a few old, boring, extremely reliable ideas: double-entry bookkeeping, immutable records, idempotent operations and constant reconciliation. This project builds a ledger service that applies all of them. Background: [designing a payment system](/system-design/design-payment-system), [transactions and ACID](/databases/transactions-and-acid), [isolation levels](/databases/isolation-levels).
+
+## Goals and scope
+
+- Accounts for users, the platform and external providers, in multiple currencies.
+- Transfers recorded as balanced double-entry transactions; the journal is append-only.
+- Balances that are always consistent with the journal, even under concurrent requests.
+- Idempotent APIs: a retried request never moves money twice.
+- Holds (authorise now, capture later) and integration with an external card processor via webhooks.
+- Daily reconciliation against the provider's settlement reports.
+
+## 1. Double-entry in one paragraph
+
+Every transaction has **entries** that move value between accounts, and the entries **sum to zero** per currency. Money is never created or destroyed inside the system; it only moves. If Alice pays Bob 10 USD:
+
+```text
+transaction T1  "Alice pays Bob"
+  account alice:usd     −1000   (cents)
+  account bob:usd       +1000
+                        ─────
+                            0   ✓ balanced
+```
+
+A card top-up moves money from an **external** account (representing money held at the card processor) into a user account. A fee is an entry to a platform revenue account. Because every transaction balances, the sum of all accounts is always zero, which is a powerful invariant to check.
+
+## 2. Money representation
+
+Never use floating point for money (`0.1 + 0.2 !== 0.3`). Store **integer minor units** (cents) with a currency code, using `bigint` in the database and `BigInt` or a decimal library in TypeScript:
+
+```ts
+type Money = { amount: bigint; currency: "USD" | "EUR" | "JPY" };   // JPY has 0 decimals, USD 2, some have 3
+const usd = (cents: bigint): Money => ({ amount: cents, currency: "USD" });
+```
+
+Never add amounts of different currencies; currency conversion is itself a transaction between currency-specific accounts (with an FX account absorbing the difference).
+
+## 3. Schema
+
+```sql
+CREATE TABLE accounts (
+  id            uuid PRIMARY KEY,
+  owner_type    text NOT NULL CHECK (owner_type IN ('user', 'platform', 'external')),
+  owner_id      text NOT NULL,
+  currency      char(3) NOT NULL,
+  allow_negative boolean NOT NULL DEFAULT false,   -- external/platform accounts may go negative
+  balance       bigint NOT NULL DEFAULT 0,          -- cached, derived from entries
+  version       bigint NOT NULL DEFAULT 0,
+  created_at    timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (owner_type, owner_id, currency)
+);
+
+CREATE TABLE transactions (
+  id               uuid PRIMARY KEY,
+  idempotency_key  text NOT NULL UNIQUE,            -- safe retries
+  kind             text NOT NULL,                   -- transfer, topup, payout, fee, reversal
+  status           text NOT NULL CHECK (status IN ('posted', 'pending', 'voided')),
+  metadata         jsonb NOT NULL DEFAULT '{}',
+  created_at       timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE entries (
+  id             bigserial PRIMARY KEY,
+  transaction_id uuid NOT NULL REFERENCES transactions(id),
+  account_id     uuid NOT NULL REFERENCES accounts(id),
+  amount         bigint NOT NULL CHECK (amount <> 0), -- negative = debit from this account
+  currency       char(3) NOT NULL,
+  created_at     timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX ON entries (account_id, id);
+
+-- The journal is append-only: forbid updates and deletes
+REVOKE UPDATE, DELETE ON entries, transactions FROM ledger_app;
+```
+
+Mistakes are never edited away. They're corrected with a **reversal transaction** that has the opposite entries, so the history shows exactly what happened and when.
+
+## 4. Posting a transaction atomically
+
+```ts
+type EntryInput = { accountId: string; amount: bigint; currency: string };
+
+export async function post(db: Pool, idempotencyKey: string, kind: string, entries: EntryInput[], metadata = {}) {
+  // 1. balanced per currency?
+  const sums = new Map<string, bigint>();
+  for (const e of entries) sums.set(e.currency, (sums.get(e.currency) ?? 0n) + e.amount);
+  if ([...sums.values()].some((s) => s !== 0n)) throw new Error("unbalanced transaction");
+
+  const client = await db.connect();
+  try {
+    await client.query("BEGIN");
+
+    // 2. idempotency: insert the transaction first; a duplicate key means "already done"
+    const txId = crypto.randomUUID();
+    const ins = await client.query(
+      `INSERT INTO transactions (id, idempotency_key, kind, status, metadata)
+       VALUES ($1, $2, $3, 'posted', $4)
+       ON CONFLICT (idempotency_key) DO NOTHING RETURNING id`,
+      [txId, idempotencyKey, kind, metadata]);
+    if (ins.rowCount === 0) {
+      await client.query("ROLLBACK");
+      return getTransactionByKey(db, idempotencyKey);      // return the original result
+    }
+
+    // 3. lock affected accounts in a consistent order to avoid deadlocks
+    const ids = [...new Set(entries.map((e) => e.accountId))].sort();
+    const { rows } = await client.query(
+      `SELECT id, balance, currency, allow_negative FROM accounts WHERE id = ANY($1) ORDER BY id FOR UPDATE`, [ids]);
+    const accounts = new Map(rows.map((r) => [r.id, r]));
+
+    // 4. validate and apply
+    for (const e of entries) {
+      const a = accounts.get(e.accountId);
+      if (!a || a.currency !== e.currency) throw new Error("account/currency mismatch");
+      const next = BigInt(a.balance) + e.amount;
+      if (next < 0n && !a.allow_negative) throw new InsufficientFunds(e.accountId);
+      a.balance = next;
+      await client.query(
+        `INSERT INTO entries (transaction_id, account_id, amount, currency) VALUES ($1, $2, $3, $4)`,
+        [txId, e.accountId, e.amount.toString(), e.currency]);
+    }
+    for (const a of accounts.values()) {
+      await client.query(`UPDATE accounts SET balance = $2, version = version + 1 WHERE id = $1`, [a.id, a.balance.toString()]);
+    }
+
+    await client.query("COMMIT");
+    return { id: txId, status: "posted" };
+  } catch (err) {
+    await client.query("ROLLBACK");
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+```
+
+Key decisions:
+
+- **One database transaction** covers the journal rows and the balance updates: either all happen or none do.
+- **`SELECT … FOR UPDATE`** serialises concurrent transfers touching the same account, so two simultaneous withdrawals can't both pass the balance check (the classic double-spend race).
+- **Locking in sorted ID order** prevents deadlocks between transfers A→B and B→A.
+- The cached `balance` is a performance optimisation; the source of truth is `SUM(entries.amount)`, and a check job verifies they agree.
+
+For very hot accounts (a platform fee account touched by every transaction), row locks become a bottleneck. Options: shard the hot account into N sub-accounts, or skip the cached balance for accounts that are allowed to go negative ([concurrency control](/databases/concurrency-control)).
+
+## 5. Idempotency at the API
+
+Networks fail after the server commits but before the client hears back; the client retries. Every mutating endpoint takes an `Idempotency-Key` header:
+
+```ts
+app.post("/v1/transfers", async (req, res) => {
+  const key = req.header("Idempotency-Key");
+  if (!key) return res.status(400).json({ error: "Idempotency-Key required" });
+  const { from, to, amount, currency } = req.body;
+  const result = await post(db, `${req.user.id}:${key}`, "transfer", [
+    { accountId: from, amount: -BigInt(amount), currency },
+    { accountId: to, amount: BigInt(amount), currency },
+  ], { requestedBy: req.user.id });
+  res.status(201).json(result);
+});
+```
+
+Scope keys per client, store the **response** with the key so retries return the same result, and reject a reused key with a **different** request body ([exactly-once semantics](/distributed-systems/exactly-once-idempotency-and-delivery-semantics)).
+
+## 6. Holds and two-phase payments
+
+Card payments are **authorised** first (funds reserved) and **captured** later (when goods ship). Model a hold as a pending transaction that moves funds into a holding account:
+
+```text
+authorise $50:  alice:usd −5000  →  holds:usd +5000        (status pending)
+capture $40:    holds:usd −4000  →  merchant:usd +4000     (posted)
+release rest:   holds:usd −1000  →  alice:usd +1000        (posted)
+```
+
+Available balance = balance minus open holds. Expire uncaptured holds automatically after N days.
+
+## 7. Talking to the outside world
+
+Real money moves through providers (Stripe, Adyen, banks). Their calls are **slow, can time out, and report results asynchronously** through webhooks. Use a state machine plus the outbox pattern:
+
+```text
+created ──► pending_provider ──► succeeded ──► (ledger posting)
+                    │
+                    └──► failed
+```
+
+1. In one DB transaction, create the payment in `created` state and an **outbox** row describing the provider call.
+2. A worker reads the outbox and calls the provider with **its** idempotency key (the payment ID), then moves the payment to `pending_provider`.
+3. The provider's **webhook** reports success or failure. Verify its signature, deduplicate by event ID, and post the ledger transaction **only then**.
+4. A poller queries the provider for payments stuck in `pending_provider` for too long (webhooks get lost).
+
+Never post money movements based on a synchronous call that timed out: you don't know whether it happened ([event-driven architecture](/system-design/event-driven-architecture-and-cqrs)).
+
+## 8. Reconciliation
+
+Even with all of this, systems disagree with reality: a webhook never arrived, a provider reversed a charge, a bank returned a payout. **Reconciliation** compares your records with external ones every day:
+
+```text
+provider settlement report (CSV/API)      your ledger (external:stripe account entries)
+  ch_123   +5000   2026-12-01     ⇄         T88  +5000   ch_123
+  ch_124   +2000   2026-12-01     ⇄         (missing!)          → break: investigate
+  re_9     −5000   refund         ⇄         (missing!)          → break: post reversal
+```
+
+Match by provider reference, flag **breaks** (missing on either side, amount mismatches), and route them to a queue for automated fixes or human review. Also run **internal** checks: the sum of all accounts per currency is zero, and every cached balance equals the sum of its entries.
+
+## 9. Auditing and security
+
+- Append-only journal with database permissions enforcing it; record who requested each transaction.
+- Every operator action (manual adjustment, reversal) is itself a ledger transaction with an approver.
+- Strict authorisation on account access; amounts validated server-side ([IDOR and business logic flaws](/security/access-control-bugs-idor-and-business-logic-flaws)).
+- Store no card numbers: the provider tokenises them (keeps you out of most PCI DSS scope).
+
+## 10. Testing
+
+- **Property test:** random sequences of transfers, top-ups and reversals; assert total per currency is zero and no non-negative account goes below zero.
+- **Concurrency test:** 100 parallel withdrawals from an account with funds for 10; exactly 10 succeed.
+- **Idempotency test:** replay every request twice with the same key; balances are unchanged by the replay.
+- **Failure injection:** kill the worker between provider call and state update; the poller and idempotency keys must resolve it without double charging.
+
+<KeyPoints>
+- Double-entry ledgers record balanced entries per currency, so money only moves and the sum of all accounts stays zero.
+- Store money as integer minor units with currency codes, keep the journal append-only and correct mistakes with reversals.
+- Post entries and balance updates in one database transaction, locking accounts in sorted order to prevent double spends and deadlocks.
+- Idempotency keys on every mutating API, holds for two-phase payments, and an outbox plus verified webhooks for external providers.
+- Reconcile daily against provider reports and run internal invariant checks, with property, concurrency and failure tests.
+</KeyPoints>

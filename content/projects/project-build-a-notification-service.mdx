@@ -1,0 +1,240 @@
+---
+title: "Project: Build a Multi-Channel Notification Service"
+description: "Build a production-style notification platform in TypeScript: an API that accepts notification events, user preferences and quiet hours, templating and localisation, a queue-based pipeline with per-channel workers for email, SMS, push and in-app, retries with backoff and dead-letter queues, deduplication and rate limiting, provider failover, delivery tracking via webhooks, and observability."
+difficulty: intermediate
+tags: [project, notifications, queues, typescript, email, push, reliability, system design]
+---
+
+Almost every product sends notifications: password resets, order updates, mentions, marketing. Done naively (calling an email API inside the request handler) they're slow, unreliable and spammy. A notification **service** decouples "something happened" from "tell the user, the right way, exactly once". This project builds one. Background: [designing a notification system](/system-design/design-notification-system), [message queues](/system-design/message-queues), [rate limiting](/system-design/rate-limiting).
+
+## Goals and scope
+
+- `POST /notify` accepts an event (`order.shipped` for user 42 with data).
+- Channels: email, SMS, mobile push, in-app inbox.
+- Respect user preferences, quiet hours and unsubscribes.
+- Templates per event and channel, with localisation.
+- Reliable delivery: queues, retries, dead letters, idempotency, provider failover.
+- Track delivery status (sent, delivered, bounced, opened) and expose metrics.
+
+Stack: Node.js + TypeScript, PostgreSQL, Redis, a queue (BullMQ on Redis to start; SQS or RabbitMQ in production).
+
+## 1. Architecture
+
+```text
+ product services
+      │  POST /notify { event, userId, data, idempotencyKey }
+      ▼
+ ┌──────────────┐   1 job per notification   ┌─────────────────┐
+ │  API service │ ─────────────────────────► │ "route" queue    │
+ └──────────────┘                            └────────┬────────┘
+                                                      ▼
+                                   router worker: preferences, quiet hours,
+                                   dedupe, rate limits, render templates
+                                                      │ one job per channel
+             ┌──────────────┬───────────────┬─────────┴──────┐
+             ▼              ▼               ▼                ▼
+        email queue     sms queue      push queue       in-app queue
+             │              │               │                │
+        email worker   sms worker     push worker      write inbox row
+        (SES/SendGrid) (Twilio/SNS)   (APNs/FCM)       + WebSocket push
+             │              │               │
+             └──── provider webhooks ──► status updates (delivered, bounced…)
+```
+
+Separate queues per channel isolate failures: an SMS provider outage doesn't delay password-reset emails.
+
+## 2. The API
+
+```ts
+const NotifySchema = z.object({
+  event: z.string(),                         // "order.shipped"
+  userId: z.string(),
+  data: z.record(z.unknown()),               // template variables
+  idempotencyKey: z.string(),
+  priority: z.enum(["critical", "normal", "bulk"]).default("normal"),
+});
+
+app.post("/notify", async (req, res) => {
+  const body = NotifySchema.parse(req.body);
+  const inserted = await db.query(
+    `INSERT INTO notifications (id, idempotency_key, event, user_id, data, priority, status)
+     VALUES ($1, $2, $3, $4, $5, $6, 'accepted')
+     ON CONFLICT (idempotency_key) DO NOTHING RETURNING id`,
+    [uuid(), body.idempotencyKey, body.event, body.userId, body.data, body.priority]);
+  if (inserted.rowCount === 0) return res.status(200).json({ status: "duplicate" });
+  await routeQueue.add("route", { id: inserted.rows[0].id }, { priority: priorityOf(body.priority) });
+  res.status(202).json({ id: inserted.rows[0].id });   // accepted, not yet delivered
+});
+```
+
+Respond `202 Accepted` quickly; the work happens asynchronously. Writing to the database and enqueuing are two steps; if the enqueue fails after the insert, a sweeper re-enqueues `accepted` rows older than a minute (or use a transactional outbox).
+
+## 3. Preferences, quiet hours and routing
+
+Users control what they receive:
+
+```sql
+CREATE TABLE preferences (
+  user_id     text,
+  category    text,           -- "orders", "social", "marketing", "security"
+  channel     text,           -- "email", "sms", "push", "in_app"
+  enabled     boolean NOT NULL,
+  PRIMARY KEY (user_id, category, channel)
+);
+-- plus users.timezone, users.quiet_start, users.quiet_end, users.locale
+```
+
+A routing config maps events to categories and default channels:
+
+```ts
+const EVENTS = {
+  "auth.password_reset": { category: "security", channels: ["email"], bypassQuietHours: true, bypassPreferences: true },
+  "order.shipped":       { category: "orders",   channels: ["push", "email", "in_app"] },
+  "social.mention":      { category: "social",   channels: ["push", "in_app"], digest: "hourly" },
+  "promo.weekly":        { category: "marketing",channels: ["email"] },
+} as const;
+```
+
+The router worker:
+
+1. Loads the notification, user and preferences.
+2. Drops channels the user disabled (security messages can't be disabled; marketing needs explicit opt-in).
+3. Checks contact data exists (verified email, push token, phone).
+4. If inside quiet hours (in the user's timezone) and not urgent, **delays** the job until quiet hours end.
+5. Renders templates and enqueues one job per channel.
+
+## 4. Templates and localisation
+
+Store templates per event, channel and locale; render with a logic-light engine (Handlebars, MJML for email HTML):
+
+```text
+templates/order.shipped/
+  email.en.mjml   email.fr.mjml   email.subject.en.txt
+  push.en.txt     sms.en.txt      in_app.en.json
+```
+
+```ts
+const tpl = await templates.get(event, "push", user.locale) ?? await templates.get(event, "push", "en");
+const body = Handlebars.compile(tpl)({ ...data, user: { firstName: user.firstName } });
+```
+
+Rules: escape HTML by default, keep SMS under 160 GSM-7 characters (or pay for multiple segments), keep push titles short, and include an unsubscribe link in marketing email (legally required in many places). Version templates so you can roll back a bad one.
+
+## 5. Channel workers and retries
+
+```ts
+const emailWorker = new Worker("email", async (job) => {
+  const { notificationId, to, subject, html } = job.data;
+  if (await alreadySent(notificationId, "email")) return;        // idempotent worker
+  const res = await sendEmailWithFailover({ to, subject, html, idempotencyKey: `${notificationId}:email` });
+  await markSent(notificationId, "email", res.provider, res.messageId);
+}, {
+  connection: redis,
+  concurrency: 20,
+  limiter: { max: 50, duration: 1000 },                         // provider rate limit
+});
+
+await emailQueue.add("send", payload, {
+  attempts: 6,
+  backoff: { type: "exponential", delay: 2000 },                // 2s, 4s, 8s … plus jitter
+  removeOnComplete: true,
+});
+```
+
+- **Retry transient errors** (timeouts, 429, 5xx) with exponential backoff and jitter.
+- **Don't retry permanent errors** (invalid address, unregistered push token): mark failed and, for tokens, delete them.
+- After the last attempt, jobs go to a **dead-letter queue** with the error, for inspection and replay.
+- Workers must be **idempotent**: a worker can crash after sending but before acknowledging, and the job will run again.
+
+## 6. Provider failover
+
+```ts
+const EMAIL_PROVIDERS = [ses, sendgrid];                         // ordered by preference
+
+async function sendEmailWithFailover(msg: EmailMessage) {
+  for (const p of EMAIL_PROVIDERS) {
+    if (breakers[p.name].isOpen()) continue;                   // circuit breaker per provider
+    try {
+      const id = await p.send(msg);
+      breakers[p.name].success();
+      return { provider: p.name, messageId: id };
+    } catch (e) {
+      breakers[p.name].failure();
+      if (isPermanent(e)) throw e;                              // bad address: failover won't help
+    }
+  }
+  throw new Error("all email providers unavailable");          // job retries later
+}
+```
+
+Circuit breakers stop hammering a provider that's down ([reliability patterns](/system-design/reliability-patterns)).
+
+## 7. Deduplication, rate limits and digests
+
+Users hate spam more than missing a notification.
+
+- **Deduplicate** identical notifications within a window: a Redis `SET key NX EX 600` on `userId:event:entityId` before sending.
+- **Per-user rate limits** per channel (for example at most 5 pushes per hour), with a token bucket in Redis ([rate limiter project](/projects/project-api-gateway-and-rate-limiter)).
+- **Digests:** for chatty events (mentions, likes), collect them for an hour and send one summary ("Alex and 4 others mentioned you"). Implement with a delayed job per user and digest key that renders all collected items.
+- **Priority lanes:** critical notifications (security, OTP codes) use a separate high-priority queue so a marketing blast can't delay them.
+
+## 8. In-app inbox
+
+```sql
+CREATE TABLE inbox (
+  id         uuid PRIMARY KEY,
+  user_id    text NOT NULL,
+  title      text NOT NULL,
+  body       text NOT NULL,
+  link       text,
+  read_at    timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX ON inbox (user_id, created_at DESC);
+```
+
+The worker inserts a row and publishes to the user's channel so connected clients update instantly over WebSocket or SSE ([WebSockets](/networks/websockets-and-realtime)); clients that are offline see it on next load. Unread counts come from a partial index on `read_at IS NULL`.
+
+## 9. Delivery tracking
+
+Providers report what happened after "sent" through webhooks: delivered, bounced, complained (marked as spam), opened, clicked.
+
+```ts
+app.post("/webhooks/ses", verifySignature, async (req, res) => {
+  for (const ev of parseSesEvents(req.body)) {
+    await db.query(`INSERT INTO delivery_events (message_id, type, at, raw) VALUES ($1, $2, $3, $4)
+                    ON CONFLICT DO NOTHING`, [ev.messageId, ev.type, ev.at, ev]);
+    if (ev.type === "bounce" && ev.permanent) await suppress(ev.email);   // never send again
+    if (ev.type === "complaint") await suppress(ev.email);
+  }
+  res.sendStatus(200);
+});
+```
+
+Maintaining a **suppression list** protects your sender reputation: repeatedly emailing bouncing addresses gets your domain blocked. Set up SPF, DKIM and DMARC for the sending domain ([email deliverability](/networks/email-protocols-smtp-imap-and-deliverability)).
+
+## 10. Observability
+
+Track per channel and provider:
+
+- Queue depth and age of the oldest job (alert when critical notifications are delayed).
+- Send rate, error rate by error class, retry counts, DLQ size.
+- End-to-end latency from `/notify` to provider acceptance (p50/p99).
+- Delivery, bounce and complaint rates.
+
+Propagate a trace ID from the product service through the queue into the worker so one notification can be followed end to end ([observability](/system-design/observability)).
+
+## 11. Testing
+
+- Unit-test routing (preferences, quiet hours across timezones and DST changes).
+- Contract-test provider adapters against sandbox APIs or recorded responses.
+- Chaos test: make a provider return 500s and check failover, circuit breakers and retries.
+- Load test: enqueue a million bulk notifications and verify critical ones still go out within seconds.
+
+<KeyPoints>
+- Accept notification events quickly with idempotency keys, then route them asynchronously through queues per channel.
+- Routing applies preferences, consent, contact verification, quiet hours and localised templates.
+- Workers are idempotent, retry transient errors with backoff, dead-letter permanent failures and fail over between providers with circuit breakers.
+- Deduplication, per-user rate limits, digests and priority lanes prevent spam and protect urgent messages.
+- Track delivery through verified webhooks, maintain suppression lists, and monitor queue age, errors and latency per channel.
+</KeyPoints>
