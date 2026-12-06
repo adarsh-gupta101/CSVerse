@@ -195,9 +195,11 @@ track("rust", "Rust", "Ownership, borrowing, lifetimes, traits — memory safety
 track("compilers", "Compilers & Interpreters", "Lexing, parsing, ASTs, IR, optimisation, codegen and GC.",
   "How programming languages are implemented: lexers, parsers and grammars, abstract syntax trees, type checking, intermediate representations, optimisation passes, code generation, interpreters and virtual machines, and garbage collection algorithms.",
   "function", "#64748b", "Languages & Runtimes", 17, [
-  ("Front End", ["compiler-overview", "lexical-analysis", "parsing", "semantic-analysis"]),
-  ("Middle & Back End", ["intermediate-representation-and-optimization", "code-generation"]),
-  ("Runtimes", ["interpreters-and-vms", "garbage-collection-algorithms"]),
+  ("Front End", ["compiler-overview", "lexical-analysis", "parsing", "semantic-analysis", "type-systems-in-depth"]),
+  ("Hands-On", ["build-a-tree-walking-interpreter"]),
+  ("Middle & Back End", ["intermediate-representation-and-optimization", "ssa-and-dataflow-analysis", "code-generation", "llvm-in-practice", "linkers-loaders-and-object-files"]),
+  ("Runtimes", ["interpreters-and-vms", "jit-compilers-in-depth", "garbage-collection-algorithms", "webassembly"]),
+  ("Interview Prep", ["compilers-interview-questions"]),
 ])
 
 track("web", "Web Development", "HTML, CSS, browsers, React, Node, APIs, auth, security and performance.",
