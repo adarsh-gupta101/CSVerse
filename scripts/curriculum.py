@@ -186,10 +186,12 @@ track("spring", "Spring & Spring Boot", "IoC, DI, Boot auto-configuration, REST 
 track("javascript", "JavaScript & TypeScript", "Closures, prototypes, the event loop, V8 internals and TypeScript.",
   "JavaScript as it really works: types and coercion, scope and closures, this, prototypes, the event loop, promises and async/await, modules, how V8 parses and optimises your code — and TypeScript's type system.",
   "braces", "#f0b400", "Languages & Runtimes", 14, [
-  ("Core Language", ["js-basics", "types-and-coercion", "scope-closures-hoisting", "this-keyword", "prototypes-and-classes"]),
-  ("Async", ["event-loop", "promises-and-async-await"]),
-  ("Runtime & Ecosystem", ["v8-engine-internals", "modules", "nodejs-internals"]),
+  ("Core Language", ["js-basics", "types-and-coercion", "numbers-dates-and-intl", "strings-regex-and-unicode", "scope-closures-hoisting", "functions-in-depth", "this-keyword", "objects-and-property-descriptors", "prototypes-and-classes"]),
+  ("Collections & Iteration", ["arrays-and-array-methods-in-depth", "maps-sets-and-weak-references", "iterators-and-generators", "proxy-reflect-and-symbols"]),
+  ("Async", ["event-loop", "promises-and-async-await", "async-patterns-concurrency-retries-and-cancellation", "error-handling-and-debugging"]),
+  ("Runtime & Ecosystem", ["v8-engine-internals", "memory-management-and-leaks", "modules", "browser-apis-fetch-storage-and-workers", "nodejs-internals"]),
   ("TypeScript", ["typescript-basics", "typescript-advanced-types"]),
+  ("Interview Prep", ["javascript-interview-questions-and-polyfills"]),
 ])
 
 track("python", "Python", "Pythonic code and CPython internals — data model, GIL, generators, async.",
