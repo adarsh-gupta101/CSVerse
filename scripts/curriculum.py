@@ -388,9 +388,10 @@ track("ai", "AI & Machine Learning", "From linear regression to transformers, LL
   "Machine learning from first principles: the maths you actually need, core supervised and unsupervised algorithms, neural networks and backpropagation, CNNs and RNNs, attention and transformers, large language models, embeddings and retrieval-augmented generation, and running ML in production.",
   "brain", "#d946ef", "AI & Security", 21, [
   ("Foundations", ["what-is-machine-learning", "math-for-ml", "linear-and-logistic-regression", "gradient-descent"]),
-  ("Classical ML", ["classical-ml-algorithms", "model-evaluation"]),
-  ("Deep Learning", ["neural-networks", "backpropagation", "cnns", "rnns-and-sequence-models"]),
-  ("Modern AI", ["attention-and-transformers", "large-language-models", "embeddings-and-rag", "mlops"]),
+  ("Classical ML", ["classical-ml-algorithms", "model-evaluation", "feature-engineering-and-data-preprocessing", "gradient-boosting-in-depth", "clustering-and-dimensionality-reduction"]),
+  ("Deep Learning", ["neural-networks", "backpropagation", "cnns", "rnns-and-sequence-models", "training-deep-networks", "pytorch-in-depth"]),
+  ("Modern AI", ["attention-and-transformers", "large-language-models", "tokenization-and-llm-pretraining", "fine-tuning-and-alignment", "llm-inference-optimization", "embeddings-and-rag", "building-llm-agents", "diffusion-models-and-generative-ai", "reinforcement-learning-fundamentals", "mlops"]),
+  ("Interview Prep", ["ai-ml-interview-questions"]),
 ])
 
 track("cryptography", "Cryptography & Security", "Hashing, AES, RSA, ECC, signatures, TLS and common attacks.",
