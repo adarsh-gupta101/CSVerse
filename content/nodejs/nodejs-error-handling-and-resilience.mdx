@@ -1,0 +1,202 @@
+---
+title: Error Handling & Resilience in Node.js
+description: "Building Node.js services that fail gracefully: operational vs programmer errors, error handling in callbacks, promises and async/await, Express error middleware, custom error classes and cause, unhandledRejection and uncaughtException, graceful shutdown, timeouts with AbortSignal, retries with backoff, circuit breakers, bulkheads and health checks."
+difficulty: intermediate
+tags: [nodejs, error handling, resilience, graceful shutdown, retries, circuit breaker, timeouts]
+---
+
+In a Node.js server, one unhandled error can crash the process and drop every in-flight request, while a swallowed error leaves the process running in a corrupted state. Good error handling sits between those extremes: expected failures are handled close to where they happen, unexpected ones are logged and contained, and dependencies are called defensively.
+
+## Two kinds of errors
+
+| Operational errors | Programmer errors |
+|---|---|
+| Expected conditions in a correct program | Bugs |
+| Network timeouts, invalid user input, a file not found, a database conflict, a 503 from an API | Calling `undefined` as a function, reading a property of `null`, wrong arguments, broken invariants |
+| **Handle**: retry, return 4xx, fall back, report | **Fix the code**; at runtime, log loudly and often restart |
+
+Trying to "recover" from programmer errors is risky, because the process state may be inconsistent. That's why crashing and restarting (under a supervisor such as Kubernetes or systemd) is a legitimate strategy for truly unexpected errors.
+
+## Errors in each async style
+
+```js
+// callbacks: error-first convention; always check err
+fs.readFile(path, (err, data) => {
+  if (err) return handle(err);
+  use(data);
+});
+
+// promises: an unhandled rejection is an error; always end chains with handling
+fetchUser(id).then(render).catch(handle);
+
+// async/await: try/catch around awaited calls
+try {
+  const user = await fetchUser(id);
+} catch (err) {
+  handle(err);
+}
+```
+
+Classic mistakes:
+
+```js
+try {
+  setTimeout(() => { throw new Error("boom"); }, 10);   // NOT caught: thrown later, on another stack
+} catch {}
+
+items.forEach(async (item) => { await save(item); });  // rejections are unhandled; forEach doesn't wait
+await Promise.all(items.map((item) => save(item)));     // correct: awaits all, propagates the first error
+
+emitter.emit("error", err);    // an 'error' event with no listener throws and can crash the process
+```
+
+`Promise.allSettled` collects every outcome when you want partial success instead of failing fast ([Async Patterns](/javascript/async-patterns-concurrency-retries-and-cancellation)).
+
+## Custom error classes
+
+```js
+export class AppError extends Error {
+  constructor(message, { status = 500, code = "INTERNAL", expose = false, cause } = {}) {
+    super(message, { cause });          // ES2022 cause keeps the original error
+    this.name = this.constructor.name;
+    this.status = status;
+    this.code = code;
+    this.expose = expose;               // safe to show the message to clients?
+  }
+}
+export class NotFoundError extends AppError {
+  constructor(what) { super(`${what} not found`, { status: 404, code: "NOT_FOUND", expose: true }); }
+}
+
+try {
+  await db.insert(user);
+} catch (err) {
+  if (err.code === "23505") throw new AppError("email already registered", { status: 409, code: "CONFLICT", expose: true, cause: err });
+  throw err;
+}
+```
+
+Translate low-level errors (database codes, HTTP client errors) into domain errors at the boundary of the module that understands them.
+
+## Central error middleware in Express
+
+```js
+// Express 5 forwards rejected promises from async handlers automatically
+app.get("/users/:id", async (req, res) => {
+  const user = await users.find(req.params.id);
+  if (!user) throw new NotFoundError("user");
+  res.json(user);
+});
+
+app.use((err, req, res, next) => {           // 4 arguments = error handler, registered last
+  const status = err.status ?? 500;
+  if (status >= 500) req.log.error({ err }, "request failed");
+  res.status(status).json({
+    error: { code: err.code ?? "INTERNAL", message: err.expose ? err.message : "Internal server error" },
+    requestId: req.id,
+  });
+});
+```
+
+Never send stack traces or raw database messages to clients ([Authentication & Security](/nodejs/nodejs-authentication-and-security)). Return consistent error shapes (RFC 9457 "problem details" is a good standard).
+
+## Process-level handlers
+
+```js
+process.on("unhandledRejection", (reason) => {
+  logger.fatal({ err: reason }, "unhandled rejection");
+  shutdown(1);                       // Node's default since v15 is to crash; keep that behaviour
+});
+
+process.on("uncaughtException", (err) => {
+  logger.fatal({ err }, "uncaught exception");
+  shutdown(1);                       // state may be corrupt: log, then exit
+});
+```
+
+These are a **last resort** for logging before exit, not a way to keep running.
+
+## Graceful shutdown
+
+When the orchestrator sends SIGTERM (deploys, scaling down), stop cleanly:
+
+```js
+let shuttingDown = false;
+
+async function shutdown(code = 0) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  setTimeout(() => process.exit(code || 1), 25_000).unref();   // hard deadline
+  server.close();                       // stop accepting connections, let in-flight requests finish
+  server.closeIdleConnections?.();
+  await queueWorker.close();            // finish the current job, take no more
+  await db.end();
+  await logger.flush?.();
+  process.exit(code);
+}
+
+process.on("SIGTERM", () => shutdown(0));
+process.on("SIGINT", () => shutdown(0));
+```
+
+Also make the readiness probe fail as soon as shutdown begins, so load balancers stop sending traffic ([Zero-Downtime Deployments](/devops/zero-downtime-deployments-and-database-migrations)).
+
+## Calling dependencies defensively
+
+Most outages in distributed systems come from **slow** dependencies rather than failed ones ([Resilience Patterns](/system-design/reliability-patterns)).
+
+### Timeouts on everything
+
+```js
+const res = await fetch(url, { signal: AbortSignal.timeout(2000) });   // aborts after 2 s
+```
+
+Set timeouts on HTTP clients, database queries and pool acquisition. A request without a timeout can hang forever, holding memory and connections.
+
+### Retries with exponential backoff and jitter
+
+```js
+async function withRetry(fn, { retries = 3, base = 200 } = {}) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      const retryable = err.name === "TimeoutError" || [502, 503, 504].includes(err.status);
+      if (!retryable || attempt >= retries) throw err;
+      const delay = Math.random() * base * 2 ** attempt;      // full jitter
+      await new Promise((r) => setTimeout(r, delay));
+    }
+  }
+}
+```
+
+Retry only **idempotent** operations (or use idempotency keys), cap the total time, and never retry at every layer of a call chain (retries multiply).
+
+### Circuit breakers and bulkheads
+
+A **circuit breaker** (for example `opossum`) stops calling a dependency that keeps failing, failing fast for a cooldown period and then letting a trial request through. A **bulkhead** limits concurrent calls per dependency (a semaphore, a separate connection pool) so one slow service can't exhaust all resources. Combine them with **fallbacks**: cached data, defaults or degraded features.
+
+## Health checks
+
+- **Liveness**: is the process alive and its event loop responsive? Keep it trivial; don't check dependencies (a database blip shouldn't restart every pod).
+- **Readiness**: can it serve traffic now? Check critical dependencies and shutdown state.
+
+<KeyPoints>
+- Handle operational errors (timeouts, bad input, conflicts) where they occur; treat programmer errors as bugs to log and restart from.
+- Every async style needs its own handling: check callback errors, catch promise rejections, await Promise.all instead of async forEach, and listen for error events.
+- Use custom error classes with status, code, expose and cause, translate low-level errors at module boundaries, and render them in one error middleware without leaking internals.
+- unhandledRejection and uncaughtException are for logging before exiting; on SIGTERM, close the server, drain work and close pools before a hard deadline.
+- Put timeouts on every external call, retry only idempotent operations with backoff and jitter, and add circuit breakers, bulkheads, fallbacks and separate liveness and readiness checks.
+</KeyPoints>
+
+<Interview>
+<QA q="What is the difference between operational and programmer errors?" level="medium">
+Operational errors are expected runtime conditions in correct code, such as network failures, invalid input or missing files, and should be handled. Programmer errors are bugs such as type errors or broken invariants; they cannot be handled meaningfully at runtime, so you log them, usually restart the process, and fix the code.
+</QA>
+<QA q="Why is items.forEach(async item => await save(item)) a bug?" level="medium">
+forEach ignores the promises returned by the async callback, so the code continues before the saves finish and any rejection becomes an unhandled rejection. Use for...of with await for sequential work or await Promise.all over a map for concurrent work.
+</QA>
+<QA q="How should a Node.js server shut down gracefully?" level="medium">
+On SIGTERM, mark itself not ready, stop accepting new connections with server.close, let in-flight requests and jobs finish, close database pools and other resources, flush logs and exit, with a hard timeout so it cannot hang forever.
+</QA>
+</Interview>

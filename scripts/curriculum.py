@@ -238,11 +238,11 @@ track("web", "Web Development", "HTML, CSS, browsers, React, Node, APIs, auth, s
 track("nodejs", "Node.js Backend Engineering", "Express APIs, async and streams, databases, real-time, queues, testing and production.",
   "Build and run backend services in Node.js: Express APIs with validation and error handling, async patterns, streams and performance, databases and ORMs, WebSockets and job queues, event-driven services, testing, Docker and Kubernetes deployment.",
   "server", "#5fa04e", "Web & Cloud", 18.5, [
-  ("Runtime Foundations", ["nodejs-runtime-fundamentals-and-modules", "nodejs-core-modules-fs-path-events-and-crypto"]),
-  ("Building APIs", ["express-rest-api-from-scratch", "nestjs-and-fastify-frameworks", "nodejs-databases-and-orms", "nodejs-authentication-and-security", "nodejs-project-structure-and-architecture"]),
-  ("Async and Performance", ["nodejs-async-streams-and-performance", "nodejs-caching-jobs-and-file-uploads", "nodejs-realtime-queues-and-microservices"]),
-  ("Production", ["nodejs-testing-deployment-and-production", "nodejs-debugging-profiling-and-memory-leaks"]),
-  ("Interview Prep", ["nodejs-interview-questions"]),
+  ("Runtime Foundations", ["nodejs-runtime-fundamentals-and-modules", "nodejs-event-loop-in-depth", "nodejs-core-modules-fs-path-events-and-crypto", "typescript-for-nodejs-backends", "npm-packages-and-supply-chain-security"]),
+  ("Building APIs", ["express-rest-api-from-scratch", "nodejs-api-design-and-validation", "nestjs-and-fastify-frameworks", "nodejs-databases-and-orms", "nodejs-authentication-and-security", "graphql-apis-with-nodejs", "nodejs-project-structure-and-architecture"]),
+  ("Async, Networking and Performance", ["nodejs-async-streams-and-performance", "nodejs-http-clients-and-networking", "nodejs-worker-threads-and-child-processes", "nodejs-caching-jobs-and-file-uploads", "nodejs-realtime-queues-and-microservices", "webhooks-and-notifications-in-nodejs"]),
+  ("Production", ["nodejs-error-handling-and-resilience", "nodejs-configuration-secrets-and-environments", "nodejs-logging-and-observability", "nodejs-testing-deployment-and-production", "nodejs-debugging-profiling-and-memory-leaks"]),
+  ("Projects and Interview Prep", ["project-build-a-realtime-chat-backend", "nodejs-interview-questions"]),
 ])
 
 track("devops", "DevOps & Cloud", "Linux, Git, Docker, Kubernetes, CI/CD, cloud and infrastructure as code.",
