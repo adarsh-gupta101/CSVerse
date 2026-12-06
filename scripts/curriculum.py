@@ -233,12 +233,13 @@ track("compilers", "Compilers & Interpreters", "Lexing, parsing, ASTs, IR, optim
 track("web", "Web Development", "HTML, CSS, browsers, React, Node, APIs, auth, security and performance.",
   "Building for the web from scratch: semantic HTML, modern CSS layout, how browsers render pages, JavaScript in the browser, React and state, servers with Node, REST and GraphQL APIs, authentication, web security, performance and rendering strategies.",
   "globe", "#3b82f6", "Web & Cloud", 18, [
-  ("Frontend Foundations", ["html", "css-fundamentals", "css-layout", "browser-rendering", "dom-and-events"]),
+  ("Frontend Foundations", ["html", "css-fundamentals", "css-layout", "responsive-design-and-modern-css", "css-architecture-tailwind-and-design-systems", "browser-rendering", "dom-and-events"]),
   ("Frameworks", ["react-fundamentals", "react-state-and-hooks", "rendering-strategies"]),
-  ("React in Depth", ["react-performance-and-rendering-internals", "react-data-fetching-forms-and-routing", "nextjs-app-router-in-practice"]),
+  ("React in Depth", ["react-performance-and-rendering-internals", "react-data-fetching-forms-and-routing", "state-management-at-scale", "nextjs-app-router-in-practice"]),
   ("Backend", ["backend-fundamentals", "rest-and-graphql", "authentication"]),
   ("Quality", ["web-security", "web-performance", "accessibility"]),
-  ("Hands-On", ["frontend-support-search-capstone"]),
+  ("Tooling, Testing & Offline", ["frontend-build-tools-bundlers-and-vite", "frontend-testing-vitest-testing-library-and-playwright", "pwas-service-workers-and-offline"]),
+  ("Hands-On & Interviews", ["frontend-support-search-capstone", "web-development-interview-questions"]),
 ])
 
 track("nodejs", "Node.js Backend Engineering", "Express APIs, async and streams, databases, real-time, queues, testing and production.",
