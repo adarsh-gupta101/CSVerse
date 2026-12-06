@@ -415,11 +415,11 @@ track("git", "Git & GitHub", "From your first commit to internals, branching, re
 track("software-engineering", "Engineering Practice", "SDLC, agile, testing, code review, versioning and debugging.",
   "How professional software gets built: development lifecycles and agile, requirements, version control workflows, testing strategy, code review, clean code, debugging, documentation, and working effectively on a team.",
   "git", "#f43f5e", "Engineering Practice", 24, [
-  ("Process & Teamwork", ["sdlc-and-agile", "requirements-and-estimation", "collaboration-and-communication-for-engineers", "reading-and-navigating-large-codebases"]),
-  ("Code Quality", ["clean-code", "code-review", "refactoring-and-legacy-code", "technical-debt-management", "static-analysis-and-code-quality-gates"]),
-  ("Robust Code", ["error-handling-and-defensive-programming", "debugging", "logging-and-instrumenting-code", "performance-engineering-fundamentals"]),
-  ("Testing", ["testing", "unit-testing-and-tdd-in-practice", "integration-contract-and-e2e-testing"]),
-  ("Shipping", ["version-control-workflows", "semantic-versioning-and-releases", "dependency-management", "documentation"]),
+  ("Process & Teamwork", ["sdlc-and-agile", "requirements-and-estimation", "collaboration-and-communication-for-engineers", "reading-and-navigating-large-codebases", "design-docs-and-rfcs"]),
+  ("Code Quality", ["clean-code", "code-review", "refactoring-and-legacy-code", "technical-debt-management", "static-analysis-and-code-quality-gates", "modularity-coupling-and-cohesion", "functional-programming-for-everyday-code"]),
+  ("Robust Code", ["error-handling-and-defensive-programming", "debugging", "logging-and-instrumenting-code", "performance-engineering-fundamentals", "concurrency-bugs-in-application-code", "configuration-and-twelve-factor-apps"]),
+  ("Testing", ["testing", "unit-testing-and-tdd-in-practice", "integration-contract-and-e2e-testing", "property-based-fuzz-and-mutation-testing"]),
+  ("Shipping", ["version-control-workflows", "semantic-versioning-and-releases", "dependency-management", "documentation", "feature-flags-and-trunk-based-development", "backward-compatibility-and-evolving-interfaces", "build-systems-and-developer-tooling"]),
   ("Modern Practice & Interviews", ["ai-assisted-software-development", "software-engineering-interview-questions"]),
 ])
 
