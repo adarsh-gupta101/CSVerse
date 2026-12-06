@@ -374,8 +374,10 @@ track("security", "Application & Systems Security", "Threat modeling, OWASP, web
 track("theory", "Math & Theory", "Discrete math, probability, automata, computability and P vs NP.",
   "The mathematical foundations of computer science: logic and proofs, sets and functions, combinatorics, probability, graph theory, automata and formal languages, computability and complexity theory.",
   "sigma", "#7c3aed", "Theory", 23, [
-  ("Discrete Math", ["logic-and-proofs", "sets-relations-functions", "combinatorics", "probability", "graph-theory"]),
-  ("Theory of Computation", ["automata-and-regular-languages", "context-free-grammars", "turing-machines-and-computability", "complexity-classes"]),
+  ("Discrete Math", ["logic-and-proofs", "induction-and-recursive-definitions", "sets-relations-functions", "combinatorics", "probability", "graph-theory"]),
+  ("Math for Engineers", ["recurrence-relations-and-master-theorem", "linear-algebra-for-cs", "statistics-for-engineers", "information-theory-and-coding"]),
+  ("Theory of Computation", ["automata-and-regular-languages", "context-free-grammars", "turing-machines-and-computability", "complexity-classes", "np-completeness-and-reductions", "approximation-and-randomized-algorithms"]),
+  ("Interview Prep", ["math-and-probability-interview-puzzles"]),
 ])
 
 track("git", "Git & GitHub", "From your first commit to internals, branching, recovery, team workflows, hooks and large repositories.",
