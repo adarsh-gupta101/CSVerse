@@ -329,10 +329,10 @@ track("c", "C Programming", "Pointers, memory, structs, the preprocessor, system
 track("cpp", "C++", "RAII, move semantics, templates, the STL, concurrency and modern C++.",
   "Modern C++ for working engineers: references and value categories, classes and RAII, the rule of five, move semantics and smart pointers, templates and concepts, STL containers and algorithms, lambdas, concurrency and the memory model, and exception safety.",
   "braces", "#00599c", "Languages & Runtimes", 16.2, [
-  ("Core Language", ["cpp-basics-and-references", "classes-raii-and-rule-of-five", "move-semantics-and-smart-pointers", "templates-and-concepts"]),
-  ("Library & Idioms", ["stl-containers-and-algorithms", "lambdas-and-functional-cpp", "exceptions-and-error-handling", "modern-cpp-features"]),
-  ("Concurrency & Interviews", ["cpp-concurrency-and-memory-model", "cpp-interview-questions"]),
-  ("Advanced & Practical", ["cpp-idioms-crtp-pimpl-and-type-erasure", "cpp-performance-cache-and-optimization", "cpp-build-cmake-testing-and-tooling", "cpp20-ranges-coroutines-and-modules"]),
+  ("Core Language", ["cpp-basics-and-references", "classes-raii-and-rule-of-five", "move-semantics-and-smart-pointers", "templates-and-concepts", "memory-and-object-lifetime", "undefined-behavior-in-cpp", "inheritance-virtual-functions-and-vtables", "operator-overloading-and-value-types"]),
+  ("Library & Idioms", ["stl-containers-and-algorithms", "lambdas-and-functional-cpp", "exceptions-and-error-handling", "modern-cpp-features", "strings-and-string-view", "iterators-and-custom-containers", "cpp-io-filesystem-and-chrono"]),
+  ("Concurrency & Interviews", ["cpp-concurrency-and-memory-model", "cpp-concurrency-patterns-and-parallel-algorithms", "cpp-for-competitive-programming", "cpp-interview-questions"]),
+  ("Advanced & Practical", ["cpp-idioms-crtp-pimpl-and-type-erasure", "cpp-performance-cache-and-optimization", "cpp-build-cmake-testing-and-tooling", "cpp20-ranges-coroutines-and-modules", "compile-time-programming-and-metaprogramming", "custom-allocators-and-memory-pools"]),
 ])
 
 track("go", "Go", "Simple, fast, concurrent: slices, interfaces, goroutines, channels and the runtime.",
