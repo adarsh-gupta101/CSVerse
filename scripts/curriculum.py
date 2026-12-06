@@ -381,9 +381,11 @@ track("ai", "AI & Machine Learning", "From linear regression to transformers, LL
 track("cryptography", "Cryptography & Security", "Hashing, AES, RSA, ECC, signatures, TLS and common attacks.",
   "The cryptography behind every secure system, without hand-waving: hashes, symmetric ciphers and modes, MACs, public-key crypto with RSA, Diffie-Hellman and elliptic curves, signatures, certificates and PKI, password storage, and the attacks that break real systems.",
   "lock", "#10b981", "AI & Security", 22, [
-  ("Foundations", ["intro-to-cryptography", "hash-functions", "symmetric-encryption", "block-cipher-modes", "macs-and-authenticated-encryption"]),
+  ("Foundations", ["intro-to-cryptography", "math-foundations-modular-arithmetic-and-groups", "randomness-and-key-generation", "hash-functions", "symmetric-encryption", "block-cipher-modes", "stream-ciphers-and-chacha20", "macs-and-authenticated-encryption"]),
   ("Public Key", ["public-key-cryptography", "rsa", "diffie-hellman-and-ecc", "digital-signatures", "pki-and-certificates"]),
-  ("Applied", ["password-storage", "common-attacks"]),
+  ("Protocols & Key Management", ["key-derivation-and-key-management", "tls-1-3-handshake-in-depth", "end-to-end-encryption-and-the-signal-protocol", "merkle-trees-and-commitments", "disk-and-file-encryption"]),
+  ("Attacks & Advanced Topics", ["common-attacks", "side-channel-attacks-and-constant-time-code", "post-quantum-cryptography", "zero-knowledge-proofs"]),
+  ("Applied", ["password-storage", "applied-cryptography-in-practice", "cryptography-interview-questions"]),
 ])
 
 track("security", "Application & Systems Security", "Threat modeling, OWASP, web attacks, authentication, secure coding, testing and incident response.",
