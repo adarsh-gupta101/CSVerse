@@ -223,10 +223,10 @@ track("rust", "Rust", "Ownership, borrowing, lifetimes, traits — memory safety
 track("compilers", "Compilers & Interpreters", "Lexing, parsing, ASTs, IR, optimisation, codegen and GC.",
   "How programming languages are implemented: lexers, parsers and grammars, abstract syntax trees, type checking, intermediate representations, optimisation passes, code generation, interpreters and virtual machines, and garbage collection algorithms.",
   "function", "#64748b", "Languages & Runtimes", 17, [
-  ("Front End", ["compiler-overview", "lexical-analysis", "parsing", "semantic-analysis", "type-systems-in-depth"]),
-  ("Hands-On", ["build-a-tree-walking-interpreter"]),
-  ("Middle & Back End", ["intermediate-representation-and-optimization", "ssa-and-dataflow-analysis", "code-generation", "llvm-in-practice", "linkers-loaders-and-object-files"]),
-  ("Runtimes", ["interpreters-and-vms", "jit-compilers-in-depth", "garbage-collection-algorithms", "webassembly"]),
+  ("Front End", ["compiler-overview", "lexical-analysis", "regular-expressions-and-finite-automata", "parsing", "lr-parsing-and-parser-generators", "pratt-parsing-and-operator-precedence", "semantic-analysis", "type-systems-in-depth", "type-inference-hindley-milner"]),
+  ("Hands-On", ["build-a-tree-walking-interpreter", "build-a-bytecode-compiler-and-vm"]),
+  ("Middle & Back End", ["intermediate-representation-and-optimization", "ssa-and-dataflow-analysis", "loop-optimizations-and-vectorization", "code-generation", "instruction-selection-and-register-allocation", "llvm-in-practice", "linkers-loaders-and-object-files"]),
+  ("Runtimes", ["interpreters-and-vms", "jit-compilers-in-depth", "garbage-collection-algorithms", "runtime-representation-closures-objects-and-exceptions", "webassembly", "language-servers-and-compiler-tooling"]),
   ("Interview Prep", ["compilers-interview-questions"]),
 ])
 
