@@ -1,0 +1,255 @@
+---
+title: Flux CD in Depth
+description: "GitOps with Flux: the controller architecture (source, kustomize, helm, notification and image automation controllers), bootstrapping, GitRepository and OCIRepository sources, Kustomizations with dependencies and health checks, HelmReleases, multi-tenancy and multi-cluster repository layouts, image update automation, secrets with SOPS, alerts, and how Flux compares with Argo CD."
+difficulty: advanced
+tags: [gitops, flux, kubernetes, helm, kustomize, continuous delivery, sops]
+---
+
+Flux is a CNCF-graduated GitOps toolkit: a set of Kubernetes controllers that continuously make the cluster match what's declared in Git (or an OCI registry). Where [Argo CD](/cicd-tools/gitops-and-argocd) is an application with a UI, Flux is a collection of composable controllers driven entirely by custom resources. Background: [GitOps and progressive delivery](/containers/gitops-and-progressive-delivery), [Helm and Kustomize](/containers/helm-and-kustomize).
+
+## Architecture
+
+```text
+            ┌──────────────────────┐
+ Git / OCI ─► source-controller    │  fetches and packages artifacts
+ Helm repo  │                      │
+            └─────────┬────────────┘
+                      ▼
+   kustomize-controller        helm-controller        (apply manifests / Helm releases)
+                      │                │
+                      ▼                ▼
+                   Kubernetes API server
+                      ▲
+ notification-controller   (alerts out, webhooks in)
+ image-reflector + image-automation controllers   (optional: update image tags in Git)
+```
+
+Every piece is a CRD. You manage Flux itself with GitOps: Flux's own manifests live in the repository it watches.
+
+## Bootstrapping
+
+```bash
+flux check --pre
+flux bootstrap github \
+  --owner=acme --repository=fleet-infra \
+  --branch=main --path=clusters/production \
+  --personal=false
+```
+
+Bootstrap installs the controllers, commits their manifests to `clusters/production/flux-system/`, and creates a source and Kustomization pointing at that path. From then on, changing Flux (including upgrading it) is a Git commit.
+
+## Sources
+
+```yaml
+apiVersion: source.toolkit.fluxcd.io/v1
+kind: GitRepository
+metadata: { name: apps, namespace: flux-system }
+spec:
+  interval: 1m
+  url: https://github.com/acme/apps
+  ref: { branch: main }
+  secretRef: { name: apps-deploy-key }
+---
+apiVersion: source.toolkit.fluxcd.io/v1beta2
+kind: OCIRepository
+metadata: { name: platform, namespace: flux-system }
+spec:
+  interval: 5m
+  url: oci://ghcr.io/acme/manifests/platform
+  ref: { semver: ">=1.0.0" }
+```
+
+Other source kinds: `HelmRepository` (classic or OCI Helm charts), `Bucket` (S3-compatible storage). **OCI sources** let CI push signed, versioned manifest bundles (`flux push artifact`), decoupling clusters from Git access and enabling signature verification with cosign.
+
+## Kustomizations
+
+A Flux `Kustomization` (not to be confused with a `kustomization.yaml` file) applies a path from a source:
+
+```yaml
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata: { name: apps, namespace: flux-system }
+spec:
+  interval: 10m
+  sourceRef: { kind: GitRepository, name: apps }
+  path: ./overlays/production
+  prune: true                  # delete resources removed from Git
+  wait: true                   # wait until applied resources are healthy
+  timeout: 5m
+  dependsOn:
+    - name: infra-controllers  # e.g. cert-manager and ingress first
+  postBuild:
+    substituteFrom:
+      - kind: ConfigMap
+        name: cluster-vars     # ${cluster_name}, ${region} substitutions
+```
+
+Key behaviours:
+
+- **Drift correction:** every `interval`, Flux reapplies with server-side apply, reverting manual `kubectl edit` changes.
+- **Pruning:** resources deleted from Git are garbage-collected (tracked through an inventory).
+- **Dependencies:** `dependsOn` orders reconciliation, so CRDs and controllers exist before resources that use them.
+- **Health checks:** with `wait: true` (or explicit `healthChecks`), a Kustomization is Ready only when its Deployments are rolled out, which downstream dependencies wait for.
+
+## HelmReleases
+
+```yaml
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata: { name: ingress-nginx, namespace: ingress }
+spec:
+  interval: 30m
+  chart:
+    spec:
+      chart: ingress-nginx
+      version: "4.11.x"
+      sourceRef: { kind: HelmRepository, name: ingress-nginx, namespace: flux-system }
+  values:
+    controller:
+      replicaCount: 3
+  valuesFrom:
+    - kind: Secret
+      name: ingress-values
+  install: { remediation: { retries: 3 } }
+  upgrade:
+    remediation: { retries: 3, remediateLastFailure: true }   # roll back on failed upgrade
+  driftDetection: { mode: enabled }
+```
+
+helm-controller runs real Helm actions (install, upgrade, test, rollback) and records release history, so `helm list` still works. Version ranges like `4.11.x` pick up patches automatically.
+
+## Repository layouts
+
+A common monorepo layout for multiple clusters:
+
+```text
+fleet-infra/
+├── clusters/
+│   ├── staging/
+│   │   ├── flux-system/          # generated by bootstrap
+│   │   ├── infrastructure.yaml   # Kustomization → infrastructure/staging
+│   │   └── apps.yaml             # Kustomization → apps/staging (dependsOn infrastructure)
+│   └── production/ …
+├── infrastructure/
+│   ├── base/                     # cert-manager, ingress, monitoring HelmReleases
+│   ├── staging/                  # overlays
+│   └── production/
+└── apps/
+    ├── base/
+    ├── staging/
+    └── production/
+```
+
+Promotion between environments is a PR changing the production overlay. Alternatives: a repository per team (each team's repo is a separate source), or **repo per environment** for strict access control.
+
+## Multi-tenancy
+
+Flux supports tenants by impersonation:
+
+```yaml
+spec:
+  serviceAccountName: team-a-reconciler   # apply with this SA's RBAC, not cluster-admin
+  targetNamespace: team-a
+```
+
+Platform admins own the cluster-level Kustomizations and give each team a namespace, a service account with namespace-scoped RBAC, and a source pointing at the team's repository. The `--no-cross-namespace-refs` and default service account flags stop tenants escalating through other namespaces' resources ([RBAC](/containers/kubernetes-security-and-rbac)).
+
+## Image update automation
+
+Flux can close the loop from "CI pushed a new image" to "Git updated":
+
+```yaml
+apiVersion: image.toolkit.fluxcd.io/v1beta2
+kind: ImagePolicy
+metadata: { name: api, namespace: flux-system }
+spec:
+  imageRepositoryRef: { name: api }          # an ImageRepository scanning ghcr.io/acme/api
+  policy:
+    semver: { range: ">=1.0.0 <2.0.0" }
+```
+
+In the manifest, a marker comment tells the automation where to write:
+
+```yaml
+image: ghcr.io/acme/api:1.4.2 # {"$imagepolicy": "flux-system:api"}
+```
+
+An `ImageUpdateAutomation` then commits the new tag to Git (directly or to a branch for a PR). Git stays the source of truth with a full audit trail. Many teams prefer CI opening the PR instead; both work.
+
+## Secrets
+
+Never commit plaintext secrets. Options:
+
+- **SOPS** (with age or cloud KMS): encrypted values committed to Git; kustomize-controller decrypts during apply using a key in the cluster.
+
+```yaml
+spec:
+  decryption:
+    provider: sops
+    secretRef: { name: sops-age }
+```
+
+- **External Secrets Operator** syncs from Vault or a cloud secret manager ([Vault](/cicd-tools/secrets-management-vault)).
+- **Sealed Secrets**: encrypt with the cluster's public key.
+
+## Notifications
+
+```yaml
+apiVersion: notification.toolkit.fluxcd.io/v1beta3
+kind: Alert
+metadata: { name: on-call, namespace: flux-system }
+spec:
+  providerRef: { name: slack }
+  eventSeverity: error
+  eventSources:
+    - kind: Kustomization
+      name: "*"
+    - kind: HelmRelease
+      name: "*"
+```
+
+Providers include Slack, Teams, PagerDuty and commit status updates on GitHub or GitLab (so the commit shows whether it reconciled). `Receiver` resources accept webhooks so a push triggers reconciliation immediately instead of waiting for the interval.
+
+## Day-to-day CLI
+
+```bash
+flux get kustomizations -A              # what's Ready, what failed and why
+flux reconcile kustomization apps --with-source   # sync now
+flux suspend helmrelease api -n prod    # pause automation during an incident
+flux resume helmrelease api -n prod
+flux diff kustomization apps --path ./overlays/production   # preview a change
+flux tree kustomization apps            # what this Kustomization manages
+```
+
+## Flux versus Argo CD
+
+| | Flux | Argo CD |
+|---|---|---|
+| Model | composable controllers and CRDs | application server with UI and API |
+| UI | none built in (Weave GitOps, Capacitor and others are add-ons) | rich UI with diffs and app trees |
+| Helm | native Helm releases with history | renders templates, applies manifests |
+| Multi-tenancy | Kubernetes RBAC via impersonation | Argo projects plus its own RBAC and SSO |
+| Image automation | built in | separate Argo CD Image Updater |
+| Progressive delivery | Flagger | Argo Rollouts |
+
+Both are solid. Teams that want a central UI for developers often choose Argo CD; teams that want everything as Kubernetes-native resources, or are building a platform on top, often choose Flux.
+
+<Interview>
+<QA q="What does a Flux Kustomization do that kubectl apply does not?" level="medium">
+It continuously reconciles a path from a Git or OCI source on an interval, corrects drift by reapplying, prunes resources removed from Git using an inventory, orders reconciliation with dependsOn, waits for health checks before reporting Ready, decrypts SOPS secrets and substitutes variables, all with status visible as Kubernetes conditions.
+</QA>
+<QA q="How would you promote a release from staging to production with Flux?" level="medium">
+Keep environment overlays in Git, for example apps/staging and apps/production. After the new version is verified in staging, open a pull request that updates the image tag or chart version in the production overlay; once merged, Flux in the production cluster reconciles it. Image automation or CI can open these PRs automatically.
+</QA>
+<QA q="How does Flux support multi-tenancy?" level="hard">
+Tenant Kustomizations and HelmReleases specify a service account that Flux impersonates, so changes are applied with that tenant's namespace-scoped RBAC rather than cluster-admin. Platform admins control the cluster-level objects, and flags that block cross-namespace references and enforce a default service account prevent tenants from escalating.
+</QA>
+</Interview>
+
+<KeyPoints>
+- Flux is a set of GitOps controllers: sources fetch artifacts, kustomize and helm controllers apply them, notification and image controllers close the loop.
+- Kustomizations reconcile on an interval with drift correction, pruning, dependsOn ordering and health checks.
+- HelmReleases run real Helm operations with automatic remediation; OCI sources let CI push signed manifest bundles.
+- Multi-cluster layouts use per-environment overlays, promotion is a pull request, and tenants are isolated by impersonated service accounts.
+- Secrets are handled with SOPS or External Secrets; choose Flux for Kubernetes-native composition and Argo CD for a central UI.
+</KeyPoints>

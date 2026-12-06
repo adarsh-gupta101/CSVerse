@@ -1,0 +1,207 @@
+---
+title: TLS Automation with cert-manager
+description: "Automating certificates in Kubernetes with cert-manager: Issuers and ClusterIssuers, ACME with HTTP-01 and DNS-01 challenges, wildcard certificates, Ingress and Gateway API integration, internal PKI with CA and Vault issuers, trust-manager for distributing CA bundles, mTLS between services, renewal and monitoring, and troubleshooting failed issuances."
+difficulty: intermediate
+tags: [tls, certificates, cert-manager, acme, lets encrypt, kubernetes, pki, mtls]
+---
+
+Expired certificates cause some of the most embarrassing outages: the fix is trivial, but finding the right certificate at 3am is not. In Kubernetes, **cert-manager** turns certificates into declarative resources that are issued and renewed automatically. TLS and DNS fundamentals are covered in [DNS, TLS and certificate management](/devops/dns-tls-and-certificate-management) and [HTTPS and TLS](/networks/https-and-tls).
+
+## The resources
+
+```text
+Issuer / ClusterIssuer  ── how to get certificates (ACME, CA, Vault, Venafi, private CA services)
+        ▲
+Certificate             ── what you want: DNS names, duration, key type, target Secret
+        │ creates
+CertificateRequest      ── one signing request (CSR) to the issuer
+        │ ACME only
+Order → Challenge       ── proving control of each domain
+        ▼
+Secret (type kubernetes.io/tls)  ── tls.crt, tls.key, ca.crt, consumed by ingresses and pods
+```
+
+An `Issuer` is namespaced; a `ClusterIssuer` can be used from any namespace. Install with Helm (`jetstack/cert-manager`, with `crds.enabled=true`).
+
+## ACME with Let's Encrypt
+
+**ACME** is the protocol Let's Encrypt (and ZeroSSL, Google Trust Services, and others) uses to issue free, short-lived certificates after you prove control of a domain.
+
+```yaml
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata: { name: letsencrypt-prod }
+spec:
+  acme:
+    server: https://acme-v02.api.letsencrypt.org/directory
+    email: platform@acme.dev
+    privateKeySecretRef: { name: letsencrypt-prod-account-key }
+    solvers:
+      - http01:
+          ingress: { ingressClassName: nginx }
+      - selector: { dnsZones: ["acme.dev"] }
+        dns01:
+          route53:
+            region: eu-west-1        # credentials via IRSA / workload identity
+```
+
+Start with the **staging** directory (`acme-staging-v02`) while testing: production has rate limits (for example 50 certificates per registered domain per week), and hitting them blocks you for days.
+
+### HTTP-01 versus DNS-01
+
+| | HTTP-01 | DNS-01 |
+|---|---|---|
+| Proof | serve a token at `http://domain/.well-known/acme-challenge/…` | create a TXT record `_acme-challenge.domain` |
+| Needs | port 80 reachable from the internet | API access to your DNS provider |
+| Wildcards | no | **yes** (`*.acme.dev`) |
+| Internal-only hosts | no | yes, the host need not be reachable |
+
+DNS-01 is the more flexible choice for wildcard certificates and private services; scope the DNS credentials to the specific zone (or delegate `_acme-challenge` to a dedicated zone with a CNAME) to limit blast radius.
+
+## Requesting certificates
+
+Explicitly:
+
+```yaml
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata: { name: wildcard-acme-dev, namespace: infra }
+spec:
+  secretName: wildcard-acme-dev
+  issuerRef: { name: letsencrypt-prod, kind: ClusterIssuer }
+  dnsNames: ["acme.dev", "*.acme.dev"]
+  privateKey: { algorithm: ECDSA, size: 256, rotationPolicy: Always }
+  renewBefore: 720h          # renew 30 days early (default: at 2/3 of lifetime)
+```
+
+Or implicitly through annotations, where cert-manager's ingress-shim creates the `Certificate` for you:
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: web
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts: [www.acme.dev]
+      secretName: www-acme-dev-tls
+  rules:
+    - host: www.acme.dev
+      http: { paths: [{ path: /, pathType: Prefix, backend: { service: { name: web, port: { number: 80 } } } }] }
+```
+
+The same annotation works on a **Gateway** resource for the Gateway API ([gateways](/cicd-tools/envoy-traefik-and-api-gateways)).
+
+## Internal PKI
+
+Public CAs only issue for public domain names. For service-to-service TLS, databases and internal tools, run your own CA:
+
+```yaml
+# 1. Bootstrap a root CA with a self-signed issuer (or import one kept offline)
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata: { name: internal-root-ca, namespace: cert-manager }
+spec:
+  isCA: true
+  commonName: acme-internal-root
+  secretName: internal-root-ca
+  duration: 87600h
+  privateKey: { algorithm: ECDSA, size: 256 }
+  issuerRef: { name: selfsigned, kind: ClusterIssuer }
+---
+# 2. A CA issuer that signs with it
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata: { name: internal-ca }
+spec:
+  ca: { secretName: internal-root-ca }
+```
+
+For production-grade internal PKI, keep the root offline and issue from an **intermediate** in Vault's PKI engine (`vault` issuer), AWS Private CA or Google CAS ([Vault](/cicd-tools/secrets-management-vault)). Short certificate lifetimes (days, not years) shrink the damage of a leaked key and force automation to keep working.
+
+### Distributing trust with trust-manager
+
+Clients must trust your internal CA. **trust-manager** maintains a `Bundle` that combines public roots and your CA certificates and syncs it as a ConfigMap into every namespace, where pods mount it:
+
+```yaml
+apiVersion: trust.cert-manager.io/v1alpha1
+kind: Bundle
+metadata: { name: acme-trust }
+spec:
+  sources:
+    - useDefaultCAs: true
+    - secret: { name: internal-root-ca, key: ca.crt }
+  target:
+    configMap: { key: ca-bundle.pem }
+```
+
+Rotating a CA then means adding the new CA to the bundle, re-issuing leaf certificates, and later removing the old CA, with no manual distribution.
+
+## mTLS between services
+
+**Mutual TLS** means both sides present certificates, so a server knows **which workload** is calling.
+
+- **Do it yourself:** each workload gets a `Certificate` from the internal issuer; apps load cert, key and CA bundle and reload on rotation. **csi-driver** (cert-manager's CSI driver) mounts per-pod certificates that never touch the API server as Secrets.
+- **Service mesh:** Istio, Linkerd or Cilium issue SPIFFE identities and handle mTLS transparently, often with cert-manager's **istio-csr** to plug the mesh into your PKI.
+
+A mesh is less work per service; DIY gives fine control and fewer moving parts.
+
+## Renewal and monitoring
+
+cert-manager renews at two thirds of the certificate's lifetime by default (around 30 days before expiry for 90-day Let's Encrypt certificates). Let's Encrypt is moving to shorter lifetimes, which makes automation mandatory. Things still go wrong (DNS credentials expire, a firewall blocks port 80), so monitor:
+
+```promql
+# Certificates expiring within 14 days
+certmanager_certificate_expiration_timestamp_seconds - time() < 14 * 24 * 3600
+
+# Certificates not Ready
+certmanager_certificate_ready_status{condition="False"} == 1
+```
+
+Also run **external** expiry checks (blackbox exporter, synthetic monitoring) against public endpoints: they catch certificates that cert-manager doesn't manage, such as those on CDNs and load balancers.
+
+Applications must **reload** renewed certificates: most ingress controllers watch Secrets; your own services may need a file watcher or a restart (Reloader can roll Deployments when a Secret changes).
+
+## Troubleshooting
+
+Walk the chain from the top:
+
+```bash
+kubectl get certificate -A                       # READY False?
+kubectl describe certificate web-tls -n app      # events and status message
+kubectl get certificaterequest,order,challenge -n app
+kubectl describe challenge <name> -n app         # the actual ACME error
+cmctl status certificate web-tls -n app          # summary of the whole chain
+cmctl renew web-tls -n app                       # force a renewal
+```
+
+Common causes:
+
+1. **HTTP-01 fails:** DNS doesn't point to the ingress yet, port 80 is blocked, a redirect to HTTPS or an auth middleware intercepts `/.well-known/acme-challenge/`, or the wrong ingress class.
+2. **DNS-01 fails:** missing permissions, wrong hosted zone, slow propagation, split-horizon DNS where cert-manager's resolver sees the internal zone (set `--dns01-recursive-nameservers`).
+3. **Rate limits:** you tested against production; switch to staging.
+4. **CAA records** that don't allow the CA you're using.
+5. Issuer in the wrong namespace (`Issuer` versus `ClusterIssuer`).
+
+<Interview>
+<QA q="When would you choose DNS-01 over HTTP-01?" level="medium">
+For wildcard certificates, which ACME only issues with DNS-01, and for services not reachable from the internet on port 80. It requires API access to the DNS provider, so scope those credentials narrowly or delegate the challenge subdomain.
+</QA>
+<QA q="How does cert-manager handle renewal and what can still go wrong?" level="medium">
+It renews automatically before expiry, by default at two thirds of the lifetime, re-running the issuance flow and updating the Secret. Renewals can still fail because of expired DNS credentials, firewall changes, rate limits or DNS changes, and applications may not reload the new certificate, so monitor expiry and readiness metrics and probe endpoints externally.
+</QA>
+<QA q="How would you set up TLS between internal services?" level="hard">
+Create an internal CA, ideally an intermediate in Vault or a managed private CA with an offline root, expose it as a cert-manager issuer, issue short-lived per-workload certificates, distribute the CA bundle with trust-manager, and configure services for mutual TLS with certificate reloads. Alternatively use a service mesh that issues workload identities and handles mTLS transparently.
+</QA>
+</Interview>
+
+<KeyPoints>
+- cert-manager models certificates as resources: Issuers define how, Certificates define what, and Secrets hold the results.
+- ACME HTTP-01 needs public port 80; DNS-01 supports wildcards and private hosts; test against the staging directory to avoid rate limits.
+- Use annotations on Ingress or Gateway resources for automatic certificates, or explicit Certificate resources for full control.
+- Internal PKI uses CA or Vault issuers with short lifetimes; trust-manager distributes CA bundles, and mTLS comes from per-workload certificates or a mesh.
+- Monitor expiry and readiness, make apps reload certificates, and troubleshoot from Certificate down to Challenge.
+</KeyPoints>

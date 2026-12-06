@@ -292,8 +292,10 @@ track("cicd-tools", "CI/CD & Ops Tooling", "GitHub Actions, Jenkins, GitOps with
   "The delivery and operations toolchain: build pipelines with GitHub Actions and Jenkins, GitOps with Argo CD and Flux, metrics and alerting with Prometheus and Grafana, log pipelines with ELK, Loki and OpenTelemetry, Nginx reverse proxies, and secrets with Vault.",
   "rocket", "#16a34a", "Web & Cloud", 14.4, [
   ("Delivery", ["github-actions", "github-actions-advanced", "gitlab-ci-in-depth", "jenkins", "gitops-and-argocd", "deployment-strategies-and-release-engineering"]),
-  ("Observability", ["prometheus-and-grafana", "logging-with-elk-and-loki", "opentelemetry-and-distributed-tracing"]),
-  ("Edge & Security", ["nginx-and-reverse-proxies", "secrets-management-vault"]),
+  ("Pipelines at Scale", ["ci-pipeline-performance-and-caching", "monorepo-ci-with-nx-turborepo-and-bazel", "self-hosted-runners-and-ci-infrastructure", "testing-in-pipelines-and-preview-environments", "artifact-management-and-release-versioning"]),
+  ("Advanced Delivery", ["flux-cd-in-depth", "feature-flags-and-progressive-rollouts"]),
+  ("Observability", ["prometheus-and-grafana", "logging-with-elk-and-loki", "opentelemetry-and-distributed-tracing", "promql-in-depth", "continuous-profiling-and-ebpf-observability"]),
+  ("Edge & Security", ["nginx-and-reverse-proxies", "envoy-traefik-and-api-gateways", "tls-certificates-and-cert-manager", "secrets-management-vault", "software-supply-chain-security", "policy-as-code-with-opa-and-kyverno"]),
   ("Interview Prep", ["cicd-and-devops-tooling-interview-questions"]),
 ])
 
