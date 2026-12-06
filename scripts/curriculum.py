@@ -264,10 +264,11 @@ track("devops", "DevOps & Cloud", "Linux, Git, Docker, Kubernetes, CI/CD, cloud 
 track("linux", "Linux & Shell", "Filesystem and core commands, permissions, packages, processes, systemd, bash, text tools, SSH, firewalls, boot, hardening, networking and performance troubleshooting.",
   "The practical Linux skills every engineer and SRE needs: the filesystem and core commands, users and permissions, package management, processes and systemd units and timers, writing reliable bash, grep, sed and awk, SSH tunnels, firewalls with netfilter and nftables, the boot process, hardening with SELinux and auditd, network and performance debugging, storage, and interview scenarios.",
   "terminal", "#eab308", "Web & Cloud", 14.1, [
-  ("Fundamentals", ["linux-filesystem-and-core-commands", "users-permissions-and-sudo", "package-management-and-software", "processes-signals-and-systemd", "storage-lvm-and-filesystems"]),
-  ("Shell Productivity", ["bash-scripting", "text-processing-grep-sed-awk", "ssh-and-tunnels"]),
-  ("System Administration", ["systemd-units-timers-and-journald", "boot-process-and-kernel-modules", "firewalls-iptables-nftables-and-ufw", "linux-hardening-and-mandatory-access-control"]),
-  ("Troubleshooting", ["network-troubleshooting", "performance-troubleshooting", "linux-interview-questions"]),
+  ("Fundamentals", ["linux-filesystem-and-core-commands", "shell-pipes-redirection-and-job-control", "users-permissions-and-sudo", "package-management-and-software", "processes-signals-and-systemd", "storage-lvm-and-filesystems"]),
+  ("Shell Productivity", ["bash-scripting", "text-processing-grep-sed-awk", "find-xargs-and-command-line-power-tools", "vim-tmux-and-terminal-productivity", "ssh-and-tunnels"]),
+  ("System Administration", ["systemd-units-timers-and-journald", "boot-process-and-kernel-modules", "firewalls-iptables-nftables-and-ufw", "linux-hardening-and-mandatory-access-control", "cron-logging-and-log-management", "linux-network-configuration", "backups-rsync-and-disaster-recovery"]),
+  ("Under the Hood", ["namespaces-cgroups-and-containers-from-scratch", "proc-sys-and-kernel-tuning"]),
+  ("Troubleshooting", ["network-troubleshooting", "performance-troubleshooting", "tracing-and-debugging-strace-gdb-and-ebpf", "deploying-a-web-service-on-linux", "linux-interview-questions"]),
 ])
 
 track("containers", "Docker & Kubernetes", "Docker from CLI to container internals and BuildKit, then Kubernetes from core objects to control-plane internals, operators, observability, GitOps, upgrades and a hands-on lab.",
