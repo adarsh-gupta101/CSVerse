@@ -1,0 +1,284 @@
+---
+title: "Project: Build a URL Shortener with FastAPI"
+description: "An end-to-end Python project: a URL shortener service with FastAPI, Pydantic validation, SQLite via SQLAlchemy, base62 short codes, redirects with click counting, rate limiting, caching, configuration with pydantic-settings, tests with pytest and TestClient, a Dockerfile, and ideas for scaling it."
+difficulty: intermediate
+tags: [python, project, fastapi, pydantic, sqlalchemy, pytest, api, url shortener]
+---
+
+A URL shortener is small enough to finish in an afternoon yet touches most of what a real backend needs: input validation, persistence, unique ID generation, redirects, caching, rate limiting, configuration and tests. The design side of this system is in [Design a URL Shortener](/system-design/design-url-shortener); here we build it. Background: [FastAPI & Django](/python/python-web-apis-fastapi-and-django), [Dataclasses & Pydantic](/python/dataclasses-attrs-and-pydantic).
+
+## What we're building
+
+```text
+POST /api/links        {"url": "https://example.com/a/long/path"}  →  201 {"code": "aZ3", "short_url": "http://localhost:8000/aZ3"}
+GET  /{code}           →  307 redirect to the original URL (counts the click)
+GET  /api/links/{code} →  200 {"url": ..., "clicks": 12, "created_at": ...}
+```
+
+## Setup
+
+```bash
+mkdir shortener && cd shortener
+uv init && uv add fastapi uvicorn sqlalchemy pydantic-settings
+uv add --dev pytest httpx
+```
+
+```text
+shortener/
+  pyproject.toml
+  src/shortener/
+    __init__.py
+    config.py
+    db.py
+    codes.py
+    main.py
+  tests/test_api.py
+```
+
+## Configuration
+
+```python
+# src/shortener/config.py
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="SHORT_", env_file=".env")
+    database_url: str = "sqlite:///./links.db"
+    base_url: str = "http://localhost:8000"
+    max_links_per_minute: int = 30
+
+settings = Settings()      # SHORT_DATABASE_URL etc. override the defaults
+```
+
+Configuration comes from the environment, so the same code runs locally, in tests and in production.
+
+## Short codes with base62
+
+Encode an auto-increment integer ID in base62 (`0-9a-zA-Z`): 3 characters cover 238,328 links and 7 characters cover 3.5 trillion.
+
+```python
+# src/shortener/codes.py
+ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+def encode(n: int) -> str:
+    if n == 0:
+        return ALPHABET[0]
+    out = []
+    while n:
+        n, rem = divmod(n, 62)
+        out.append(ALPHABET[rem])
+    return "".join(reversed(out))
+
+def decode(s: str) -> int:
+    n = 0
+    for ch in s:
+        n = n * 62 + ALPHABET.index(ch)
+    return n
+```
+
+Sequential IDs make codes guessable (anyone can enumerate links). If that matters, scramble the ID with a reversible permutation before encoding, or use random codes and retry on collision.
+
+## Database
+
+```python
+# src/shortener/db.py
+from datetime import datetime, timezone
+from sqlalchemy import create_engine, String, Integer, DateTime
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
+from .config import settings
+
+engine = create_engine(settings.database_url, connect_args={"check_same_thread": False})
+SessionLocal = sessionmaker(engine, expire_on_commit=False)
+
+class Base(DeclarativeBase):
+    pass
+
+class Link(Base):
+    __tablename__ = "links"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    code: Mapped[str | None] = mapped_column(String(16), unique=True, index=True)
+    url: Mapped[str] = mapped_column(String(2048))
+    clicks: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True),
+                                                 default=lambda: datetime.now(timezone.utc))
+
+def get_session():
+    with SessionLocal() as session:       # FastAPI dependency: one session per request
+        yield session
+```
+
+The unique index on `code` makes lookups fast and guarantees no duplicates ([Indexing](/databases/indexing)).
+
+## The API
+
+```python
+# src/shortener/main.py
+import time
+from collections import defaultdict, deque
+from contextlib import asynccontextmanager
+from typing import Annotated
+from fastapi import FastAPI, Depends, HTTPException, Request, status
+from fastapi.responses import RedirectResponse
+from pydantic import BaseModel, HttpUrl
+from sqlalchemy import update
+from sqlalchemy.orm import Session
+
+from .config import settings
+from .db import Base, Link, engine, get_session
+from .codes import encode
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    Base.metadata.create_all(engine)      # use Alembic migrations in real projects
+    yield
+
+app = FastAPI(title="Shortener", lifespan=lifespan)
+DB = Annotated[Session, Depends(get_session)]
+
+class CreateLink(BaseModel):
+    url: HttpUrl                          # rejects "javascript:..." and malformed URLs
+
+class LinkOut(BaseModel):
+    code: str
+    short_url: str
+
+class LinkStats(BaseModel):
+    url: str
+    clicks: int
+    created_at: str
+
+# --- naive in-memory rate limiter: sliding window per client IP
+_hits: dict[str, deque] = defaultdict(deque)
+
+def rate_limit(request: Request) -> None:
+    ip = request.client.host if request.client else "unknown"
+    now = time.monotonic()
+    window = _hits[ip]
+    while window and now - window[0] > 60:
+        window.popleft()
+    if len(window) >= settings.max_links_per_minute:
+        raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "slow down")
+    window.append(now)
+
+@app.post("/api/links", status_code=201, response_model=LinkOut, dependencies=[Depends(rate_limit)])
+def create_link(body: CreateLink, db: DB):
+    link = Link(url=str(body.url))
+    db.add(link)
+    db.flush()                            # assigns link.id without committing
+    link.code = encode(link.id)
+    db.commit()
+    return LinkOut(code=link.code, short_url=f"{settings.base_url}/{link.code}")
+
+_cache: dict[str, str] = {}               # hot codes in memory; links never change
+
+def resolve(code: str, db: Session) -> str | None:
+    if code in _cache:
+        return _cache[code]
+    link = db.query(Link).filter_by(code=code).one_or_none()
+    if link is None:
+        return None                       # don't cache misses: the code may be created later
+    if len(_cache) < 10_000:
+        _cache[code] = link.url
+    return link.url
+
+@app.get("/{code}")
+def redirect(code: str, db: DB):
+    url = resolve(code, db)
+    if url is None:
+        raise HTTPException(404, "unknown link")
+    db.execute(update(Link).where(Link.code == code).values(clicks=Link.clicks + 1))   # atomic increment
+    db.commit()
+    return RedirectResponse(url, status_code=307)
+
+@app.get("/api/links/{code}", response_model=LinkStats)
+def stats(code: str, db: DB):
+    link = db.query(Link).filter_by(code=code).one_or_none()
+    if not link:
+        raise HTTPException(404, "unknown link")
+    return LinkStats(url=link.url, clicks=link.clicks, created_at=link.created_at.isoformat())
+```
+
+Design notes:
+
+- `HttpUrl` validation blocks `javascript:` and `data:` URLs, which would turn your domain into an XSS or phishing vector. Real services also check URLs against malware and phishing blocklists.
+- The click counter uses an **atomic SQL update** (`clicks = clicks + 1`) instead of read-modify-write in Python, which would lose counts under concurrency ([Race Conditions](/databases/transactions-and-acid)).
+- 307 (temporary) redirects keep each click hitting the server, so it can be counted; 301 (permanent) is cached by browsers, which is faster but makes analytics impossible.
+- The in-process cache is safe because links are immutable; it caches only hits, since caching misses would hide links created later. A bounded LRU or Redis is the production version ([Caching Strategies](/system-design/caching)).
+- The in-memory rate limiter only works with one process; with several workers, use Redis ([Rate Limiting](/system-design/rate-limiting)).
+
+## Tests
+
+```python
+# tests/test_api.py
+import os
+os.environ["SHORT_DATABASE_URL"] = "sqlite:///./test.db"
+
+import pytest
+from fastapi.testclient import TestClient
+from shortener.main import app
+from shortener.codes import encode, decode
+
+@pytest.fixture
+def client():
+    with TestClient(app) as c:            # runs the lifespan (creates tables)
+        yield c
+
+@pytest.mark.parametrize("n", [0, 1, 61, 62, 3843, 10**12])
+def test_base62_roundtrip(n):
+    assert decode(encode(n)) == n
+
+def test_create_and_redirect(client):
+    res = client.post("/api/links", json={"url": "https://example.com/page"})
+    assert res.status_code == 201
+    code = res.json()["code"]
+
+    res = client.get(f"/{code}", follow_redirects=False)
+    assert res.status_code == 307
+    assert res.headers["location"] == "https://example.com/page"
+    assert client.get(f"/api/links/{code}").json()["clicks"] == 1
+
+def test_rejects_invalid_url(client):
+    assert client.post("/api/links", json={"url": "javascript:alert(1)"}).status_code == 422
+
+def test_unknown_code_404(client):
+    assert client.get("/doesnotexist", follow_redirects=False).status_code == 404
+```
+
+Run with `uv run pytest`. A real suite would use a temporary database per test via a fixture ([pytest](/python/python-testing-pytest-and-quality)).
+
+## Run and containerise
+
+```bash
+uv run uvicorn shortener.main:app --reload --app-dir src
+```
+
+```dockerfile
+FROM python:3.13-slim
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
+WORKDIR /app
+COPY pyproject.toml uv.lock ./
+RUN uv sync --frozen --no-dev --no-install-project
+COPY src ./src
+RUN uv sync --frozen --no-dev
+USER nobody
+CMD ["/app/.venv/bin/uvicorn", "shortener.main:app", "--app-dir", "src", "--host", "0.0.0.0", "--port", "8000"]
+```
+
+Copying the lock file before the source keeps dependency layers cached between builds ([Dockerfile Best Practices](/containers/dockerfile-best-practices)).
+
+## Extensions
+
+1. Replace SQLite with PostgreSQL and add Alembic migrations.
+2. Move caching and rate limiting to Redis so several instances can run behind a load balancer.
+3. Record clicks asynchronously (a queue or batched writes) instead of updating the database on every redirect.
+4. Custom aliases and expiry dates, with validation and collision handling.
+5. API keys per user and a dashboard of click statistics over time.
+6. Load-test with `locust` or `k6` and profile the redirect path ([Performance & Profiling](/python/python-performance-profiling-and-optimization)).
+
+<KeyPoints>
+- Validate input with Pydantic types like HttpUrl so dangerous schemes never become redirects, and load configuration from the environment with pydantic-settings.
+- Base62-encode database IDs for short codes; scramble them or use random codes if enumeration is a concern.
+- Use atomic SQL updates for counters, a unique index for code lookups, and 307 redirects when every click must be counted.
+- In-memory caches and rate limiters work for one process only; shared state such as Redis is needed when scaling out.
+- Test with pytest and TestClient, including redirects and validation failures, and ship in a slim container with cached dependency layers.
+</KeyPoints>

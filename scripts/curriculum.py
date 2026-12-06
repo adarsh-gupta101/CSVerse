@@ -197,10 +197,11 @@ track("javascript", "JavaScript & TypeScript", "Closures, prototypes, the event 
 track("python", "Python", "Pythonic code and CPython internals — data model, GIL, generators, async.",
   "Python from idioms to internals: the data model and dunder methods, how CPython compiles to bytecode, reference counting and the GIL, iterators and generators, decorators, context managers, asyncio and typing.",
   "feather", "#3776ab", "Languages & Runtimes", 15, [
-  ("The Language", ["python-basics", "python-data-structures", "python-functions-and-decorators", "python-oop-and-data-model", "iterators-and-generators"]),
-  ("Internals", ["cpython-internals", "python-memory-and-gil"]),
-  ("Advanced", ["python-concurrency-and-asyncio", "python-typing", "python-packaging"]),
-  ("Production Python", ["python-testing-pytest-and-quality", "python-web-apis-fastapi-and-django", "python-performance-profiling-and-optimization", "python-interview-questions"]),
+  ("The Language", ["python-basics", "python-data-structures", "python-strings-and-text-processing", "python-functions-and-decorators", "python-exceptions-and-error-handling", "python-oop-and-data-model", "iterators-and-generators", "context-managers-and-resource-management"]),
+  ("Standard Library & Modelling", ["python-modules-imports-and-project-layout", "collections-itertools-and-functools", "python-files-io-and-serialization", "dataclasses-attrs-and-pydantic", "python-typing"]),
+  ("Internals & Advanced", ["cpython-internals", "python-memory-and-gil", "descriptors-and-metaclasses", "python-concurrency-and-asyncio", "threads-processes-and-concurrent-futures"]),
+  ("Production Python", ["python-packaging", "python-testing-pytest-and-quality", "python-web-apis-fastapi-and-django", "python-performance-profiling-and-optimization", "numpy-and-pandas-essentials"]),
+  ("Projects & Interview Prep", ["project-build-a-url-shortener-with-fastapi", "python-interview-questions"]),
 ])
 
 track("rust", "Rust", "Ownership, borrowing, lifetimes, traits — memory safety without GC.",
