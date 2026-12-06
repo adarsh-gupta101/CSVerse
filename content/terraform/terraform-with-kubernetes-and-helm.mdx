@@ -1,0 +1,230 @@
+---
+title: Terraform with Kubernetes & Helm
+description: "Where Terraform fits in a Kubernetes stack: provisioning EKS, AKS and GKE clusters, configuring the kubernetes and helm providers from cluster outputs, the two-stage apply problem, installing cluster add-ons with helm_release, why application deployments usually belong to GitOps instead, kubernetes_manifest and CRDs, and handing off cleanly between Terraform and Argo CD or Flux."
+difficulty: advanced
+tags: [terraform, kubernetes, helm, eks, gitops, platform engineering]
+---
+
+Terraform is excellent at creating a Kubernetes cluster and the cloud resources around it. It's much less good at managing everything **inside** the cluster, where controllers, operators and frequent deployments make a "plan, apply, done" model awkward. The skill is knowing where to draw the line. Related: [Kubernetes architecture](/containers/kubernetes-architecture), [Helm and Kustomize](/containers/helm-and-kustomize), [GitOps with Argo CD](/cicd-tools/gitops-and-argocd).
+
+## The layers
+
+```text
+Layer 0  cloud account, network, IAM                          Terraform
+Layer 1  cluster: control plane, node groups, OIDC provider   Terraform
+Layer 2  cluster add-ons: CNI, CSI, ingress, cert-manager,
+         external-dns, monitoring, GitOps controller          Terraform (bootstrap) or GitOps
+Layer 3  applications: Deployments, Services, config          GitOps (Argo CD / Flux) or Helm in CI
+```
+
+A common, healthy pattern: **Terraform owns layers 0–1 and bootstraps the GitOps controller; GitOps owns layers 2–3.**
+
+## Creating a cluster
+
+Use well-maintained modules rather than raw resources; an EKS cluster involves dozens of IAM roles, security groups and add-ons.
+
+```hcl
+module "eks" {
+  source  = "terraform-aws-modules/eks/aws"
+  version = "~> 20.0"
+
+  cluster_name    = "prod"
+  cluster_version = "1.31"
+  vpc_id          = module.vpc.vpc_id
+  subnet_ids      = module.vpc.private_subnets
+
+  cluster_endpoint_public_access = false
+  enable_cluster_creator_admin_permissions = true
+
+  eks_managed_node_groups = {
+    system = {
+      instance_types = ["m6i.large"]
+      min_size = 3, max_size = 6, desired_size = 3
+      labels = { role = "system" }
+    }
+  }
+}
+```
+
+For AKS use `azurerm_kubernetes_cluster` (or Azure Verified Modules); for GKE, `google_container_cluster` or the `terraform-google-modules/kubernetes-engine` modules ([Azure and GCP](/terraform/terraform-for-azure-and-gcp)).
+
+## Configuring the kubernetes and helm providers
+
+The providers need the cluster's endpoint and credentials, which come from the cluster you just created:
+
+```hcl
+data "aws_eks_cluster_auth" "this" {
+  name = module.eks.cluster_name
+}
+
+provider "kubernetes" {
+  host                   = module.eks.cluster_endpoint
+  cluster_ca_certificate = base64decode(module.eks.cluster_certificate_authority_data)
+  exec {                                         # fresh token on every call
+    api_version = "client.authentication.k8s.io/v1beta1"
+    command     = "aws"
+    args        = ["eks", "get-token", "--cluster-name", module.eks.cluster_name]
+  }
+}
+
+provider "helm" {
+  kubernetes {
+    host                   = module.eks.cluster_endpoint
+    cluster_ca_certificate = base64decode(module.eks.cluster_certificate_authority_data)
+    exec {
+      api_version = "client.authentication.k8s.io/v1beta1"
+      command     = "aws"
+      args        = ["eks", "get-token", "--cluster-name", module.eks.cluster_name]
+    }
+  }
+}
+```
+
+Prefer `exec` plugins over static tokens: EKS tokens expire after 15 minutes, which breaks long applies.
+
+### The two-stage problem
+
+Provider configuration depending on resources **in the same configuration** is fragile. On the first apply the cluster doesn't exist, so the kubernetes provider can't be configured; when you replace or destroy the cluster, the provider points at a cluster that's going away. Symptoms: "Kubernetes cluster unreachable", "connection refused to localhost".
+
+The robust fix is to **split into two stacks**:
+
+1. `cluster` stack: VPC, cluster, node groups, IAM. Outputs endpoint and name.
+2. `cluster-addons` stack: reads the cluster with data sources and configures the providers from them.
+
+```hcl
+# cluster-addons stack
+data "aws_eks_cluster" "this" { name = "prod" }
+
+provider "kubernetes" {
+  host                   = data.aws_eks_cluster.this.endpoint
+  cluster_ca_certificate = base64decode(data.aws_eks_cluster.this.certificate_authority[0].data)
+  exec { /* as above */ }
+}
+```
+
+Terragrunt `dependency` blocks or separate pipeline stages handle the ordering ([Terragrunt](/terraform/terragrunt-and-multi-environment-layouts)).
+
+## Installing add-ons with helm_release
+
+```hcl
+resource "helm_release" "cert_manager" {
+  name             = "cert-manager"
+  repository       = "https://charts.jetstack.io"
+  chart            = "cert-manager"
+  version          = "v1.16.1"
+  namespace        = "cert-manager"
+  create_namespace = true
+  atomic           = true          # roll back on failure
+  timeout          = 600
+
+  values = [yamlencode({
+    crds = { enabled = true }
+    serviceAccount = {
+      annotations = { "eks.amazonaws.com/role-arn" = module.cert_manager_irsa.iam_role_arn }
+    }
+  })]
+}
+```
+
+Terraform's advantage here is **wiring cloud outputs into charts**: IAM role ARNs for service accounts, subnet IDs, certificate ARNs, DNS zone IDs. That's awkward in pure GitOps.
+
+Caveats:
+
+- `helm_release` shows a diff of values, not of rendered manifests; you don't see what changes in the cluster.
+- Charts with CRDs and webhooks may need ordering (`depends_on`) between releases.
+- Drift inside the cluster (someone edits a Deployment) isn't always detected.
+
+## Raw manifests and CRDs
+
+```hcl
+resource "kubernetes_namespace" "team_a" {
+  metadata {
+    name   = "team-a"
+    labels = { "pod-security.kubernetes.io/enforce" = "restricted" }
+  }
+}
+
+resource "kubernetes_manifest" "cluster_issuer" {
+  manifest = yamldecode(file("${path.module}/cluster-issuer.yaml"))
+  depends_on = [helm_release.cert_manager]
+}
+```
+
+`kubernetes_manifest` handles any resource type, including CRDs, but it needs the CRD to exist **at plan time** (it queries the API schema). Installing a chart with CRDs and a custom resource of that type in the same apply fails on the first run. Workarounds: split stacks, or use the `kubectl` provider (community) which tolerates missing CRDs at plan time.
+
+## Why applications usually don't belong in Terraform
+
+| Concern | Terraform | GitOps (Argo CD / Flux) |
+|---|---|---|
+| Deploy frequency | many per day → many applies and state locks | continuous, per-app |
+| Drift correction | only when someone runs apply | continuous reconciliation |
+| Visibility | plan output in CI | live app tree, health, sync status |
+| Who owns it | platform team, state access | app teams, through Git |
+| Rollback | revert and re-apply | revert in Git, or one click |
+| Progressive delivery | no | Argo Rollouts, Flagger |
+
+So: Terraform creates the cluster and the cloud dependencies of applications (databases, buckets, IAM roles); GitOps deploys the applications.
+
+## The clean hand-off: bootstrap GitOps
+
+Terraform installs the GitOps controller and points it at a repository; from then on, the controller manages everything else in the cluster:
+
+```hcl
+resource "helm_release" "argocd" {
+  name             = "argo-cd"
+  repository       = "https://argoproj.github.io/argo-helm"
+  chart            = "argo-cd"
+  version          = "7.6.12"
+  namespace        = "argocd"
+  create_namespace = true
+}
+
+resource "kubernetes_manifest" "root_app" {          # "app of apps"
+  manifest = {
+    apiVersion = "argoproj.io/v1alpha1"
+    kind       = "Application"
+    metadata   = { name = "root", namespace = "argocd" }
+    spec = {
+      project = "default"
+      source  = { repoURL = "https://github.com/acme/platform-gitops", path = "clusters/prod", targetRevision = "main" }
+      destination = { server = "https://kubernetes.default.svc", namespace = "argocd" }
+      syncPolicy  = { automated = { prune = true, selfHeal = true } }
+    }
+  }
+  depends_on = [helm_release.argocd]
+}
+```
+
+For Flux, `flux bootstrap` or the `flux` Terraform provider does the same ([Flux](/cicd-tools/flux-cd-in-depth)).
+
+**Passing cloud values to GitOps**: Terraform writes them where the GitOps side can read them, for example a ConfigMap in the cluster, cluster labels or annotations read by Argo CD ApplicationSets (the "GitOps bridge" pattern), or a parameter store read by External Secrets.
+
+## Destroying clusters safely
+
+Destroying a cluster stack while Kubernetes still owns cloud resources leaves orphans: load balancers created by Services, volumes created by PVCs, DNS records created by external-dns. Before destroy:
+
+1. Delete workloads and `LoadBalancer` Services so controllers clean up their cloud resources.
+2. Remove PVCs (or snapshot data you need).
+3. Then destroy add-ons, then the cluster.
+
+Otherwise VPC deletion fails because of leftover load balancers and network interfaces.
+
+<Interview>
+<QA q="Why is configuring the kubernetes provider from a cluster created in the same configuration problematic?" level="hard">
+Provider configuration is needed during plan, but on the first run the cluster does not exist yet, and during replacement or destroy the provider points at a cluster being changed. This causes unreachable cluster errors. Splitting the cluster and its in-cluster resources into separate stacks, with the second reading the cluster through data sources, avoids it.
+</QA>
+<QA q="Should applications be deployed with Terraform?" level="medium">
+Usually not. Applications deploy frequently, need continuous drift correction, live health visibility, self-service for app teams and progressive delivery, which GitOps tools such as Argo CD and Flux provide. Terraform is better for the cluster and the cloud resources applications depend on, plus bootstrapping the GitOps controller.
+</QA>
+<QA q="What should you check before destroying a Kubernetes cluster with Terraform?" level="medium">
+That cloud resources created by Kubernetes controllers, such as load balancers from Services, volumes from PVCs and DNS records from external-dns, are cleaned up first by deleting those Kubernetes objects. Otherwise they are orphaned and block deletion of the VPC.
+</QA>
+</Interview>
+
+<KeyPoints>
+- Terraform suits cloud foundations and clusters; GitOps suits in-cluster add-ons and applications.
+- Configure kubernetes and helm providers with exec-based credentials, and split cluster and in-cluster resources into separate stacks.
+- helm_release is useful for wiring cloud outputs such as IAM roles into add-on charts, but shows limited diffs.
+- kubernetes_manifest needs CRDs to exist at plan time, which forces ordering or stack splits.
+- Bootstrap Argo CD or Flux with Terraform, pass cloud values through a bridge, and clean up Kubernetes-created cloud resources before destroying clusters.
+</KeyPoints>

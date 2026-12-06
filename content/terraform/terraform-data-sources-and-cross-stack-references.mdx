@@ -1,0 +1,194 @@
+---
+title: Data Sources & Cross-Stack References
+description: "Reading existing infrastructure and sharing values between Terraform configurations: data sources and when they are evaluated, looking up AMIs, zones and accounts, terraform_remote_state and its trade-offs, publishing outputs through SSM Parameter Store, Consul or tfe_outputs, stack boundaries and blast radius, and avoiding circular dependencies between stacks."
+difficulty: intermediate
+tags: [terraform, data sources, remote state, outputs, stacks, architecture]
+---
+
+Real infrastructure isn't one giant Terraform configuration. A networking team owns the VPC, a platform team owns the Kubernetes cluster, application teams own their databases. Each **stack** (root module with its own state) needs values from the others: subnet IDs, security groups, cluster endpoints. This lesson covers how to read them safely. Related: [state and backends](/terraform/terraform-state-and-backends), [modules and workspaces](/terraform/terraform-modules-and-workspaces).
+
+## Data sources
+
+A **data source** reads something that already exists, without managing it:
+
+```hcl
+data "aws_caller_identity" "current" {}
+data "aws_region" "current" {}
+
+data "aws_ami" "al2023" {
+  most_recent = true
+  owners      = ["amazon"]
+  filter {
+    name   = "name"
+    values = ["al2023-ami-*-x86_64"]
+  }
+}
+
+data "aws_route53_zone" "main" {
+  name = "acme.dev"
+}
+
+resource "aws_instance" "web" {
+  ami           = data.aws_ami.al2023.id
+  instance_type = "t3.small"
+}
+
+output "account_id" { value = data.aws_caller_identity.current.account_id }
+```
+
+Common uses: the current account and region, the latest image, an existing DNS zone, a KMS key by alias, IAM policy documents (`aws_iam_policy_document` builds JSON with proper escaping), availability zones.
+
+### When are data sources read?
+
+Normally during **plan**. If a data source's arguments depend on a value that isn't known until apply (for example a resource being created in the same run), it's deferred and shows as `<= read (data resources)` in the plan, and anything depending on it becomes "known after apply". That can cascade into surprise replacements, so keep data source inputs to values known at plan time where possible.
+
+### Gotchas
+
+- `most_recent = true` on images means **a new AMI release changes your plan**, possibly replacing instances. Pin the AMI ID in production, or use `ignore_changes = [ami]` and roll images deliberately ([golden images](/devops/immutable-infrastructure-and-golden-images)).
+- A data source that finds **zero or several** matches fails the plan. That's a feature: it stops you from silently using the wrong thing.
+- Data sources need read permissions for the identity running Terraform.
+
+## Sharing values between stacks
+
+### Option 1: terraform_remote_state
+
+Read another stack's outputs directly from its state file:
+
+```hcl
+data "terraform_remote_state" "network" {
+  backend = "s3"
+  config = {
+    bucket = "acme-tfstate"
+    key    = "network/prod/terraform.tfstate"
+    region = "eu-west-1"
+  }
+}
+
+resource "aws_db_subnet_group" "app" {
+  subnet_ids = data.terraform_remote_state.network.outputs.private_subnet_ids
+}
+```
+
+It's simple, but has real downsides:
+
+- Readers need access to the **whole state file**, which can contain secrets.
+- It couples consumers to the producer's backend layout and output names.
+- There's no access control per output.
+
+Acceptable within one team; avoid across team or security boundaries.
+
+### Option 2: publish to a parameter store
+
+The producer writes selected values to a configuration service; consumers read them with ordinary data sources:
+
+```hcl
+# network stack (producer)
+resource "aws_ssm_parameter" "private_subnets" {
+  name  = "/infra/prod/network/private_subnet_ids"
+  type  = "StringList"
+  value = join(",", aws_subnet.private[*].id)
+}
+
+# app stack (consumer)
+data "aws_ssm_parameter" "private_subnets" {
+  name = "/infra/prod/network/private_subnet_ids"
+}
+
+locals {
+  private_subnet_ids = split(",", data.aws_ssm_parameter.private_subnets.value)
+}
+```
+
+Benefits: fine-grained IAM permissions per parameter path, no state access needed, a clear published **contract**, and non-Terraform tools (scripts, CDK, Kubernetes operators) can read the same values. Alternatives: Consul KV, GCP Secret Manager or Runtime Config, Azure App Configuration.
+
+### Option 3: look it up by tags or names
+
+Find resources directly with filters:
+
+```hcl
+data "aws_vpc" "main" {
+  tags = { Name = "prod-main" }
+}
+
+data "aws_subnets" "private" {
+  filter {
+    name   = "vpc-id"
+    values = [data.aws_vpc.main.id]
+  }
+  tags = { Tier = "private" }
+}
+```
+
+No state coupling at all; the contract is a tagging convention. It breaks if someone renames tags, so document and enforce conventions ([policy as code](/cicd-tools/policy-as-code-with-opa-and-kyverno)).
+
+### Option 4: platform features
+
+- **HCP Terraform / Terraform Enterprise:** the `tfe_outputs` data source reads another workspace's outputs with workspace-level permissions, and only outputs (not the full state).
+- **Terraform Stacks** (HCP Terraform) and **Terragrunt dependencies** orchestrate multiple components and pass outputs between them ([Terragrunt](/terraform/terragrunt-and-multi-environment-layouts)).
+
+## Designing stack boundaries
+
+How you split stacks determines **blast radius**, plan speed and ownership.
+
+```text
+foundation      accounts, organisations, IAM baselines        (rarely changes)
+network         VPCs, subnets, transit gateways, DNS zones     (network team)
+platform        EKS/GKE clusters, shared databases, registries (platform team)
+services        per-application resources                      (each app team)
+```
+
+Guidelines:
+
+1. **Split by lifecycle and ownership:** things that change together and are owned by the same team belong together.
+2. **Keep stacks small enough** that plans run in a minute or two and a mistake can't take down everything.
+3. **Dependencies flow one way:** services depend on platform, platform on network. Never the reverse.
+4. **Publish a deliberate interface:** a handful of outputs or parameters, not "read whatever is in my state".
+5. **Separate environments** into separate state (and ideally separate accounts), so a dev change can't touch prod.
+
+## Avoiding circular dependencies
+
+Circular references across stacks (network needs the app's security group, the app needs the network's subnets) mean neither can be applied first. Fixes:
+
+- Move the shared resource to the stack that **owns the relationship** (security groups for an app usually belong in the app stack; the network stack exposes only IDs).
+- Use **separate rules** resources (`aws_vpc_security_group_ingress_rule`) so each stack adds its own rules to a shared group.
+- Introduce a lower-level stack that both depend on.
+
+## Outputs as an API
+
+Treat outputs that other stacks consume like a public API:
+
+```hcl
+output "private_subnet_ids" {
+  description = "Private subnet IDs, one per AZ, for workloads without public IPs."
+  value       = [for s in aws_subnet.private : s.id]
+}
+
+output "db_password" {
+  value     = random_password.db.result
+  sensitive = true          # hidden in CLI output, but still stored in state!
+}
+```
+
+- Add descriptions and keep types stable.
+- Renaming or removing an output is a **breaking change** for consumers: add the new one, migrate consumers, then remove the old one.
+- `sensitive = true` only redacts display. Secrets in outputs are still in state; prefer passing secret **references** (an ARN or secret name) rather than values ([Vault](/cicd-tools/secrets-management-vault)).
+
+<Interview>
+<QA q="What are the risks of terraform_remote_state?" level="medium">
+Consumers need read access to the entire state file of the producer, which may contain secrets, they become coupled to its backend location and output names, and there is no per-output access control. Publishing selected values to a parameter store, using tag lookups or platform features like tfe_outputs avoids these problems.
+</QA>
+<QA q="Why might a data source cause unexpected changes in a plan?" level="medium">
+Data sources are read at plan time and may return different results over time, such as the latest AMI, which changes dependent resources and can force replacements. If a data source depends on values unknown until apply, it is deferred and makes dependent attributes unknown, which can also trigger replacements.
+</QA>
+<QA q="How would you split a large Terraform codebase into stacks?" level="hard">
+Split by ownership and rate of change, for example foundation, network, platform and per-service stacks, with separate state per environment. Keep dependencies flowing one way, expose a small deliberate interface through outputs or a parameter store, and keep each stack small enough for fast plans and a limited blast radius.
+</QA>
+</Interview>
+
+<KeyPoints>
+- Data sources read existing infrastructure such as accounts, images, zones and policy documents, normally during plan.
+- Values that change over time, like the latest AMI, can trigger replacements; pin them in production.
+- Share values between stacks with remote state, a parameter store, tag lookups or platform features, preferring narrow published contracts.
+- Split stacks by ownership and lifecycle with one-way dependencies and separate state per environment.
+- Treat consumed outputs as an API, and pass secret references rather than secret values.
+</KeyPoints>

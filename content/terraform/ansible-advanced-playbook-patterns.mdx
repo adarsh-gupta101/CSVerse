@@ -1,0 +1,256 @@
+---
+title: Advanced Ansible Playbook Patterns
+description: "Writing Ansible that scales and fails safely: idempotency and check mode, handlers and flush points, blocks with rescue and always, rolling updates with serial and max_fail_percentage, delegation and run_once, async tasks and polling, execution strategies, performance tuning with forks, pipelining and fact caching, collections, tags, and debugging techniques."
+difficulty: advanced
+tags: [ansible, automation, configuration management, rolling updates, playbooks]
+---
+
+Basic playbooks install packages and copy files. Production playbooks also **roll changes across hundreds of hosts without downtime**, recover from partial failures, finish in minutes rather than hours and can be run twice without breaking anything. Basics: [Ansible fundamentals](/terraform/ansible-fundamentals), [roles and production](/terraform/ansible-roles-and-production).
+
+## Idempotency and check mode
+
+An **idempotent** task changes something only when needed and reports `changed` only then. Modules like `apt`, `template` and `user` are idempotent by design; `command` and `shell` are not.
+
+```yaml
+- name: Initialise the database once
+  ansible.builtin.command: /opt/app/bin/init-db
+  args:
+    creates: /var/lib/app/.initialised          # skip if this file exists
+
+- name: Check current schema version
+  ansible.builtin.command: /opt/app/bin/schema-version
+  register: schema
+  changed_when: false                           # read-only: never "changed"
+
+- name: Run migrations when behind
+  ansible.builtin.command: /opt/app/bin/migrate
+  when: schema.stdout | int < target_schema
+  register: migrate
+  changed_when: "'applied' in migrate.stdout"
+  failed_when: migrate.rc != 0 and 'already up to date' not in migrate.stderr
+```
+
+**Check mode** (`--check --diff`) previews changes, like a Terraform plan. Make playbooks check-mode friendly: tasks that only gather information should set `check_mode: false` so they still run, and commands that can't be simulated should be skipped with `when: not ansible_check_mode`.
+
+## Handlers
+
+Handlers run **once, at the end of a play** (or at a flush point), only if notified:
+
+```yaml
+tasks:
+  - name: Render nginx config
+    ansible.builtin.template:
+      src: nginx.conf.j2
+      dest: /etc/nginx/nginx.conf
+      validate: nginx -t -c %s                  # refuse to install a broken config
+    notify: Reload nginx
+
+  - name: Apply config changes now, before health checks
+    ansible.builtin.meta: flush_handlers
+
+handlers:
+  - name: Reload nginx
+    ansible.builtin.service: { name: nginx, state: reloaded }
+```
+
+Use `listen` to let several handlers respond to one topic (`notify: restart web stack`). Remember that if a play fails before handlers run, the notification is lost; `--force-handlers` runs them anyway.
+
+## Error handling with blocks
+
+```yaml
+- name: Deploy with rollback
+  block:
+    - name: Switch symlink to new release
+      ansible.builtin.file:
+        src: "/opt/app/releases/{{ release }}"
+        dest: /opt/app/current
+        state: link
+    - name: Restart app
+      ansible.builtin.systemd: { name: app, state: restarted }
+    - name: Wait until healthy
+      ansible.builtin.uri:
+        url: http://localhost:8080/health
+        status_code: 200
+      register: health
+      retries: 20
+      delay: 3
+      until: health.status == 200
+  rescue:
+    - name: Roll back to previous release
+      ansible.builtin.file:
+        src: "/opt/app/releases/{{ previous_release }}"
+        dest: /opt/app/current
+        state: link
+    - ansible.builtin.systemd: { name: app, state: restarted }
+    - ansible.builtin.fail:
+        msg: "Deploy of {{ release }} failed on {{ inventory_hostname }}; rolled back."
+  always:
+    - name: Report result
+      ansible.builtin.debug: { msg: "Deploy finished on {{ inventory_hostname }}" }
+```
+
+`block/rescue/always` is try/catch/finally. Ending `rescue` with `fail` keeps the host marked as failed after cleanup, so the rollout stops.
+
+## Rolling updates
+
+By default a play runs each task on **all hosts** before moving on, which would restart every web server at once. For zero downtime, roll in batches:
+
+```yaml
+- name: Rolling deploy
+  hosts: web
+  serial: [1, "10%", "25%"]          # canary one host, then 10%, then 25% batches
+  max_fail_percentage: 0             # any failure stops the rollout
+  pre_tasks:
+    - name: Drain from load balancer
+      community.aws.elb_target:
+        target_group_arn: "{{ tg_arn }}"
+        target_id: "{{ ec2_id }}"
+        state: absent
+      delegate_to: localhost
+  roles:
+    - app
+  post_tasks:
+    - name: Re-register with load balancer
+      community.aws.elb_target:
+        target_group_arn: "{{ tg_arn }}"
+        target_id: "{{ ec2_id }}"
+        state: present
+      delegate_to: localhost
+```
+
+`serial` takes a number, a percentage or a list for ramping batch sizes. Combined with draining, health checks and `max_fail_percentage`, this is a proper rolling deployment ([deployment strategies](/cicd-tools/deployment-strategies-and-release-engineering)).
+
+## Delegation and run_once
+
+- `delegate_to: host` runs a task on another machine **on behalf of** the current host (load balancer APIs, DNS updates, database servers).
+- `run_once: true` runs a task a single time for the whole batch (database migrations, notifications), usually combined with `delegate_to`.
+- `local_action` is shorthand for delegating to the control node.
+
+```yaml
+- name: Run migrations once per deploy
+  ansible.builtin.command: /opt/app/bin/migrate
+  run_once: true
+  delegate_to: "{{ groups['web'][0] }}"
+```
+
+## Async tasks
+
+Long operations (package upgrades, large downloads, backups) can exceed SSH timeouts or serialise unnecessarily. Run them asynchronously and poll:
+
+```yaml
+- name: Start full system upgrade
+  ansible.builtin.apt: { upgrade: dist, update_cache: true }
+  async: 3600                    # allow up to an hour
+  poll: 0                        # fire and forget
+  register: upgrade_job
+
+- name: Do other work meanwhile …
+  ansible.builtin.debug: { msg: "…" }
+
+- name: Wait for upgrade to finish
+  ansible.builtin.async_status:
+    jid: "{{ upgrade_job.ansible_job_id }}"
+  register: job
+  until: job.finished
+  retries: 120
+  delay: 30
+```
+
+## Execution strategies
+
+| Strategy | Behaviour |
+|---|---|
+| `linear` (default) | every host finishes task N before any starts task N+1 |
+| `free` | each host runs through tasks as fast as it can |
+| `host_pinned` | like free, but keeps a host on the same worker |
+| `debug` | interactive debugger on failure |
+
+`free` speeds up heterogeneous fleets when tasks don't need to stay in lockstep; avoid it when ordering between hosts matters.
+
+## Performance tuning
+
+Large inventories make slow playbooks painful. In `ansible.cfg`:
+
+```ini
+[defaults]
+forks = 50                         # parallel hosts (default 5!)
+gathering = smart                  # gather facts only when not cached
+fact_caching = jsonfile            # or redis
+fact_caching_connection = ~/.ansible/facts
+fact_caching_timeout = 7200
+callbacks_enabled = ansible.posix.profile_tasks   # show slowest tasks
+
+[ssh_connection]
+pipelining = True                  # fewer SSH round trips (needs no requiretty in sudoers)
+ssh_args = -o ControlMaster=auto -o ControlPersist=60s
+```
+
+Other wins:
+
+- `gather_facts: false` for plays that don't need facts, or `gather_subset: [network]`.
+- Pass lists to package modules (`name: [nginx, git, curl]`) instead of looping one package at a time.
+- Use **Mitogen**-style or connection plugins only if you've measured the need.
+- Avoid `shell` loops that run hundreds of SSH round trips; push a script once instead.
+
+## Collections and content organisation
+
+Modern Ansible ships modules in **collections** (`amazon.aws`, `community.general`, `kubernetes.core`). Pin them:
+
+```yaml
+# collections/requirements.yml
+collections:
+  - name: amazon.aws
+    version: ">=8.0.0,<9.0.0"
+  - name: community.general
+    version: 9.4.0
+```
+
+```bash
+ansible-galaxy collection install -r collections/requirements.yml
+```
+
+Use fully qualified collection names (`ansible.builtin.copy`) everywhere; ansible-lint enforces it. **Execution environments** (container images built with `ansible-builder`) bundle Ansible, collections and Python dependencies so every run uses identical tooling.
+
+## Tags and limits
+
+```bash
+ansible-playbook site.yml --tags nginx                 # only tasks tagged nginx
+ansible-playbook site.yml --skip-tags slow
+ansible-playbook site.yml --limit 'web:&eu'            # web hosts that are also in eu
+ansible-playbook site.yml --limit @site.retry          # rerun failed hosts
+ansible-playbook site.yml --start-at-task "Restart app"
+```
+
+Tag roles and tasks deliberately (`always` and `never` are special tags). Overusing tags makes it easy to skip something essential.
+
+## Debugging
+
+```bash
+ansible-playbook site.yml -vvv                 # connection and module details
+ansible-playbook site.yml --step               # confirm each task
+ansible -m ansible.builtin.setup web1 -a 'filter=ansible_distribution*'   # inspect facts
+ansible-inventory --graph                      # see groups and hosts
+ansible-inventory --host web1                  # see merged variables for a host
+```
+
+`ansible.builtin.debug: var=hostvars[inventory_hostname]` shows every variable a host sees. Most "wrong value" bugs are **variable precedence** surprises: extra vars beat everything, then task and block vars, then host facts and host_vars, then group_vars, then role defaults (the weakest). Put tunables in role `defaults/` and environment specifics in `group_vars/`.
+
+<Interview>
+<QA q="How do you make an Ansible command or shell task idempotent?" level="medium">
+Use creates or removes arguments to skip when a marker exists, guard it with when conditions based on registered checks, and set changed_when and failed_when from the command output so it only reports changes when something actually changed. Prefer purpose-built idempotent modules where they exist.
+</QA>
+<QA q="How would you do a zero-downtime rolling deployment with Ansible?" level="hard">
+Use serial to update hosts in batches, starting with a single canary, and max_fail_percentage to stop on failure. For each batch, drain hosts from the load balancer with delegated tasks, deploy and restart, wait for health checks, then re-register them, wrapping the deploy in block and rescue to roll back failed hosts.
+</QA>
+<QA q="What are the most effective ways to speed up Ansible runs?" level="medium">
+Increase forks, enable SSH pipelining and ControlPersist, cache facts or disable fact gathering where unnecessary, pass lists to package modules instead of looping, avoid many small shell round trips, use the free strategy where lockstep is not needed, and profile tasks to find the slowest ones.
+</QA>
+</Interview>
+
+<KeyPoints>
+- Make tasks idempotent with creates, when, changed_when and failed_when, and keep playbooks usable in check and diff mode.
+- Handlers run once per play when notified; flush them when later tasks depend on the change.
+- block, rescue and always give try, catch and finally semantics for rollbacks.
+- serial batches, max_fail_percentage, delegation and run_once enable safe rolling deployments.
+- Tune performance with forks, pipelining and fact caching, pin collections, and debug with verbosity and inventory inspection.
+</KeyPoints>

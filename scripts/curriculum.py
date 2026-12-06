@@ -283,9 +283,11 @@ track("containers", "Docker & Kubernetes", "Docker from CLI to container interna
 track("terraform", "Terraform & Ansible", "Infrastructure as code: Terraform workflow, state, modules, CI pipelines, and Ansible configuration management.",
   "Provision and configure infrastructure as code. Terraform fundamentals, remote state and drift, modules and repository layout, production CI/CD with policy and testing, plus Ansible playbooks, roles, Jinja2, vault and dynamic inventory, a hands-on AWS project and interview prep.",
   "cog", "#7c3aed", "Web & Cloud", 14.3, [
-  ("Terraform Core", ["terraform-basics", "hcl-language-deep-dive", "terraform-state-and-backends", "terraform-modules-and-workspaces"]),
-  ("Terraform in Production", ["terraform-in-practice", "terraform-import-refactoring-and-state-surgery", "terraform-testing-security-and-policy", "terraform-aws-hands-on-project"]),
-  ("Ansible", ["ansible-fundamentals", "ansible-roles-and-production", "ansible-templates-vault-and-dynamic-inventory"]),
+  ("Terraform Core", ["terraform-basics", "hcl-language-deep-dive", "terraform-providers-and-resource-lifecycle", "terraform-state-and-backends", "terraform-modules-and-workspaces", "terraform-data-sources-and-cross-stack-references"]),
+  ("Terraform in Production", ["terraform-in-practice", "terraform-import-refactoring-and-state-surgery", "terraform-testing-security-and-policy", "terraform-drift-and-day-2-operations", "infracost-and-infrastructure-cost-control", "terraform-aws-hands-on-project"]),
+  ("Terraform at Scale", ["terragrunt-and-multi-environment-layouts", "terraform-for-azure-and-gcp", "terraform-with-kubernetes-and-helm", "writing-a-custom-terraform-provider"]),
+  ("Beyond Terraform", ["opentofu-cdktf-and-pulumi", "crossplane-and-kubernetes-native-iac", "packer-and-image-pipelines"]),
+  ("Ansible", ["ansible-fundamentals", "ansible-roles-and-production", "ansible-templates-vault-and-dynamic-inventory", "ansible-advanced-playbook-patterns", "ansible-testing-with-molecule-and-lint"]),
   ("Interview Prep", ["terraform-and-ansible-interview-questions"]),
 ])
 
