@@ -1,0 +1,126 @@
+---
+title: Distributed Locks, Leases & Fencing Tokens
+description: Mutual exclusion across machines — why naive locks fail under GC pauses and partitions, leases with expiry, fencing tokens, ZooKeeper and etcd lock recipes, the Redlock debate, and designing so a lock is only an optimisation.
+difficulty: advanced
+tags: [distributed lock, lease, fencing token, zookeeper, etcd, redlock, redis, mutual exclusion, process pause]
+---
+
+A **distributed lock** ensures that only one process at a time performs some action: processing a job, writing a file, acting as leader. It sounds simple, but locks across machines must survive crashes (who releases the lock?) and pauses (does the holder know it lost the lock?).
+
+There are two reasons to lock:
+
+- **Efficiency**: avoid duplicate work. An occasional double execution is tolerable.
+- **Correctness**: two holders would corrupt data. Here the lock must be truly safe, which is much harder.
+
+## Leases: locks that expire
+
+If a lock holder crashes, the lock must not be held forever, so locks are granted as **leases** with a time-to-live. The holder must renew the lease before it expires, or the lock is released automatically.
+
+```
+acquire(lock, ttl=10s) -> granted until T+10
+... work ...
+renew before expiry or lose it
+```
+
+## The process-pause problem
+
+Leases introduce a deadly race:
+
+```
+Client 1 acquires lease (expires at T+10)
+Client 1 enters a 15 s stop-the-world GC pause
+T+10: lease expires, Client 2 acquires it, writes to storage
+Client 1 wakes up, believes it still holds the lock, writes to storage -> corruption
+```
+
+Checking the lease before writing does not help, because the pause can happen between the check and the write. Pauses come from GC, VM migration, page faults on swapped memory, `SIGSTOP`, disk I/O stalls and clock jumps ([Why Distributed Is Hard](/distributed-systems/why-distributed-is-hard)). **A node cannot trust its own sense of time to know it still holds a lease.**
+
+## Fencing tokens
+
+The fix: the lock service returns a **monotonically increasing token** with each grant, and the **protected resource** rejects any request carrying a token older than the highest it has seen.
+
+```
+Client 1 acquires lock -> token 33, pauses
+Client 2 acquires lock -> token 34, writes with token 34 (storage records max=34)
+Client 1 wakes, writes with token 33 -> storage rejects: 33 < 34
+```
+
+- Sources of tokens: ZooKeeper's `zxid` or znode version, the etcd revision of the lock key, or a Raft term or epoch.
+- The resource must check tokens itself. For example, a database conditional update: `UPDATE ... WHERE fencing_token < :t`, or object storage conditional writes. If the resource cannot check tokens, the lock cannot guarantee correctness.
+- The same idea, **epochs or generation numbers**, prevents split-brain leaders ([Replication Strategies](/distributed-systems/replication-strategies)): Kafka controller epochs and Raft terms.
+
+## Lock services built on consensus
+
+### ZooKeeper recipe
+
+1. Create an **ephemeral sequential** znode `/locks/job-0000000042`. Ephemeral nodes disappear when the client's session dies.
+2. List the children. If yours has the lowest sequence number, you hold the lock.
+3. Otherwise, **watch the next-lower node only**, to avoid a herd effect, and wait for it to be deleted.
+4. Use the znode's sequence number or `zxid` as the fencing token.
+
+Session expiry, detected through heartbeats, releases locks of dead clients. Curator's `InterProcessMutex` implements this recipe.
+
+### etcd
+
+- Create a key attached to a **lease** (`etcdctl lock`, or the `concurrency.Mutex` client). Keys with lower creation revision hold the lock.
+- The key's **revision** is a natural fencing token.
+- Transactions (`If(compare).Then(...)`) give atomic compare-and-set.
+- Kubernetes leader election uses a Lease object with `holderIdentity` and renew time, and controllers step down if they fail to renew.
+
+These services are **linearizable** because they are backed by Raft or Zab ([Consensus & Raft](/distributed-systems/consensus-and-raft)).
+
+## Redis locks and the Redlock debate
+
+Single-instance Redis lock:
+
+```
+SET lock:job123 <random-uuid> NX PX 30000        # acquire if absent, 30 s TTL
+-- release only if we still own it (atomic Lua script)
+if redis.call("GET", KEYS[1]) == ARGV[1] then return redis.call("DEL", KEYS[1]) else return 0 end
+```
+
+The random value prevents deleting someone else's lock after yours expired. This is fine for **efficiency locks**, but a Redis failover with async replication can lose the lock ([Redis in Depth](/databases/redis-in-depth)).
+
+**Redlock** acquires the lock on a majority of N independent Redis masters within a time bound. Martin Kleppmann's critique: it depends on bounded clock drift, network delay and process pauses, which real systems violate, and it does not produce fencing tokens. Antirez replied that the timing assumptions are reasonable in practice. The practical takeaway:
+
+- For **efficiency**: a single Redis lock is fine, and Redlock is overkill.
+- For **correctness**: use a consensus-based service (ZooKeeper, etcd, Consul) **plus fencing tokens checked by the resource**, or a database transaction.
+
+## Alternatives to locks
+
+Often you can avoid distributed locks entirely:
+
+- **Database transactions and row locks**: `SELECT ... FOR UPDATE`, or `SKIP LOCKED` for job queues ([Transactions & Concurrency](/databases)).
+- **Optimistic concurrency**: version columns with `UPDATE ... WHERE version = :v`, or compare-and-set in etcd or DynamoDB conditional writes.
+- **Single-writer partitioning**: route all operations for an entity to one partition consumer, as in Kafka partitions or actor models ([Message Queues](/system-design/message-queues)).
+- **Idempotent operations**: duplicates become harmless ([Exactly-Once & Idempotency](/distributed-systems/exactly-once-idempotency-and-delivery-semantics)).
+- **Unique constraints**: let the database reject the second insert.
+
+## Design checklist
+
+- Is this an efficiency lock or a correctness lock?
+- What happens if two holders run concurrently? If that is unacceptable, use **fencing**.
+- Choose TTLs longer than expected work plus pauses. Renew in a background thread, and stop work promptly if renewal fails.
+- Release locks in `finally` blocks, but rely on TTL for crash safety.
+- Avoid holding locks across slow external calls.
+- Monitor lock contention, wait time and expired-while-held events.
+
+<KeyPoints>
+- Distributed locks are leases: they must expire so crashed holders do not block forever.
+- Process pauses and clock issues mean a holder may act after its lease expired; it cannot detect this itself.
+- Fencing tokens (monotonic numbers checked by the resource) make expired holders' writes harmless.
+- Use consensus-backed services (ZooKeeper, etcd) for correctness locks; Redis locks are fine for efficiency.
+- Often better: transactions, optimistic concurrency, single-writer partitioning or idempotency instead of locks.
+</KeyPoints>
+
+<Interview>
+<QA q="Why isn't a lease with a TTL enough to guarantee mutual exclusion?" level="hard">
+The holder may pause (GC, VM suspension) after checking its lease, wake after expiry while another client holds the lock, and still perform its write. Both clients act as holder. The storage system must reject stale holders using fencing tokens.
+</QA>
+<QA q="How do you implement a lock with ZooKeeper?" level="medium">
+Create an ephemeral sequential znode under the lock path. If it has the lowest sequence number you own the lock; otherwise watch the immediately preceding znode and re-check when it is deleted. Session expiry deletes ephemeral nodes, releasing the locks of crashed clients. The sequence number or zxid can serve as a fencing token.
+</QA>
+<QA q="When is a Redis SET NX PX lock acceptable?" level="medium">
+When the lock only prevents duplicate work and an occasional overlap is harmless, such as avoiding two workers recomputing a cache. It is not safe for correctness under failover or pauses, because replication is async and it provides no fencing token.
+</QA>
+</Interview>

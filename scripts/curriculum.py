@@ -131,8 +131,10 @@ track("distributed-systems", "Distributed Systems", "Consistency, consensus, clo
   "waypoints", "#a855f7", "Systems", 11, [
   ("Foundations", ["why-distributed-is-hard", "cap-and-pacelc", "consistency-models"]),
   ("Time & Agreement", ["clocks-and-ordering", "consensus-and-raft", "leader-election-and-coordination"]),
-  ("Data", ["distributed-transactions", "crdts-and-eventual-consistency", "stream-processing"]),
-  ("Hands-On", ["replication-and-failure-lab"]),
+  ("Replication & Partitioning", ["replication-strategies", "quorums-and-leaderless-replication", "partitioning-and-rebalancing", "multi-region-and-geo-distribution"]),
+  ("Agreement in Depth", ["paxos-and-its-variants", "byzantine-fault-tolerance-and-blockchains", "failure-detection-gossip-and-membership", "distributed-locks-leases-and-fencing"]),
+  ("Data", ["distributed-transactions", "exactly-once-idempotency-and-delivery-semantics", "crdts-and-eventual-consistency", "distributed-snapshots-and-global-state", "stream-processing", "batch-processing-mapreduce-and-spark"]),
+  ("Practice", ["distributed-systems-case-studies", "testing-and-verifying-distributed-systems", "replication-and-failure-lab", "distributed-systems-interview-questions"]),
 ])
 
 track("java", "Java", "The complete Java guide — syntax to the JVM, collections, streams, concurrency, tooling and interviews.",
@@ -317,8 +319,11 @@ track("infra-internals", "Data Systems Internals", "How Redis, Kafka, Postgres, 
 track("architecture", "Software Architecture", "Clean architecture, DDD, microservices, API design, gRPC and GraphQL.",
   "How to structure larger systems: layered, hexagonal and clean architecture, domain-driven design, monolith versus microservices and their patterns, API design, gRPC and Protocol Buffers, and GraphQL.",
   "blocks", "#0ea5e9", "Engineering Practice", 23.5, [
-  ("Structure", ["layered-hexagonal-and-clean-architecture", "domain-driven-design", "monolith-vs-microservices"]),
-  ("Services & APIs", ["microservices-patterns", "api-design-best-practices", "grpc-and-protobuf", "graphql-fundamentals"]),
+  ("Thinking Like an Architect", ["architecture-characteristics-and-tradeoffs", "architecture-decision-records-and-c4", "cloud-native-and-twelve-factor"]),
+  ("Structure", ["layered-hexagonal-and-clean-architecture", "domain-driven-design", "modular-monolith", "monolith-vs-microservices"]),
+  ("Services & Data", ["microservices-patterns", "data-management-in-microservices", "event-driven-architecture-and-event-sourcing", "serverless-architecture"]),
+  ("APIs & Integration", ["api-design-best-practices", "grpc-and-protobuf", "graphql-fundamentals", "realtime-apis-websockets-sse-and-webhooks", "api-gateway-bff-and-service-mesh"]),
+  ("Evolution & Interviews", ["legacy-modernization-and-strangler-fig", "architecture-interview-questions"]),
 ])
 
 track("career", "Career & Interview Toolkit", "Interview strategy, behavioural answers, CS fundamentals Q&A, offers and growth.",
