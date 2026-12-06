@@ -36,6 +36,9 @@ track("algorithms", "Algorithms", "Complexity, sorting, searching, greedy, DP, g
   ("Techniques", ["divide-and-conquer", "greedy", "dynamic-programming", "dp-classics", "backtracking"]),
   ("Graph Algorithms", ["graph-traversal", "shortest-paths", "minimum-spanning-trees", "topological-sort-and-scc", "network-flow"]),
   ("Strings, Bits & Math", ["string-algorithms", "bit-manipulation", "number-theory"]),
+  ("Dynamic Programming Handbook", ["dp-handbook-foundations-and-javascript-mechanics", "dp-handbook-linear-and-kadane-patterns", "dp-handbook-knapsack-patterns", "dp-handbook-lis-patterns", "dp-handbook-grid-patterns", "dp-handbook-string-and-palindrome-patterns", "dp-handbook-interval-and-state-machine-patterns", "dp-handbook-tree-bitmask-and-digit-patterns", "dp-handbook-probability-counting-and-graph-patterns", "dp-handbook-optimization-techniques", "dp-handbook-recognition-debugging-and-interview-playbook"]),
+  ("Greedy Handbook", ["greedy-handbook-theory-and-toolkit", "greedy-handbook-sort-pair-and-interval-patterns", "greedy-handbook-heap-and-regret-patterns", "greedy-handbook-scan-stack-and-counting-patterns", "greedy-handbook-strings-bits-games-and-construction", "greedy-handbook-comparators-and-tree-greedy", "greedy-handbook-graph-greedy-and-classical-canon", "greedy-handbook-hybrids-and-failure-gallery", "greedy-handbook-interview-playbook-and-drills"]),
+  ("Trees & Graphs Handbook", ["tree-patterns-handbook", "graph-traversal-patterns-handbook", "weighted-graph-and-connectivity-patterns-handbook"]),
 ])
 
 track("patterns", "Coding Patterns", "The 20+ patterns behind nearly every coding-interview question.",
