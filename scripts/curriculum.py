@@ -308,9 +308,9 @@ track("aws", "AWS", "EC2, S3, Lambda, VPC, IAM, DynamoDB, RDS and how to archite
 track("c", "C Programming", "Pointers, memory, structs, the preprocessor, system calls and undefined behaviour.",
   "C from first principles: compilation, types, pointers and arrays, strings, dynamic memory, structs and unions, the preprocessor and build tools, file and system-call I/O, and the undefined behaviour and debugging skills that systems work demands.",
   "chip", "#64748b", "Languages & Runtimes", 16.1, [
-  ("The Language", ["c-basics-and-compilation", "pointers-and-arrays", "strings-and-memory-layout", "dynamic-memory-and-leaks"]),
-  ("Building Real Programs", ["structs-unions-and-bitfields", "c-preprocessor-and-build", "file-io-and-system-calls", "undefined-behavior-and-debugging"]),
-  ("Systems in C", ["data-structures-in-c", "c-concurrency-pthreads-and-sockets", "c-interview-questions"]),
+  ("The Language", ["c-basics-and-compilation", "integers-and-floating-point-in-depth", "pointers-and-arrays", "multidimensional-arrays-and-matrices", "strings-and-memory-layout", "dynamic-memory-and-leaks", "storage-classes-scope-and-linkage", "const-volatile-restrict-and-qualifiers"]),
+  ("Building Real Programs", ["structs-unions-and-bitfields", "function-pointers-callbacks-and-dispatch-tables", "c-preprocessor-and-build", "how-linking-works-symbols-and-elf", "c-standard-library-tour", "error-handling-patterns-in-c", "variadic-functions-and-generic-programming-in-c", "file-io-and-system-calls", "undefined-behavior-and-debugging", "testing-static-analysis-and-fuzzing-c"]),
+  ("Systems in C", ["bit-manipulation-techniques-in-c", "data-structures-in-c", "custom-allocators-arenas-and-pools", "c-concurrency-pthreads-and-sockets", "secure-c-coding-and-cert-rules", "modern-c-c11-to-c23", "c-interview-questions"]),
 ])
 
 track("cpp", "C++", "RAII, move semantics, templates, the STL, concurrency and modern C++.",
