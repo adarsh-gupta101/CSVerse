@@ -1,0 +1,195 @@
+---
+title: "Design a Notification Service"
+description: LLD walkthrough for a multi-channel notification system — channel strategies, templates, user preferences, priority and retries, observer and chain of responsibility, rate limiting, and extensions, with Java code.
+difficulty: intermediate
+tags: [lld, notifications, strategy, observer, chain of responsibility, retries, templates, low level design]
+---
+
+A broad OOP question: many channels, user preferences, reliability and extensibility. It shows whether you can combine several patterns without over-engineering.
+
+## Requirements
+
+- Send **email, SMS, push** (and later Slack/WhatsApp) notifications.
+- Notifications are created from **templates** with parameters.
+- Users have **preferences**: opt-out per channel and per category, quiet hours.
+- **Priority** levels (critical bypasses quiet hours); **retry** with backoff on failures; avoid duplicate sends (**idempotency**).
+- Extensible to new channels and new rules without editing core code.
+- Auditable status per notification.
+
+## Entities and patterns
+
+| Concept | Pattern / role |
+|---|---|
+| `Channel` + `EmailSender`, `SmsSender`, `PushSender` | **Strategy** (interchangeable senders), **Factory/registry** to select |
+| `Notification`, `Template` | value objects; template renders text from parameters |
+| `UserPreferences` | per-user rules, consulted before sending |
+| `Filter` chain (preferences, quiet hours, rate limit, dedupe) | **Chain of Responsibility** |
+| `NotificationService` | facade orchestrating the flow |
+| `DeliveryListener` | **Observer** for status/audit/metrics |
+| Retry executor | queue with exponential backoff |
+
+## Code
+
+```java
+import java.time.*;
+import java.util.*;
+import java.util.concurrent.*;
+
+enum ChannelType { EMAIL, SMS, PUSH }
+enum Priority { LOW, NORMAL, CRITICAL }
+enum Status { PENDING, SENT, FAILED, SKIPPED }
+
+record Notification(String id, String userId, String category, Priority priority,
+                    Map<ChannelType, String> body) {}
+
+interface ChannelSender {
+    ChannelType type();
+    void send(String userId, String message) throws Exception;     // throws on failure
+}
+
+class EmailSender implements ChannelSender {
+    public ChannelType type() { return ChannelType.EMAIL; }
+    public void send(String userId, String msg) { /* call SMTP/SES */ }
+}
+class SmsSender implements ChannelSender {
+    public ChannelType type() { return ChannelType.SMS; }
+    public void send(String userId, String msg) { /* call SMS gateway */ }
+}
+
+class Template {
+    private final String pattern;
+    Template(String pattern) { this.pattern = pattern; }
+    String render(Map<String, String> params) {
+        String out = pattern;
+        for (var e : params.entrySet()) out = out.replace("{{" + e.getKey() + "}}", e.getValue());
+        return out;
+    }
+}
+
+class UserPreferences {
+    private final Set<ChannelType> enabled = EnumSet.allOf(ChannelType.class);
+    private final Set<String> mutedCategories = new HashSet<>();
+    LocalTime quietStart = LocalTime.of(22, 0), quietEnd = LocalTime.of(7, 0);
+    boolean allows(ChannelType c, String category) { return enabled.contains(c) && !mutedCategories.contains(category); }
+    boolean inQuietHours(LocalTime now) {
+        return quietStart.isAfter(quietEnd) ? (now.isAfter(quietStart) || now.isBefore(quietEnd))
+                                            : (now.isAfter(quietStart) && now.isBefore(quietEnd));
+    }
+    void disable(ChannelType c) { enabled.remove(c); }
+    void mute(String category) { mutedCategories.add(category); }
+}
+
+/** Chain of responsibility: each filter can veto a send with a reason. */
+interface SendFilter { Optional<String> veto(Notification n, ChannelType c, UserPreferences p); }
+
+class PreferenceFilter implements SendFilter {
+    public Optional<String> veto(Notification n, ChannelType c, UserPreferences p) {
+        return p.allows(c, n.category()) ? Optional.empty() : Optional.of("user opted out");
+    }
+}
+class QuietHoursFilter implements SendFilter {
+    private final Clock clock;
+    QuietHoursFilter(Clock clock) { this.clock = clock; }
+    public Optional<String> veto(Notification n, ChannelType c, UserPreferences p) {
+        if (n.priority() == Priority.CRITICAL) return Optional.empty();
+        return p.inQuietHours(LocalTime.now(clock)) ? Optional.of("quiet hours") : Optional.empty();
+    }
+}
+class DedupeFilter implements SendFilter {
+    private final Set<String> seen = ConcurrentHashMap.newKeySet();
+    public Optional<String> veto(Notification n, ChannelType c, UserPreferences p) {
+        return seen.add(n.id() + ":" + c) ? Optional.empty() : Optional.of("duplicate");
+    }
+}
+
+interface DeliveryListener { void onStatus(String notificationId, ChannelType c, Status s, String detail); }
+
+class NotificationService {
+    private final Map<ChannelType, ChannelSender> senders = new EnumMap<>(ChannelType.class);
+    private final List<SendFilter> filters;
+    private final Map<String, UserPreferences> prefs;
+    private final List<DeliveryListener> listeners = new CopyOnWriteArrayList<>();
+    private final ScheduledExecutorService pool = Executors.newScheduledThreadPool(4);
+    private static final int MAX_ATTEMPTS = 4;
+
+    NotificationService(List<ChannelSender> list, List<SendFilter> filters, Map<String, UserPreferences> prefs) {
+        list.forEach(s -> senders.put(s.type(), s));
+        this.filters = filters; this.prefs = prefs;
+    }
+    void addListener(DeliveryListener l) { listeners.add(l); }
+
+    void notify(Notification n) {
+        UserPreferences p = prefs.computeIfAbsent(n.userId(), u -> new UserPreferences());
+        for (var entry : n.body().entrySet()) {
+            ChannelType c = entry.getKey();
+            Optional<String> veto = filters.stream().map(f -> f.veto(n, c, p)).flatMap(Optional::stream).findFirst();
+            if (veto.isPresent()) { emit(n.id(), c, Status.SKIPPED, veto.get()); continue; }
+            attempt(n, c, entry.getValue(), 1);
+        }
+    }
+
+    private void attempt(Notification n, ChannelType c, String message, int attempt) {
+        pool.submit(() -> {
+            try {
+                senders.get(c).send(n.userId(), message);
+                emit(n.id(), c, Status.SENT, "attempt " + attempt);
+            } catch (Exception e) {
+                if (attempt >= MAX_ATTEMPTS) { emit(n.id(), c, Status.FAILED, e.getMessage()); return; }
+                long delayMs = (long) (200 * Math.pow(2, attempt)) + ThreadLocalRandom.current().nextInt(100); // backoff + jitter
+                pool.schedule(() -> attempt(n, c, message, attempt + 1), delayMs, TimeUnit.MILLISECONDS);
+            }
+        });
+    }
+    private void emit(String id, ChannelType c, Status s, String d) { listeners.forEach(l -> l.onStatus(id, c, s, d)); }
+}
+```
+
+Usage:
+
+```java
+var svc = new NotificationService(List.of(new EmailSender(), new SmsSender()),
+        List.of(new PreferenceFilter(), new QuietHoursFilter(Clock.systemDefaultZone()), new DedupeFilter()),
+        new ConcurrentHashMap<>());
+svc.addListener((id, c, s, d) -> System.out.println(id + " " + c + " " + s + " " + d));
+String text = new Template("Hi {{name}}, your order {{order}} shipped").render(Map.of("name", "Asha", "order", "#42"));
+svc.notify(new Notification("n1", "u1", "orders", Priority.NORMAL, Map.of(ChannelType.EMAIL, text, ChannelType.SMS, text)));
+```
+
+## Design decisions to discuss
+
+- **Strategy per channel** isolates provider code; adding Slack = one new class and a registry entry.
+- **Filter chain** keeps business rules (preferences, quiet hours, rate limits, dedupe) separate and composable; new rules do not change the service.
+- **Observer** for delivery status feeds audit logs, metrics and user-visible history.
+- **Retries with exponential backoff and jitter**; send asynchronously so one slow provider does not block callers.
+- **Idempotency key** (`notificationId:channel`) prevents duplicates when retries or upstream callers repeat.
+- **Priority**: critical alerts bypass quiet hours and can use a separate high-priority queue.
+- Separate **what to send** (template + data) from **how** (channel) and **whether** (filters).
+
+## Scaling this beyond one process
+
+Put a **durable queue** (Kafka/SQS) between `notify()` and the senders, with per-channel consumer groups, a **dead-letter queue** for permanent failures, provider **rate limits and circuit breakers**, **fallback** channels (SMS if push fails), batching/digests, and a template service with localisation. See [Design a Notification System](/system-design/design-notification-system) for the architecture view and [Rate Limiting](/system-design/rate-limiting).
+
+## Extensions
+
+- **Scheduled / delayed** notifications (a delay queue or timing wheel).
+- **Localisation** and per-user timezone-aware quiet hours.
+- **Digest/batching** (collapse 20 "like" notifications into one).
+- **Template versioning** and A/B variants; **unsubscribe links** and compliance (CAN-SPAM, GDPR).
+- **Delivery receipts / callbacks** from providers updating status.
+
+<KeyPoints>
+- Strategy per channel, chain of filters for rules, observer for delivery status.
+- Separate content (templates), eligibility (preferences and filters) and transport (senders).
+- Make sends asynchronous with bounded retries, exponential backoff and jitter.
+- Use idempotency keys to prevent duplicates; critical priority bypasses quiet hours.
+- At scale, add durable queues, DLQs, circuit breakers and fallbacks.
+</KeyPoints>
+
+<Interview>
+<QA q="Which design patterns fit and why?" level="medium">
+Strategy for interchangeable channel senders, Chain of Responsibility for composable pre-send rules, Observer for status events, Factory/registry to select senders, and Template Method or a template engine for message rendering. Each isolates a reason to change.
+</QA>
+<QA q="How do you avoid sending duplicates during retries?" level="medium">
+Give each notification (and channel) a stable idempotency key, record sends in a store with a unique constraint or atomic set-if-absent, and have providers deduplicate by that key where supported. Retries reuse the same key so repeated attempts are harmless.
+</QA>
+</Interview>

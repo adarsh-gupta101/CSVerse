@@ -68,6 +68,8 @@ track("lld", "Low-Level Design", "Object-oriented design interviews: a framework
   ("State & Strategy Problems", ["design-parking-lot", "design-vending-machine", "design-atm"]),
   ("Scheduling & Booking", ["design-elevator-system", "design-bookmyshow", "design-library-management"]),
   ("Algorithms in Design", ["design-splitwise", "design-tic-tac-toe-and-chess", "design-logger-and-rate-limiter"]),
+  ("More Classic Problems", ["design-snake-and-ladder", "design-file-system", "design-text-editor-with-undo-redo"]),
+  ("Domain-Rich Systems", ["design-notification-service", "design-food-delivery-system", "design-order-matching-engine"]),
 ])
 
 track("system-design", "System Design", "Scale from one server to millions of users. Building blocks and case studies.",
@@ -97,7 +99,8 @@ track("os", "Operating Systems", "Processes, threads, scheduling, memory, file s
   ("Processes & Threads", ["processes", "threads", "cpu-scheduling", "inter-process-communication"]),
   ("Concurrency", ["synchronization", "classic-sync-problems", "deadlocks"]),
   ("Memory", ["memory-management", "paging-and-virtual-memory", "page-replacement"]),
-  ("Storage & I/O", ["file-systems", "io-systems-and-disks"]),
+  ("Unix in Practice", ["signals-pipes-and-the-unix-process-model", "memory-allocators-malloc-and-slab"]),
+  ("Storage & I/O", ["file-systems", "io-systems-and-disks", "mmap-page-cache-and-file-io", "io-multiplexing-select-epoll-and-io-uring"]),
   ("Modern OS", ["virtualization-and-containers", "linux-internals"]),
 ])
 
@@ -106,18 +109,21 @@ track("networks", "Computer Networks", "From cables to HTTP/3: how data crosses 
   "network", "#0891b2", "Systems", 9, [
   ("Foundations", ["how-the-internet-works", "osi-and-tcp-ip-models"]),
   ("Lower Layers", ["physical-and-data-link", "ip-addressing-and-subnetting", "routing"]),
-  ("Transport", ["tcp", "udp-and-quic", "congestion-control"]),
-  ("Application Layer", ["dns", "http", "https-and-tls", "websockets-and-realtime", "what-happens-when-you-type-a-url"]),
+  ("Transport", ["tcp", "udp-and-quic", "congestion-control", "tcp-internals-tuning-and-troubleshooting", "sockets-programming-and-server-architectures"]),
+  ("Application Layer", ["dns", "http", "http2-http3-and-modern-web-protocols", "https-and-tls", "websockets-and-realtime", "what-happens-when-you-type-a-url"]),
+  ("The Wider Internet", ["bgp-and-internet-routing", "nat-vpn-firewalls-and-overlay-networks"]),
   ("Operations", ["network-security-basics", "network-tools"]),
 ])
 
 track("databases", "Databases", "SQL, indexing, transactions, isolation, NoSQL, replication and sharding.",
   "Relational databases from the ground up — the relational model, SQL from basics to window functions, normalisation, B+tree indexes, transactions and isolation levels, MVCC, query planning — and then NoSQL, replication and sharding.",
   "database", "#eab308", "Systems", 10, [
-  ("Relational Model & SQL", ["relational-model", "sql-basics", "sql-joins", "sql-advanced", "normalization"]),
-  ("Internals", ["storage-engines", "indexing", "query-processing"]),
+  ("Relational Model & SQL", ["relational-model", "sql-basics", "sql-joins", "sql-advanced", "normalization", "sql-interview-patterns-and-practice", "data-modeling-and-schema-design"]),
+  ("Internals", ["storage-engines", "indexing", "query-processing", "query-optimization-and-explain", "mvcc-and-postgres-internals"]),
   ("Transactions", ["transactions-and-acid", "isolation-levels", "concurrency-control"]),
   ("Beyond a Single Node", ["nosql-databases", "replication", "sharding-and-partitioning"]),
+  ("Specific Databases in Depth", ["redis-in-depth", "mongodb-and-document-databases", "cassandra-and-wide-column-stores", "graph-time-series-and-search-databases", "olap-columnar-storage-and-data-warehouses"]),
+  ("Interview Prep", ["database-interview-questions"]),
 ])
 
 track("distributed-systems", "Distributed Systems", "Consistency, consensus, clocks and failure in systems of many machines.",

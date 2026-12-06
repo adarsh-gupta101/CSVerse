@@ -1,0 +1,114 @@
+---
+title: mmap, the Page Cache & File I/O Performance
+description: The Linux page cache, buffered vs direct I/O, read-ahead, writeback and fsync, memory-mapped files, sendfile and zero-copy, durability pitfalls and how databases use them.
+difficulty: advanced
+tags: [mmap, page cache, direct io, fsync, readahead, zero copy, sendfile, writeback, durability, linux]
+---
+
+Disks are 1000× slower than RAM, so the OS caches file data in memory. Understanding the **page cache** explains why reads are sometimes instant, why `write` returns before data hits disk, and why databases argue about `mmap`.
+
+## The page cache
+
+When you `read()` a file the kernel checks its **page cache** (file data held in otherwise-free RAM, 4 KB pages):
+
+- **Hit**: copy from cache to your buffer: microseconds.
+- **Miss**: read from disk into a cache page, then copy to you.
+
+`write()` copies into the cache and marks pages **dirty**; the kernel's **writeback** threads flush them later (after ~30 s or when dirty memory crosses `dirty_ratio`). So a successful `write` means "in the kernel", **not durable**.
+
+```
+user buffer  <--copy-->  page cache (RAM)  <--DMA-->  disk
+```
+
+`free -h` "buff/cache" is this memory: it is reclaimable, not "used". `vmtouch`, `fincore` and `/proc/meminfo` (`Cached`, `Dirty`, `Writeback`) show it. Dropping caches (`echo 3 > /proc/sys/vm/drop_caches`) is for benchmarks, not production.
+
+## Read-ahead
+
+Sequential access detected → the kernel prefetches the following pages asynchronously, hiding disk latency. Hints: `posix_fadvise(fd, ..., POSIX_FADV_SEQUENTIAL | RANDOM | WILLNEED | DONTNEED)`, `readahead()`, `madvise()`. Random access on large files defeats read-ahead, so cold random I/O is dominated by disk latency (see [I/O systems and disks](/os/io-systems-and-disks)).
+
+## Durability: fsync and friends
+
+```c
+write(fd, buf, n);          // in page cache only
+fsync(fd);                  // flush data + metadata for this file to stable storage (blocks)
+fdatasync(fd);              // data (and metadata needed to read it); usually cheaper
+```
+
+- Creating/renaming files also needs the **directory** fsynced (`fsync(dirfd)`) for the name to survive a crash.
+- **Atomic replace** pattern: write `file.tmp`, `fsync`, `rename(tmp, file)`, `fsync(dir)`.
+- Disks and SSDs have **volatile write caches**; `fsync` issues flush/FUA commands. Cheap consumer hardware may lie; datacenter drives have power-loss protection.
+- Famous bug class: ignoring `fsync` errors (the kernel may drop dirty pages after a failed writeback and report the error only once: "fsyncgate" in PostgreSQL).
+- Journaling file systems (ext4, XFS) protect **metadata consistency**; data ordering depends on mount options (`data=ordered/journal`). See [File Systems](/os/file-systems) and [WAL in databases](/databases/mvcc-and-postgres-internals).
+
+## Buffered vs direct I/O
+
+| | Buffered (default) | `O_DIRECT` |
+|---|---|---|
+| Path | through page cache | bypasses cache (DMA straight to user buffer) |
+| Alignment | none | buffer, offset and length aligned (typically 512 B / 4 KB) |
+| Best for | general apps, repeated reads | databases managing their own cache (avoid **double caching**) |
+| Risk | memory pressure, double buffering | no read-ahead/caching unless you implement it |
+
+Databases such as MySQL InnoDB (`O_DIRECT`), Oracle and ScyllaDB manage their own buffer pools; PostgreSQL relies on the OS cache plus its shared buffers (hence double caching considerations). Use `O_DSYNC`/`O_SYNC` for synchronous writes per call.
+
+## Memory-mapped files (mmap)
+
+```c
+int fd = open("data.bin", O_RDWR);
+struct stat st; fstat(fd, &st);
+char *p = mmap(NULL, st.st_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+p[0] = 'X';                              // writes through the page cache; no write() call
+msync(p, st.st_size, MS_SYNC);           // force to disk
+munmap(p, st.st_size);
+```
+
+The file is mapped into your address space; touching a page triggers a **page fault** that loads it from the page cache (zero-copy: no user-space copy). Great for:
+
+- **Random access to large read-mostly files** (indexes, ML model weights, shared libraries, LMDB).
+- **Sharing memory between processes** (`MAP_SHARED`), and **anonymous** mappings for allocators ([Memory Allocators](/os/memory-allocators-malloc-and-slab)).
+- Simplicity: treat a file as an array.
+
+Drawbacks (why many databases avoid it):
+
+- **Page faults are synchronous and invisible**: a "memory access" can block on disk, stalling the thread (hard to schedule or time out).
+- **Limited control over eviction and write ordering**: the kernel may flush dirty pages at any time, breaking WAL-before-data guarantees unless you `msync` carefully.
+- **I/O errors become `SIGBUS`**, not return codes.
+- TLB shootdowns and contention on `mmap_lock` in multithreaded workloads; scales worse than explicit I/O on fast NVMe.
+- 32-bit address space limits (irrelevant on 64-bit).
+
+"Are You Sure You Want to Use MMAP in Your DBMS?" (CIDR 2022) summarises these; yet LMDB and others use it successfully with a single-writer, copy-on-write design.
+
+## Zero-copy transfers
+
+Normal file-to-socket: disk → page cache → user buffer → socket buffer → NIC (two extra copies, two syscalls).
+
+- **`sendfile(out_fd, in_fd, ...)`**: kernel copies page cache → socket directly (or even DMA scatter-gather with no CPU copy). Used by Nginx for static files and Kafka for consumer reads.
+- **`splice`**, **`tee`**, **`copy_file_range`**, **`MSG_ZEROCOPY`**, **`io_uring`** fixed buffers.
+- TLS prevents plain `sendfile` unless kernel TLS (kTLS) is used.
+
+This is a key reason Kafka serves consumers at line rate: sequential log reads from the page cache sent via `sendfile`.
+
+## Practical tuning and diagnostics
+
+- Monitor: `iostat -x`, `vmstat`, `/proc/pressure/io`, `pidstat -d`, `perf`, `bpftrace`/`biolatency`.
+- Tune writeback: `vm.dirty_background_ratio`, `vm.dirty_ratio`, `vm.dirty_expire_centisecs`; large dirty buffers cause **write stalls** when the threshold is hit.
+- Avoid **swapping** database hosts (`vm.swappiness`), and be careful with cgroup memory limits: page cache counts toward a container's memory, so heavy file I/O may trigger limits/throttling.
+- Use `fallocate` to preallocate; append-only logs with periodic `fdatasync`; **group commit** to amortise fsync cost across many transactions.
+- Benchmark with `fio`; remember cold vs warm cache, queue depth and block size.
+
+<KeyPoints>
+- The page cache serves reads from RAM and buffers writes; a successful `write` is not durable until `fsync`.
+- Read-ahead rewards sequential access; `posix_fadvise` and `madvise` give hints.
+- `O_DIRECT` bypasses the cache for databases with their own buffer pools; it requires aligned I/O.
+- `mmap` offers zero-copy random access but hides page-fault stalls and weakens write-ordering control.
+- `sendfile`/`splice` avoid user-space copies for static files and log serving.
+</KeyPoints>
+
+<Interview>
+<QA q="Does `write()` guarantee data is on disk?" level="easy">
+No. It copies into the page cache and returns; the kernel flushes later. Call `fsync/fdatasync` (and fsync the directory after creating or renaming) to ensure durability, and check the return values.
+</QA>
+<QA q="Why do some databases avoid mmap?" level="hard">
+Page faults make I/O blocking and unpredictable, the kernel can write back dirty pages in an order that violates write-ahead logging, eviction cannot be controlled, I/O errors surface as signals, and scalability on fast storage suffers from page-table contention. Explicit buffer pools with direct I/O give the DBMS control over caching, ordering and asynchrony.
+</QA>
+</Interview>
