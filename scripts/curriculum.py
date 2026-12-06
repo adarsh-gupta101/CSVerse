@@ -61,7 +61,7 @@ track("design-patterns", "Design Patterns & OOP", "OOP, SOLID and all the GoF pa
   ("Creational", ["singleton", "factory-method-and-abstract-factory", "builder", "prototype"]),
   ("Structural", ["adapter", "decorator", "facade", "proxy", "composite", "bridge-and-flyweight"]),
   ("Behavioral", ["strategy", "observer", "command", "state", "template-method", "iterator", "chain-of-responsibility", "mediator-memento-visitor"]),
-  ("Beyond GoF", ["dependency-injection", "anti-patterns-and-clean-code", "low-level-design-interviews"]),
+  ("Beyond GoF", ["dependency-injection", "concurrency-and-functional-patterns", "anti-patterns-and-clean-code", "low-level-design-interviews"]),
 ])
 
 track("lld", "Low-Level Design", "Object-oriented design interviews: a framework plus worked designs — parking lot, ATM, elevator, BookMyShow and more.",
@@ -139,7 +139,7 @@ track("databases", "Databases", "SQL, indexing, transactions, isolation, NoSQL, 
   ("Relational Model & SQL", ["relational-model", "sql-basics", "sql-joins", "sql-advanced", "normalization", "sql-interview-patterns-and-practice", "data-modeling-and-schema-design"]),
   ("Internals", ["storage-engines", "indexing", "query-processing", "query-optimization-and-explain", "mvcc-and-postgres-internals"]),
   ("Transactions", ["transactions-and-acid", "isolation-levels", "concurrency-control"]),
-  ("Beyond a Single Node", ["nosql-databases", "replication", "sharding-and-partitioning"]),
+  ("Beyond a Single Node", ["nosql-databases", "replication", "sharding-and-partitioning", "backups-recovery-and-schema-migrations"]),
   ("Specific Databases in Depth", ["redis-in-depth", "mongodb-and-document-databases", "cassandra-and-wide-column-stores", "graph-time-series-and-search-databases", "olap-columnar-storage-and-data-warehouses"]),
   ("Interview Prep", ["database-interview-questions"]),
 ])
@@ -151,7 +151,7 @@ track("distributed-systems", "Distributed Systems", "Consistency, consensus, clo
   ("Time & Agreement", ["clocks-and-ordering", "consensus-and-raft", "leader-election-and-coordination"]),
   ("Replication & Partitioning", ["replication-strategies", "quorums-and-leaderless-replication", "partitioning-and-rebalancing", "multi-region-and-geo-distribution"]),
   ("Agreement in Depth", ["paxos-and-its-variants", "byzantine-fault-tolerance-and-blockchains", "failure-detection-gossip-and-membership", "distributed-locks-leases-and-fencing"]),
-  ("Data", ["distributed-transactions", "exactly-once-idempotency-and-delivery-semantics", "crdts-and-eventual-consistency", "distributed-snapshots-and-global-state", "stream-processing", "batch-processing-mapreduce-and-spark"]),
+  ("Data", ["distributed-transactions", "exactly-once-idempotency-and-delivery-semantics", "crdts-and-eventual-consistency", "distributed-snapshots-and-global-state", "stream-processing", "batch-processing-mapreduce-and-spark", "distributed-caching-and-cache-consistency"]),
   ("Practice", ["distributed-systems-case-studies", "testing-and-verifying-distributed-systems", "replication-and-failure-lab", "distributed-systems-interview-questions"]),
 ])
 
@@ -353,10 +353,10 @@ track("career", "Career & Interview Toolkit", "Interview strategy, behavioural a
   "The non-coding half of getting hired and growing: a preparation roadmap, behavioural interviews with STAR, rapid-fire CS fundamentals for OS, DBMS, networking and OOP, resumes, negotiation and career growth.",
   "trophy", "#f97316", "Interview Prep", 4.8, [
   ("Strategy & Job Search", ["interview-roadmap-and-strategy", "job-search-and-referrals", "resume-and-portfolio", "internships-and-new-grad-hiring"]),
-  ("Interview Performance", ["how-interviews-are-evaluated", "live-coding-interview-communication", "take-home-assignments-and-pair-programming-rounds", "behavioral-interviews-star"]),
+  ("Interview Performance", ["how-interviews-are-evaluated", "live-coding-interview-communication", "take-home-assignments-and-pair-programming-rounds", "behavioral-interviews-star", "mock-interviews-and-practice-plan"]),
   ("CS Fundamentals Q&A", ["os-interview-questions", "dbms-and-sql-interview-questions", "networking-interview-questions", "docker-and-kubernetes-interview-questions", "oop-and-core-cs-rapid-fire"]),
-  ("Offers & Starting Out", ["offers-and-negotiation", "first-90-days-at-a-new-job"]),
-  ("Growth", ["engineering-career-growth", "performance-reviews-and-promotion-packets", "senior-staff-and-tech-lead-paths", "interviewing-candidates-as-an-engineer", "remote-work-freelancing-and-contracting", "learning-and-staying-current"]),
+  ("Offers & Starting Out", ["compensation-and-equity-explained", "offers-and-negotiation", "first-90-days-at-a-new-job"]),
+  ("Growth", ["engineering-career-growth", "performance-reviews-and-promotion-packets", "senior-staff-and-tech-lead-paths", "interviewing-candidates-as-an-engineer", "remote-work-freelancing-and-contracting", "learning-and-staying-current", "open-source-contributions", "rejection-burnout-and-imposter-syndrome"]),
 ])
 
 track("projects", "Build Real Systems", "Hands-on projects: URL shortener, mini Redis, HTTP server, load balancer, LSM store, shell, interpreter, Git clone and more.",
