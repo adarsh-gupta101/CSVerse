@@ -178,14 +178,16 @@ track("python", "Python", "Pythonic code and CPython internals — data model, G
   ("The Language", ["python-basics", "python-data-structures", "python-functions-and-decorators", "python-oop-and-data-model", "iterators-and-generators"]),
   ("Internals", ["cpython-internals", "python-memory-and-gil"]),
   ("Advanced", ["python-concurrency-and-asyncio", "python-typing", "python-packaging"]),
+  ("Production Python", ["python-testing-pytest-and-quality", "python-web-apis-fastapi-and-django", "python-performance-profiling-and-optimization", "python-interview-questions"]),
 ])
 
 track("rust", "Rust", "Ownership, borrowing, lifetimes, traits — memory safety without GC.",
   "Rust's big idea — memory safety without a garbage collector — explained from scratch: ownership, borrowing and lifetimes, structs, enums and pattern matching, traits and generics, error handling, smart pointers, fearless concurrency and async.",
   "cog", "#ce422b", "Languages & Runtimes", 16, [
   ("Foundations", ["rust-basics", "ownership", "borrowing-and-lifetimes", "structs-enums-and-matching"]),
-  ("Abstractions", ["traits-and-generics", "error-handling-in-rust", "smart-pointers"]),
+  ("Abstractions", ["traits-and-generics", "error-handling-in-rust", "smart-pointers", "iterators-closures-and-zero-cost-abstractions", "macros-and-metaprogramming"]),
   ("Concurrency", ["fearless-concurrency", "async-rust"]),
+  ("Low Level & Interviews", ["unsafe-rust-and-ffi", "rust-interview-questions"]),
 ])
 
 track("compilers", "Compilers & Interpreters", "Lexing, parsing, ASTs, IR, optimisation, codegen and GC.",
@@ -283,6 +285,7 @@ track("c", "C Programming", "Pointers, memory, structs, the preprocessor, system
   "chip", "#64748b", "Languages & Runtimes", 16.1, [
   ("The Language", ["c-basics-and-compilation", "pointers-and-arrays", "strings-and-memory-layout", "dynamic-memory-and-leaks"]),
   ("Building Real Programs", ["structs-unions-and-bitfields", "c-preprocessor-and-build", "file-io-and-system-calls", "undefined-behavior-and-debugging"]),
+  ("Systems in C", ["data-structures-in-c", "c-concurrency-pthreads-and-sockets", "c-interview-questions"]),
 ])
 
 track("cpp", "C++", "RAII, move semantics, templates, the STL, concurrency and modern C++.",
@@ -291,14 +294,16 @@ track("cpp", "C++", "RAII, move semantics, templates, the STL, concurrency and m
   ("Core Language", ["cpp-basics-and-references", "classes-raii-and-rule-of-five", "move-semantics-and-smart-pointers", "templates-and-concepts"]),
   ("Library & Idioms", ["stl-containers-and-algorithms", "lambdas-and-functional-cpp", "exceptions-and-error-handling", "modern-cpp-features"]),
   ("Concurrency & Interviews", ["cpp-concurrency-and-memory-model", "cpp-interview-questions"]),
+  ("Advanced & Practical", ["cpp-idioms-crtp-pimpl-and-type-erasure", "cpp-performance-cache-and-optimization", "cpp-build-cmake-testing-and-tooling", "cpp20-ranges-coroutines-and-modules"]),
 ])
 
 track("go", "Go", "Simple, fast, concurrent: slices, interfaces, goroutines, channels and the runtime.",
   "Go for backend and infrastructure work: the type system, slices and maps, structs and interfaces, error handling and defer, goroutines and channels, sync and context, the scheduler and garbage collector, generics, testing and building web services.",
   "zap", "#00add8", "Languages & Runtimes", 16.3, [
   ("The Language", ["go-basics", "slices-maps-and-strings-in-go", "structs-interfaces-and-methods", "errors-defer-and-panic"]),
-  ("Concurrency", ["goroutines-and-channels", "sync-and-context", "go-runtime-scheduler-and-gc"]),
-  ("Production Go", ["generics-and-testing-in-go", "go-web-services"]),
+  ("Concurrency", ["goroutines-and-channels", "sync-and-context", "go-concurrency-patterns", "go-runtime-scheduler-and-gc"]),
+  ("Production Go", ["generics-and-testing-in-go", "go-web-services", "go-databases-grpc-and-service-architecture", "go-performance-profiling-and-optimization"]),
+  ("Interview Prep", ["go-interview-questions"]),
 ])
 
 track("infra-internals", "Data Systems Internals", "How Redis, Kafka, Postgres, MongoDB, Cassandra, Elasticsearch and Spark work inside.",
