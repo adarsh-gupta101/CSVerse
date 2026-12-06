@@ -23,8 +23,9 @@ track("dsa", "Data Structures", "Arrays to tries — how data is laid out, and w
   ("Hashing", ["hash-tables", "hash-table-variants-and-collision-strategies"]),
   ("Trees", ["trees", "binary-search-trees", "balanced-trees", "heaps", "tries"]),
   ("Graphs & Sets", ["graphs", "union-find"]),
-  ("Advanced", ["segment-and-fenwick-trees", "probabilistic-structures", "lru-cache"]),
+  ("Advanced", ["segment-and-fenwick-trees", "probabilistic-structures", "skip-lists", "lru-cache", "lfu-cache-and-eviction-policies"]),
   ("Specialised Structures", ["advanced-heaps-and-priority-queues", "interval-trees-and-range-structures", "suffix-arrays-and-suffix-structures", "spatial-indexes-kd-trees-quadtrees-rtrees", "persistent-and-immutable-data-structures", "text-editor-structures-ropes-gap-buffers-piece-tables"]),
+  ("Putting It Together", ["choosing-the-right-data-structure", "data-structures-interview-questions"]),
 ])
 
 track("algorithms", "Algorithms", "Complexity, sorting, searching, greedy, DP, graphs, strings and math.",
@@ -244,9 +245,9 @@ track("devops", "DevOps & Cloud", "Linux, Git, Docker, Kubernetes, CI/CD, cloud 
   "Shipping and running software: Linux and the shell, Git internals, Docker and containers, Kubernetes, CI/CD pipelines, cloud fundamentals, infrastructure as code, and monitoring.",
   "cloud", "#0ea5e9", "Web & Cloud", 19, [
   ("Culture & Tools", ["devops-culture-and-principles", "linux-essentials", "git", "docker"]),
-  ("Platforms", ["kubernetes", "cloud-fundamentals", "aws-azure-and-gcp-compared", "serverless-and-edge"]),
+  ("Platforms", ["kubernetes", "cloud-fundamentals", "aws-azure-and-gcp-compared", "serverless-and-edge", "cloud-iam-and-workload-identity", "dns-tls-and-certificate-management"]),
   ("Delivery", ["ci-cd", "infrastructure-as-code", "immutable-infrastructure-and-golden-images", "zero-downtime-deployments-and-database-migrations", "platform-engineering-and-developer-portals"]),
-  ("Reliability Engineering", ["monitoring-and-sre", "slos-and-error-budgets-in-practice", "incident-management-and-on-call", "backup-and-disaster-recovery", "chaos-engineering-and-resilience-testing", "load-testing-and-capacity-planning"]),
+  ("Reliability Engineering", ["monitoring-and-sre", "slos-and-error-budgets-in-practice", "incident-management-and-on-call", "backup-and-disaster-recovery", "chaos-engineering-and-resilience-testing", "load-testing-and-capacity-planning", "devops-troubleshooting-scenarios-lab"]),
   ("Cost, Practice & Interviews", ["finops-and-cloud-cost-management", "devops-end-to-end-project", "devops-interview-questions"]),
 ])
 

@@ -1,0 +1,161 @@
+---
+title: DevOps Troubleshooting Scenarios Lab
+description: "Ten realistic production incidents worked through step by step: a failing deploy and CrashLoopBackOff, 502s from the load balancer, a disk-full outage, slow responses after a release, connection-pool exhaustion, DNS failures inside the cluster, an expired certificate, runaway cloud costs, a broken CI pipeline and a failed Terraform apply, each with symptoms, investigation commands, root cause, fix and prevention."
+difficulty: intermediate
+tags: [troubleshooting, incidents, kubernetes, debugging, sre, devops, lab, on-call]
+---
+
+Troubleshooting is a skill built by seeing many failures. Each scenario below follows the same loop: **observe the symptoms, form hypotheses, test the cheapest one first, fix, then prevent.** Try to diagnose each one yourself before reading the answer. For the incident process around this (roles, communication, postmortems), see [Incident Management & On-Call](/devops/incident-management-and-on-call).
+
+## A general method
+
+1. **Scope it**: who is affected, since when, and what changed? (Deploys, config, traffic, dependencies.) Most incidents follow a change.
+2. **Look at the golden signals**: latency, traffic, errors and saturation ([Monitoring & SRE](/devops/monitoring-and-sre)).
+3. **Work from the user inward**: DNS, then CDN or load balancer, then ingress, then service, then dependencies.
+4. **Mitigate before you diagnose fully**: rollback, failover, scale or a feature-flag off. Root-cause analysis can wait until users are fine.
+5. **Write down the timeline** as you go.
+
+## Scenario 1: deploy stuck, pods in CrashLoopBackOff
+
+**Symptoms**: the rollout doesn't finish; new pods restart repeatedly; old pods still serve.
+
+```bash
+kubectl rollout status deploy/api -n prod
+kubectl get pods -n prod -l app=api
+kubectl describe pod api-7d9f-abc -n prod        # Events: Back-off restarting failed container; Last State: exit code
+kubectl logs api-7d9f-abc -n prod --previous     # logs from the crashed attempt
+```
+
+**Root cause**: exit code 1 with the log line `KeyError: 'PAYMENTS_API_URL'`. A new required config key wasn't added to the prod ConfigMap.
+
+**Fix**: `kubectl rollout undo deploy/api`, add the key, redeploy.
+
+**Prevention**: validate config at startup (fail fast with a clear message) and check config keys against each environment in CI ([Configuration](/software-engineering/configuration-and-twelve-factor-apps)). Other exit codes to recognise: **137** (OOMKilled or SIGKILL: check `kubectl describe` for `OOMKilled` and raise memory limits or fix the leak) and **126/127** (bad entrypoint or command) ([Kubernetes Troubleshooting](/containers/kubernetes-troubleshooting)).
+
+## Scenario 2: intermittent 502s from the load balancer
+
+**Symptoms**: about 1% of requests return 502, and they spike during deploys.
+
+**Investigation**: LB logs show `backend connection reset` or `upstream prematurely closed`. Requests that fail correlate with pods terminating, and with idle connections around 60 seconds.
+
+**Root causes** (two common ones):
+
+1. **Pods killed before deregistration**: the pod receives SIGTERM while the LB still routes to it. Fix: a `preStop` sleep of 5-15 s, plus handling SIGTERM by draining in-flight requests.
+2. **Keep-alive timeout mismatch**: the app server closes idle connections (Node's default is 5 s) before the LB's idle timeout (60 s), so the LB reuses a connection the backend just closed. Fix: the **backend's keep-alive timeout must be longer than the LB's** idle timeout.
+
+**Prevention**: readiness probes, graceful shutdown and connection-draining settings, with deploy-time error-rate checks ([Zero-Downtime Deployments](/devops/zero-downtime-deployments-and-database-migrations), [Load Balancers](/networks/load-balancers-and-reverse-proxies-in-depth)).
+
+## Scenario 3: disk full
+
+**Symptoms**: the database or service is failing writes with `No space left on device`.
+
+```bash
+df -h                       # which filesystem?
+df -i                       # inodes can run out with free space left (millions of tiny files)
+sudo du -xh / --max-depth=2 2>/dev/null | sort -h | tail -20
+sudo lsof +L1               # deleted files still held open by processes: space not freed until they close
+journalctl --disk-usage
+```
+
+**Root cause**: an app log file grew to 80 GB because log rotation was missing. Someone ran `rm` on it, but the process still held it open, so the space wasn't reclaimed.
+
+**Fix**: truncate instead of deleting (`: > file`), or restart the process holding it; then configure logrotate with `copytruncate`, or log to stdout ([Linux](/linux)).
+
+**Prevention**: alert at 80% and 90% disk *and* inode usage, with linear-prediction alerts ("full in 4 hours"); keep logs on a separate volume; cap container log sizes.
+
+## Scenario 4: slow responses after a release
+
+**Symptoms**: p99 latency went from 200 ms to 2 s right after a deploy. The error rate is normal.
+
+**Investigation**: traces show 1.8 s inside a database span. `pg_stat_statements` shows a new query doing a sequential scan over 40 million rows. The release added a filter on an unindexed column.
+
+```sql
+EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM orders WHERE customer_ref = 'C-123';
+-- Seq Scan on orders  (rows=40,000,000) ... actual time=1750 ms
+CREATE INDEX CONCURRENTLY idx_orders_customer_ref ON orders (customer_ref);
+```
+
+**Fix**: roll back first (mitigation), then ship the index migration (built concurrently, so it doesn't block writes), then redeploy.
+
+**Prevention**: run `EXPLAIN` on new queries in review, test with production-sized data, and gate canaries on latency SLOs ([Query Optimization](/databases/query-optimization-and-explain), [SLOs](/devops/slos-and-error-budgets-in-practice)).
+
+## Scenario 5: connection-pool exhaustion
+
+**Symptoms**: timeouts across *all* endpoints. Errors say `timeout acquiring connection from pool`. Database CPU is low.
+
+**Investigation**: app metrics show the pool at its maximum with many waiting threads. The database shows many sessions `idle in transaction`.
+
+**Root cause**: a new code path opened a transaction, then made a slow external HTTP call before committing, holding a pool connection for seconds. Under load, every connection was held.
+
+**Fix**: never do network I/O inside a DB transaction; add statement and idle-in-transaction timeouts; set pool acquisition timeouts so failures are fast and visible.
+
+**Prevention**: dashboards for pool utilisation and wait time. Size pools from the formula (connections ≈ cores × 2 per DB host, shared across all replicas), and use PgBouncer for many replicas. Remember that `replicas × pool size` must fit under the database's `max_connections`.
+
+## Scenario 6: DNS failures inside Kubernetes
+
+**Symptoms**: sporadic `getaddrinfo EAI_AGAIN` or `i/o timeout` resolving external hosts, worse under load.
+
+```bash
+kubectl -n kube-system logs deploy/coredns | tail
+kubectl run -it --rm dnsutils --image=registry.k8s.io/e2e-test-images/jessie-dnsutils:1.3 -- \
+  sh -c 'cat /etc/resolv.conf; time nslookup api.stripe.com'
+```
+
+**Root cause**: `ndots:5` means each external name is first tried with every cluster search domain, so 4-5 queries per lookup go to CoreDNS. CoreDNS is under-provisioned, and conntrack races on UDP cause some packets to drop.
+
+**Fix**: scale CoreDNS, deploy **NodeLocal DNSCache**, use fully qualified names (a trailing dot) or `ndots: 2` for pods that call external APIs, and cache DNS in the application.
+
+**Prevention**: monitor CoreDNS latency and errors as a first-class service ([Kubernetes Networking](/containers/kubernetes-networking-deep-dive), [DNS, TLS & Certificates](/devops/dns-tls-and-certificate-management)).
+
+## Scenario 7: expired certificate
+
+**Symptoms**: all clients fail with TLS errors at 00:00 UTC. Browsers show `NET::ERR_CERT_DATE_INVALID`.
+
+```bash
+echo | openssl s_client -connect api.example.com:443 -servername api.example.com 2>/dev/null | openssl x509 -noout -dates
+kubectl describe certificate api-tls -n prod     # cert-manager: why did renewal fail?
+```
+
+**Root cause**: cert-manager renewals had been failing for 30 days because the DNS-01 solver's IAM permissions were removed in an unrelated cleanup. Nobody alerted on the failure or on approaching expiry.
+
+**Fix**: restore the permission and force renewal (`cmctl renew api-tls`). For an immediate fix, issue manually or switch to a managed certificate.
+
+**Prevention**: external expiry alerts at 21 and 7 days, alerts on cert-manager `Ready=False`, and an inventory of every certificate.
+
+## Scenario 8: cloud bill jumps 4×
+
+**Symptoms**: the finance alert says the month-to-date spend is 4× normal.
+
+**Investigation**: Cost Explorer grouped by service and then usage type shows **NAT Gateway data processing** and inter-AZ transfer exploding. VPC flow logs show a new batch job pulling terabytes from S3 and a container registry through the NAT gateway.
+
+**Fix**: add **VPC gateway endpoints** for S3 and DynamoDB (free) and interface endpoints for ECR; keep chatty services in the same AZ; cache images.
+
+**Prevention**: budgets with anomaly detection, a tagging policy (cost per team or service), and a review of data-transfer paths in design docs ([FinOps](/devops/finops-and-cloud-cost-management)).
+
+## Scenario 9: CI pipeline suddenly fails on main
+
+**Symptoms**: every pipeline fails at the dependency install step, though no code changed.
+
+**Root cause**: an unpinned transitive dependency published a breaking (or malicious) version, or a base image's `latest` tag moved.
+
+**Fix**: pin to the last good version, and verify that the lockfile is respected (`npm ci`, `pip install --require-hashes`, `go mod verify`).
+
+**Prevention**: lockfiles and pinned digests for images and actions (`uses: actions/checkout@<sha>`), Renovate or Dependabot for controlled updates, an internal mirror or proxy for packages, and supply-chain scanning ([Dependency Management](/software-engineering/dependency-management), [Secure Coding & Supply Chain](/security/secure-coding-secrets-and-supply-chain)).
+
+## Scenario 10: Terraform apply failed halfway
+
+**Symptoms**: `terraform apply` errored after creating some resources; the next plan wants to recreate things; someone sees `Error acquiring the state lock`.
+
+**Investigation**: the lock is held by a CI job that was cancelled mid-apply. State has resources the job created before it failed.
+
+**Fix**: confirm no apply is actually running, then `terraform force-unlock <id>`. Re-run the plan: resources created before the failure are already in state, so the plan should converge. For resources created outside state, `terraform import`.
+
+**Prevention**: applies only from CI with serialised runs per workspace; never cancel an apply mid-way; keep small state files per component; enable state versioning on the backend bucket ([Terraform State & Backends](/terraform/terraform-state-and-backends), [Import & State Surgery](/terraform/terraform-import-refactoring-and-state-surgery)).
+
+<KeyPoints>
+- Method: scope it (who, since when, what changed), check the golden signals, work from the user inward, mitigate first and keep a timeline.
+- Kubernetes: read Events, use logs --previous and know the exit codes (137 means OOM or SIGKILL); config validation at startup prevents many crash loops.
+- 502s during deploys usually mean missing graceful shutdown or preStop delays, or backend keep-alive timeouts shorter than the LB's.
+- Resource exhaustion comes in many forms (disk, inodes, deleted-but-open files, connection pools, DNS capacity); alert on saturation and trends.
+- Many incidents are expiry or drift (certificates, unpinned dependencies, cost paths, half-applied infrastructure); prevent them with monitoring, pinning, budgets and serialised CI applies.
+</KeyPoints>
