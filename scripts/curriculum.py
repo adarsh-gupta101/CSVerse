@@ -10,10 +10,10 @@ def track(slug, title, short, desc, icon, color, category, order, modules):
 track("foundations", "CS Foundations", "How computers really work — bits, encodings, memory and how code runs. Start here.",
   "Everything else builds on this. How a computer turns electricity into computation, how numbers and text are stored as bits, how source code becomes a running program, and how memory is organised. No prior knowledge assumed.",
   "binary", "#0ea5e9", "Start Here", 1, [
-  ("The Machine", ["how-computers-work", "binary-and-number-systems", "data-representation", "numbers-in-practice-integers-and-floating-point", "boolean-logic"]),
-  ("From Code to Execution", ["how-programs-run", "memory-stack-and-heap", "operating-systems-in-plain-english", "programming-fundamentals", "the-command-line"]),
-  ("Thinking Like a Programmer", ["algorithmic-thinking-and-big-o", "data-structures-at-a-glance", "debugging-and-problem-solving"]),
-  ("The Wider World", ["how-the-internet-and-web-work", "how-databases-work-basics", "file-formats-and-serialization", "developer-environment-setup"]),
+  ("The Machine", ["how-computers-work", "binary-and-number-systems", "data-representation", "numbers-in-practice-integers-and-floating-point", "boolean-logic", "from-logic-gates-to-a-cpu"]),
+  ("From Code to Execution", ["how-programs-run", "memory-stack-and-heap", "operating-systems-in-plain-english", "concurrency-in-plain-english", "programming-fundamentals", "the-command-line"]),
+  ("Thinking Like a Programmer", ["algorithmic-thinking-and-big-o", "recursion-explained", "sorting-and-searching-basics", "data-structures-at-a-glance", "debugging-and-problem-solving", "testing-your-code-basics"]),
+  ("The Wider World", ["how-the-internet-and-web-work", "how-databases-work-basics", "file-formats-and-serialization", "security-and-cryptography-basics", "developer-environment-setup", "version-control-basics", "how-software-is-built-in-teams"]),
 ])
 
 track("dsa", "Data Structures", "Arrays to tries — how data is laid out, and what each structure is fast at.",
