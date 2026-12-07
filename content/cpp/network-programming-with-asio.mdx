@@ -1,0 +1,234 @@
+---
+title: "Network Programming in C++ with Asio"
+description: "Building networked C++ programs: the socket model, why blocking thread-per-connection doesn't scale, the reactor and proactor patterns, (Boost.)Asio's io_context, executors and completion handlers, a synchronous TCP client, an asynchronous echo server with shared_from_this lifetimes, C++20 coroutines with co_await and awaitables, strands for thread safety, timeouts and cancellation, multi-threaded io_context designs, TLS, HTTP and WebSocket with Boost.Beast, gRPC and other libraries, and performance tips."
+difficulty: advanced
+tags: [cpp, asio, networking, tcp, coroutines, async io, boost beast, sockets]
+---
+
+The C++ standard library still has no networking (the Networking TS stalled, and `std::execution` arrives in C++26 without sockets). In practice, C++ network code uses **Asio**, available as standalone Asio or **Boost.Asio**. It underlies Boost.Beast (HTTP/WebSocket), many trading systems, game servers and databases. This lesson builds up from sockets to coroutine-based servers. Background: [TCP and sockets](/networks/tcp), [C sockets](/c/c-concurrency-pthreads-and-sockets).
+
+## The scaling problem
+
+The simplest server accepts a connection and handles it on a new thread with blocking reads. Each thread costs stack memory (often 1 to 8 MB reserved) and scheduling overhead; at 10,000 connections (the **C10K problem**), thread-per-connection falls over. The solution is **asynchronous I/O**: few threads, each multiplexing many sockets.
+
+| Pattern | How | OS mechanism |
+|---|---|---|
+| **reactor** | the OS says "socket is ready"; you then read or write without blocking | `epoll` (Linux), `kqueue` (BSD/macOS) |
+| **proactor** | you start an operation; the OS says "it has completed" | IOCP (Windows), **io_uring** (Linux) |
+
+Asio presents a **proactor-style** interface on every platform (implemented with a reactor on Linux by default, or io_uring if enabled): you start an async operation with a **completion handler**, and the handler runs when it finishes ([event-driven I/O in C](/c/event-driven-io-with-select-poll-and-epoll)).
+
+## Core concepts
+
+- **`io_context`**: the event loop. It holds pending operations and runs completion handlers from inside `io_context::run()`.
+- **I/O objects**: `tcp::socket`, `tcp::acceptor`, `udp::socket`, `steady_timer`, `signal_set`, each bound to an executor.
+- **Executors**: where and how handlers run (an `io_context`, a `strand`, a thread pool).
+- **Completion tokens**: what the async operation should do on completion: call a callback, return a future, or **resume a coroutine** (`asio::use_awaitable`, `asio::deferred`).
+- **Buffers**: `asio::buffer(data, size)` views over memory you own; it must stay alive until the operation completes.
+
+## A synchronous client
+
+```cpp
+#include <asio.hpp>
+#include <iostream>
+using asio::ip::tcp;
+
+int main() {
+    asio::io_context io;
+    tcp::resolver resolver(io);
+    tcp::socket socket(io);
+    asio::connect(socket, resolver.resolve("example.com", "80"));
+
+    std::string req = "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n";
+    asio::write(socket, asio::buffer(req));
+
+    std::string response;
+    asio::error_code ec;
+    asio::read(socket, asio::dynamic_buffer(response), ec);   // until EOF
+    if (ec && ec != asio::error::eof) throw asio::system_error(ec);
+    std::cout << response.substr(0, 200) << '\n';
+}
+```
+
+Every Asio function comes in a throwing form and an `error_code&` form; use the latter on hot paths and where errors like EOF are normal.
+
+## An async echo server with callbacks
+
+The classic style: each session is a `shared_ptr` that keeps itself alive by capturing `shared_from_this()` in every pending handler.
+
+```cpp
+class Session : public std::enable_shared_from_this<Session> {
+    tcp::socket socket_;
+    std::array<char, 4096> buf_;
+public:
+    explicit Session(tcp::socket s) : socket_(std::move(s)) {}
+    void start() { read(); }
+private:
+    void read() {
+        auto self = shared_from_this();                       // keep alive while the read is pending
+        socket_.async_read_some(asio::buffer(buf_),
+            [this, self](asio::error_code ec, std::size_t n) {
+                if (!ec) write(n);                            // on error, self is released → Session destroyed
+            });
+    }
+    void write(std::size_t n) {
+        auto self = shared_from_this();
+        asio::async_write(socket_, asio::buffer(buf_, n),
+            [this, self](asio::error_code ec, std::size_t) { if (!ec) read(); });
+    }
+};
+
+void accept_loop(tcp::acceptor& acc) {
+    acc.async_accept([&acc](asio::error_code ec, tcp::socket s) {
+        if (!ec) std::make_shared<Session>(std::move(s))->start();
+        accept_loop(acc);                                     // accept the next connection
+    });
+}
+
+int main() {
+    asio::io_context io;
+    tcp::acceptor acc(io, {tcp::v4(), 9000});
+    accept_loop(acc);
+    io.run();                                                 // single thread handles all connections
+}
+```
+
+Rules that prevent most Asio bugs:
+
+- **Buffers and objects must outlive the operation.** That's what `shared_from_this` guarantees.
+- Only **one outstanding read and one outstanding write** per socket at a time. `async_write` is a composed operation of several `async_write_some` calls; two overlapping `async_write`s interleave bytes. Queue outgoing messages and write them one after another.
+- Handlers never run concurrently with `run()` returning; they run **inside** `run()` on whichever thread calls it.
+
+## The same server with C++20 coroutines
+
+Callbacks fragment logic across functions ("callback hell"). With coroutines, async code reads like blocking code but still runs on one event loop ([coroutines](/cpp/cpp20-ranges-coroutines-and-modules)):
+
+```cpp
+using asio::awaitable;
+using asio::use_awaitable;
+
+awaitable<void> echo(tcp::socket socket) {
+    std::array<char, 4096> data;
+    try {
+        for (;;) {
+            std::size_t n = co_await socket.async_read_some(asio::buffer(data), use_awaitable);
+            co_await asio::async_write(socket, asio::buffer(data, n), use_awaitable);
+        }
+    } catch (const asio::system_error& e) {
+        if (e.code() != asio::error::eof) std::cerr << "session: " << e.what() << '\n';
+    }
+}
+
+awaitable<void> listener(unsigned short port) {
+    auto ex = co_await asio::this_coro::executor;
+    tcp::acceptor acc(ex, {tcp::v4(), port});
+    for (;;) {
+        tcp::socket s = co_await acc.async_accept(use_awaitable);
+        asio::co_spawn(ex, echo(std::move(s)), asio::detached);   // one coroutine per connection
+    }
+}
+
+int main() {
+    asio::io_context io;
+    asio::signal_set signals(io, SIGINT, SIGTERM);
+    signals.async_wait([&](auto, auto) { io.stop(); });
+    asio::co_spawn(io, listener(9000), asio::detached);
+    io.run();
+}
+```
+
+The coroutine frame holds `data` and `socket`, so lifetimes are automatic. Each suspended coroutine costs only its frame (hundreds of bytes to a few KB), so a single thread can hold hundreds of thousands of connections.
+
+## Timeouts and cancellation
+
+Network code must bound every wait. Asio's **awaitable operators** race an operation against a timer:
+
+```cpp
+using namespace asio::experimental::awaitable_operators;
+
+awaitable<std::size_t> read_with_timeout(tcp::socket& s, asio::mutable_buffer b, std::chrono::seconds t) {
+    asio::steady_timer timer(co_await asio::this_coro::executor, t);
+    auto result = co_await (s.async_read_some(b, use_awaitable) || timer.async_wait(use_awaitable));
+    if (result.index() == 1) throw std::runtime_error("read timed out");   // timer won; read was cancelled
+    co_return std::get<0>(result);
+}
+```
+
+Older approaches: start a timer whose handler calls `socket.cancel()` or `close()`, causing pending operations to complete with `operation_aborted`. **Per-operation cancellation slots** (`asio::bind_cancellation_slot`) cancel individual operations.
+
+## Threads, strands and scaling
+
+Two common designs:
+
+| Design | How | Trade-off |
+|---|---|---|
+| **io_context per thread** | N io_contexts, each `run()` by one thread; connections assigned round-robin | no locking within a connection; best cache locality; load can be uneven |
+| **one io_context, many threads** | N threads call `run()` on the same io_context | automatic load balancing; handlers of one connection may run concurrently, so you need **strands** |
+
+A **strand** serialises handlers: handlers posted through the same strand never run concurrently, without explicit locks:
+
+```cpp
+auto strand = asio::make_strand(io);
+tcp::socket socket(strand);          // all of this socket's handlers run serially
+```
+
+Never block inside a handler (no blocking I/O, long computations or sleeps): it stalls every connection served by that thread. Offload CPU-heavy work to a separate `asio::thread_pool` and post results back.
+
+## TLS, HTTP and WebSockets
+
+- **`asio::ssl::stream<tcp::socket>`** wraps a socket with OpenSSL: `async_handshake`, then the same read/write API.
+- **Boost.Beast** implements HTTP/1.1 and WebSocket on top of Asio:
+
+```cpp
+namespace http = boost::beast::http;
+awaitable<void> serve(boost::beast::tcp_stream stream) {
+    boost::beast::flat_buffer buffer;
+    for (;;) {
+        http::request<http::string_body> req;
+        co_await http::async_read(stream, buffer, req, use_awaitable);
+        http::response<http::string_body> res{http::status::ok, req.version()};
+        res.set(http::field::content_type, "application/json");
+        res.body() = R"({"status":"ok"})";
+        res.prepare_payload();
+        co_await http::async_write(stream, res, use_awaitable);
+        if (!req.keep_alive()) break;
+    }
+}
+```
+
+Beast is low-level (no routing). Higher-level options: **Drogon**, **Crow**, **Pistache**, **userver** (Yandex), **cpp-httplib** for simple blocking servers. For RPC, **gRPC C++** ([gRPC and Protobuf](/architecture/grpc-and-protobuf)); for messaging, **ZeroMQ** and **NATS** clients.
+
+## Performance tips
+
+- Reuse buffers; avoid allocating per message (use `asio::recycling_allocator` or per-connection pools).
+- Batch writes with **scatter-gather** buffer sequences (`std::array<asio::const_buffer, 2>{header, body}`) to send header and body in one syscall.
+- Set `tcp::no_delay` for request-response protocols with small messages (disables Nagle's algorithm).
+- Tune `SO_RCVBUF`/`SO_SNDBUF` for high-bandwidth, high-latency links.
+- For extreme latency (trading), people bypass the kernel with **DPDK**, **Solarflare/OpenOnload** or `io_uring` with registered buffers ([performance](/cpp/cpp-performance-cache-and-optimization)).
+
+<Interview>
+<QA q="What is the difference between the reactor and proactor patterns?" level="medium">
+In a reactor, the event loop is notified that a socket is ready, and the application then performs a non-blocking read or write itself, as with epoll or kqueue. In a proactor, the application initiates an operation and is notified when it has completed with the data already transferred, as with Windows IOCP or io_uring. Asio exposes a proactor-style API on all platforms.
+</QA>
+<QA q="Why do Asio callback-based sessions use shared_from_this?" level="medium">
+Asynchronous operations complete later, and the session object, its socket and buffers must stay alive until then. Capturing a shared_ptr to the session in each handler keeps it alive while any operation is pending, and when the last handler finishes without starting a new operation the reference count drops to zero and the session is destroyed automatically.
+</QA>
+<QA q="What is a strand?" level="medium">
+An executor adapter that guarantees handlers dispatched through it never run concurrently and run in order, even when several threads call run on the same io_context. It serialises access to a connection's state without explicit mutexes.
+</QA>
+<QA q="Why can't you issue two async_write calls on the same socket at once?" level="hard">
+async_write is composed of multiple partial writes, so two concurrent composed writes can interleave their chunks on the wire, corrupting the stream. You must wait for one to complete before starting the next, typically by queueing outgoing messages and writing the next one from the previous write's completion.
+</QA>
+<QA q="How do C++20 coroutines improve asynchronous networking code?" level="medium">
+They let asynchronous operations be written sequentially with co_await, with local variables and buffers living in the coroutine frame, exceptions propagating normally and loops expressing protocols naturally. The code still runs on a non-blocking event loop, so each connection costs only a small frame instead of a thread.
+</QA>
+</Interview>
+
+<KeyPoints>
+- Thread-per-connection doesn't scale; asynchronous I/O multiplexes many sockets on few threads.
+- Asio provides io_context event loops, I/O objects, executors and completion tokens over epoll, kqueue, IOCP or io_uring.
+- Keep buffers and sessions alive until completion, with shared_from_this or coroutine frames, and allow one outstanding read and write per socket.
+- C++20 coroutines with use_awaitable make async servers read like synchronous code.
+- Bound every operation with timeouts and cancellation; serialise per-connection handlers with strands or io_context-per-thread designs.
+- Use Boost.Beast for HTTP and WebSockets, asio::ssl for TLS, and never block inside handlers.
+</KeyPoints>

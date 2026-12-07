@@ -1,0 +1,295 @@
+---
+title: "Event-Driven I/O in C: select, poll, epoll & io_uring"
+description: "Serving thousands of connections from one thread in C: blocking versus non-blocking sockets, O_NONBLOCK and EAGAIN, I/O multiplexing with select and its FD_SETSIZE limit, poll, Linux epoll with level- and edge-triggered modes, per-connection state machines and buffers, a complete non-blocking epoll echo and HTTP server, handling partial reads and writes, timers with timerfd, signals with signalfd, multi-threaded designs with SO_REUSEPORT and EPOLLEXCLUSIVE, kqueue on BSD and macOS, and the completion-based io_uring."
+difficulty: advanced
+tags: [c, epoll, select, poll, non-blocking io, io_uring, event loop, sockets]
+---
+
+The [pthreads and sockets lesson](/c/c-concurrency-pthreads-and-sockets) built a server with a thread per client. That works for dozens of connections, but threads cost memory and context switches. nginx, Redis, Node.js's libuv and HAProxy all serve tens of thousands of connections from a handful of threads with an **event loop**: one thread asks the kernel "which of these sockets are ready?" and handles only those. This lesson builds that in C. Background: [sockets and server architectures](/networks/sockets-programming-and-server-architectures).
+
+## Blocking vs. non-blocking sockets
+
+By default, `read` on a socket with no data **blocks** the thread. With **`O_NONBLOCK`**, it returns immediately with `-1` and `errno == EAGAIN` (or `EWOULDBLOCK`) instead.
+
+```c
+#include <fcntl.h>
+
+static int set_nonblocking(int fd) {
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags == -1) return -1;
+    return fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+}
+```
+
+On Linux, `accept4(fd, ..., SOCK_NONBLOCK | SOCK_CLOEXEC)` and `socket(..., SOCK_STREAM | SOCK_NONBLOCK, 0)` set it atomically.
+
+Non-blocking alone just turns waiting into busy-polling. The missing piece is **readiness notification**: block on **many** descriptors at once and wake when any is ready.
+
+## select
+
+The oldest, portable API:
+
+```c
+fd_set readfds;
+FD_ZERO(&readfds);
+FD_SET(listen_fd, &readfds);
+for (int i = 0; i < nclients; i++) FD_SET(clients[i], &readfds);
+
+struct timeval tv = { .tv_sec = 5 };
+int n = select(maxfd + 1, &readfds, NULL, NULL, &tv);
+if (FD_ISSET(listen_fd, &readfds)) { /* new connection */ }
+```
+
+Problems:
+
+- Descriptor numbers must be below **`FD_SETSIZE`** (usually 1024); higher fds cause memory corruption.
+- The sets are **rebuilt and copied** to the kernel every call, and the kernel scans all of them: O(n) per call.
+- The sets are modified in place, so you must rebuild them each loop.
+
+## poll
+
+`poll` takes an array of `struct pollfd` and has no fd number limit:
+
+```c
+struct pollfd fds[MAX];
+fds[0] = (struct pollfd){ .fd = listen_fd, .events = POLLIN };
+int n = poll(fds, nfds, 5000);                 // timeout in ms
+for (int i = 0; i < nfds; i++)
+    if (fds[i].revents & POLLIN) { /* readable */ }
+```
+
+Still **O(n) per call**: the whole array is copied and scanned each time, even if one socket is active. With 10,000 mostly idle connections, most of the work is wasted.
+
+## epoll (Linux)
+
+**epoll** keeps the **interest list inside the kernel**. You register descriptors once; each wait returns **only the ready ones**, so cost is proportional to activity, not to the number of connections.
+
+| Call | Purpose |
+|---|---|
+| `epoll_create1(EPOLL_CLOEXEC)` | create an epoll instance (itself an fd) |
+| `epoll_ctl(epfd, EPOLL_CTL_ADD / MOD / DEL, fd, &ev)` | register, change or remove interest |
+| `epoll_wait(epfd, events, maxevents, timeout)` | block until some registered fds are ready |
+
+`struct epoll_event` carries an `events` mask (`EPOLLIN`, `EPOLLOUT`, `EPOLLRDHUP`, `EPOLLET`, `EPOLLONESHOT`) and a `data` union where you store an fd or, better, a **pointer to your connection state**.
+
+### Level-triggered vs. edge-triggered
+
+| Mode | Notifies | Consequence |
+|---|---|---|
+| **level-triggered** (default) | while the fd **is** ready | you can read part of the data; you'll be told again |
+| **edge-triggered** (`EPOLLET`) | when the fd **becomes** ready | you must read or write **until EAGAIN**, or you may never be notified again |
+
+Edge-triggered reduces wakeups but is easier to get wrong. With level-triggered mode, remember to **remove `EPOLLOUT` interest** when you have nothing to write, or the loop spins: a socket is almost always writable.
+
+## A complete epoll server
+
+Each connection needs its own **state**: a buffer of bytes read so far and a buffer of bytes still to write, because a single `read` may return half a request and a single `write` may accept half a response.
+
+```c
+#define _GNU_SOURCE
+#include <errno.h>
+#include <netinet/in.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/epoll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#define MAX_EVENTS 256
+#define BUF_SIZE   8192
+
+typedef struct {
+    int    fd;
+    char   in[BUF_SIZE];  size_t in_len;
+    char   out[BUF_SIZE]; size_t out_len, out_sent;
+} conn_t;
+
+static int epfd;
+
+static void conn_close(conn_t *c) {
+    epoll_ctl(epfd, EPOLL_CTL_DEL, c->fd, NULL);
+    close(c->fd);
+    free(c);
+}
+
+static void want_write(conn_t *c, int on) {
+    struct epoll_event ev = { .events = EPOLLIN | EPOLLRDHUP | (on ? EPOLLOUT : 0), .data.ptr = c };
+    epoll_ctl(epfd, EPOLL_CTL_MOD, c->fd, &ev);
+}
+
+/* Try to send pending output. Returns 0 if done or would block, -1 on error. */
+static int flush_out(conn_t *c) {
+    while (c->out_sent < c->out_len) {
+        ssize_t n = send(c->fd, c->out + c->out_sent, c->out_len - c->out_sent, MSG_NOSIGNAL);
+        if (n > 0) { c->out_sent += (size_t)n; continue; }
+        if (n == -1 && (errno == EAGAIN || errno == EWOULDBLOCK)) { want_write(c, 1); return 0; }
+        if (n == -1 && errno == EINTR) continue;
+        return -1;
+    }
+    c->out_len = c->out_sent = 0;
+    want_write(c, 0);
+    return 0;
+}
+
+/* Minimal HTTP: when a full request header has arrived, queue a response. */
+static void handle_request(conn_t *c) {
+    char *end = memmem(c->in, c->in_len, "\r\n\r\n", 4);
+    if (!end) return;                                   /* need more bytes */
+    const char *body = "hello from epoll\n";
+    c->out_len = (size_t)snprintf(c->out, BUF_SIZE,
+        "HTTP/1.1 200 OK\r\nContent-Length: %zu\r\nContent-Type: text/plain\r\n\r\n%s",
+        strlen(body), body);
+    size_t consumed = (size_t)(end + 4 - c->in);       /* keep pipelined bytes */
+    memmove(c->in, c->in + consumed, c->in_len - consumed);
+    c->in_len -= consumed;
+}
+
+static void on_readable(conn_t *c) {
+    for (;;) {
+        if (c->in_len == BUF_SIZE) { conn_close(c); return; }     /* request too large */
+        ssize_t n = recv(c->fd, c->in + c->in_len, BUF_SIZE - c->in_len, 0);
+        if (n > 0) { c->in_len += (size_t)n; continue; }
+        if (n == 0) { conn_close(c); return; }                     /* peer closed */
+        if (errno == EAGAIN || errno == EWOULDBLOCK) break;        /* drained */
+        if (errno == EINTR) continue;
+        conn_close(c); return;
+    }
+    handle_request(c);
+    if (c->out_len && flush_out(c) == -1) conn_close(c);
+}
+
+int main(void) {
+    int lfd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    int one = 1;
+    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    struct sockaddr_in addr = { .sin_family = AF_INET, .sin_port = htons(8080), .sin_addr.s_addr = htonl(INADDR_ANY) };
+    if (bind(lfd, (struct sockaddr *)&addr, sizeof addr) == -1 || listen(lfd, SOMAXCONN) == -1) { perror("listen"); return 1; }
+
+    epfd = epoll_create1(EPOLL_CLOEXEC);
+    struct epoll_event ev = { .events = EPOLLIN, .data.ptr = NULL };   /* NULL marks the listener */
+    epoll_ctl(epfd, EPOLL_CTL_ADD, lfd, &ev);
+
+    struct epoll_event events[MAX_EVENTS];
+    for (;;) {
+        int n = epoll_wait(epfd, events, MAX_EVENTS, -1);
+        if (n == -1) { if (errno == EINTR) continue; perror("epoll_wait"); break; }
+        for (int i = 0; i < n; i++) {
+            conn_t *c = events[i].data.ptr;
+            if (c == NULL) {                                         /* accept all pending connections */
+                for (;;) {
+                    int cfd = accept4(lfd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+                    if (cfd == -1) break;                            /* EAGAIN: no more */
+                    conn_t *nc = calloc(1, sizeof *nc);
+                    if (!nc) { close(cfd); continue; }
+                    nc->fd = cfd;
+                    struct epoll_event cev = { .events = EPOLLIN | EPOLLRDHUP, .data.ptr = nc };
+                    epoll_ctl(epfd, EPOLL_CTL_ADD, cfd, &cev);
+                }
+                continue;
+            }
+            if (events[i].events & (EPOLLERR | EPOLLHUP)) { conn_close(c); continue; }
+            if (events[i].events & EPOLLIN)  { on_readable(c); continue; }   /* may free c */
+            if (events[i].events & EPOLLOUT) { if (flush_out(c) == -1) conn_close(c); }
+        }
+    }
+    return 0;
+}
+```
+
+Build and load-test:
+
+```bash
+gcc -O2 -Wall -Wextra -o epoll_server epoll_server.c
+./epoll_server &
+wrk -t4 -c1000 -d10s http://127.0.0.1:8080/      # thousands of concurrent connections, one thread
+```
+
+### Lessons embedded in that code
+
+- **Loop until EAGAIN** on accept and read: one readiness event may cover many pending connections or many bytes.
+- **Partial writes** are normal; keep unsent bytes and register `EPOLLOUT` only while you have some.
+- `MSG_NOSIGNAL` (or ignoring `SIGPIPE`) prevents the process being killed when writing to a closed socket.
+- **Use-after-free hazard**: if handling one event closes a connection, later events in the same batch may point to the freed `conn_t`. The code above handles each event once and `continue`s; larger servers defer frees to the end of the iteration.
+- A real HTTP server must parse headers and bodies incrementally (a state machine), enforce size limits and add **idle timeouts** ([HTTP server project](/projects/project-http-server-from-scratch)).
+
+## Timers and signals in the loop
+
+Linux turns everything into a file descriptor so one `epoll_wait` covers it all:
+
+- **`timerfd_create`**: a timer that becomes readable when it fires; use it for timeouts. For many connection timeouts, keep a min-heap or **timer wheel** of deadlines and set the `epoll_wait` timeout to the nearest one.
+- **`signalfd`**: receive signals like `SIGTERM` as readable events instead of async handlers ([processes and signals](/c/processes-signals-and-ipc-in-c)).
+- **`eventfd`**: a counter other threads can write to wake the loop (for example after completing work on a thread pool).
+
+## Using multiple cores
+
+| Design | How | Used by |
+|---|---|---|
+| one loop per thread, separate listeners | each thread has its own epoll and its own listening socket bound with **`SO_REUSEPORT`**; the kernel load-balances new connections | nginx (option), Envoy, many Go/Rust servers |
+| one acceptor, N worker loops | acceptor hands accepted fds to workers via a pipe/eventfd | Netty, memcached |
+| shared epoll with `EPOLLEXCLUSIVE` | multiple threads wait on the same epoll; only one wakes per event | avoids thundering herds on a shared listener |
+| multi-process | fork N workers after binding | nginx, older Apache prefork |
+
+CPU-heavy request handling should go to a thread pool so the event loop never blocks.
+
+## Other platforms
+
+- **kqueue** (FreeBSD, macOS): `kevent()` registers and waits in one call, and handles sockets, files, processes, signals and timers uniformly.
+- **IOCP** (Windows): completion-based.
+- Portable libraries hide the differences: **libuv** (Node.js), **libevent**, **libev**, and Asio in C++ ([Asio](/cpp/network-programming-with-asio)).
+
+## io_uring: completion-based I/O on Linux
+
+epoll tells you a socket is **ready**, then you still make a syscall per read or write. **io_uring** (Linux 5.1+) uses two ring buffers shared between user space and the kernel: you place **submission queue entries** (read this fd into this buffer, accept, send, open a file…) and collect **completion queue entries** with results, often without any syscall per operation.
+
+```c
+#include <liburing.h>
+struct io_uring ring;
+io_uring_queue_init(256, &ring, 0);
+
+struct io_uring_sqe *sqe = io_uring_get_sqe(&ring);
+io_uring_prep_recv(sqe, fd, buf, sizeof buf, 0);
+io_uring_sqe_set_data(sqe, conn);              /* your state pointer */
+io_uring_submit(&ring);
+
+struct io_uring_cqe *cqe;
+io_uring_wait_cqe(&ring, &cqe);
+conn_t *c = io_uring_cqe_get_data(cqe);
+int bytes = cqe->res;                           /* negative errno on failure */
+io_uring_cqe_seen(&ring, cqe);
+```
+
+Advantages: batching, true async **file** I/O (epoll can't make regular files non-blocking), multishot accept and receive, registered buffers and files. Caveats: a more complex API, and some environments disable it for security reasons (it has had many kernel CVEs).
+
+## C10K to C10M
+
+- **C10K** (10,000 connections) was solved by epoll and kqueue around 2000 to 2010.
+- **C10M** pushes further with kernel bypass (DPDK), io_uring, careful memory layout and per-core sharding ([Linux networking stack](/networks/linux-networking-stack-ebpf-and-kernel-bypass)).
+- Practical limits: raise `ulimit -n` (file descriptors) and `net.core.somaxconn`, and size per-connection buffers carefully: 10,000 connections × 16 KB is 160 MB.
+
+<Interview>
+<QA q="Why is epoll more scalable than select and poll?" level="medium">
+select and poll pass the whole set of descriptors to the kernel on every call, and the kernel scans all of them, so cost grows with the number of connections even if few are active. select is also limited by FD_SETSIZE. epoll registers interest once in a kernel-side structure and returns only ready descriptors, so each wait costs proportional to the number of active connections.
+</QA>
+<QA q="What is the difference between level-triggered and edge-triggered epoll?" level="medium">
+Level-triggered mode reports a descriptor on every wait while it remains ready, so partial reads are safe. Edge-triggered mode reports only when the state changes from not-ready to ready, so you must read or write until EAGAIN after each notification, otherwise remaining data may never trigger another event.
+</QA>
+<QA q="Why must non-blocking servers handle partial reads and writes?" level="easy">
+TCP is a byte stream, so a read returns whatever bytes have arrived, which may be part of a message or several messages, and a write may accept only part of the buffer when the socket send buffer is full. Each connection needs input and output buffers and a parser state, resuming when more data arrives or the socket becomes writable.
+</QA>
+<QA q="Why should you not keep EPOLLOUT registered all the time in level-triggered mode?" level="medium">
+A connected socket is writable almost always, because its send buffer has space, so epoll_wait would return immediately on every iteration and the loop would spin at 100 percent CPU. Register EPOLLOUT only while there is unsent data and remove it once the buffer is flushed.
+</QA>
+<QA q="How does io_uring differ from epoll?" level="hard">
+epoll is readiness-based: it says a descriptor can be read or written, and the program then performs the system call. io_uring is completion-based: the program submits operations through a shared submission ring and receives results on a completion ring, batching many operations with few or no system calls, and it supports truly asynchronous file I/O, which readiness APIs cannot provide.
+</QA>
+</Interview>
+
+<KeyPoints>
+- Event loops serve many connections per thread by combining non-blocking sockets with readiness notification.
+- select is limited and O(n); poll removes the fd limit but is still O(n); epoll returns only ready fds.
+- Level-triggered epoll repeats readiness; edge-triggered requires draining until EAGAIN.
+- Keep per-connection input and output buffers, handle partial reads and writes, and register EPOLLOUT only when output is pending.
+- Integrate timers, signals and cross-thread wakeups with timerfd, signalfd and eventfd; scale with SO_REUSEPORT loops per core.
+- kqueue and IOCP are the BSD and Windows equivalents; io_uring brings completion-based, batched I/O to Linux.
+</KeyPoints>

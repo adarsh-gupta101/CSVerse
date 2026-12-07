@@ -1,0 +1,452 @@
+---
+title: "Project: Build a JSON Parser in C"
+description: "A complete hands-on C project: design a JSON value type with tagged unions, write a recursive-descent parser for objects, arrays, strings with escapes and Unicode, numbers, booleans and null, report errors with line and column, manage memory with an arena allocator, add a serializer with pretty printing, a lookup API, depth limits against stack exhaustion, unit tests, fuzzing with libFuzzer and AddressSanitizer, and compare the design with cJSON, jsmn and simdjson."
+difficulty: intermediate
+tags: [c, project, json, parser, recursive descent, tagged union, arena allocator, fuzzing]
+---
+
+A JSON parser is the ideal C project: small enough to finish in a weekend, but it exercises everything that makes C hard: tagged unions, pointers into buffers, careful string handling, memory ownership, error reporting and defending against hostile input. You'll build a working, tested, fuzzed library. Concepts used: [structs and unions](/c/structs-unions-and-bitfields), [strings](/c/strings-and-memory-layout), [arenas](/c/custom-allocators-arenas-and-pools), [error handling](/c/error-handling-patterns-in-c), [testing and fuzzing](/c/testing-static-analysis-and-fuzzing-c).
+
+## The grammar
+
+JSON (RFC 8259) is small:
+
+```text
+value   = object | array | string | number | "true" | "false" | "null"
+object  = "{" ws [ member ( "," member )* ] ws "}"
+member  = ws string ws ":" value
+array   = "[" ws [ value ( "," value )* ] ws "]"
+string  = '"' ( char | escape )* '"'        escape = \" \\ \/ \b \f \n \r \t \uXXXX
+number  = [ "-" ] int [ frac ] [ exp ]        int = "0" | [1-9][0-9]*
+ws      = ( space | tab | newline | carriage return )*
+```
+
+Each rule becomes one function: a **recursive-descent parser**.
+
+## Step 1: the value type
+
+A JSON value is one of seven kinds: a classic **tagged union**.
+
+```c
+/* json.h */
+#pragma once
+#include <stddef.h>
+#include <stdbool.h>
+
+typedef enum { JSON_NULL, JSON_BOOL, JSON_NUMBER, JSON_STRING, JSON_ARRAY, JSON_OBJECT } json_type;
+
+typedef struct json_value json_value;
+typedef struct { const char *key; size_t key_len; json_value *value; } json_member;
+
+struct json_value {
+    json_type type;
+    union {
+        bool    boolean;
+        double  number;
+        struct { const char *ptr; size_t len; } string;          /* UTF-8, NUL-terminated too */
+        struct { json_value **items; size_t count; } array;
+        struct { json_member *members; size_t count; } object;
+    } as;
+};
+
+typedef struct { int line, column; const char *message; } json_error;
+
+typedef struct json_doc json_doc;          /* opaque: owns all memory for one parse */
+
+json_doc   *json_parse(const char *text, size_t len, json_error *err);
+json_value *json_root(json_doc *doc);
+void        json_free(json_doc *doc);
+
+json_value *json_get(const json_value *obj, const char *key);    /* NULL if missing or not an object */
+json_value *json_at(const json_value *arr, size_t index);
+char       *json_serialize(const json_value *v, bool pretty);     /* caller frees */
+```
+
+Design decisions:
+
+- **Opaque document handle**: callers never free individual values; `json_free(doc)` releases everything.
+- Strings carry an explicit **length** because JSON strings may contain `\u0000`.
+- Objects are arrays of members (preserving order, allowing linear lookup); add a hash index later if needed.
+
+## Step 2: an arena for all allocations
+
+Parsing creates many small allocations that all die together. An **arena** makes allocation a pointer bump and freeing a single call, and removes most leak paths:
+
+```c
+/* arena.c */
+#include <stdlib.h>
+#include <stdint.h>
+#include <string.h>
+
+typedef struct block { struct block *next; size_t used, cap; max_align_t data[]; } block;
+typedef struct { block *head; } arena;
+
+static void *arena_alloc(arena *a, size_t size) {
+    size = (size + sizeof(max_align_t) - 1) & ~(sizeof(max_align_t) - 1);     /* keep alignment */
+    if (!a->head || a->head->used + size > a->head->cap) {
+        size_t cap = size > 64 * 1024 ? size : 64 * 1024;
+        block *b = malloc(sizeof *b + cap);
+        if (!b) return NULL;
+        b->next = a->head; b->used = 0; b->cap = cap;
+        a->head = b;
+    }
+    void *p = (char *)a->head->data + a->head->used;
+    a->head->used += size;
+    return p;
+}
+
+static void arena_free(arena *a) {
+    for (block *b = a->head, *n; b; b = n) { n = b->next; free(b); }
+    a->head = NULL;
+}
+```
+
+## Step 3: the parser state and helpers
+
+```c
+/* json.c */
+#include "json.h"
+#include <ctype.h>
+#include <errno.h>
+#include <math.h>
+#include <stdio.h>
+
+#define MAX_DEPTH 512
+
+struct json_doc { arena mem; json_value *root; };
+
+typedef struct {
+    const char *p, *end, *start;
+    arena *mem;
+    int depth;
+    json_error *err;
+} parser;
+
+static bool fail(parser *ps, const char *msg) {
+    if (ps->err && !ps->err->message) {                 /* keep the first error */
+        int line = 1, col = 1;
+        for (const char *c = ps->start; c < ps->p; c++) { if (*c == '\n') { line++; col = 1; } else col++; }
+        *ps->err = (json_error){ line, col, msg };
+    }
+    return false;
+}
+
+static void skip_ws(parser *ps) {
+    while (ps->p < ps->end && (*ps->p == ' ' || *ps->p == '\t' || *ps->p == '\n' || *ps->p == '\r')) ps->p++;
+}
+
+static bool expect(parser *ps, char c) {
+    skip_ws(ps);
+    if (ps->p < ps->end && *ps->p == c) { ps->p++; return true; }
+    return false;
+}
+
+static json_value *new_value(parser *ps, json_type t) {
+    json_value *v = arena_alloc(ps->mem, sizeof *v);
+    if (v) v->type = t; else fail(ps, "out of memory");
+    return v;
+}
+
+static bool parse_value(parser *ps, json_value **out);   /* forward declaration: recursion */
+```
+
+## Step 4: literals and numbers
+
+```c
+static bool match_literal(parser *ps, const char *lit, size_t n) {
+    if ((size_t)(ps->end - ps->p) >= n && memcmp(ps->p, lit, n) == 0) { ps->p += n; return true; }
+    return fail(ps, "invalid literal");
+}
+
+static bool parse_number(parser *ps, json_value **out) {
+    const char *s = ps->p;
+    if (ps->p < ps->end && *ps->p == '-') ps->p++;
+    if (ps->p >= ps->end || !isdigit((unsigned char)*ps->p)) return fail(ps, "invalid number");
+    if (*ps->p == '0') ps->p++;                                     /* no leading zeros */
+    else while (ps->p < ps->end && isdigit((unsigned char)*ps->p)) ps->p++;
+    if (ps->p < ps->end && *ps->p == '.') {
+        ps->p++;
+        if (ps->p >= ps->end || !isdigit((unsigned char)*ps->p)) return fail(ps, "digit expected after '.'");
+        while (ps->p < ps->end && isdigit((unsigned char)*ps->p)) ps->p++;
+    }
+    if (ps->p < ps->end && (*ps->p == 'e' || *ps->p == 'E')) {
+        ps->p++;
+        if (ps->p < ps->end && (*ps->p == '+' || *ps->p == '-')) ps->p++;
+        if (ps->p >= ps->end || !isdigit((unsigned char)*ps->p)) return fail(ps, "digit expected in exponent");
+        while (ps->p < ps->end && isdigit((unsigned char)*ps->p)) ps->p++;
+    }
+    /* strtod needs a NUL-terminated string, and the input may not be: copy the validated token */
+    char buf[64];
+    size_t n = (size_t)(ps->p - s);
+    if (n >= sizeof buf) return fail(ps, "number too long");
+    memcpy(buf, s, n); buf[n] = '\0';
+    errno = 0;
+    double d = strtod(buf, NULL);
+    if (errno == ERANGE && isinf(d)) return fail(ps, "number out of range");
+    json_value *v = new_value(ps, JSON_NUMBER);
+    if (!v) return false;
+    v->as.number = d;
+    *out = v;
+    return true;
+}
+```
+
+Note the `(unsigned char)` casts: passing a negative `char` to `isdigit` is undefined behaviour. Also, `strtod` depends on the **locale's** decimal separator; production parsers write their own number conversion (or use `strtod_l` with the C locale).
+
+## Step 5: strings, escapes and Unicode
+
+```c
+static int hex4(const char *p) {
+    int v = 0;
+    for (int i = 0; i < 4; i++) {
+        char c = p[i]; v <<= 4;
+        if (c >= '0' && c <= '9') v |= c - '0';
+        else if (c >= 'a' && c <= 'f') v |= c - 'a' + 10;
+        else if (c >= 'A' && c <= 'F') v |= c - 'A' + 10;
+        else return -1;
+    }
+    return v;
+}
+
+static size_t utf8_encode(unsigned cp, char *out) {
+    if (cp < 0x80)    { out[0] = (char)cp; return 1; }
+    if (cp < 0x800)   { out[0] = (char)(0xC0 | cp >> 6);  out[1] = (char)(0x80 | (cp & 0x3F)); return 2; }
+    if (cp < 0x10000) { out[0] = (char)(0xE0 | cp >> 12); out[1] = (char)(0x80 | (cp >> 6 & 0x3F));
+                        out[2] = (char)(0x80 | (cp & 0x3F)); return 3; }
+    out[0] = (char)(0xF0 | cp >> 18); out[1] = (char)(0x80 | (cp >> 12 & 0x3F));
+    out[2] = (char)(0x80 | (cp >> 6 & 0x3F)); out[3] = (char)(0x80 | (cp & 0x3F)); return 4;
+}
+
+/* Parses a string token; returns arena-allocated, NUL-terminated UTF-8 and its length. */
+static bool parse_string_raw(parser *ps, const char **str, size_t *len) {
+    if (!expect(ps, '"')) return fail(ps, "string expected");
+    const char *s = ps->p;
+    size_t max = 0;                                     /* first pass: find the end, bound the size */
+    while (ps->p < ps->end && *ps->p != '"') {
+        if (*ps->p == '\\') ps->p++;
+        else if ((unsigned char)*ps->p < 0x20) return fail(ps, "control character in string");
+        ps->p++; max++;
+    }
+    if (ps->p >= ps->end) return fail(ps, "unterminated string");
+    char *dst = arena_alloc(ps->mem, max * 4 + 1), *d = dst;   /* escapes never expand beyond 4 bytes each */
+    if (!dst) return fail(ps, "out of memory");
+    for (const char *c = s; c < ps->p; c++) {
+        if (*c != '\\') { *d++ = *c; continue; }
+        switch (*++c) {
+        case '"': *d++ = '"'; break;   case '\\': *d++ = '\\'; break;  case '/': *d++ = '/'; break;
+        case 'b': *d++ = '\b'; break;  case 'f': *d++ = '\f'; break;   case 'n': *d++ = '\n'; break;
+        case 'r': *d++ = '\r'; break;  case 't': *d++ = '\t'; break;
+        case 'u': {
+            if (ps->p - c < 5) { ps->p = c; return fail(ps, "short \\u escape"); }
+            int cp = hex4(c + 1);
+            if (cp < 0) { ps->p = c; return fail(ps, "bad \\u escape"); }
+            c += 4;
+            if (cp >= 0xD800 && cp <= 0xDBFF) {                       /* high surrogate: need a low one */
+                if (ps->p - c < 7 || c[1] != '\\' || c[2] != 'u') { ps->p = c; return fail(ps, "lone surrogate"); }
+                int lo = hex4(c + 3);
+                if (lo < 0xDC00 || lo > 0xDFFF) { ps->p = c; return fail(ps, "invalid surrogate pair"); }
+                cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                c += 6;
+            } else if (cp >= 0xDC00 && cp <= 0xDFFF) { ps->p = c; return fail(ps, "lone surrogate"); }
+            d += utf8_encode((unsigned)cp, d);
+            break;
+        }
+        default: ps->p = c; return fail(ps, "invalid escape");
+        }
+    }
+    *d = '\0';
+    ps->p++;                                            /* closing quote */
+    *str = dst; *len = (size_t)(d - dst);
+    return true;
+}
+```
+
+A stricter parser also validates that raw bytes are well-formed UTF-8 (rejecting overlong encodings).
+
+## Step 6: arrays, objects and the dispatcher
+
+Arrays and objects don't know their size in advance. Collect children in a temporary growable buffer, then copy the final pointers into the arena:
+
+```c
+static bool parse_array(parser *ps, json_value **out) {
+    ps->p++;                                            /* '[' */
+    json_value **tmp = NULL; size_t n = 0, cap = 0;
+    bool ok = true;
+    if (!expect(ps, ']')) {
+        do {
+            json_value *item;
+            if (!(ok = parse_value(ps, &item))) break;
+            if (n == cap) {
+                cap = cap ? cap * 2 : 8;
+                json_value **g = realloc(tmp, cap * sizeof *g);
+                if (!g) { ok = fail(ps, "out of memory"); break; }
+                tmp = g;
+            }
+            tmp[n++] = item;
+        } while (expect(ps, ','));
+        if (ok && !expect(ps, ']')) ok = fail(ps, "expected ',' or ']'");
+    }
+    json_value *v = ok ? new_value(ps, JSON_ARRAY) : NULL;
+    if (v) {
+        v->as.array.count = n;
+        v->as.array.items = n ? arena_alloc(ps->mem, n * sizeof *tmp) : NULL;
+        if (n) memcpy(v->as.array.items, tmp, n * sizeof *tmp);
+        *out = v;
+    }
+    free(tmp);                                          /* single exit: no leak on any path */
+    return v != NULL;
+}
+```
+
+`parse_object` is the same shape: `parse_string_raw` for the key, `expect(':')`, `parse_value`, collect `json_member`s, then `expect('}')`. Then the dispatcher, with a **depth limit**:
+
+```c
+static bool parse_value(parser *ps, json_value **out) {
+    skip_ws(ps);
+    if (ps->p >= ps->end) return fail(ps, "unexpected end of input");
+    if (++ps->depth > MAX_DEPTH) return fail(ps, "nesting too deep");
+    bool ok;
+    switch (*ps->p) {
+    case '{': ok = parse_object(ps, out); break;
+    case '[': ok = parse_array(ps, out); break;
+    case '"': {
+        json_value *v = new_value(ps, JSON_STRING);
+        ok = v && parse_string_raw(ps, &v->as.string.ptr, &v->as.string.len);
+        if (ok) *out = v;
+        break;
+    }
+    case 't': ok = match_literal(ps, "true", 4)  && (*out = new_value(ps, JSON_BOOL)) && ((*out)->as.boolean = true, true); break;
+    case 'f': ok = match_literal(ps, "false", 5) && (*out = new_value(ps, JSON_BOOL)) && ((*out)->as.boolean = false, true); break;
+    case 'n': ok = match_literal(ps, "null", 4)  && (*out = new_value(ps, JSON_NULL)); break;
+    default:  ok = parse_number(ps, out); break;
+    }
+    ps->depth--;
+    return ok;
+}
+
+json_doc *json_parse(const char *text, size_t len, json_error *err) {
+    if (err) *err = (json_error){0};
+    json_doc *doc = calloc(1, sizeof *doc);
+    if (!doc) return NULL;
+    parser ps = { .p = text, .end = text + len, .start = text, .mem = &doc->mem, .err = err };
+    if (!parse_value(&ps, &doc->root)) { json_free(doc); return NULL; }
+    skip_ws(&ps);
+    if (ps.p != ps.end) { fail(&ps, "trailing characters"); json_free(doc); return NULL; }
+    return doc;
+}
+
+void json_free(json_doc *doc) { if (doc) { arena_free(&doc->mem); free(doc); } }
+json_value *json_root(json_doc *doc) { return doc->root; }
+```
+
+Why the depth limit matters: input like `[[[[[[...` 100,000 levels deep would otherwise **overflow the stack** through recursion, a real denial-of-service bug found in many parsers ([process memory layout](/c/process-memory-layout-stack-and-heap)).
+
+## Step 7: lookup and serialisation
+
+```c
+json_value *json_get(const json_value *obj, const char *key) {
+    if (!obj || obj->type != JSON_OBJECT) return NULL;
+    size_t klen = strlen(key);
+    for (size_t i = 0; i < obj->as.object.count; i++) {
+        const json_member *m = &obj->as.object.members[i];
+        if (m->key_len == klen && memcmp(m->key, key, klen) == 0) return m->value;   /* first match wins: see the duplicate-key note below */
+    }
+    return NULL;
+}
+```
+
+For the serialiser, write into a growable string buffer: escape `"`, `\\` and control characters in strings, print numbers with `"%.17g"` (enough digits to round-trip a `double`), and indent by depth when pretty printing. Test the **round trip**: `parse(serialize(parse(x)))` must equal `parse(x)`.
+
+## Step 8: tests
+
+```c
+#include <assert.h>
+#include <math.h>
+#include "json.h"
+
+static json_doc *P(const char *s) { json_error e; return json_parse(s, strlen(s), &e); }
+
+int main(void) {
+    json_doc *d = P("{\"name\":\"Ada\",\"langs\":[\"C\",\"Rust\"],\"age\":36.5,\"ok\":true,\"x\":null}");
+    assert(d);
+    json_value *r = json_root(d);
+    assert(strcmp(json_get(r, "name")->as.string.ptr, "Ada") == 0);
+    assert(json_get(r, "langs")->as.array.count == 2);
+    assert(fabs(json_get(r, "age")->as.number - 36.5) < 1e-9);
+    json_free(d);
+
+    assert(P("\"\\u00e9\\ud83d\\ude00\"") != NULL);     /* é and an emoji via a surrogate pair */
+    const char *bad[] = { "", "[1,]", "{\"a\" 1}", "01", "\"abc", "tru", "[1] x", "\"\\ud800\"", "1." };
+    for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) {
+        json_error e;
+        assert(json_parse(bad[i], strlen(bad[i]), &e) == NULL && e.message);
+    }
+    puts("all tests passed");
+}
+```
+
+The **JSONTestSuite** project (Nicolas Seriot) has hundreds of `y_`, `n_` and `i_` test files (must accept, must reject, implementation-defined): run your parser on all of them.
+
+## Step 9: fuzzing
+
+Parsers are the classic target for fuzzing. With libFuzzer and sanitizers:
+
+```c
+/* fuzz.c */
+#include <stdint.h>
+#include "json.h"
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    json_error e;
+    json_doc *d = json_parse((const char *)data, size, &e);
+    if (d) { char *s = json_serialize(json_root(d), false); free(s); json_free(d); }
+    return 0;
+}
+```
+
+```bash
+clang -g -O1 -fsanitize=fuzzer,address,undefined fuzz.c json.c arena.c -o fuzz
+./fuzz -max_total_time=600 corpus/
+```
+
+In minutes, a fuzzer typically finds out-of-bounds reads (escape handling at the end of input), missing NUL checks and stack exhaustion. Notice that the parser **never reads past `end`** and never assumes NUL termination: that's what makes it safe on untrusted, unterminated buffers.
+
+## Compare with real libraries
+
+| Library | Design |
+|---|---|
+| **cJSON** | DOM tree with a malloc per node; simple and popular |
+| **jsmn** | no allocation at all: tokenises into a caller-provided array of (type, start, end) tokens |
+| **yyjson** | arena-allocated immutable DOM, extremely fast |
+| **simdjson** (C++) | SIMD stage finds structural characters 64 bytes at a time, then builds a tape; gigabytes per second |
+| **json-c**, **Jansson** | reference-counted DOM with mutation APIs |
+
+## Extensions
+
+- A **streaming (SAX-style) API** with callbacks, for documents bigger than memory.
+- A hash index for objects with many keys; a policy for **duplicate keys** (reject, first wins or last wins: RFC 8259 leaves it open, and inconsistency between parsers has caused security bugs).
+- JSON Pointer (`/langs/0`) lookups; a mutable builder API.
+- Benchmark against cJSON and yyjson on large files ([performance in C](/c/bit-manipulation-techniques-in-c)).
+
+<Interview>
+<QA q="How would you represent a JSON value in C?" level="easy">
+As a tagged union: a struct with an enum identifying the kind, such as null, boolean, number, string, array or object, and a union holding the corresponding payload, such as a double, a pointer and length for strings, or arrays of child pointers and key-value members for arrays and objects.
+</QA>
+<QA q="Why use an arena allocator for a parser?" level="medium">
+All nodes of a parsed document share one lifetime, so allocating them from an arena makes each allocation a fast pointer bump and freeing the whole document a single operation. It avoids per-node malloc overhead and fragmentation and eliminates most leak paths, especially on error, at the cost of not freeing individual nodes early.
+</QA>
+<QA q="What makes a recursive-descent parser vulnerable to malicious input, and how do you defend it?" level="medium">
+Deeply nested arrays or objects cause one recursive call per level, and attacker-controlled depth can exhaust the stack and crash the process. Enforce a maximum nesting depth or use an explicit heap-allocated stack. Also bound all reads by the input length, validate escapes and UTF-8, and fuzz the parser with sanitizers.
+</QA>
+<QA q="How are \u escapes outside the Basic Multilingual Plane encoded in JSON?" level="hard">
+As UTF-16 surrogate pairs: a high surrogate in the range D800 to DBFF followed by a low surrogate in DC00 to DFFF. The parser combines them into a code point as 0x10000 plus the high bits shifted left by ten plus the low bits, then encodes the result as four UTF-8 bytes, rejecting lone or mismatched surrogates.
+</QA>
+</Interview>
+
+<KeyPoints>
+- Model JSON values as a tagged union and expose an opaque document that owns all memory.
+- Write one function per grammar rule for a recursive-descent parser, never reading past the end of the input.
+- Allocate nodes from an arena so parsing is fast and freeing, including on errors, is a single call.
+- Handle escapes and surrogate pairs correctly, cast to unsigned char for ctype functions, and report errors with line and column.
+- Limit nesting depth to prevent stack exhaustion from hostile input.
+- Test with unit tests, round trips and JSONTestSuite, and fuzz with libFuzzer, AddressSanitizer and UBSan.
+</KeyPoints>

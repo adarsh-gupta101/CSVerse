@@ -1,0 +1,221 @@
+---
+title: "Lock-Free Programming & Atomics in Depth"
+description: "Writing correct lock-free C++: what lock-free and wait-free mean, std::atomic operations and is_lock_free, compare_exchange weak versus strong and CAS loops, memory orders in practice (relaxed counters, acquire-release publication, seq_cst), fences, a lock-free SPSC ring buffer, a Treiber stack, the ABA problem and tagged pointers, safe memory reclamation with hazard pointers, epochs and RCU, false sharing, atomic wait and notify, std::atomic_ref, testing with ThreadSanitizer, and when not to go lock-free."
+difficulty: advanced
+tags: [cpp, lock-free, atomics, memory order, cas, aba problem, hazard pointers, concurrency]
+---
+
+Locks are simple and usually fast enough. But in latency-critical code (trading, audio, game engines, kernels, high-throughput queues), a thread holding a lock can be preempted and stall everyone else. **Lock-free** algorithms use atomic instructions so that some thread always makes progress. They're also one of the easiest places to write code that is subtly wrong. Prerequisite: [the C++ memory model](/cpp/cpp-concurrency-and-memory-model).
+
+## Progress guarantees
+
+| Guarantee | Meaning |
+|---|---|
+| **blocking** | a stalled thread (holding a lock) can stop others indefinitely |
+| **obstruction-free** | a thread running alone finishes in bounded steps |
+| **lock-free** | at any time, **some** thread completes in a bounded number of steps (system-wide progress) |
+| **wait-free** | **every** thread completes in a bounded number of steps |
+
+Lock-free does **not** mean faster. Contended atomics bounce cache lines between cores, and a well-implemented mutex is often quicker under moderate contention. The real benefit is **no blocking**: priority inversion, deadlock and convoying are impossible.
+
+## std::atomic basics
+
+```cpp
+std::atomic<int> counter{0};
+counter.fetch_add(1);                     // atomic read-modify-write (lock xadd on x86)
+counter.store(5);  int v = counter.load();
+int old = counter.exchange(10);
+
+static_assert(std::atomic<int>::is_always_lock_free);
+std::atomic<BigStruct> big;               // may use an internal lock! check big.is_lock_free()
+```
+
+- `std::atomic<T>` works for any trivially copyable `T`; types larger than the hardware's atomic width (8 or 16 bytes) fall back to a hidden lock.
+- `std::atomic_flag` is the only type guaranteed lock-free.
+- `std::atomic_ref<T>` (C++20) performs atomic operations on a plain object, for example elements of an existing array.
+- C++20 adds `atomic<std::shared_ptr<T>>` (usually lock-based internally) and `atomic<float>` arithmetic.
+
+## Compare-and-swap
+
+Most lock-free algorithms are built on **compare-and-swap (CAS)**: "if the value is still `expected`, set it to `desired`; otherwise tell me what it is now."
+
+```cpp
+bool compare_exchange_weak(T& expected, T desired);   // may fail spuriously (LL/SC on ARM)
+bool compare_exchange_strong(T& expected, T desired); // fails only if the value differs
+```
+
+On failure, `expected` is **updated** with the current value, which makes the CAS loop idiom compact:
+
+```cpp
+// Atomically: max_seen = max(max_seen, v)
+void update_max(std::atomic<int>& max_seen, int v) {
+    int cur = max_seen.load(std::memory_order_relaxed);
+    while (cur < v && !max_seen.compare_exchange_weak(cur, v, std::memory_order_relaxed)) {
+        // cur now holds the latest value; loop re-checks
+    }
+}
+```
+
+Use `weak` inside loops (cheaper on ARM, POWER), `strong` for one-shot attempts.
+
+## Memory orders in practice
+
+Atomicity alone isn't enough; you must also control **ordering** of surrounding memory operations.
+
+| Order | Use for |
+|---|---|
+| `relaxed` | counters and statistics where only the atomic's own value matters |
+| `acquire` (loads) / `release` (stores) | **publishing data**: everything written before a release store is visible to a thread whose acquire load reads that value |
+| `acq_rel` | read-modify-write that both consumes and publishes (CAS in a queue) |
+| `seq_cst` (default) | a single total order of all seq_cst operations; needed for patterns like Dekker's or when in doubt |
+
+The publication pattern every lock-free structure relies on:
+
+```cpp
+struct Message { int a; std::string b; };
+Message msg;
+std::atomic<bool> ready{false};
+
+// producer
+msg = {42, "hello"};                                // plain writes
+ready.store(true, std::memory_order_release);       // ── release: publishes the writes above
+
+// consumer
+while (!ready.load(std::memory_order_acquire)) {}   // ── acquire: synchronizes-with the release
+use(msg.a, msg.b);                                   // guaranteed to see 42 and "hello"
+```
+
+On x86 (strong memory model), acquire and release cost nothing extra and only `seq_cst` stores need a fence (`xchg` or `mfence`). On ARM, they compile to `ldar`/`stlr`. Getting orders wrong usually **works on x86 and fails on ARM**, so test on both, or default to `seq_cst` until profiling proves it matters.
+
+**Fences** (`std::atomic_thread_fence(std::memory_order_acquire)`) separate ordering from a specific variable, for example to make a batch of relaxed loads acquire at once.
+
+## Example 1: SPSC ring buffer
+
+A **single-producer single-consumer** queue is the most useful lock-free structure and the easiest to get right: each index has exactly one writer.
+
+```cpp
+template <class T, std::size_t N>             // N must be a power of two
+class SpscQueue {
+    static_assert((N & (N - 1)) == 0);
+    std::array<T, N> buf_;
+    alignas(std::hardware_destructive_interference_size) std::atomic<std::size_t> head_{0};   // consumer writes
+    alignas(std::hardware_destructive_interference_size) std::atomic<std::size_t> tail_{0};   // producer writes
+public:
+    bool push(const T& v) {
+        auto t = tail_.load(std::memory_order_relaxed);               // only we write tail
+        if (t - head_.load(std::memory_order_acquire) == N) return false;  // full
+        buf_[t & (N - 1)] = v;
+        tail_.store(t + 1, std::memory_order_release);                // publish the element
+        return true;
+    }
+    std::optional<T> pop() {
+        auto h = head_.load(std::memory_order_relaxed);               // only we write head
+        if (h == tail_.load(std::memory_order_acquire)) return std::nullopt;   // empty
+        T v = buf_[h & (N - 1)];
+        head_.store(h + 1, std::memory_order_release);                // free the slot
+        return v;
+    }
+};
+```
+
+Details that matter: indices grow without wrapping (compared with subtraction, so overflow is harmless with unsigned arithmetic), power-of-two masking instead of modulo, and **`alignas` padding** so head and tail live on different cache lines. Without it, producer and consumer invalidate each other's cache line on every operation (**false sharing**), which can make the queue several times slower. High-performance versions also cache the other side's index locally to avoid reading the shared atomic each time.
+
+## Example 2: Treiber stack and the ABA problem
+
+A lock-free stack pushes and pops by CAS on the head pointer:
+
+```cpp
+template <class T>
+class TreiberStack {
+    struct Node { T value; Node* next; };
+    std::atomic<Node*> head_{nullptr};
+public:
+    void push(T v) {
+        Node* n = new Node{std::move(v), head_.load(std::memory_order_relaxed)};
+        while (!head_.compare_exchange_weak(n->next, n,
+                   std::memory_order_release, std::memory_order_relaxed)) {}
+    }
+    std::optional<T> pop() {
+        Node* n = head_.load(std::memory_order_acquire);
+        while (n && !head_.compare_exchange_weak(n, n->next,
+                   std::memory_order_acquire, std::memory_order_acquire)) {}
+        if (!n) return std::nullopt;
+        T v = std::move(n->value);
+        // delete n;   ← UNSAFE: another thread may still be reading n->next (see below)
+        return v;
+    }
+};
+```
+
+Two famous problems hide in `pop`:
+
+**1. The ABA problem.** Thread 1 reads head = A with next = B, then is preempted. Thread 2 pops A, pops B, then pushes A back (same address, reused). Thread 1 resumes: CAS sees head == A and succeeds, setting head to B, **which was already freed**. The CAS can't tell that A was removed and re-added.
+
+Fixes: a **tagged pointer** (pointer + version counter updated together with a 16-byte CAS, `cmpxchg16b`, or packed into unused pointer bits), or a reclamation scheme that guarantees A's memory isn't reused while anyone might hold it.
+
+**2. Memory reclamation.** After popping, you can't `delete n` immediately: another thread may have loaded `n` and be about to read `n->next`. Garbage-collected languages don't have this problem; C++ needs a scheme:
+
+| Scheme | Idea | Trade-off |
+|---|---|---|
+| **hazard pointers** | each thread publishes the pointers it's about to dereference; a node is freed only when no hazard pointer references it | bounded garbage; a store + fence per access; standardised in C++26 (`std::hazard_pointer`) |
+| **epoch-based reclamation** | threads announce the global epoch on entry; retired nodes are freed two epochs later | cheap reads; a stalled thread blocks all reclamation |
+| **RCU** (read-copy-update) | readers run without synchronization; writers copy, update, and wait for a grace period before freeing | extremely cheap reads; the Linux kernel's workhorse; `std::rcu` in C++26 |
+| **reference counting** | `atomic<shared_ptr>` or split counts | simple; contended counter updates are slow |
+
+Libraries that implement this correctly: **Folly** (hazard pointers, ConcurrentHashMap), **libcds**, **moodycamel::ConcurrentQueue**, **Boost.Lockfree**, **crossbeam** (Rust). Use them instead of rolling your own.
+
+## Waiting efficiently
+
+Spinning on an atomic burns CPU. Options:
+
+- Spin with `_mm_pause()` / `std::this_thread::yield()` for a short time, then block.
+- C++20 **`atomic::wait(old)` / `notify_one()` / `notify_all()`**: block until the value changes (implemented with futex on Linux, `WaitOnAddress` on Windows), without a mutex and condition variable.
+
+```cpp
+std::atomic<int> state{0};
+// waiter
+state.wait(0);                  // sleeps while state == 0
+// signaller
+state.store(1, std::memory_order_release);
+state.notify_one();
+```
+
+## Testing and verification
+
+- **ThreadSanitizer** (`-fsanitize=thread`) detects data races dynamically ([build and tooling](/cpp/cpp-build-cmake-testing-and-tooling)).
+- **Relacy** and **CDSChecker** model-check memory orders exhaustively for small tests.
+- Stress tests on **ARM** hardware (or Apple Silicon) expose missing acquire/release that x86 hides.
+- Formal models (TLA+) for the algorithm itself ([testing distributed systems](/distributed-systems/testing-and-verifying-distributed-systems) uses similar tools).
+
+## When not to go lock-free
+
+- When a mutex isn't actually your bottleneck: measure first. Uncontended `std::mutex` lock/unlock costs ~20 ns.
+- When a sharded design removes sharing: per-thread queues, per-core counters combined on read, or message passing usually beat clever shared structures.
+- When the team can't maintain it: lock-free code is hard to review and its bugs are rare and catastrophic.
+
+<Interview>
+<QA q="What is the difference between lock-free and wait-free?" level="medium">
+Lock-free guarantees that at any moment some thread completes its operation in a bounded number of steps, so the system as a whole progresses even if individual threads may retry forever. Wait-free guarantees that every thread completes in a bounded number of its own steps, which is stronger and usually more expensive to achieve.
+</QA>
+<QA q="Explain acquire-release ordering with an example." level="hard">
+A release store makes all memory writes that precede it in the same thread visible to any thread whose acquire load reads the stored value. In a producer that fills a buffer then sets a ready flag with release, and a consumer that waits for the flag with acquire, the consumer is guaranteed to see the complete buffer. Relaxed ordering on the flag would allow the consumer to see the flag set but stale buffer contents.
+</QA>
+<QA q="What is the ABA problem?" level="hard">
+A compare-and-swap checks only that a value equals what was read earlier. If another thread changes it from A to B and back to A in between, for example by freeing a node and reusing its address, the CAS wrongly succeeds and can corrupt the structure. It is fixed with version tags updated together with the pointer or with safe memory reclamation such as hazard pointers that prevent reuse while a thread holds the pointer.
+</QA>
+<QA q="When should you use compare_exchange_weak instead of strong?" level="medium">
+Use weak inside a retry loop, because it may fail spuriously on architectures implementing CAS with load-linked and store-conditional, and it compiles to cheaper code there. Use strong when you do not loop and a spurious failure would be wrong or costly.
+</QA>
+<QA q="Why can't a lock-free stack simply delete a popped node?" level="hard">
+Other threads may have read the same head pointer and be about to dereference it to read its next field. Freeing the node immediately would make them access freed memory, and reuse of its address would also enable ABA. Deferred reclamation with hazard pointers, epochs or RCU frees a node only once no thread can still be using it.
+</QA>
+</Interview>
+
+<KeyPoints>
+- Lock-free guarantees system-wide progress, wait-free per-thread progress; neither guarantees more speed than a mutex.
+- Build on std::atomic, check is_lock_free, and use compare_exchange loops, with weak inside loops.
+- Use relaxed for counters, acquire-release to publish data, and seq_cst when unsure; test on ARM.
+- An SPSC ring buffer with padded indices is the most practical lock-free structure.
+- Multi-producer structures face ABA and memory reclamation, solved with tags, hazard pointers, epochs or RCU.
+- Prefer proven libraries, atomic wait and notify for blocking, ThreadSanitizer for testing, and sharding over sharing.
+</KeyPoints>

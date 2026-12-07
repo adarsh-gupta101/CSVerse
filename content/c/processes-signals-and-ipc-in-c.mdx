@@ -1,0 +1,263 @@
+---
+title: "Processes, Signals & Inter-Process Communication in C"
+description: "Systems programming with multiple processes in C: fork semantics and copy-on-write, exec, wait and zombies, process groups, sessions and daemons, signals in depth (sigaction, async-signal-safe functions, the self-pipe trick, blocking with sigprocmask, signalfd), and every major IPC mechanism with code: pipes and FIFOs, POSIX shared memory with mmap and process-shared mutexes, memory-mapped files, POSIX message queues, Unix domain sockets with file descriptor passing, semaphores, and how to choose between them."
+difficulty: advanced
+tags: [c, processes, fork, signals, ipc, shared memory, mmap, unix domain sockets]
+---
+
+Many robust systems are built from **multiple processes** rather than threads: nginx and PostgreSQL use worker processes, Chrome isolates tabs, shells build pipelines. Processes give isolation (a crash or memory corruption stays contained) at the cost of needing explicit **inter-process communication (IPC)**. This lesson goes deeper than the introduction in [file I/O and system calls](/c/file-io-and-system-calls). OS background: [processes](/os/processes), [signals and the Unix process model](/os/signals-pipes-and-the-unix-process-model), [IPC](/os/inter-process-communication).
+
+## fork, exec and wait
+
+```c
+#include <sys/wait.h>
+#include <unistd.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+int main(void) {
+    pid_t pid = fork();
+    if (pid == -1) { perror("fork"); exit(1); }
+    if (pid == 0) {                                   /* child */
+        execlp("ls", "ls", "-l", "/tmp", (char *)NULL);
+        perror("execlp");                             /* only reached on failure */
+        _exit(127);                                   /* _exit: don't flush the parent's stdio buffers twice */
+    }
+    int status;
+    if (waitpid(pid, &status, 0) == -1) { perror("waitpid"); exit(1); }
+    if (WIFEXITED(status))   printf("exit code %d\n", WEXITSTATUS(status));
+    if (WIFSIGNALED(status)) printf("killed by signal %d\n", WTERMSIG(status));
+}
+```
+
+Key facts:
+
+- `fork` returns **twice**: 0 in the child, the child's PID in the parent.
+- The child gets a **copy** of the parent's address space, implemented with **copy-on-write**: pages are shared read-only until either process writes ([virtual memory](/os/paging-and-virtual-memory)). It also inherits open file descriptors, which share file offsets.
+- Only the **calling thread** exists in the child. Forking a multi-threaded program and doing anything except `exec` is dangerous: a mutex held by another thread stays locked forever. That's why `posix_spawn` exists.
+- Unflushed `stdio` buffers are duplicated too, so output can appear twice; flush before `fork` and use `_exit` in children that don't exec.
+- `exec` replaces the program image; file descriptors without `FD_CLOEXEC`/`O_CLOEXEC` stay open across it (a common leak).
+
+### Zombies and orphans
+
+A child that has exited but hasn't been **reaped** with `wait` stays in the process table as a **zombie**. A long-running parent must reap children, typically in a `SIGCHLD` handler or loop:
+
+```c
+while (waitpid(-1, &status, WNOHANG) > 0) { /* reaped one */ }
+```
+
+If the parent dies first, children become **orphans** and are adopted by `init` (PID 1) or a subreaper, which reaps them. Inside containers, PID 1 must reap zombies (use `tini` or `--init`).
+
+### Process groups, sessions and daemons
+
+- A **process group** is a job (a shell pipeline); signals like Ctrl-C (`SIGINT`) go to the foreground group.
+- A **session** groups process groups attached to a terminal; `setsid()` starts a new session without a controlling terminal.
+- A classic **daemon** forks, calls `setsid`, forks again, changes directory to `/`, resets `umask` and redirects stdio to `/dev/null`. Under **systemd**, don't daemonise: run in the foreground and let systemd manage it.
+
+## Signals in depth
+
+Signals are asynchronous notifications: `SIGINT` (Ctrl-C), `SIGTERM` (polite kill), `SIGKILL` and `SIGSTOP` (can't be caught), `SIGSEGV`, `SIGCHLD`, `SIGPIPE`, `SIGHUP`, `SIGUSR1/2`.
+
+### Install handlers with sigaction
+
+```c
+#include <signal.h>
+
+static volatile sig_atomic_t stop_requested = 0;
+
+static void on_term(int sig) { (void)sig; stop_requested = 1; }
+
+int main(void) {
+    struct sigaction sa = {0};
+    sa.sa_handler = on_term;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESTART;          /* restart interrupted syscalls like read() */
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);
+    signal(SIGPIPE, SIG_IGN);          /* get EPIPE from write instead of dying */
+
+    while (!stop_requested) do_work();
+    cleanup();
+}
+```
+
+Prefer `sigaction` over `signal`, whose semantics vary between systems.
+
+### Async-signal safety
+
+A handler can interrupt the program **anywhere**, including inside `malloc` or `printf` while they hold internal locks. Calling them again from the handler can deadlock or corrupt state. Inside handlers, only call **async-signal-safe** functions (`write`, `_exit`, `sigaction`, `kill`, ...; not `printf`, `malloc`, `free`, `exit`), and only write variables of type `volatile sig_atomic_t` or lock-free atomics.
+
+The standard pattern is to **do almost nothing** in the handler: set a flag, or write a byte to a pipe that the main loop watches (the **self-pipe trick**):
+
+```c
+static int sigpipe_fds[2];
+static void on_signal(int sig) {
+    int saved = errno;
+    unsigned char b = (unsigned char)sig;
+    (void)write(sigpipe_fds[1], &b, 1);     /* async-signal-safe; the event loop reads the other end */
+    errno = saved;
+}
+```
+
+On Linux, **`signalfd`** is cleaner: block the signals with `sigprocmask` (or `pthread_sigmask`) and read them as data from a file descriptor inside your event loop ([event-driven I/O](/c/event-driven-io-with-select-poll-and-epoll)).
+
+### Blocking signals and threads
+
+- `sigprocmask` blocks delivery during critical sections; pending signals are delivered when unblocked.
+- In multi-threaded programs, any thread that hasn't blocked a signal may receive it. Common design: block all signals in every thread, and have **one dedicated thread** call `sigwait` in a loop.
+
+## IPC mechanisms
+
+### Pipes and FIFOs
+
+A **pipe** is a one-way byte stream between related processes, created before `fork`:
+
+```c
+int fds[2];
+pipe(fds);                                 /* fds[0] read end, fds[1] write end */
+if (fork() == 0) {
+    close(fds[0]);
+    dup2(fds[1], STDOUT_FILENO);           /* child's stdout → pipe */
+    execlp("ls", "ls", NULL);
+    _exit(127);
+}
+close(fds[1]);                             /* parent must close the write end, or it never sees EOF */
+char buf[4096]; ssize_t n;
+while ((n = read(fds[0], buf, sizeof buf)) > 0) fwrite(buf, 1, (size_t)n, stdout);
+```
+
+- Writes of up to `PIPE_BUF` bytes (4096 on Linux) are **atomic**, so several writers' small messages don't interleave.
+- Writing to a pipe with no readers raises `SIGPIPE` / `EPIPE`.
+- A **FIFO** (`mkfifo("/tmp/myfifo", 0600)`) is a named pipe usable by unrelated processes.
+
+### POSIX shared memory
+
+The fastest IPC: map the **same physical pages** into several processes. No copying, but you must synchronise yourself.
+
+```c
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <pthread.h>
+
+typedef struct {
+    pthread_mutex_t lock;          /* must be PTHREAD_PROCESS_SHARED */
+    long counter;
+} shared_t;
+
+shared_t *open_shared(int create) {
+    int fd = shm_open("/demo_shm", O_RDWR | (create ? O_CREAT : 0), 0600);
+    if (fd == -1) return NULL;
+    if (create && ftruncate(fd, sizeof(shared_t)) == -1) return NULL;
+    shared_t *s = mmap(NULL, sizeof(shared_t), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);                                       /* the mapping stays valid */
+    if (s == MAP_FAILED) return NULL;
+    if (create) {
+        pthread_mutexattr_t a;
+        pthread_mutexattr_init(&a);
+        pthread_mutexattr_setpshared(&a, PTHREAD_PROCESS_SHARED);
+        pthread_mutexattr_setrobust(&a, PTHREAD_MUTEX_ROBUST);   /* survive a holder crashing */
+        pthread_mutex_init(&s->lock, &a);
+    }
+    return s;
+}
+
+void increment(shared_t *s) {
+    int rc = pthread_mutex_lock(&s->lock);
+    if (rc == EOWNERDEAD) pthread_mutex_consistent(&s->lock);   /* previous holder died: repair state */
+    s->counter++;
+    pthread_mutex_unlock(&s->lock);
+}
+/* cleanup: munmap(s, sizeof *s); shm_unlink("/demo_shm"); */
+```
+
+Details:
+
+- Store **offsets, not pointers**, in shared memory: each process may map it at a different address.
+- Use process-shared mutexes, condition variables, C11 atomics, or a lock-free ring buffer for synchronisation ([concurrency in C](/c/c-concurrency-pthreads-and-sockets)).
+- **Robust mutexes** let survivors recover if a process dies while holding the lock.
+- Link with `-lrt` on older glibc.
+
+`mmap` of a **regular file** with `MAP_SHARED` also shares memory between processes and persists to disk (`msync` to flush); databases like LMDB are built on this. `MAP_ANONYMOUS | MAP_SHARED` before `fork` shares memory between parent and children without a name.
+
+### POSIX message queues
+
+Kernel-managed queues of discrete, prioritised messages:
+
+```c
+#include <mqueue.h>
+struct mq_attr attr = { .mq_maxmsg = 10, .mq_msgsize = 256 };
+mqd_t q = mq_open("/jobs", O_CREAT | O_RDWR, 0600, &attr);
+mq_send(q, "resize img42", 13, 5);                 /* priority 5 */
+char buf[256]; unsigned prio;
+ssize_t n = mq_receive(q, buf, sizeof buf, &prio);  /* highest priority first */
+```
+
+They preserve message boundaries and priorities, and Linux lets you `epoll` on the descriptor. Limits are small by default (`/proc/sys/fs/mqueue`).
+
+### Unix domain sockets
+
+Sockets with `AF_UNIX` addresses (a filesystem path or Linux abstract name): the same API as TCP, but local only and **faster** (no TCP/IP stack). Docker, systemd, X11/Wayland, PostgreSQL and MySQL local connections all use them.
+
+- `SOCK_STREAM` (byte stream), `SOCK_DGRAM` (reliable, ordered datagrams locally), `SOCK_SEQPACKET` (ordered messages with boundaries).
+- `socketpair(AF_UNIX, SOCK_STREAM, 0, fds)` creates a connected pair, like a bidirectional pipe.
+- **Credentials**: `SO_PEERCRED` reveals the connecting process's PID, UID and GID, for access control.
+- **File descriptor passing** with `SCM_RIGHTS`: send an open fd to another process, which receives its own descriptor for the same open file. Used for privilege separation (a privileged process opens files or sockets and hands them to an unprivileged worker) and zero-downtime restarts.
+
+```c
+void send_fd(int sock, int fd_to_send) {
+    char dummy = 'x';
+    struct iovec iov = { .iov_base = &dummy, .iov_len = 1 };
+    union { struct cmsghdr h; char buf[CMSG_SPACE(sizeof(int))]; } u;
+    struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1, .msg_control = u.buf, .msg_controllen = sizeof u.buf };
+    struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
+    c->cmsg_level = SOL_SOCKET; c->cmsg_type = SCM_RIGHTS; c->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(c), &fd_to_send, sizeof(int));
+    sendmsg(sock, &msg, 0);
+}
+```
+
+### Semaphores
+
+POSIX named semaphores (`sem_open`) or unnamed ones in shared memory (`sem_init` with `pshared = 1`) count available resources across processes, for example limiting concurrent workers or signalling "data ready" in a shared ring buffer. System V IPC (`shmget`, `msgget`, `semget`) is the older API you'll see in legacy code; prefer POSIX.
+
+## Choosing an IPC mechanism
+
+| Mechanism | Data model | Speed | Related processes only? | Notes |
+|---|---|---|---|---|
+| pipe | byte stream, one way | fast | yes | shell pipelines, child output capture |
+| FIFO | byte stream | fast | no | simple named channel |
+| Unix domain socket | stream or messages, two way | fast | no | the general-purpose default; credentials and fd passing |
+| shared memory + sync | raw memory | fastest (no copy) | no | high-throughput data; you handle synchronisation and layout |
+| memory-mapped file | memory backed by a file | fastest | no | persistence and sharing |
+| message queue | prioritised messages | fast | no | small messages with priorities |
+| signals | a number | — | no | notifications only, not data |
+| TCP socket | stream | slower | no | when processes may move to other machines |
+
+Rule of thumb: start with **Unix domain sockets**; move to **shared memory** with a lock-free ring buffer only when profiling shows copying is the bottleneck.
+
+<Interview>
+<QA q="What happens to memory when a process calls fork?" level="medium">
+The child receives a logical copy of the parent's entire address space, but the kernel implements it with copy-on-write: both processes share the same physical pages marked read-only, and a page is copied only when one of them writes to it. This makes fork followed by exec cheap. File descriptors are duplicated and share the underlying open file descriptions.
+</QA>
+<QA q="What is a zombie process and how do you prevent zombies?" level="easy">
+A zombie is a child that has terminated but whose exit status has not yet been collected by its parent, so it keeps an entry in the process table. The parent prevents them by calling wait or waitpid, often in a loop with WNOHANG after receiving SIGCHLD, or by setting SIGCHLD to be ignored so the kernel reaps children automatically.
+</QA>
+<QA q="Why can't you call printf or malloc inside a signal handler?" level="medium">
+A signal can arrive while the main program is inside printf or malloc holding internal locks or with data structures half-updated. Calling them again from the handler can deadlock or corrupt that state. Handlers should only call async-signal-safe functions and typically just set a volatile sig_atomic_t flag or write a byte to a pipe for the main loop to handle.
+</QA>
+<QA q="How do two processes share a mutex?" level="hard">
+Place the pthread mutex in shared memory, such as a POSIX shared memory object mapped by both processes, and initialise it with an attribute set to PTHREAD_PROCESS_SHARED. Making it robust lets a process that acquires it after the previous owner crashed receive EOWNERDEAD and mark the state consistent after repairing it.
+</QA>
+<QA q="What is file descriptor passing and why is it useful?" level="hard">
+Over a Unix domain socket, a process can send an open file descriptor as SCM_RIGHTS ancillary data with sendmsg, and the receiver gets its own descriptor referring to the same open file or socket. It enables privilege separation, where a privileged process opens resources and hands them to sandboxed workers, and zero-downtime restarts, where an old server passes its listening socket to a new one.
+</QA>
+</Interview>
+
+<KeyPoints>
+- fork duplicates a process with copy-on-write; exec replaces its program; parents must reap children to avoid zombies.
+- Fork only single-threaded code or exec immediately, flush stdio first, and mark descriptors close-on-exec.
+- Install handlers with sigaction, keep them async-signal-safe, and move work to the main loop via flags, the self-pipe trick or signalfd.
+- Pipes and FIFOs stream bytes; Unix domain sockets are the flexible default with credentials and fd passing.
+- Shared memory with process-shared, robust mutexes or lock-free structures is fastest but needs careful layout using offsets.
+- Choose IPC by data model, performance and whether processes are related, starting with Unix domain sockets.
+</KeyPoints>

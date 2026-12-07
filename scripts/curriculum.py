@@ -328,20 +328,22 @@ track("aws", "AWS", "EC2, S3, Lambda, VPC, IAM, DynamoDB, RDS and how to archite
 ])
 
 track("c", "C Programming", "Pointers, memory, structs, the preprocessor, system calls and undefined behaviour.",
-  "C from first principles: compilation, types, pointers and arrays, strings, dynamic memory, structs and unions, the preprocessor and build tools, file and system-call I/O, and the undefined behaviour and debugging skills that systems work demands.",
+  "C from first principles: compilation, types, pointers and arrays, strings, dynamic memory, structs and unions, the preprocessor and build tools, file and system-call I/O, and the undefined behaviour and debugging skills that systems work demands, then under the hood: process memory layout, how C compiles to assembly and the calling convention, processes, signals and IPC, event-driven I/O with epoll and io_uring, embedded and bare-metal C, and a JSON parser project.",
   "chip", "#64748b", "Languages & Runtimes", 16.1, [
   ("The Language", ["c-basics-and-compilation", "integers-and-floating-point-in-depth", "pointers-and-arrays", "multidimensional-arrays-and-matrices", "strings-and-memory-layout", "dynamic-memory-and-leaks", "storage-classes-scope-and-linkage", "const-volatile-restrict-and-qualifiers"]),
   ("Building Real Programs", ["structs-unions-and-bitfields", "function-pointers-callbacks-and-dispatch-tables", "c-preprocessor-and-build", "how-linking-works-symbols-and-elf", "c-standard-library-tour", "error-handling-patterns-in-c", "variadic-functions-and-generic-programming-in-c", "file-io-and-system-calls", "undefined-behavior-and-debugging", "testing-static-analysis-and-fuzzing-c"]),
-  ("Systems in C", ["bit-manipulation-techniques-in-c", "data-structures-in-c", "custom-allocators-arenas-and-pools", "c-concurrency-pthreads-and-sockets", "secure-c-coding-and-cert-rules", "modern-c-c11-to-c23", "c-interview-questions"]),
+  ("Systems in C", ["bit-manipulation-techniques-in-c", "data-structures-in-c", "custom-allocators-arenas-and-pools", "c-concurrency-pthreads-and-sockets", "secure-c-coding-and-cert-rules", "modern-c-c11-to-c23"]),
+  ("Under the Hood & Beyond", ["process-memory-layout-stack-and-heap", "from-c-to-assembly-calling-conventions-and-abi", "processes-signals-and-ipc-in-c", "event-driven-io-with-select-poll-and-epoll", "embedded-c-and-bare-metal-programming", "project-json-parser-in-c", "c-interview-questions"]),
 ])
 
 track("cpp", "C++", "RAII, move semantics, templates, the STL, concurrency and modern C++.",
-  "Modern C++ for working engineers: references and value categories, classes and RAII, the rule of five, move semantics and smart pointers, templates and concepts, STL containers and algorithms, lambdas, concurrency and the memory model, and exception safety.",
+  "Modern C++ for working engineers: references and value categories, classes and RAII, the rule of five, move semantics, perfect forwarding and smart pointers, casts and conversions, templates and concepts, STL containers and how they are implemented, vocabulary types like optional, variant and expected, lambdas, concurrency, the memory model and lock-free programming, exception safety, design patterns, networking with Asio, C++23 and C++26, and a hands-on concurrent cache project.",
   "braces", "#00599c", "Languages & Runtimes", 16.2, [
-  ("Core Language", ["cpp-basics-and-references", "classes-raii-and-rule-of-five", "move-semantics-and-smart-pointers", "templates-and-concepts", "memory-and-object-lifetime", "undefined-behavior-in-cpp", "inheritance-virtual-functions-and-vtables", "operator-overloading-and-value-types"]),
-  ("Library & Idioms", ["stl-containers-and-algorithms", "lambdas-and-functional-cpp", "exceptions-and-error-handling", "modern-cpp-features", "strings-and-string-view", "iterators-and-custom-containers", "cpp-io-filesystem-and-chrono"]),
-  ("Concurrency & Interviews", ["cpp-concurrency-and-memory-model", "cpp-concurrency-patterns-and-parallel-algorithms", "cpp-for-competitive-programming", "cpp-interview-questions"]),
+  ("Core Language", ["cpp-basics-and-references", "classes-raii-and-rule-of-five", "move-semantics-and-smart-pointers", "templates-and-concepts", "memory-and-object-lifetime", "undefined-behavior-in-cpp", "inheritance-virtual-functions-and-vtables", "operator-overloading-and-value-types", "value-categories-and-perfect-forwarding", "casts-rtti-and-type-conversions"]),
+  ("Library & Idioms", ["stl-containers-and-algorithms", "lambdas-and-functional-cpp", "exceptions-and-error-handling", "modern-cpp-features", "strings-and-string-view", "iterators-and-custom-containers", "cpp-io-filesystem-and-chrono", "optional-variant-any-and-expected", "stl-container-internals"]),
+  ("Concurrency & Interviews", ["cpp-concurrency-and-memory-model", "cpp-concurrency-patterns-and-parallel-algorithms", "lock-free-programming-and-atomics", "cpp-for-competitive-programming", "cpp-interview-questions"]),
   ("Advanced & Practical", ["cpp-idioms-crtp-pimpl-and-type-erasure", "cpp-performance-cache-and-optimization", "cpp-build-cmake-testing-and-tooling", "cpp20-ranges-coroutines-and-modules", "compile-time-programming-and-metaprogramming", "custom-allocators-and-memory-pools"]),
+  ("Patterns, Networking & Projects", ["design-patterns-in-modern-cpp", "network-programming-with-asio", "cpp23-and-cpp26-whats-new", "project-thread-safe-lru-cache"]),
 ])
 
 track("go", "Go", "Simple, fast, concurrent: slices, interfaces, goroutines, channels and the runtime.",
