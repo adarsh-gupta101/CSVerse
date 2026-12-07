@@ -267,6 +267,14 @@ track("react", "React, Next.js & React Native", "React in depth, full-stack apps
   ("Projects & Interviews", ["project-full-stack-nextjs-app", "react-and-nextjs-interview-questions", "react-native-interview-questions"]),
 ])
 
+track("angular", "Angular", "Modern Angular: standalone components, signals, DI, routing, forms, RxJS, change detection, SSR and NgRx.",
+  "Angular the modern way: standalone components and templates with built-in control flow, signals and resources, dependency injection, the router with guards and lazy loading, typed reactive and signal forms, HttpClient and interceptors, the RxJS you actually need, change detection from zone.js and OnPush to zoneless, state with signal services, NgRx SignalStore and NgRx Store, SSR, hydration and @defer, testing, large-app architecture and migration, and interview questions.",
+  "triangle", "#dd0031", "Web & Cloud", 18.3, [
+  ("Foundations", ["angular-overview-and-cli", "components-templates-and-control-flow", "signals-and-reactivity", "dependency-injection-in-angular", "routing-in-angular", "forms-in-angular", "http-client-and-data-loading"]),
+  ("Advanced Angular", ["rxjs-for-angular-developers", "change-detection-zones-and-zoneless", "state-management-ngrx-and-signal-store", "angular-ssr-hydration-and-defer", "testing-angular-applications", "angular-architecture-and-best-practices"]),
+  ("Interview Prep", ["angular-interview-questions"]),
+])
+
 track("nodejs", "Node.js Backend Engineering", "Express APIs, async and streams, databases, real-time, queues, testing and production.",
   "Build and run backend services in Node.js: Express APIs with validation and error handling, async patterns, streams and performance, databases and ORMs, WebSockets and job queues, event-driven services, testing, Docker and Kubernetes deployment.",
   "server", "#5fa04e", "Web & Cloud", 18.5, [
