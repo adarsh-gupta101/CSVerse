@@ -206,6 +206,15 @@ track("javascript", "JavaScript & TypeScript", "Closures, prototypes, the event 
   ("Interview Prep", ["javascript-interview-questions-and-polyfills"]),
 ])
 
+track("typescript", "TypeScript", "The type system in depth: inference, narrowing, generics, conditional and mapped types, tsconfig and real-world patterns.",
+  "TypeScript from first principles to type-level programming: how types are erased, inference and narrowing, discriminated unions, classes, generics, keyof and indexed access, conditional types with infer, mapped and template literal types, every utility type, variance and soundness, tsconfig and declaration files, runtime validation with Zod, typing React, design patterns like branded types, publishing typed libraries, and interview questions.",
+  "filecode", "#3178c6", "Languages & Runtimes", 14.5, [
+  ("Foundations", ["typescript-why-and-setup", "basic-types-and-inference", "functions-in-typescript", "objects-interfaces-and-type-aliases", "unions-narrowing-and-type-guards", "classes-in-typescript", "enums-literals-and-const-assertions"]),
+  ("Type-Level Programming", ["generics-in-depth", "keyof-typeof-and-indexed-access-types", "conditional-types-and-infer", "mapped-and-template-literal-types", "utility-types-explained", "variance-assignability-and-soundness"]),
+  ("TypeScript in Practice", ["tsconfig-modules-and-declaration-files", "runtime-validation-with-zod", "typescript-with-react", "typescript-design-patterns-branded-types-and-builders", "typescript-for-libraries-and-monorepos"]),
+  ("Practice & Interviews", ["type-level-challenges-workbook", "typescript-interview-questions"]),
+])
+
 track("python", "Python", "Pythonic code and CPython internals — data model, GIL, generators, async.",
   "Python from idioms to internals: the data model and dunder methods, how CPython compiles to bytecode, reference counting and the GIL, iterators and generators, decorators, context managers, asyncio and typing.",
   "feather", "#3776ab", "Languages & Runtimes", 15, [
