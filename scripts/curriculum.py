@@ -215,6 +215,15 @@ track("typescript", "TypeScript", "The type system in depth: inference, narrowin
   ("Practice & Interviews", ["type-level-challenges-workbook", "typescript-interview-questions"]),
 ])
 
+track("kotlin", "Kotlin", "Modern, null-safe Kotlin: idioms, sealed types, generics, coroutines and Flow, Android with Compose, Ktor and Multiplatform.",
+  "Kotlin from the basics to production: syntax and expressions, null safety, functions and lambdas, classes, data, sealed and value classes, collections and sequences, generics and variance, coroutines and structured concurrency, Flow and channels, extensions and DSLs, Android with Jetpack Compose, backends with Ktor and Spring, Kotlin Multiplatform, and interview questions.",
+  "hexagon", "#7f52ff", "Languages & Runtimes", 12.5, [
+  ("Language Foundations", ["kotlin-basics-and-syntax", "null-safety-and-the-type-system", "functions-lambdas-and-higher-order-functions", "classes-objects-data-and-sealed-classes", "collections-and-sequences", "generics-variance-and-reified-types"]),
+  ("Concurrency", ["coroutines-fundamentals", "flows-and-channels"]),
+  ("Idioms & Platforms", ["extensions-scope-functions-and-dsls", "kotlin-for-android-and-jetpack-compose", "kotlin-on-the-server-ktor-and-spring", "kotlin-multiplatform"]),
+  ("Interview Prep", ["kotlin-interview-questions"]),
+])
+
 track("python", "Python", "Pythonic code and CPython internals — data model, GIL, generators, async.",
   "Python from idioms to internals: the data model and dunder methods, how CPython compiles to bytecode, reference counting and the GIL, iterators and generators, decorators, context managers, asyncio and typing.",
   "feather", "#3776ab", "Languages & Runtimes", 15, [
