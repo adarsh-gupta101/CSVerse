@@ -275,6 +275,16 @@ track("angular", "Angular", "Modern Angular: standalone components, signals, DI,
   ("Interview Prep", ["angular-interview-questions"]),
 ])
 
+track("frontend-frameworks", "Vue, Svelte & Other Frameworks", "Vue and Nuxt, Svelte and SvelteKit, SolidJS, Astro, htmx, Qwik and web components, compared.",
+  "Beyond React and Angular: how frontend frameworks differ (virtual DOM, signals, compilation, islands, resumability, hypermedia) and how to choose. Vue 3 with the Composition API, its reactivity internals, Vue Router, Pinia and Nuxt; Svelte 5 runes and SvelteKit; SolidJS fine-grained reactivity; Astro islands for content sites; htmx, Alpine, Qwik and Preact; and framework-agnostic web components with Lit. Ends with interview questions.",
+  "layers", "#42b883", "Web & Cloud", 18.4, [
+  ("Choosing a Framework", ["frameworks-compared-and-choosing"]),
+  ("Vue", ["vue-fundamentals-and-composition-api", "vue-reactivity-in-depth", "vue-router-pinia-and-state", "nuxt-full-stack-vue"]),
+  ("Svelte & Solid", ["svelte-5-and-runes", "sveltekit-full-stack-svelte", "solidjs-and-fine-grained-reactivity"]),
+  ("Beyond SPAs", ["astro-and-islands-architecture", "htmx-qwik-and-other-approaches", "web-components-and-lit"]),
+  ("Interview Prep", ["frontend-frameworks-interview-questions"]),
+])
+
 track("nodejs", "Node.js Backend Engineering", "Express APIs, async and streams, databases, real-time, queues, testing and production.",
   "Build and run backend services in Node.js: Express APIs with validation and error handling, async patterns, streams and performance, databases and ORMs, WebSockets and job queues, event-driven services, testing, Docker and Kubernetes deployment.",
   "server", "#5fa04e", "Web & Cloud", 18.5, [
