@@ -382,6 +382,15 @@ track("aws", "AWS", "EC2, S3, Lambda, VPC, IAM, DynamoDB, RDS and how to archite
   ("Hands-On", ["private-serverless-deployment-capstone"]),
 ])
 
+track("gcp", "Google Cloud (GCP)", "Projects and IAM, Cloud Run, GKE, Compute Engine, global VPC, Cloud Storage, Spanner, BigQuery, Pub/Sub and Vertex AI.",
+  "Google Cloud Platform in practice: the resource hierarchy and billing, IAM, service accounts and Workload Identity Federation, Compute Engine and managed instance groups, global VPC networking and load balancing, Cloud Run and serverless, GKE Autopilot, Cloud Storage, Cloud SQL, AlloyDB, Spanner, Firestore and Bigtable, BigQuery and the data stack, Pub/Sub and event-driven design, Vertex AI and Gemini, DevOps and observability, and architecture scenarios with interview questions.",
+  "cloud", "#4285f4", "Web & Cloud", 20.1, [
+  ("Foundations", ["gcp-fundamentals-and-resource-hierarchy", "gcp-iam-and-security"]),
+  ("Compute & Networking", ["compute-engine", "vpc-networking-and-load-balancing", "cloud-run-and-serverless", "gke-google-kubernetes-engine"]),
+  ("Data & Messaging", ["cloud-storage", "gcp-databases", "bigquery-and-data-analytics", "pubsub-and-event-driven-architecture"]),
+  ("AI, Operations & Architecture", ["vertex-ai-and-gemini", "gcp-devops-observability-and-iac", "gcp-architecture-and-interview-questions"]),
+])
+
 track("c", "C Programming", "Pointers, memory, structs, the preprocessor, system calls and undefined behaviour.",
   "C from first principles: compilation, types, pointers and arrays, strings, dynamic memory, structs and unions, the preprocessor and build tools, file and system-call I/O, and the undefined behaviour and debugging skills that systems work demands, then under the hood: process memory layout, how C compiles to assembly and the calling convention, processes, signals and IPC, event-driven I/O with epoll and io_uring, embedded and bare-metal C, and a JSON parser project.",
   "chip", "#64748b", "Languages & Runtimes", 16.1, [
