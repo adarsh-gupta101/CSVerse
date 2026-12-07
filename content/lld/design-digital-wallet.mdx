@@ -1,0 +1,238 @@
+---
+title: "Design a Digital Wallet"
+description: "Low-level design of a wallet system like Paytm or PayPal balance: accounts and balances, double-entry ledger transactions, peer-to-peer transfers without deadlocks, top-ups and withdrawals through payment providers, idempotency keys, transaction states and reversals, limits and fraud hooks, statements, and concurrency correctness, with Java code."
+difficulty: advanced
+tags: [lld, digital wallet, payments, ledger, double-entry, concurrency, idempotency, low level design]
+---
+
+A wallet looks like `balance += amount`. Interviewers ask it to see whether you know why that's wrong: money must never be created or lost, transfers must be atomic, concurrent transfers must not deadlock, and retried requests must not pay twice. The professional answer is a **double-entry ledger**. Background: [payment system design](/system-design/design-payment-system), [shopping cart and checkout](/lld/design-shopping-cart-and-checkout).
+
+## Requirements
+
+- Users have a wallet with a balance in one currency.
+- Top up from a card or bank (via a payment provider); withdraw to a bank account.
+- Transfer money to another user's wallet.
+- View balance and transaction history (statement).
+- Every operation is idempotent: retries with the same request ID have no extra effect.
+- Enforce limits (max balance, daily transfer limit); hook for fraud checks.
+- Reverse a transaction (refund) when needed.
+- Out of scope: currency conversion, interest, KYC flows.
+
+## Double-entry bookkeeping
+
+Every movement of money is a **transaction** made of **entries** that sum to zero: one account is debited, another credited by the same amount.
+
+```text
+Top-up ₹500 from card:
+  debit  provider-clearing   ₹500
+  credit wallet:alice        ₹500
+
+Transfer ₹200 Alice → Bob:
+  debit  wallet:alice        ₹200
+  credit wallet:bob          ₹200
+```
+
+Because every transaction balances, the sum of all accounts is always zero, which makes errors detectable. Balances are derived from (or cached alongside) immutable entries, giving a full audit trail. External money enters and leaves through **system accounts** (provider clearing, bank payouts, fees).
+
+## Entities
+
+| Entity | Responsibility |
+|---|---|
+| `Money` | minor units + currency |
+| `Account` | id, owner, type (USER_WALLET, SYSTEM), cached balance, version, limits |
+| `LedgerEntry` | account, signed amount, transaction id, timestamp (immutable) |
+| `Transaction` | id, idempotency key, type, status, entries |
+| `Ledger` | posts balanced transactions atomically |
+| `WalletService` | top-up, transfer, withdraw, reverse, statement |
+| `PaymentProvider` | external card/bank integration |
+| `RiskCheck` | limit and fraud rules (Chain of Responsibility) |
+
+## Code
+
+```java
+record Money(long minor, Currency currency) {
+    Money negate() { return new Money(-minor, currency); }
+    Money plus(Money o) { return new Money(minor + o.minor, currency); }
+    boolean isPositive() { return minor > 0; }
+}
+
+enum AccountType { USER_WALLET, PROVIDER_CLEARING, BANK_PAYOUT, FEES }
+
+class Account {
+    final String id; final String ownerId; final AccountType type; final Currency currency;
+    private long balance;                                       // cached; ledger entries are the source of truth
+    final ReentrantLock lock = new ReentrantLock();
+    Account(String id, String ownerId, AccountType type, Currency currency) {
+        this.id = id; this.ownerId = ownerId; this.type = type; this.currency = currency;
+    }
+    long balance() { return balance; }
+    void apply(long delta) {
+        if (type == AccountType.USER_WALLET && balance + delta < 0) throw new InsufficientFundsException(id);
+        balance += delta;
+    }
+}
+
+record LedgerEntry(String accountId, long amountMinor, String transactionId, Instant at) {}
+
+enum TxType { TOP_UP, TRANSFER, WITHDRAWAL, REVERSAL }
+enum TxStatus { PENDING, COMPLETED, FAILED, REVERSED }
+
+class Transaction {
+    final String id = UUID.randomUUID().toString();
+    final String idempotencyKey; final TxType type; final List<LedgerEntry> entries = new ArrayList<>();
+    volatile TxStatus status = TxStatus.PENDING;
+    final Instant createdAt = Instant.now();
+    Transaction(String idempotencyKey, TxType type) { this.idempotencyKey = idempotencyKey; this.type = type; }
+}
+```
+
+### The ledger: atomic, balanced, deadlock-free
+
+```java
+class Ledger {
+    private final Map<String, Account> accounts = new ConcurrentHashMap<>();
+    private final List<LedgerEntry> journal = Collections.synchronizedList(new ArrayList<>());
+
+    Account account(String id) { return Objects.requireNonNull(accounts.get(id), "no account " + id); }
+    void open(Account a) { accounts.put(a.id, a); }
+
+    /** Post a set of (account, delta) legs that must sum to zero, atomically. */
+    void post(Transaction tx, Map<String, Long> legs) {
+        if (legs.values().stream().mapToLong(Long::longValue).sum() != 0)
+            throw new IllegalArgumentException("unbalanced transaction");
+
+        // Lock accounts in a global order (sorted id) so concurrent transfers A→B and B→A can't deadlock.
+        List<Account> locked = legs.keySet().stream().sorted().map(this::account).toList();
+        locked.forEach(a -> a.lock.lock());
+        try {
+            // validate all legs first, then apply: all or nothing
+            for (var leg : legs.entrySet()) {
+                Account a = account(leg.getKey());
+                if (a.type == AccountType.USER_WALLET && a.balance() + leg.getValue() < 0)
+                    throw new InsufficientFundsException(a.id);
+            }
+            Instant now = Instant.now();
+            for (var leg : legs.entrySet()) {
+                account(leg.getKey()).apply(leg.getValue());
+                LedgerEntry e = new LedgerEntry(leg.getKey(), leg.getValue(), tx.id, now);
+                tx.entries.add(e);
+                journal.add(e);
+            }
+            tx.status = TxStatus.COMPLETED;
+        } finally {
+            for (int i = locked.size() - 1; i >= 0; i--) locked.get(i).lock.unlock();
+        }
+    }
+
+    List<LedgerEntry> entriesFor(String accountId) {
+        synchronized (journal) { return journal.stream().filter(e -> e.accountId().equals(accountId)).toList(); }
+    }
+}
+```
+
+### Risk checks as a chain
+
+```java
+interface RiskCheck { void check(Account from, Money amount, TxType type); }   // throws to reject
+
+class DailyLimitCheck implements RiskCheck {
+    private final long limitMinor; private final Ledger ledger;
+    DailyLimitCheck(long limitMinor, Ledger ledger) { this.limitMinor = limitMinor; this.ledger = ledger; }
+    public void check(Account from, Money amount, TxType type) {
+        Instant dayStart = LocalDate.now(ZoneOffset.UTC).atStartOfDay().toInstant(ZoneOffset.UTC);
+        long sentToday = ledger.entriesFor(from.id).stream()
+            .filter(e -> e.amountMinor() < 0 && e.at().isAfter(dayStart))
+            .mapToLong(e -> -e.amountMinor()).sum();
+        if (sentToday + amount.minor() > limitMinor) throw new LimitExceededException("daily limit");
+    }
+}
+```
+
+### Wallet service with idempotency
+
+```java
+interface PaymentProvider { boolean charge(String idempotencyKey, String instrumentId, Money amount); }
+
+class WalletService {
+    private final Ledger ledger; private final PaymentProvider provider; private final List<RiskCheck> checks;
+    private final ConcurrentMap<String, Transaction> byIdempotencyKey = new ConcurrentHashMap<>();
+    private static final String CLEARING = "sys:provider-clearing";
+
+    WalletService(Ledger ledger, PaymentProvider provider, List<RiskCheck> checks) {
+        this.ledger = ledger; this.provider = provider; this.checks = checks;
+    }
+
+    Transaction transfer(String key, String fromId, String toId, Money amount) {
+        return once(key, TxType.TRANSFER, tx -> {
+            if (!amount.isPositive() || fromId.equals(toId)) throw new IllegalArgumentException("invalid transfer");
+            Account from = ledger.account(fromId);
+            checks.forEach(c -> c.check(from, amount, TxType.TRANSFER));
+            ledger.post(tx, Map.of(fromId, -amount.minor(), toId, amount.minor()));
+        });
+    }
+
+    Transaction topUp(String key, String walletId, String instrumentId, Money amount) {
+        return once(key, TxType.TOP_UP, tx -> {
+            if (!provider.charge(key, instrumentId, amount)) throw new PaymentFailedException();
+            ledger.post(tx, Map.of(CLEARING, -amount.minor(), walletId, amount.minor()));
+        });
+    }
+
+    Transaction reverse(String key, Transaction original) {
+        return once(key, TxType.REVERSAL, tx -> {
+            if (original.status != TxStatus.COMPLETED) throw new IllegalStateException("not reversible");
+            Map<String, Long> legs = new HashMap<>();
+            original.entries.forEach(e -> legs.merge(e.accountId(), -e.amountMinor(), Long::sum));   // mirror entries
+            ledger.post(tx, legs);
+            original.status = TxStatus.REVERSED;
+        });
+    }
+
+    long balance(String walletId) { return ledger.account(walletId).balance(); }
+    List<LedgerEntry> statement(String walletId) { return ledger.entriesFor(walletId); }
+
+    /** Run an operation at most once per idempotency key; retries return the original result. */
+    private Transaction once(String key, TxType type, Consumer<Transaction> body) {
+        Transaction tx = new Transaction(key, type);
+        Transaction existing = byIdempotencyKey.putIfAbsent(key, tx);
+        if (existing != null) return existing;                  // duplicate request
+        try {
+            body.accept(tx);
+        } catch (RuntimeException e) {
+            tx.status = TxStatus.FAILED;
+            throw e;
+        }
+        return tx;
+    }
+}
+```
+
+## Design notes
+
+- **Never update balances without entries.** Entries are append-only; corrections are new reversing transactions, never edits or deletes.
+- **Atomic posting** validates all legs before applying any; in a database, all entries and balance updates go in one transaction, with `balance >= 0` as a check constraint and optimistic version columns or row locks.
+- **Deadlock avoidance** by locking accounts in a consistent global order.
+- **Idempotency**: the same key returns the original transaction; the key is passed on to the payment provider so the external charge is also deduplicated.
+- **External calls** (provider charge) happen outside account locks; a real system records a PENDING transaction first, then completes it on the provider's confirmation or webhook, and reconciles daily against provider reports.
+- **Reconciliation**: periodically verify cached balances equal the sum of entries, and the ledger sums to zero.
+- **Patterns:** Command (transactions), Chain of Responsibility (risk checks), Strategy (providers), Template-like `once` wrapper.
+
+<Interview>
+<QA q="Why use a double-entry ledger instead of just updating balances?" level="medium">
+Every transaction is recorded as immutable entries that sum to zero, so money is never created or destroyed by bugs, every balance can be recomputed and audited from history, and errors show up as an imbalance. Corrections are made by new reversing transactions rather than edits.
+</QA>
+<QA q="How do you prevent deadlocks when two users transfer to each other simultaneously?" level="medium">
+Acquire locks on all accounts involved in a consistent global order, such as sorted account IDs, so both transfers try to lock the same account first and one simply waits. In a database, lock rows in a consistent order or use optimistic concurrency with retries.
+</QA>
+<QA q="How do you make a transfer API safe to retry?" level="hard">
+Require a client-generated idempotency key per request, store it with a unique constraint alongside the resulting transaction, and on a duplicate key return the stored result instead of executing again. Pass the key to external payment providers too, and make status queries available for clients whose requests timed out.
+</QA>
+</Interview>
+
+<KeyPoints>
+- Model money movement as balanced double-entry transactions of immutable ledger entries; balances are derived or cached.
+- System accounts represent money entering and leaving through providers and banks.
+- Post transactions atomically after validating all legs, locking accounts in a global order to avoid deadlocks.
+- Idempotency keys make every operation safe to retry, and are forwarded to external providers.
+- Reversals are new mirrored transactions; reconciliation checks balances against entries and providers.
+</KeyPoints>

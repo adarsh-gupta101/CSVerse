@@ -1,0 +1,229 @@
+---
+title: "Design an In-Memory Pub-Sub Message Queue"
+description: "Low-level design of a Kafka-like in-memory message broker: topics, partitions and append-only logs, producers with key-based partitioning, consumer groups with offsets, push versus pull delivery, retries and dead letter queues, retention, back-pressure, and thread safety with blocking queues, with Java code."
+difficulty: advanced
+tags: [lld, pub-sub, message queue, kafka, concurrency, observer pattern, low level design]
+---
+
+"Design a message queue" appears in LLD rounds to test **concurrency** and **API design** together. A simple version is the Observer pattern; a strong answer models topics as **append-only logs** with **consumer offsets**, like Kafka, so consumers can be slow, restart and replay. Background: [message queues](/system-design/message-queues), [Kafka internals](/infra-internals/kafka-internals).
+
+## Requirements
+
+- Create topics; producers publish messages (with optional key) to a topic.
+- Multiple independent **subscribers** (consumer groups) each receive every message.
+- Within a group, messages are processed by one consumer each; ordering preserved per key.
+- Consumers acknowledge messages; failures are retried, then sent to a dead letter queue.
+- Consumers can reset their offset to replay.
+- Old messages are deleted after a retention limit.
+- Thread-safe for concurrent producers and consumers.
+- Out of scope: persistence to disk, replication, networking.
+
+## Design choices
+
+| Option | Pros | Cons |
+|---|---|---|
+| Observer: broker calls each subscriber's callback on publish | simplest | slow subscriber blocks publishers; no replay; lost on crash |
+| Queue per subscriber | decoupled speed | duplicates data per subscriber; no replay |
+| **Log + offsets** (chosen) | one copy, any number of groups, replay, per-partition ordering | more concepts |
+
+```text
+topic "orders", 3 partitions:
+ p0: [m0][m3][m6][m9] ...      group "billing"  offsets: p0→7, p1→5, p2→6
+ p1: [m1][m4][m7] ...          group "email"    offsets: p0→2, p1→2, p2→3
+ p2: [m2][m5][m8] ...
+```
+
+## Code
+
+```java
+record Message(String key, String value, Map<String, String> headers, Instant timestamp) {}
+record Record(String topic, int partition, long offset, Message message) {}
+
+class Partition {
+    private final List<Message> log = new ArrayList<>();
+    private long baseOffset = 0;                 // offset of log.get(0), grows as retention deletes
+    private final ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
+    private final Condition hasData;
+    private final ReentrantLock signalLock = new ReentrantLock();
+
+    Partition() { hasData = signalLock.newCondition(); }
+
+    long append(Message m) {
+        long offset;
+        lock.writeLock().lock();
+        try { log.add(m); offset = baseOffset + log.size() - 1; }
+        finally { lock.writeLock().unlock(); }
+        signalLock.lock();
+        try { hasData.signalAll(); } finally { signalLock.unlock(); }      // wake waiting consumers
+        return offset;
+    }
+
+    List<Message> read(long fromOffset, int max) {
+        lock.readLock().lock();
+        try {
+            long start = Math.max(fromOffset, baseOffset);
+            int from = (int) (start - baseOffset);
+            if (from >= log.size()) return List.of();
+            return List.copyOf(log.subList(from, Math.min(log.size(), from + max)));
+        } finally { lock.readLock().unlock(); }
+    }
+
+    long endOffset() {
+        lock.readLock().lock();
+        try { return baseOffset + log.size(); } finally { lock.readLock().unlock(); }
+    }
+
+    void awaitData(long offset, Duration timeout) throws InterruptedException {
+        signalLock.lock();
+        try { if (endOffset() <= offset) hasData.await(timeout.toMillis(), TimeUnit.MILLISECONDS); }
+        finally { signalLock.unlock(); }
+    }
+
+    void applyRetention(Instant cutoff) {
+        lock.writeLock().lock();
+        try {
+            int drop = 0;
+            while (drop < log.size() && log.get(drop).timestamp().isBefore(cutoff)) drop++;
+            log.subList(0, drop).clear();
+            baseOffset += drop;
+        } finally { lock.writeLock().unlock(); }
+    }
+}
+
+class Topic {
+    final String name; final List<Partition> partitions;
+    private final AtomicInteger roundRobin = new AtomicInteger();
+    Topic(String name, int partitionCount) {
+        this.name = name;
+        this.partitions = IntStream.range(0, partitionCount).mapToObj(i -> new Partition()).toList();
+    }
+    int partitionFor(String key) {
+        if (key == null) return Math.floorMod(roundRobin.getAndIncrement(), partitions.size());
+        return Math.floorMod(key.hashCode(), partitions.size());    // same key → same partition → ordered
+    }
+}
+```
+
+### Broker, producer and consumer groups
+
+```java
+class Broker {
+    private final Map<String, Topic> topics = new ConcurrentHashMap<>();
+    // committed offsets: group → topic → partition → next offset to read
+    private final Map<String, Map<String, long[]>> offsets = new ConcurrentHashMap<>();
+
+    Topic createTopic(String name, int partitions) {
+        return topics.computeIfAbsent(name, n -> new Topic(n, partitions));
+    }
+    Topic topic(String name) {
+        Topic t = topics.get(name);
+        if (t == null) throw new IllegalArgumentException("unknown topic " + name);
+        return t;
+    }
+
+    Record publish(String topicName, String key, String value) {
+        Topic t = topic(topicName);
+        int p = t.partitionFor(key);
+        Message m = new Message(key, value, Map.of(), Instant.now());
+        return new Record(topicName, p, t.partitions.get(p).append(m), m);
+    }
+
+    long[] offsetsFor(String group, String topicName) {
+        return offsets.computeIfAbsent(group, g -> new ConcurrentHashMap<>())
+                      .computeIfAbsent(topicName, t -> new long[topic(t).partitions.size()]);
+    }
+    synchronized void commit(String group, String topicName, int partition, long nextOffset) {
+        long[] o = offsetsFor(group, topicName);
+        o[partition] = Math.max(o[partition], nextOffset);
+    }
+    synchronized void seek(String group, String topicName, int partition, long offset) {
+        offsetsFor(group, topicName)[partition] = offset;           // replay or skip
+    }
+    void retentionSweep(Duration retention) {
+        Instant cutoff = Instant.now().minus(retention);
+        topics.values().forEach(t -> t.partitions.forEach(p -> p.applyRetention(cutoff)));
+    }
+}
+
+interface MessageHandler { void handle(Record r) throws Exception; }
+
+/** One consumer thread owning a set of partitions for its group. */
+class Consumer implements Runnable {
+    private final Broker broker; private final String group, topicName;
+    private final List<Integer> assigned; private final MessageHandler handler;
+    private final int maxRetries = 3;
+    private volatile boolean running = true;
+
+    Consumer(Broker b, String group, String topic, List<Integer> assigned, MessageHandler h) {
+        this.broker = b; this.group = group; this.topicName = topic; this.assigned = assigned; this.handler = h;
+    }
+
+    public void run() {
+        Topic topic = broker.topic(topicName);
+        while (running) {
+            boolean idle = true;
+            for (int p : assigned) {
+                long next = broker.offsetsFor(group, topicName)[p];
+                List<Message> batch = topic.partitions.get(p).read(next, 100);
+                for (Message m : batch) {
+                    process(new Record(topicName, p, next, m));
+                    broker.commit(group, topicName, p, ++next);          // at-least-once: commit after processing
+                }
+                if (!batch.isEmpty()) idle = false;
+            }
+            if (idle) {
+                try { topic.partitions.get(assigned.get(0)).awaitData(Long.MAX_VALUE, Duration.ofMillis(200)); }
+                catch (InterruptedException e) { Thread.currentThread().interrupt(); return; }
+            }
+        }
+    }
+
+    private void process(Record r) {
+        for (int attempt = 1; ; attempt++) {
+            try { handler.handle(r); return; }
+            catch (Exception e) {
+                if (attempt >= maxRetries) {
+                    broker.publish(topicName + ".DLQ", r.message().key(), r.message().value());
+                    return;                                              // move on; inspect DLQ later
+                }
+                sleepQuietly(Duration.ofMillis(100L * (1L << attempt)));  // exponential backoff
+            }
+        }
+    }
+    void stop() { running = false; }
+    private static void sleepQuietly(Duration d) {
+        try { Thread.sleep(d.toMillis()); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+    }
+}
+```
+
+A group with partitions [0, 1, 2] and two consumers assigns, for example, [0, 2] and [1]; each partition has exactly one consumer in the group, preserving per-partition order. When consumers join or leave, a coordinator **rebalances** assignments.
+
+## Design notes
+
+- **Delivery semantics:** committing after processing gives **at-least-once** (a crash between processing and commit replays the message), so handlers must be idempotent. Committing before processing gives at-most-once ([delivery semantics](/distributed-systems/exactly-once-idempotency-and-delivery-semantics)).
+- **Ordering** is per partition only; choose keys (order ID, user ID) so related messages share a partition.
+- **Back-pressure** is natural with pull: slow consumers just lag; monitor lag as `endOffset − committed`. In a push design you'd need bounded queues and blocking or dropping.
+- **Concurrency:** read-write lock per partition lets many consumers read while appends are exclusive; conditions let idle consumers sleep instead of spinning.
+- **Patterns:** Observer (conceptually), Strategy for partitioning, Producer-Consumer, Command for messages.
+- The DLQ name `.DLQ` must be created as a topic too (create lazily in `publish` in a fuller version).
+
+<Interview>
+<QA q="Why use an append-only log with offsets instead of removing messages when consumed?" level="medium">
+One stored copy serves any number of consumer groups at their own pace, consumers can restart from their committed offset or replay history by seeking, and ordering within a partition is preserved. Messages are deleted by retention policy rather than consumption.
+</QA>
+<QA q="How do you guarantee ordering for related messages?" level="medium">
+Route messages with the same key to the same partition by hashing the key, and ensure each partition is consumed by only one consumer in a group, processing sequentially. Ordering across partitions is not guaranteed.
+</QA>
+<QA q="What happens if a consumer crashes after processing but before committing?" level="hard">
+On restart, or after the partition is reassigned, consumption resumes from the last committed offset, so the message is delivered again. This is at-least-once delivery, so handlers must be idempotent, for example by recording processed message IDs or using upserts.
+</QA>
+</Interview>
+
+<KeyPoints>
+- Model topics as partitioned append-only logs; consumer groups track their own offsets for independent pace and replay.
+- Key-hash partitioning preserves per-key ordering, with one consumer per partition per group.
+- Commit after processing for at-least-once delivery and make handlers idempotent; retry with backoff, then dead-letter.
+- Pull-based consumption gives natural back-pressure measured as consumer lag; retention deletes old messages.
+- Per-partition read-write locks and conditions keep producers and consumers thread-safe without busy waiting.
+</KeyPoints>

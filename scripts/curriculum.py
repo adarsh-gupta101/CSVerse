@@ -74,10 +74,13 @@ track("lld", "Low-Level Design", "Object-oriented design interviews: a framework
   "blocks", "#d946ef", "Interview Prep", 4.5, [
   ("Framework", ["lld-interview-framework"]),
   ("State & Strategy Problems", ["design-parking-lot", "design-vending-machine", "design-atm"]),
-  ("Scheduling & Booking", ["design-elevator-system", "design-bookmyshow", "design-library-management"]),
+  ("Scheduling & Booking", ["design-elevator-system", "design-bookmyshow", "design-library-management", "design-hotel-booking-system", "design-meeting-room-scheduler"]),
   ("Algorithms in Design", ["design-splitwise", "design-tic-tac-toe-and-chess", "design-logger-and-rate-limiter"]),
   ("More Classic Problems", ["design-snake-and-ladder", "design-file-system", "design-text-editor-with-undo-redo"]),
   ("Domain-Rich Systems", ["design-notification-service", "design-food-delivery-system", "design-order-matching-engine"]),
+  ("Commerce & Community", ["design-shopping-cart-and-checkout", "design-digital-wallet", "design-stack-overflow"]),
+  ("Concurrency & Infrastructure", ["design-pub-sub-message-queue", "design-task-scheduler", "design-key-value-store-with-transactions"]),
+  ("Review", ["lld-patterns-cheatsheet-and-interview-questions"]),
 ])
 
 track("system-design", "System Design", "Scale from one server to millions of users. Building blocks and case studies.",

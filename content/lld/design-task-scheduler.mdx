@@ -1,0 +1,260 @@
+---
+title: "Design a Task Scheduler"
+description: "Low-level design of an in-process job scheduler like cron or ScheduledExecutorService: one-off, fixed-rate, fixed-delay and cron schedules, a priority queue ordered by next run time, a dispatcher thread with a worker pool, cancellation, retries with backoff, task dependencies, and correctness under concurrency, with Java code."
+difficulty: advanced
+tags: [lld, scheduler, cron, concurrency, priority queue, command pattern, low level design]
+---
+
+Task schedulers run inside almost every backend: send reminder emails at 9 am, retry failed webhooks in 30 seconds, clean up expired sessions every hour. Designing one tests **concurrency** (threads, waiting, wake-ups), **data structures** (a priority queue by time) and **extensibility** (different schedule types). Background: [heaps](/dsa/heaps), [distributed job scheduler design](/system-design/design-job-scheduler).
+
+## Requirements
+
+- Schedule a task to run once after a delay or at a time.
+- Schedule recurring tasks: fixed rate (every 10 s, measured from start), fixed delay (10 s after the previous run ends), and cron expressions.
+- Run tasks on a bounded pool of worker threads; a slow task must not delay others.
+- Cancel scheduled tasks.
+- Retry failed tasks with exponential backoff up to a limit.
+- Graceful shutdown.
+- Out of scope: persistence across restarts, distribution across machines.
+
+## Design
+
+```text
+schedule() ─► [ priority queue ordered by nextRunTime ] ◄── dispatcher thread
+                                                              │ waits until head is due
+                                                              ▼
+                                                     worker pool (N threads)
+                                                              │ on completion
+                                                              ▼
+                                         reschedule if recurring / retry if failed
+```
+
+Components:
+
+| Class | Responsibility |
+|---|---|
+| `Task` | the work (Command pattern): `run()` |
+| `Schedule` | strategy computing next run time: `OneTime`, `FixedRate`, `FixedDelay`, `Cron` |
+| `ScheduledJob` | task + schedule + next run time + state + retry count |
+| `Scheduler` | queue, dispatcher thread, worker pool, public API |
+| `JobHandle` | returned to callers for cancellation and status |
+
+## Code
+
+```java
+@FunctionalInterface
+interface Task { void run() throws Exception; }
+
+interface Schedule {
+    /** Next run time, or empty if no more runs. */
+    Optional<Instant> next(Instant lastScheduled, Instant lastFinished);
+}
+
+record OneTime(Instant at) implements Schedule {
+    public Optional<Instant> next(Instant s, Instant f) { return Optional.empty(); }
+}
+record FixedRate(Duration period) implements Schedule {
+    public Optional<Instant> next(Instant scheduled, Instant finished) { return Optional.of(scheduled.plus(period)); }
+}
+record FixedDelay(Duration delay) implements Schedule {
+    public Optional<Instant> next(Instant scheduled, Instant finished) { return Optional.of(finished.plus(delay)); }
+}
+/** Minimal "every day at HH:MM" cron; a real one parses full cron syntax. */
+record DailyAt(LocalTime time, ZoneId zone) implements Schedule {
+    public Optional<Instant> next(Instant scheduled, Instant finished) {
+        ZonedDateTime candidate = scheduled.atZone(zone).toLocalDate().plusDays(1).atTime(time).atZone(zone);
+        return Optional.of(candidate.toInstant());
+    }
+}
+
+enum JobState { SCHEDULED, RUNNING, COMPLETED, FAILED, CANCELLED }
+
+class ScheduledJob implements Comparable<ScheduledJob> {
+    private static final AtomicLong SEQ = new AtomicLong();
+    final long seq = SEQ.incrementAndGet();               // tie-breaker for equal times (FIFO)
+    final String name; final Task task; final Schedule schedule;
+    final int maxRetries;
+    volatile Instant nextRun;
+    volatile JobState state = JobState.SCHEDULED;
+    int attempt = 0;
+
+    ScheduledJob(String name, Task task, Schedule schedule, Instant firstRun, int maxRetries) {
+        this.name = name; this.task = task; this.schedule = schedule;
+        this.nextRun = firstRun; this.maxRetries = maxRetries;
+    }
+    public int compareTo(ScheduledJob o) {
+        int c = nextRun.compareTo(o.nextRun);
+        return c != 0 ? c : Long.compare(seq, o.seq);
+    }
+}
+
+record JobHandle(ScheduledJob job, Scheduler scheduler) {
+    boolean cancel() { return scheduler.cancel(job); }
+    JobState state() { return job.state; }
+}
+```
+
+### The scheduler
+
+```java
+class Scheduler implements AutoCloseable {
+    private final PriorityQueue<ScheduledJob> queue = new PriorityQueue<>();
+    private final ReentrantLock lock = new ReentrantLock();
+    private final Condition changed = lock.newCondition();
+    private final ExecutorService workers;
+    private final Thread dispatcher;
+    private final Clock clock;
+    private volatile boolean running = true;
+
+    Scheduler(int workerThreads, Clock clock) {
+        this.clock = clock;
+        this.workers = Executors.newFixedThreadPool(workerThreads);
+        this.dispatcher = new Thread(this::dispatchLoop, "scheduler-dispatcher");
+        this.dispatcher.start();
+    }
+
+    JobHandle schedule(String name, Task task, Schedule schedule, Instant firstRun, int maxRetries) {
+        ScheduledJob job = new ScheduledJob(name, task, schedule, firstRun, maxRetries);
+        enqueue(job);
+        return new JobHandle(job, this);
+    }
+    JobHandle runAfter(String name, Task task, Duration delay) {
+        Instant at = clock.instant().plus(delay);
+        return schedule(name, task, new OneTime(at), at, 0);
+    }
+    JobHandle every(String name, Task task, Duration period) {
+        return schedule(name, task, new FixedRate(period), clock.instant().plus(period), 0);
+    }
+
+    private void enqueue(ScheduledJob job) {
+        lock.lock();
+        try {
+            queue.add(job);
+            changed.signal();                 // new head may be earlier than what the dispatcher waits for
+        } finally { lock.unlock(); }
+    }
+
+    boolean cancel(ScheduledJob job) {
+        lock.lock();
+        try {
+            if (job.state == JobState.COMPLETED || job.state == JobState.CANCELLED) return false;
+            job.state = JobState.CANCELLED;   // a running job finishes, but won't be rescheduled
+            queue.remove(job);
+            changed.signal();
+            return true;
+        } finally { lock.unlock(); }
+    }
+
+    private void dispatchLoop() {
+        while (running) {
+            ScheduledJob due;
+            lock.lock();
+            try {
+                while (running) {
+                    ScheduledJob head = queue.peek();
+                    if (head == null) { changed.await(); continue; }
+                    long waitMs = Duration.between(clock.instant(), head.nextRun).toMillis();
+                    if (waitMs <= 0) break;
+                    changed.await(waitMs, TimeUnit.MILLISECONDS);   // wake early if a sooner job arrives
+                }
+                if (!running) return;
+                due = queue.poll();
+                due.state = JobState.RUNNING;
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt(); return;
+            } finally { lock.unlock(); }
+            workers.submit(() -> execute(due));                    // never run tasks on the dispatcher
+        }
+    }
+
+    private void execute(ScheduledJob job) {
+        Instant scheduledFor = job.nextRun;
+        try {
+            job.task.run();
+            job.attempt = 0;
+            rescheduleOrComplete(job, scheduledFor);
+        } catch (Exception e) {
+            if (job.attempt < job.maxRetries) {
+                job.attempt++;
+                job.nextRun = clock.instant().plus(Duration.ofSeconds(1L << job.attempt));   // 2s, 4s, 8s...
+                requeueUnlessCancelled(job);
+            } else {
+                job.attempt = 0;
+                job.state = JobState.FAILED;
+                rescheduleOrComplete(job, scheduledFor);   // recurring jobs continue at their next slot
+            }
+        }
+    }
+
+    private void rescheduleOrComplete(ScheduledJob job, Instant scheduledFor) {
+        Optional<Instant> next = job.schedule.next(scheduledFor, clock.instant());
+        if (next.isEmpty()) {
+            if (job.state != JobState.FAILED) job.state = JobState.COMPLETED;
+            return;
+        }
+        Instant n = next.get();
+        Instant now = clock.instant();
+        if (n.isBefore(now)) n = now;                      // missed runs: run once now, don't replay a backlog
+        job.nextRun = n;
+        requeueUnlessCancelled(job);
+    }
+
+    private void requeueUnlessCancelled(ScheduledJob job) {
+        lock.lock();
+        try {
+            if (job.state == JobState.CANCELLED) return;
+            job.state = JobState.SCHEDULED;
+            queue.add(job);
+            changed.signal();
+        } finally { lock.unlock(); }
+    }
+
+    public void close() throws InterruptedException {
+        lock.lock();
+        try { running = false; changed.signalAll(); } finally { lock.unlock(); }
+        dispatcher.join();
+        workers.shutdown();
+        workers.awaitTermination(30, TimeUnit.SECONDS);
+    }
+}
+```
+
+Usage:
+
+```java
+try (Scheduler s = new Scheduler(4, Clock.systemUTC())) {
+    s.runAfter("welcome-email", () -> mailer.send(user), Duration.ofMinutes(10));
+    s.every("cleanup-sessions", sessions::purgeExpired, Duration.ofHours(1));
+    s.schedule("daily-report", reports::generate,
+               new DailyAt(LocalTime.of(9, 0), ZoneId.of("Asia/Kolkata")), firstNineAm, 3);
+}
+```
+
+## Design notes
+
+- **Dispatcher plus workers**: a single dispatcher thread handles timing; tasks run on the pool, so one slow task can't delay the clock. If all workers are busy, due tasks wait in the executor's queue; size the pool per workload or use separate pools per priority.
+- **Timed wait with signal**: the dispatcher sleeps until the head is due but is woken when an earlier job is added or a job is cancelled. Always re-check the condition in a loop (spurious wake-ups).
+- **Fixed rate vs fixed delay**: fixed rate keeps a steady cadence but can pile up if runs take longer than the period; this design skips missed runs instead of replaying them.
+- **Injectable `Clock`** makes the scheduler testable with a fake clock.
+- **Patterns**: Command (Task), Strategy (Schedule), Producer-Consumer (queue and workers), State (job lifecycle).
+- **Production concerns**: persist jobs to survive restarts, use distributed locks or leader election so a job runs on one instance, and add metrics for lag and failures ([distributed locks](/distributed-systems/distributed-locks-leases-and-fencing)).
+
+<Interview>
+<QA q="Why use a separate dispatcher thread and worker pool?" level="medium">
+The dispatcher only waits for the next due time and hands jobs off, so its timing is never delayed by task execution. Workers run tasks concurrently with a bounded number of threads, so one slow task does not block other due tasks or the clock.
+</QA>
+<QA q="How does the dispatcher avoid busy waiting but still react to new earlier jobs?" level="hard">
+It waits on a condition with a timeout equal to the time until the head job is due. Scheduling or cancelling a job signals the condition, waking the dispatcher to re-examine the queue head, and it re-checks in a loop to handle spurious wake-ups.
+</QA>
+<QA q="What is the difference between fixed-rate and fixed-delay scheduling?" level="easy">
+Fixed rate computes the next run from the previous scheduled start, keeping a steady cadence regardless of how long runs take. Fixed delay computes it from when the previous run finished, guaranteeing a gap between runs.
+</QA>
+</Interview>
+
+<KeyPoints>
+- Keep jobs in a priority queue ordered by next run time, with a sequence number to break ties.
+- A dispatcher thread waits on a condition until the head is due and hands jobs to a bounded worker pool.
+- Schedules are strategies: one-time, fixed rate, fixed delay and cron-like rules compute the next run.
+- Failures retry with exponential backoff; cancellation prevents rescheduling; missed runs collapse into one.
+- Inject a clock for testability, and add persistence and leader election for production use.
+</KeyPoints>
