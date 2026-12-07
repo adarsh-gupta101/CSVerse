@@ -1,0 +1,206 @@
+---
+title: "Kafka Producers, Consumers & Delivery Guarantees"
+description: "Using Kafka correctly: the producer pipeline (batching, linger, compression, partitioners, retries), idempotent producers with producer IDs and sequence numbers, transactions and exactly-once read-process-write, consumer groups and partition assignment, rebalancing (eager, cooperative, static membership), offset commits and their at-most-once and at-least-once consequences, consumer lag, ordering pitfalls, poison messages and dead-letter topics, with Java examples."
+difficulty: advanced
+tags: [kafka, producer, consumer groups, exactly-once, idempotence, transactions, rebalancing, offsets]
+---
+
+Kafka's [internals](/distributed-systems/apache-kafka-architecture-and-internals) give you a durable, ordered log. Whether your application actually gets at-least-once, at-most-once or exactly-once behaviour depends on how you configure producers and when consumers commit offsets. This is where most real-world Kafka bugs live. Background: [delivery semantics](/distributed-systems/exactly-once-idempotency-and-delivery-semantics).
+
+## The producer pipeline
+
+`producer.send()` doesn't send anything immediately. It serialises the record, picks a partition, and appends it to an in-memory **batch** for that partition. A background **sender thread** ships batches to partition leaders.
+
+```text
+send() → serializer → partitioner → RecordAccumulator (batch per partition) → sender thread → broker
+```
+
+| Setting | Meaning | Typical |
+|---|---|---|
+| `batch.size` | max bytes per partition batch | 16 KB to 1 MB |
+| `linger.ms` | wait this long to fill a batch | 5 to 20 ms (default 5 in Kafka 4) |
+| `compression.type` | per-batch compression | `lz4` or `zstd` |
+| `buffer.memory` | total memory for unsent batches; `send()` blocks when full | 32 MB+ |
+| `acks` | durability (see internals lesson) | `all` |
+| `delivery.timeout.ms` | upper bound on retries for one record | 120 s |
+| `max.in.flight.requests.per.connection` | unacknowledged requests per broker | ≤ 5 with idempotence |
+
+Bigger batches and a few milliseconds of linger trade a little latency for much higher throughput and better compression.
+
+```java
+Properties p = new Properties();
+p.put("bootstrap.servers", "kafka-1:9092,kafka-2:9092");
+p.put("key.serializer", StringSerializer.class.getName());
+p.put("value.serializer", StringSerializer.class.getName());
+p.put("acks", "all");
+p.put("enable.idempotence", "true");
+p.put("compression.type", "zstd");
+p.put("linger.ms", "10");
+
+try (var producer = new KafkaProducer<String, String>(p)) {
+    producer.send(new ProducerRecord<>("orders", order.id(), toJson(order)), (meta, err) -> {
+        if (err != null) log.error("send failed for {}", order.id(), err);   // after all retries
+        else log.debug("written to {}-{}@{}", meta.topic(), meta.partition(), meta.offset());
+    });
+}
+```
+
+Always handle the callback (or the returned `Future`): a fire-and-forget `send()` with no error handling silently loses records when retries run out.
+
+## Idempotent producers
+
+Retries create duplicates: the broker writes a batch, the acknowledgement is lost, and the producer resends. With **idempotence** (default since 3.0):
+
+- The broker assigns the producer a **producer ID (PID)**, and the producer numbers each batch per partition with a **sequence number**.
+- The broker remembers the last sequence numbers per PID and partition, and **discards duplicates** while acknowledging them.
+- An out-of-order sequence is rejected, so up to 5 in-flight requests can retry without reordering.
+
+Idempotence covers one producer session and retries within it. It doesn't help if your application itself calls `send()` twice, or if the producer restarts with a new PID.
+
+## Transactions and exactly-once processing
+
+The classic stream-processing loop is **consume → process → produce**. To make it exactly-once, the output records **and** the consumer's offset commit must happen atomically.
+
+```java
+p.put("transactional.id", "payment-enricher-" + instanceId);   // stable across restarts
+var producer = new KafkaProducer<String, String>(p);
+producer.initTransactions();                                     // fences older instances with this id
+
+while (running) {
+    ConsumerRecords<String, String> records = consumer.poll(Duration.ofMillis(500));
+    if (records.isEmpty()) continue;
+    producer.beginTransaction();
+    try {
+        for (var r : records) producer.send(new ProducerRecord<>("payments-enriched", r.key(), enrich(r.value())));
+        producer.sendOffsetsToTransaction(nextOffsets(records), consumer.groupMetadata());
+        producer.commitTransaction();
+    } catch (ProducerFencedException e) {
+        producer.close(); throw e;                               // a newer instance took over
+    } catch (KafkaException e) {
+        producer.abortTransaction();                             // outputs and offsets both discarded
+        rewindToLastCommitted(consumer);
+    }
+}
+```
+
+How it works:
+
+- A **transaction coordinator** (a broker) records the transaction's state in the internal `__transaction_state` topic.
+- Records written in a transaction are in the log immediately, but followed by a **commit or abort marker**.
+- Consumers with **`isolation.level=read_committed`** only deliver records from committed transactions, holding back at the **last stable offset**.
+- The `transactional.id` plus an **epoch** fences "zombie" instances: if an old instance wakes up after a new one started, its writes are rejected.
+
+<Callout type="danger" title="Exactly-once stops at Kafka's edge">
+Kafka transactions are exactly-once **within Kafka** (Kafka in, Kafka out). If processing calls a payment API or writes to Postgres, a retry after a crash can repeat that side effect. For external systems, make the effect idempotent (idempotency keys, upserts) or store the consumer offset in the same database transaction as the result.
+</Callout>
+
+## Consumer groups
+
+Consumers with the same **`group.id`** form a group that shares a topic's partitions: each partition is assigned to exactly one member.
+
+```text
+topic orders: P0 P1 P2 P3 P4 P5
+
+group "billing"  (3 consumers):  C1 → P0,P1   C2 → P2,P3   C3 → P4,P5
+group "analytics" (1 consumer):  C1 → P0..P5            (reads everything independently)
+```
+
+- More consumers than partitions leaves the extra consumers idle. **Partition count caps parallelism.**
+- One broker acts as the **group coordinator**. Members send heartbeats; if one stops (crash, or `poll()` not called within `max.poll.interval.ms`), the group **rebalances**.
+
+### Rebalancing protocols
+
+| Protocol | Behaviour |
+|---|---|
+| **Eager** (old default) | everyone revokes all partitions, then reassignment: a stop-the-world pause |
+| **Cooperative incremental** (`CooperativeStickyAssignor`) | only partitions that actually move are revoked, over two rounds |
+| **Static membership** (`group.instance.id`) | a restarting member keeps its assignment if it returns within `session.timeout.ms`; ideal for rolling deploys |
+| **KIP-848 consumer protocol** (Kafka 4.0, `group.protocol=consumer`) | the broker computes assignments incrementally; no global sync barrier |
+
+Implement a `ConsumerRebalanceListener` to commit offsets and flush state in `onPartitionsRevoked`.
+
+## Offsets and delivery semantics
+
+A consumer's progress is its **committed offset** per partition, stored in the compacted `__consumer_offsets` topic. The committed offset is the **next** record to read. **When** you commit, relative to processing, decides the delivery guarantee:
+
+| Pattern | Guarantee | Failure case |
+|---|---|---|
+| commit, then process | **at most once** | crash after commit: records skipped |
+| process, then commit | **at least once** | crash before commit: records re-processed |
+| process + commit atomically (Kafka transactions, or offsets stored with the results) | **exactly once** (effectively) | none, for that sink |
+
+`enable.auto.commit=true` (the default) commits whatever `poll()` returned, every 5 s. If you hand records to another thread and commit before it finishes, a crash loses them. For reliable processing, turn it off and commit after processing:
+
+```java
+props.put("enable.auto.commit", "false");
+props.put("isolation.level", "read_committed");
+props.put("auto.offset.reset", "earliest");          // where to start when no committed offset exists
+
+while (running) {
+    var records = consumer.poll(Duration.ofMillis(500));
+    for (var r : records) handleIdempotently(r);       // at-least-once ⇒ handlers must tolerate repeats
+    consumer.commitSync();                             // or commitAsync with a final commitSync on shutdown
+}
+```
+
+## Consumer lag
+
+**Lag** = log end offset − committed offset, per partition. It is the single most important Kafka health metric.
+
+- Steadily growing lag: consumers can't keep up. Add consumers (up to the partition count), speed up processing, or add partitions.
+- Spikes during deploys: rebalances. Use cooperative or static membership.
+- One partition lagging: a **hot key** or a poison message.
+
+Tools: `kafka-consumer-groups.sh --describe`, Burrow, or lag exporters for Prometheus.
+
+## Ordering pitfalls
+
+- Per-key order holds only if every record for that key goes to the same partition and is processed by one thread in order.
+- Processing a partition's records **in parallel** (a thread pool) breaks order. Parallelise by key instead (Confluent's parallel consumer does this).
+- Without idempotence, `retries` plus multiple in-flight requests can reorder records.
+
+## Poison messages and dead-letter topics
+
+A record that always fails (bad schema, a bug) blocks its partition forever under at-least-once processing, because the offset never advances.
+
+1. Retry a few times with backoff, for transient errors.
+2. Then publish the record (with error metadata in headers) to a **dead-letter topic** and commit past it.
+3. Alert, fix, and replay the dead-letter topic.
+
+For delayed retries without blocking the partition, route to retry topics (`orders.retry.1m`, `orders.retry.10m`) consumed with a delay.
+
+## Sizing partitions and consumers
+
+- Measure per-partition throughput for both producing and consuming (often 10 to 50 MB/s producing; consuming depends on your processing).
+- partitions ≥ max(target throughput ÷ producer throughput per partition, target throughput ÷ consumer throughput per partition), with headroom for growth.
+- Thousands of partitions per broker are fine with KRaft, but each one costs file handles, memory and recovery time.
+
+<Interview>
+<QA q="How do you achieve at-least-once processing with a Kafka consumer?" level="medium">
+Disable auto-commit, process each batch fully, then commit offsets synchronously. A crash before the commit replays those records, so handlers must be idempotent, for example by upserting with a unique key or recording processed event IDs.
+</QA>
+<QA q="What does an idempotent producer guarantee?" level="medium">
+The broker assigns a producer ID and the producer numbers batches per partition, so the broker drops retried duplicates and rejects out-of-order batches. It prevents duplicates and reordering caused by retries within one producer session, but not duplicates created by the application sending twice or a restart with a new producer ID.
+</QA>
+<QA q="How do Kafka transactions give exactly-once read-process-write?" level="hard">
+The producer writes output records and the consumer's offsets inside one transaction managed by a transaction coordinator, then writes a commit or abort marker. Read-committed consumers ignore aborted records, so outputs and progress either both happen or neither does. A stable transactional ID with an epoch fences zombie instances. The guarantee covers Kafka-to-Kafka; external side effects still need idempotency.
+</QA>
+<QA q="What triggers a consumer group rebalance and how do you reduce its impact?" level="medium">
+Members joining or leaving, missed heartbeats, exceeding max.poll.interval.ms between polls, and changes in subscribed partitions. Reduce impact with the cooperative sticky assignor so only moved partitions pause, static membership so restarts keep assignments, the new broker-side consumer protocol, shorter processing per poll, and committing offsets in the revocation callback.
+</QA>
+<QA q="You have 12 partitions and 20 consumers in a group. What happens?" level="easy">
+Only 12 consumers get partitions; the other 8 sit idle as hot standbys. Parallelism within a group is capped by the partition count, so to scale beyond 12 you must add partitions or process each partition concurrently by key.
+</QA>
+<QA q="A consumer group's lag keeps growing on one partition only. What do you check?" level="hard">
+A hot key concentrating traffic on that partition, a poison record repeatedly failing and blocking progress, a slow or stuck consumer instance owning it, or uneven processing cost. Fix with a better key or key salting, a dead-letter topic for poison records, and per-key parallel processing.
+</QA>
+</Interview>
+
+<KeyPoints>
+- Producers batch per partition; tune linger, batch size and compression; always handle send errors.
+- Idempotent producers deduplicate retries using producer IDs and sequence numbers.
+- Transactions atomically write outputs and offsets for exactly-once within Kafka; read_committed consumers skip aborted data.
+- Consumer groups assign each partition to one member; partition count caps parallelism; use cooperative or static membership to soften rebalances.
+- Commit after processing for at-least-once and make handlers idempotent; watch consumer lag.
+- Handle poison messages with retries and dead-letter topics, and parallelise by key to keep order.
+</KeyPoints>

@@ -1,0 +1,184 @@
+---
+title: "Temporal & Durable Execution Workflow Engines"
+description: "How workflow engines make long-running distributed processes reliable: the problem of multi-step business processes across services, durable execution with event-sourced workflow history and deterministic replay, Temporal's architecture (frontend, history, matching services, task queues, workers), workflows versus activities, retries, timers, signals and queries, sagas with compensation, versioning and determinism pitfalls, and comparisons with AWS Step Functions, Cadence, Airflow and Restate."
+difficulty: advanced
+tags: [temporal, durable execution, workflow engine, saga, step functions, cadence, orchestration]
+---
+
+Real business processes span many services and minutes to months: "charge the card, reserve inventory, book the courier, wait for delivery, send a survey in 7 days". Writing that with queues, cron jobs, status columns and retry tables is a classic source of bugs: half-finished orders, duplicate charges, stuck states nobody notices. **Durable execution** engines such as **Temporal** let you write that process as ordinary code that survives crashes, restarts and deploys. Background: [distributed transactions and sagas](/distributed-systems/distributed-transactions).
+
+## The problem
+
+```python
+def place_order(order):
+    charge_card(order)          # what if we crash right after this?
+    reserve_inventory(order)    # what if this service is down for an hour?
+    book_courier(order)         # what if this fails permanently? refund!
+    sleep(days=7)               # a process can't sleep for 7 days
+    send_survey(order)
+```
+
+Without help, you'd persist a state machine in a database, poll it with workers, implement retries with backoff, timers via scheduled jobs, and compensation logic by hand. Each piece is a distributed-systems problem: idempotency, at-least-once delivery, timeouts, visibility.
+
+## Durable execution in one idea
+
+The engine **records every step's result in a durable, append-only event history**. If the worker running the code crashes, another worker **replays** the code from the start, but instead of re-executing completed steps it **feeds back their recorded results**, so the code reaches exactly where it left off and continues. The program's local variables, call stack and progress are effectively persisted.
+
+```text
+Workflow history for order 991 (event-sourced):
+ 1 WorkflowExecutionStarted   {order: 991}
+ 2 ActivityTaskScheduled      charge_card
+ 3 ActivityTaskCompleted      {charge_id: "ch_77"}
+ 4 ActivityTaskScheduled      reserve_inventory
+ 5 ActivityTaskFailed         timeout (attempt 1)  → retried
+ 6 ActivityTaskCompleted      {reservation: "r_12"}
+ 7 TimerStarted               7 days
+   ... worker crashes, new worker replays 1–7 instantly, then waits ...
+ 8 TimerFired
+```
+
+This is [event sourcing](/architecture/event-driven-architecture-and-event-sourcing) applied to program execution.
+
+## Temporal's model
+
+Temporal (a fork of Uber's **Cadence**, by the same authors) separates code into two kinds:
+
+| | Workflow | Activity |
+|---|---|---|
+| what | orchestration logic: the sequence, branching, waiting | a single side-effecting step: call an API, write a DB |
+| must be | **deterministic** | anything; should be **idempotent** |
+| failure handling | resumes by replay; effectively never fails due to infrastructure | retried automatically per retry policy |
+| duration | seconds to years | bounded by timeouts; heartbeats for long ones |
+
+```python
+from datetime import timedelta
+from temporalio import workflow, activity
+from temporalio.common import RetryPolicy
+
+@activity.defn
+async def charge_card(order_id: str, amount: int) -> str:
+    # idempotency key = order id, so retries never double-charge
+    return await payments.charge(idempotency_key=f"order-{order_id}", amount=amount)
+
+@workflow.defn
+class OrderWorkflow:
+    def __init__(self):
+        self.cancelled = False
+
+    @workflow.run
+    async def run(self, order: Order) -> str:
+        retry = RetryPolicy(initial_interval=timedelta(seconds=1), backoff_coefficient=2.0, maximum_attempts=10)
+        charge_id = await workflow.execute_activity(
+            charge_card, args=[order.id, order.total], start_to_close_timeout=timedelta(seconds=30), retry_policy=retry)
+        try:
+            await workflow.execute_activity(reserve_inventory, order, start_to_close_timeout=timedelta(minutes=1))
+            await workflow.execute_activity(book_courier, order, start_to_close_timeout=timedelta(minutes=1))
+        except Exception:
+            await workflow.execute_activity(refund, charge_id, start_to_close_timeout=timedelta(minutes=1))   # compensation
+            raise
+        await workflow.wait_condition(lambda: self.cancelled, timeout=timedelta(days=7))   # durable timer
+        if not self.cancelled:
+            await workflow.execute_activity(send_survey, order, start_to_close_timeout=timedelta(minutes=1))
+        return "done"
+
+    @workflow.signal
+    def cancel(self):              # external event delivered durably into the workflow
+        self.cancelled = True
+
+    @workflow.query
+    def status(self) -> str:       # read-only peek at workflow state
+        return "cancelled" if self.cancelled else "active"
+```
+
+That `wait_condition` with a 7-day timeout consumes **no worker resources** while waiting: the workflow is evicted from memory and replayed when the timer fires or a signal arrives.
+
+## Architecture
+
+<BoxDiagram width={720} height={250} nodes={[
+  {id:"app",label:"Your app / API",sub:"start workflow, signal, query",x:90,y:60,w:170,h:56,tone:"slate"},
+  {id:"fe",label:"Frontend service",x:330,y:60,w:150,h:44,tone:"violet"},
+  {id:"hi",label:"History service",sub:"sharded by workflow ID",x:560,y:60,w:190,h:56,tone:"violet"},
+  {id:"ma",label:"Matching service",sub:"task queues",x:330,y:190,w:170,h:56,tone:"violet"},
+  {id:"db",label:"Persistence",sub:"Cassandra / Postgres / MySQL",x:600,y:190,w:200,h:56,tone:"amber"},
+  {id:"w",label:"Workers (your code)",x:90,y:190,w:160,h:44,tone:"blue"}
+]} edges={[{from:"app",to:"fe"},{from:"fe",to:"hi"},{from:"hi",to:"db"},{from:"hi",to:"ma",label:"tasks"},{from:"w",to:"ma",label:"long-poll"}]} />
+
+- The **Temporal cluster** stores histories and timers; it **never runs your code**.
+- **Workers** are your processes: they long-poll **task queues**, run workflow and activity code, and report results back. Scale by adding workers.
+- The **history service** is sharded by workflow ID (a fixed number of shards owned by hosts via membership and consistent hashing); each shard processes its workflows' events serially, which gives per-workflow consistency.
+- Persistence is Cassandra, Postgres or MySQL, with Elasticsearch for visibility queries.
+- **Transfer tasks** are written transactionally with history updates (an outbox inside the engine), so "record event" and "dispatch task" never diverge.
+
+## Delivery guarantees
+
+- **Workflow code** behaves as if executed exactly once, even though it may physically be replayed many times.
+- **Activities** run **at least once**: a worker may complete the side effect and crash before reporting success, so the activity is retried. Make activities **idempotent** (idempotency keys, upserts) ([idempotency](/distributed-systems/exactly-once-idempotency-and-delivery-semantics)).
+- Starting a workflow with a **workflow ID** that's already running is rejected (configurable), which deduplicates "start" requests.
+
+## Determinism: the main rule
+
+Replay works only if workflow code makes the **same decisions** given the same history. So workflow code must not:
+
+- read the clock (`datetime.now()`), generate random numbers or UUIDs directly: use `workflow.now()`, `workflow.random()`, `workflow.uuid4()` (recorded or seeded deterministically);
+- do I/O, network calls or read mutable global state: put those in activities;
+- iterate over unordered collections whose order may change, or use native threads.
+
+### Versioning running workflows
+
+Changing workflow code while thousands of executions are mid-flight can break replay (history says "activity A completed" but new code now schedules activity B first: a **non-determinism error**). Options:
+
+- `workflow.patched("add-fraud-check")` branches so old executions follow old logic.
+- **Worker versioning** pins executions to the build that started them.
+- For long-lived "entity" workflows, **Continue-As-New** periodically restarts the workflow with fresh history, which also keeps histories small (limits are about 50,000 events or 50 MB).
+
+## Patterns
+
+- **Saga**: register a compensation after each successful step; on failure, run compensations in reverse ([microservices patterns](/architecture/microservices-patterns)).
+- **Human-in-the-loop**: wait for an approval signal with a timeout and escalation.
+- **Entity workflows**: one long-lived workflow per customer or subscription, receiving signals for events (a durable actor).
+- **Polling and scheduled jobs**: durable cron schedules that survive outages and don't overlap.
+- **Fan-out/fan-in**: start child workflows or activities in parallel and await all.
+
+## Alternatives
+
+| Engine | Model | Notes |
+|---|---|---|
+| **Temporal / Cadence** | code-first durable execution | Go, Java, TypeScript, Python, .NET SDKs; self-hosted or Temporal Cloud |
+| **AWS Step Functions** | JSON/YAML state machines (Amazon States Language) | serverless, visual; Standard (durable, up to 1 year) and Express (high volume, at-least-once) |
+| **Azure Durable Functions** | code-first, replay-based | on Azure Functions |
+| **Restate**, **DBOS**, **Inngest** | durable functions / journaling, lightweight | newer; DBOS stores state in Postgres |
+| **Apache Airflow, Dagster, Prefect** | DAG schedulers for **data pipelines** | batch-oriented, not millisecond business workflows |
+| **Camunda / Zeebe** | BPMN diagrams | business-analyst friendly process modelling |
+
+See also [Step Functions](/aws/api-gateway-and-step-functions).
+
+## When to use one
+
+Use a durable execution engine when a process has **multiple steps across services**, must **never silently stop halfway**, involves **waiting** (timers, human approval, external callbacks), or needs **compensation**. Don't use one for a single request-response call or for high-throughput stream processing, where it adds latency (each step is a persisted round trip) and an extra critical system.
+
+<Interview>
+<QA q="How does Temporal resume a workflow after a worker crashes?" level="medium">
+Every decision and activity result is stored as an event in the workflow's durable history. A new worker fetches the history and re-runs the workflow code from the start, but instead of re-executing completed activities it returns their recorded results, so the code deterministically reaches the same point and continues from there.
+</QA>
+<QA q="Why must workflow code be deterministic?" level="medium">
+Because recovery works by replaying the code against the recorded history. If the code reads the wall clock, random numbers or external state, or its logic changed, replay could take a different path than the original execution, producing commands that do not match the history, which the engine reports as a non-determinism error.
+</QA>
+<QA q="What delivery guarantee do activities have, and what does that imply?" level="medium">
+At least once. A worker can perform the side effect and crash before reporting completion, and the activity will be retried, so activities must be idempotent, for example by passing a stable idempotency key derived from the workflow and activity identity to external services.
+</QA>
+<QA q="How would you implement a saga with a workflow engine?" level="hard">
+Write the steps sequentially in a workflow and, after each step succeeds, record its compensating action. If a later step fails permanently, run the recorded compensations in reverse order as activities with their own retries. The engine guarantees the workflow itself will run to completion, so compensations are not lost due to crashes.
+</QA>
+<QA q="Step Functions or Temporal?" level="medium">
+Step Functions fits AWS-centric teams wanting a serverless, visual state machine with direct service integrations and no infrastructure. Temporal fits complex logic best expressed as code, with rich testing, versioning, signals and very long-running or entity-style workflows, and portability across clouds, at the cost of running or paying for a Temporal cluster.
+</QA>
+</Interview>
+
+<KeyPoints>
+- Durable execution persists each step's result in an event history and replays code to restore progress after crashes.
+- Workflows orchestrate deterministically; activities perform side effects, run at least once and must be idempotent.
+- Temporal's cluster stores histories, timers and task queues; your workers run the code and scale independently.
+- Durable timers, signals and queries enable long waits, external events and human-in-the-loop steps without holding resources.
+- Keep workflow code deterministic, version changes with patches or worker versioning, and use Continue-As-New for long-lived workflows.
+- Choose Temporal for code-first business processes, Step Functions for serverless AWS state machines, and Airflow-style tools for data pipelines.
+</KeyPoints>

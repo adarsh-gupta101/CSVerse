@@ -1,0 +1,167 @@
+---
+title: "Distributed Redis: Replication, Sentinel & Cluster"
+description: "Redis as a distributed system: asynchronous primary-replica replication with replication IDs, offsets and the backlog, partial and full resync, WAIT and its limits, Sentinel for monitoring and automatic failover with quorums and epochs, Redis Cluster's 16,384 hash slots, gossip bus, MOVED and ASK redirects, hash tags and multi-key limits, resharding and failover, consistency and data-loss windows, client-side caching, and alternatives like Valkey, KeyDB, Dragonfly and managed services."
+difficulty: advanced
+tags: [redis, replication, sentinel, redis cluster, hash slots, failover, valkey, caching]
+---
+
+A single Redis server is simple, fast and well understood ([Redis in depth](/databases/redis-in-depth)). Once you need **high availability** or more memory than one machine has, Redis becomes a distributed system with three layers: **replication** for copies, **Sentinel** for automatic failover, and **Redis Cluster** for sharding plus failover. Each makes specific trade-offs that matter in interviews and in production. Single-node internals (encodings, event loop) are in [Redis internals](/infra-internals/redis-internals).
+
+## Replication
+
+A **primary** (master) accepts writes; **replicas** keep copies and can serve reads.
+
+### How a replica syncs
+
+<Sequence actors={["Replica","Primary"]} messages={[
+  {from:0,to:1,label:"PSYNC <replication-id> <offset>"},
+  {from:1,to:1,label:"offset still in backlog? → partial resync"},
+  {from:1,to:0,label:"+CONTINUE, then missing bytes from backlog"},
+  {from:1,to:1,label:"otherwise → full resync: fork, write RDB snapshot"},
+  {from:1,to:0,label:"+FULLRESYNC, RDB file, then buffered writes",dashed:true},
+  {from:1,to:0,label:"live command stream (async)"}
+]} />
+
+- Each primary has a **replication ID** and a growing **replication offset** (bytes of the command stream).
+- The primary keeps a circular **replication backlog** (`repl-backlog-size`, default 1 MB; raise it to 100 MB+ in busy systems). A replica that reconnects within the backlog window resumes with a **partial resync**; otherwise it needs a **full resync**: the primary forks, writes an RDB snapshot (or streams it diskless), and buffers new writes meanwhile.
+- After a failover, the promoted replica keeps the old replication ID as a secondary ID, so other replicas can partially resync to it.
+
+### Replication is asynchronous
+
+The primary replies to the client **before** replicas confirm. If the primary crashes, writes not yet replicated are **lost** when a replica is promoted.
+
+- `WAIT numreplicas timeout` blocks until N replicas acknowledge the preceding writes. It reduces the loss window but **doesn't make Redis strongly consistent**: a failover can still pick a replica that didn't receive the write, and a timed-out `WAIT` doesn't roll anything back.
+- `min-replicas-to-write 1` with `min-replicas-max-lag 10` makes the primary refuse writes when it can't see enough fresh replicas, which limits how long an isolated primary keeps accepting doomed writes.
+
+### Reads from replicas
+
+Replica reads are **eventually consistent**: a client can write to the primary and then fail to read its own write from a lagging replica. Route reads that need read-your-writes to the primary ([consistency models](/distributed-systems/consistency-models)).
+
+## Redis Sentinel: high availability without sharding
+
+**Sentinel** is a separate set of processes (run at least **3**, on separate machines) that monitor a primary and its replicas.
+
+1. Each Sentinel pings the primary. If one gets no valid reply for `down-after-milliseconds`, it marks it **subjectively down (SDOWN)**.
+2. When at least **quorum** Sentinels agree, the primary is **objectively down (ODOWN)**.
+3. The Sentinels elect a **leader Sentinel** for this failover (a Raft-like vote with a **configuration epoch**; a **majority** of all Sentinels must vote).
+4. The leader promotes the best replica (by priority, then replication offset, then run ID), reconfigures the others to follow it, and publishes the new config.
+5. Clients ask Sentinels for the current primary (`SENTINEL get-master-addr-by-name mymaster`) and subscribe to switch events.
+
+```text
+sentinel monitor mymaster 10.0.0.1 6379 2      # quorum = 2 of 3 to declare ODOWN
+sentinel down-after-milliseconds mymaster 5000
+sentinel failover-timeout mymaster 60000
+sentinel parallel-syncs mymaster 1
+```
+
+<Callout type="danger" title="Split brain under partitions">
+If the old primary is partitioned with some clients, it keeps accepting writes while the majority side promotes a replica. When the partition heals, the old primary becomes a replica and **its writes are discarded**. `min-replicas-to-write` bounds this window; it can't eliminate it.
+</Callout>
+
+Sentinel fits when one primary's memory and write throughput are enough and you only need failover.
+
+## Redis Cluster: sharding plus failover
+
+**Redis Cluster** splits the keyspace into **16,384 hash slots**:
+
+```text
+slot = CRC16(key) mod 16384
+```
+
+Each primary owns a range of slots, and each primary has replicas. There is no proxy: clients talk to nodes directly.
+
+```text
+node A (primary): slots 0–5460        replica A'
+node B (primary): slots 5461–10922    replica B'
+node C (primary): slots 10923–16383   replica C'
+```
+
+### Cluster bus and gossip
+
+Nodes connect to each other on a **cluster bus** (data port + 10000) and exchange heartbeats and gossip about slot ownership and node health ([gossip and failure detection](/distributed-systems/failure-detection-gossip-and-membership)). When a majority of primaries consider a primary failing (**PFAIL** escalated to **FAIL**), its replicas start an election; the replica that wins votes from a majority of primaries is promoted, using a **configEpoch** so the newest slot ownership wins conflicts.
+
+If a slot range has no reachable primary or replica, the cluster stops accepting queries by default (`cluster-require-full-coverage yes`), because data would be missing.
+
+### Redirects: MOVED and ASK
+
+Smart clients cache the **slot → node** map. If a client sends a command to the wrong node:
+
+- **`MOVED 3999 10.0.0.2:6379`**: the slot permanently lives elsewhere. Update the map and retry there.
+- **`ASK 3999 10.0.0.3:6379`**: the slot is being migrated. Retry **this one command** on the target after sending `ASKING`, but don't update the map.
+
+```text
+> GET user:1001
+-MOVED 7438 10.0.0.2:6379
+```
+
+### Multi-key operations and hash tags
+
+Commands touching several keys (`MGET`, `SUNION`, transactions, Lua scripts) work only if **all keys are in the same slot**; otherwise you get `CROSSSLOT`. Use **hash tags**: only the part inside `{...}` is hashed.
+
+```text
+{user:1001}:profile   {user:1001}:cart   {user:1001}:sessions   → same slot
+```
+
+Overusing one hash tag creates a **hot slot**, so tag by an entity (a user, an order), never a constant.
+
+### Resharding
+
+Moving a slot from A to B: mark it `MIGRATING` on A and `IMPORTING` on B, then move keys in batches with `MIGRATE`. During migration, A answers for keys it still has and sends `ASK` for missing ones. `redis-cli --cluster reshard` and `rebalance` automate this.
+
+### Limits to know
+
+- One database only (`SELECT 0`), no cross-slot transactions.
+- Recommended up to about 1,000 nodes.
+- Still **asynchronous replication**: acknowledged writes can be lost on failover, and a minority-side primary accepts writes until `cluster-node-timeout` expires.
+- Large keys (a 2 GB hash) can't be split across nodes and make migrations slow.
+
+## Consistency summary
+
+Redis (Sentinel or Cluster) is an **AP-leaning, best-effort** system: it favours latency and availability, and can lose recently acknowledged writes during failovers and partitions. That's fine for caches, sessions, rate limiting and leaderboards. For money, inventory or locks that guard correctness, use a consensus-backed store ([locks and fencing](/distributed-systems/distributed-locks-leases-and-fencing)). Newer options narrow the gap: **Redis on Flash / Enterprise** with Active-Active CRDTs ([CRDTs](/distributed-systems/crdts-and-eventual-consistency)), and **Amazon MemoryDB**, which keeps a Redis API on a durable multi-AZ transaction log.
+
+## Client-side caching
+
+Redis 6+ supports **client-side caching with invalidation** (`CLIENT TRACKING`): a client keeps hot keys in local memory, and Redis pushes an invalidation message when they change. This saves the network round trip for hot reads ([distributed caching](/distributed-systems/distributed-caching-and-cache-consistency)).
+
+## The ecosystem in 2026
+
+- **Valkey**: the Linux Foundation fork created after Redis changed licence in 2024; now the default in many clouds (ElastiCache, MemoryStore) and adds multi-threaded I/O improvements. Redis 8 returned to an open-source licence (AGPL) option.
+- **KeyDB** and **Dragonfly**: multi-threaded, Redis-compatible servers that use more cores per node.
+- **Managed**: ElastiCache, MemoryDB, Azure Cache, Google Memorystore, Redis Cloud.
+- **Proxies**: Twemproxy and Envoy's Redis filter shard across independent servers without Cluster.
+
+## Choosing a topology
+
+| Need | Choose |
+|---|---|
+| dev, small cache, can tolerate restarts | single instance (+ persistence) |
+| HA, fits on one primary | primary + replicas + Sentinel (or managed with Multi-AZ) |
+| more memory or write throughput than one node | Redis Cluster |
+| durable primary data with Redis API | MemoryDB, or a real database |
+
+<Interview>
+<QA q="Can Redis lose acknowledged writes? When?" level="medium">
+Yes. Replication is asynchronous, so the primary acknowledges a write before replicas have it. If the primary crashes or is partitioned and a replica is promoted, writes the replica never received are lost, and an isolated old primary's writes are discarded when it rejoins. WAIT and min-replicas-to-write reduce but do not eliminate the window.
+</QA>
+<QA q="How does Redis Cluster decide which node holds a key?" level="medium">
+It computes CRC16 of the key modulo 16,384 to get a hash slot, and each primary owns a set of slots. If the key contains a hash tag in braces, only the tag is hashed, so related keys can be forced into the same slot. Clients cache the slot map and follow MOVED and ASK redirects.
+</QA>
+<QA q="What is the difference between MOVED and ASK?" level="hard">
+MOVED means the slot has permanently moved, so the client should update its slot map and send future requests to the new node. ASK appears during a slot migration for a key that has already moved: the client sends only that request to the target node, preceded by ASKING, and keeps its slot map unchanged until migration completes.
+</QA>
+<QA q="How does Sentinel perform a failover?" level="hard">
+Sentinels mark the primary subjectively down after a timeout, and once a quorum agrees it is objectively down. They elect a leader Sentinel with a majority vote under a new configuration epoch, which promotes the replica with the best priority and replication offset, repoints other replicas, and announces the new primary to clients.
+</QA>
+<QA q="Why do multi-key commands fail in Redis Cluster, and how do you fix it?" level="medium">
+Keys may live on different nodes, and Redis Cluster does not coordinate across nodes, so commands, transactions and scripts on keys from different slots return CROSSSLOT. Use hash tags so related keys share a slot, design keys around one entity, or perform the operations separately in the application.
+</QA>
+</Interview>
+
+<KeyPoints>
+- Redis replication is asynchronous, using replication IDs, offsets and a backlog for partial resyncs and RDB snapshots for full resyncs.
+- Acknowledged writes can be lost on failover; WAIT and min-replicas-to-write narrow the window only.
+- Sentinel monitors primaries, agrees on failure by quorum, elects a leader and promotes a replica.
+- Redis Cluster shards 16,384 hash slots across primaries with replicas, gossip, MOVED and ASK redirects.
+- Multi-key operations need keys in one slot, via hash tags chosen per entity.
+- Use Redis for speed-critical, loss-tolerant data; use consensus-backed stores for correctness-critical state.
+</KeyPoints>

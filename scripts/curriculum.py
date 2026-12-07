@@ -154,14 +154,17 @@ track("databases", "Databases", "SQL, indexing, transactions, isolation, NoSQL, 
 ])
 
 track("distributed-systems", "Distributed Systems", "Consistency, consensus, clocks and failure in systems of many machines.",
-  "What changes when a system runs on many machines: partial failure, the CAP and PACELC trade-offs, consistency models, logical clocks, consensus with Raft and Paxos, and distributed transactions.",
+  "What changes when a system runs on many machines: partial failure, the CAP and PACELC trade-offs, consistency models, logical clocks, consensus with Raft and Paxos, and distributed transactions, then how famous systems apply those ideas: Kafka, RabbitMQ, Pulsar and NATS, Redis Cluster, ZooKeeper, etcd and Consul, Dynamo and DynamoDB, Bigtable and HBase, Spanner and CockroachDB, GFS, HDFS, Ceph and S3, Elasticsearch, Borg and YARN, Ray, and Temporal.",
   "waypoints", "#a855f7", "Systems", 11, [
   ("Foundations", ["why-distributed-is-hard", "cap-and-pacelc", "consistency-models"]),
   ("Time & Agreement", ["clocks-and-ordering", "consensus-and-raft", "leader-election-and-coordination"]),
   ("Replication & Partitioning", ["replication-strategies", "quorums-and-leaderless-replication", "partitioning-and-rebalancing", "multi-region-and-geo-distribution"]),
   ("Agreement in Depth", ["paxos-and-its-variants", "byzantine-fault-tolerance-and-blockchains", "failure-detection-gossip-and-membership", "distributed-locks-leases-and-fencing"]),
   ("Data", ["distributed-transactions", "exactly-once-idempotency-and-delivery-semantics", "crdts-and-eventual-consistency", "distributed-snapshots-and-global-state", "stream-processing", "batch-processing-mapreduce-and-spark", "distributed-caching-and-cache-consistency"]),
-  ("Practice", ["distributed-systems-case-studies", "testing-and-verifying-distributed-systems", "replication-and-failure-lab", "distributed-systems-interview-questions"]),
+  ("Messaging & Streaming Platforms", ["apache-kafka-architecture-and-internals", "kafka-producers-consumers-and-delivery-guarantees", "kafka-ecosystem-connect-streams-and-operations", "rabbitmq-pulsar-nats-and-choosing-a-broker"]),
+  ("Famous Data & Coordination Systems", ["redis-replication-sentinel-and-cluster", "zookeeper-etcd-and-consul", "amazon-dynamo-and-dynamodb", "bigtable-hbase-and-wide-column-internals", "spanner-cockroachdb-and-newsql", "gfs-hdfs-and-distributed-file-systems", "elasticsearch-as-a-distributed-system"]),
+  ("Compute & Orchestration Systems", ["cluster-schedulers-borg-yarn-and-kubernetes", "ray-dask-and-distributed-computing-frameworks", "temporal-and-durable-execution"]),
+  ("Practice", ["distributed-technologies-cheatsheet", "distributed-systems-case-studies", "testing-and-verifying-distributed-systems", "replication-and-failure-lab", "distributed-systems-interview-questions"]),
 ])
 
 track("java", "Java", "The complete Java guide — syntax to the JVM, collections, streams, concurrency, tooling and interviews.",

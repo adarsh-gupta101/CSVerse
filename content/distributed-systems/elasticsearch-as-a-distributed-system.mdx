@@ -1,0 +1,145 @@
+---
+title: "Elasticsearch & OpenSearch as Distributed Systems"
+description: "How Elasticsearch distributes search: Lucene segments and inverted indexes, near-real-time refresh, translog and flush, indices split into primary and replica shards, document routing, the write path with primary-to-replica replication and sequence numbers, the two-phase query-then-fetch search, scoring across shards, cluster coordination and master election, shard allocation and rebalancing, split brain prevention, sizing shards, hot-warm-cold tiers, and common operational failures."
+difficulty: advanced
+tags: [elasticsearch, opensearch, lucene, search, shards, inverted index, distributed search]
+---
+
+Elasticsearch (and its fork **OpenSearch**) is a distributed search and analytics engine built on **Apache Lucene**. It powers site search, log analytics (the ELK stack) and, increasingly, vector search. Understanding it as a distributed system explains its strengths (horizontal scale, fast full-text queries) and its classic failure modes (too many shards, red clusters, stale reads). Search fundamentals: [search and indexing](/system-design/search-and-indexing); analysis, scoring and mappings: [Elasticsearch internals](/infra-internals/elasticsearch-internals).
+
+## From Lucene to a cluster
+
+### Lucene: segments and inverted indexes
+
+A Lucene **index** is a set of immutable **segments**. Each segment contains:
+
+- An **inverted index**: term → list of document IDs (postings), plus positions and frequencies for phrase queries and scoring.
+- **Doc values**: column-oriented storage for sorting and aggregations.
+- **Stored fields**: the original `_source` JSON.
+- Vector indexes (HNSW graphs) for k-NN search.
+
+New documents go into an in-memory buffer; a **refresh** writes the buffer as a new small segment and makes it searchable. Segments are never modified: deletes are marked in a bitmap, and updates are delete plus re-index. Background **merges** combine small segments into bigger ones and purge deleted documents ([LSM-like design](/databases/storage-engines)).
+
+### Near-real-time search
+
+Elasticsearch refreshes every **1 second** by default, so a newly indexed document is searchable within about a second: **near-real-time**, not immediate. (A `GET` by ID is real-time, because it can read from the translog.) For bulk loads, set `refresh_interval: -1` and restore it afterwards.
+
+### Durability: the translog
+
+Refreshes don't fsync. Every write is also appended to a **translog** (write-ahead log), fsynced per request by default. A **flush** performs a Lucene commit (fsync segments) and trims the translog. After a crash, the shard replays its translog.
+
+## Indices, shards and replicas
+
+An Elasticsearch **index** is split into **primary shards**; each shard is a full Lucene index. Each primary has zero or more **replica shards** on other nodes.
+
+```text
+index "logs-2026.12.07": 3 primaries × 1 replica
+
+node-1:  P0   R1
+node-2:  P1   R2
+node-3:  P2   R0
+```
+
+- **Routing**: `shard = hash(_routing) % number_of_primary_shards`, where `_routing` defaults to the document ID. That's why the primary shard count is **fixed** at creation (changing it needs `_split`, `_shrink` or reindexing).
+- A replica never lives on the same node as its primary.
+- Replicas provide both **failover** and **read throughput**.
+
+## The write path
+
+<Sequence actors={["Client","Coordinating node","Primary shard","Replica shard"]} messages={[
+  {from:0,to:1,label:"index doc 42"},
+  {from:1,to:1,label:"route: hash(42) % 3 → shard 1"},
+  {from:1,to:2,label:"forward to primary of shard 1"},
+  {from:2,to:2,label:"validate, index into Lucene buffer, append translog"},
+  {from:2,to:3,label:"replicate operation (seq no 1083, primary term 4)"},
+  {from:3,to:2,label:"ack",dashed:true},
+  {from:2,to:1,label:"success",dashed:true},
+  {from:1,to:0,label:"201 Created",dashed:true}
+]} />
+
+- This is **primary-backup replication**: the primary applies the operation and forwards it to all **in-sync replicas** (tracked by the master), then acknowledges.
+- Every operation gets a **sequence number** and **primary term** (incremented on each primary promotion). They let replicas apply operations in order, detect operations from a stale primary, and recover by replaying only missing operations (**ops-based recovery**) instead of copying files.
+- A replica that fails to acknowledge is removed from the in-sync set by the master before the write is acknowledged, so the in-sync set always has every acknowledged write.
+- `wait_for_active_shards` can require a number of active copies **before** starting a write (a pre-flight check, not a quorum write).
+
+## The search path: query then fetch
+
+A search must consult **one copy of every shard**, because any shard may hold matches.
+
+1. **Query phase**: the coordinating node sends the query to one copy (primary or replica, chosen by adaptive replica selection) of each shard. Each shard returns the **IDs and scores** of its local top `from + size` hits.
+2. The coordinator **merges** the per-shard lists into a global top-N.
+3. **Fetch phase**: it requests the full documents only for the final top hits from the shards that hold them.
+
+Consequences:
+
+- **Deep pagination is expensive**: page 1000 of size 10 needs each shard to return 10,010 hits. Use `search_after` with a point-in-time (PIT) instead of `from`.
+- **Relevance across shards**: BM25 scores use term statistics per shard; with few documents per shard, scores can vary. `search_type=dfs_query_then_fetch` gathers global statistics first, at extra cost.
+- **Aggregations** are computed per shard and merged; `terms` aggregations are approximate because each shard returns only its local top terms (`shard_size` raises accuracy).
+- Search latency is bounded by the **slowest shard** ([tail latency](/system-design/latency-and-throughput)).
+
+## Cluster coordination
+
+- Nodes have **roles**: master-eligible, data (hot, warm, cold, frozen), ingest, coordinating-only, ML.
+- One elected **master** manages **cluster state**: index metadata, mappings, shard allocation and in-sync sets. It publishes state updates to all nodes in a two-phase commit-like protocol.
+- Since 7.0, master election uses a quorum-based algorithm (Raft-inspired, with voting configurations managed automatically). Run **3 dedicated master-eligible nodes** in production. Before 7.0, a misconfigured `minimum_master_nodes` caused **split brain**: two masters, divergent data.
+- The master's cluster state must fit and propagate quickly, which is why **huge numbers of indices, shards and fields** (mapping explosion) slow down the whole cluster.
+
+## Shard allocation and recovery
+
+- When a node leaves, its primaries' replicas are **promoted**, and missing replicas are rebuilt elsewhere after `index.unassigned.node_left.delayed_timeout` (1 minute default, so a quick restart doesn't trigger a full copy).
+- **Allocation awareness** (`cluster.routing.allocation.awareness.attributes: zone`) spreads copies across zones.
+- **Disk watermarks** (85% low, 90% high, 95% flood stage) stop allocating to full nodes and eventually make indices **read-only**.
+- **Cluster health**: **green** (all shards allocated), **yellow** (all primaries but not all replicas: common on a single node), **red** (some primary missing: data unavailable).
+
+## Sizing and data tiers
+
+- Aim for shards of **10 to 50 GB** (and under about 200 million documents). Too many small shards waste heap and cluster state; too few huge ones recover slowly and limit parallelism.
+- Keep roughly **under 20 shards per GB of heap**, and heap at most ~50% of RAM (≤ ~31 GB for compressed pointers), leaving the rest to the OS page cache that Lucene relies on.
+- For time-series data, use **data streams** with rollover and **index lifecycle management (ILM)**: hot nodes (fast SSDs) for recent indices, warm and cold for older, **frozen** tier on searchable snapshots in object storage, then delete.
+- Use **index templates** and explicit mappings; dynamic mappings on arbitrary JSON lead to mapping explosions.
+
+## Consistency model
+
+Elasticsearch is **not a primary database**:
+
+- Reads are near-real-time; a search right after a write may miss it.
+- Writes are acknowledged after in-sync replicas apply them, but there is no multi-document transaction.
+- **Optimistic concurrency** uses `if_seq_no` and `if_primary_term` on updates.
+- Historically it had data-loss bugs under partitions (documented by Jepsen); modern versions are much better, but the standard practice remains: keep the **source of truth** elsewhere and treat the index as a **derived view**, fed by CDC or Kafka so it can be rebuilt ([Kafka ecosystem](/distributed-systems/kafka-ecosystem-connect-streams-and-operations)).
+
+## Common production problems
+
+| Symptom | Likely cause |
+|---|---|
+| cluster slow, master overloaded | too many shards or fields; huge cluster state |
+| red cluster | primary shards lost (node died with no replica), disk flood stage |
+| frequent GC, circuit breaker errors | heavy aggregations, large `size`, fielddata on text fields |
+| indexing slow | refresh too frequent, too many replicas during bulk load, small bulk requests |
+| search latency spikes | deep pagination, wildcard prefix queries (`*foo`), a slow node, expensive scripts |
+
+<Interview>
+<QA q="Why is the number of primary shards fixed when an index is created?" level="medium">
+Documents are routed by hashing the routing value modulo the number of primary shards. Changing that number would change where every existing document should live, so Elasticsearch requires splitting, shrinking or reindexing into a new index rather than changing it in place.
+</QA>
+<QA q="Explain the query-then-fetch search process." level="medium">
+The coordinating node sends the query to one copy of every shard, and each shard returns the IDs and scores of its top results. The coordinator merges these into a global top list, then fetches full documents only for the winning hits from their shards. This is why deep pagination is expensive and why latency depends on the slowest shard.
+</QA>
+<QA q="Why is Elasticsearch called near-real-time?" level="easy">
+New documents become searchable only after a refresh writes the in-memory buffer as a new Lucene segment, which happens every second by default. Until then the document is durable in the translog and retrievable by ID, but it does not appear in search results.
+</QA>
+<QA q="How does Elasticsearch keep replicas consistent?" level="hard">
+It uses primary-backup replication: the primary assigns each operation a sequence number and the current primary term, applies it and forwards it to all in-sync replicas before acknowledging. Replicas that fail are removed from the in-sync set by the master, primary terms reject operations from deposed primaries, and sequence numbers let recovering replicas replay only missing operations.
+</QA>
+<QA q="Your cluster has 20,000 small shards and is slow. Why, and what would you do?" level="hard">
+Each shard costs heap, file handles and cluster-state entries that the master must manage and publish, so oversharding slows coordination, recovery and searches that fan out to many shards. Consolidate with fewer primaries per index, use rollover by size rather than daily indices, shrink or reindex old indices, delete expired data with ILM, and target shards of tens of gigabytes.
+</QA>
+</Interview>
+
+<KeyPoints>
+- Each shard is a Lucene index of immutable segments with inverted indexes; refresh makes documents searchable after about a second and the translog provides durability.
+- Indices have fixed primary shards with replicas; documents route by hash of the routing value.
+- Writes use primary-backup replication with sequence numbers and primary terms; in-sync sets hold every acknowledged write.
+- Searches scatter to every shard and gather in a query phase and a fetch phase, making deep pagination costly.
+- A quorum-elected master manages cluster state; too many shards or fields overload it.
+- Size shards at tens of GB, use ILM and data tiers, and keep the source of truth elsewhere.
+</KeyPoints>

@@ -1,0 +1,200 @@
+---
+title: "Apache Kafka: Architecture & Internals"
+description: "How Kafka works inside: the distributed commit log, topics and partitions, brokers, log segments and indexes, replication with leaders, followers and in-sync replicas, the high watermark, acks and min.insync.replicas, KRaft controllers replacing ZooKeeper, retention and log compaction, tiered storage, and why Kafka is fast (sequential I/O, page cache, zero-copy, batching)."
+difficulty: advanced
+tags: [kafka, distributed log, partitions, replication, isr, kraft, log compaction, streaming]
+---
+
+Apache Kafka is a **distributed, replicated, append-only commit log**. Producers append records to the end of a log, consumers read from any position they like, and records stay on disk for a configured time whether or not anyone has read them. That one idea makes Kafka three things at once: a message queue, a durable event store, and the backbone of stream processing ([stream processing](/distributed-systems/stream-processing)).
+
+This lesson covers the internals from a distributed-systems angle (the engine view is in [Kafka internals](/infra-internals/kafka-internals)). The next one covers [producers, consumers and delivery guarantees](/distributed-systems/kafka-producers-consumers-and-delivery-guarantees).
+
+## The log abstraction
+
+A log is an ordered sequence of records, each identified by an **offset**: 0, 1, 2… New records are only ever appended.
+
+```text
+partition 0:  [0] [1] [2] [3] [4] [5] [6] [7]  ← producers append here
+                       ↑               ↑
+              consumer A at 2   consumer B at 6
+```
+
+Compared with a traditional queue (RabbitMQ, SQS):
+
+| Traditional queue | Kafka log |
+|---|---|
+| a message is deleted once acknowledged | records are retained by time or size, independent of consumption |
+| the broker tracks per-message delivery state | each consumer tracks a single number: its offset |
+| replay is impossible | rewind the offset and re-read history |
+| adding consumers splits the work | many independent consumer groups each read everything |
+
+Because the broker only tracks offsets, not per-message state, Kafka scales to millions of records per second per cluster.
+
+## Topics, partitions and keys
+
+A **topic** is a named stream (`orders`, `page-views`). Each topic is split into **partitions**, and each partition is an independent ordered log stored on one broker (plus replicas).
+
+- **Ordering is guaranteed only within a partition**, not across a topic.
+- A record's **key** chooses the partition: `partition = murmur2(key) mod numPartitions`. All events for `order-42` land in the same partition, so they stay in order.
+- Records without a key are spread across partitions. Modern clients use the **sticky partitioner**, which fills a batch for one partition before switching, for better batching.
+- Partitions are the **unit of parallelism**: a consumer group can have at most one active consumer per partition.
+
+<Callout type="danger" title="Adding partitions changes key placement">
+Increasing a topic's partition count changes `hash(key) mod n`, so new records for an existing key may go to a different partition than older ones, breaking per-key ordering across the change. Choose partition counts with headroom up front (for example, peak throughput divided by per-partition throughput, times 2 or 3).
+</Callout>
+
+## Brokers and the cluster
+
+A Kafka **cluster** is a set of **brokers** (servers). Each partition has replicas spread across brokers, and one replica is the **leader**: all writes and (by default) reads for that partition go to the leader. Followers fetch from the leader to stay in sync.
+
+<BoxDiagram width={720} height={260} nodes={[
+  {id:"p",label:"Producer",x:80,y:60,w:110,h:40,tone:"slate"},
+  {id:"c",label:"Consumer",x:80,y:200,w:110,h:40,tone:"slate"},
+  {id:"b1",label:"Broker 1",sub:"P0 leader · P1 follower",x:330,y:60,w:200,h:56,tone:"violet"},
+  {id:"b2",label:"Broker 2",sub:"P1 leader · P0 follower",x:330,y:200,w:200,h:56,tone:"violet"},
+  {id:"k",label:"KRaft controllers",sub:"metadata log (Raft)",x:610,y:130,w:170,h:56,tone:"amber"}
+]} edges={[{from:"p",to:"b1",label:"produce P0"},{from:"c",to:"b2",label:"fetch P1"},{from:"b1",to:"k",label:"metadata"},{from:"b2",to:"k"}]} />
+
+Clients bootstrap from any broker, fetch **metadata** (which broker leads which partition), then talk directly to the leaders.
+
+## On-disk layout: segments and indexes
+
+Each partition is a directory of **segment files**. Only the newest (active) segment receives writes.
+
+```text
+/var/kafka/orders-3/
+  00000000000000000000.log        records, offsets 0 … 1,048,575
+  00000000000000000000.index      sparse offset → byte position
+  00000000000000000000.timeindex  sparse timestamp → offset
+  00000000000001048576.log        active segment
+  00000000000001048576.index
+  ...
+```
+
+- The file name is the segment's **base offset**.
+- The **offset index** is sparse: one entry every few KB. To read offset N, Kafka binary-searches the segment files by name, then the index, then scans forward a few KB.
+- Records are stored in **batches** with a header (base offset, producer ID, epoch, sequence, CRC, compression). Compression is per batch, and brokers store batches **as the producer sent them**, so they never decompress or recompress on the hot path.
+- Retention deletes whole old segments, which is cheap: just unlink files.
+
+## Why Kafka is fast
+
+| Technique | Effect |
+|---|---|
+| **Sequential I/O** | appends and in-order reads; even spinning disks do hundreds of MB/s sequentially |
+| **OS page cache** | Kafka doesn't keep its own cache; recent data is read from memory the kernel already holds |
+| **Zero-copy** (`sendfile`) | bytes move from page cache to socket without entering user space |
+| **Batching** | producers batch records; one request carries many; one fsync-free append per batch |
+| **Compression** | lz4, zstd, snappy or gzip, per batch, end to end |
+| **Partition parallelism** | load spreads across brokers and disks |
+
+Kafka does **not** fsync each write by default. Durability comes from **replication**: a record acknowledged by several brokers survives the crash of any one of them, even before it hits disk.
+
+## Replication, ISR and the high watermark
+
+Each partition has a **replication factor** (typically 3). The leader tracks the **in-sync replica set (ISR)**: replicas that have caught up within `replica.lag.time.max.ms` (default 30 s).
+
+- A follower that falls behind is removed from the ISR; when it catches up it rejoins.
+- The **high watermark (HW)** is the highest offset that all ISR members have replicated. Records above it are not yet **committed**.
+- **Consumers only see records up to the high watermark**, so they never read data that could disappear after a leader failover.
+
+```text
+leader     [0][1][2][3][4][5]      LEO = 6
+follower A [0][1][2][3][4]         LEO = 5
+follower B [0][1][2][3]            LEO = 4
+                       ↑
+              high watermark = 4  (offsets 0–3 committed; consumers read up to 3)
+```
+
+(LEO is the **log end offset**: the next offset that replica will write.)
+
+### Leader epochs and truncation
+
+When a leader fails, the controller picks a new leader from the ISR and increments the **leader epoch**. Followers that have records the new leader doesn't have must **truncate** them. Kafka uses leader epochs (not the high watermark) to decide where to truncate, which fixed older data-loss and divergence bugs.
+
+## Producer acks and durability
+
+The producer's `acks` setting decides when a write counts as successful:
+
+| `acks` | Leader replies when… | Risk |
+|---|---|---|
+| `0` | never waits | records lost silently |
+| `1` | leader has written it | lost if the leader dies before followers copy it |
+| `all` (`-1`) | every ISR member has it | safe, **if** the ISR is large enough |
+
+`acks=all` alone is not enough: if the ISR shrinks to just the leader, "all" means one replica. Set **`min.insync.replicas=2`** (with replication factor 3): if fewer than 2 replicas are in sync, the leader **rejects** writes with `NotEnoughReplicas` instead of accepting them unsafely. Since Kafka 3.0, `acks=all` and idempotence are the producer defaults.
+
+<Callout type="tip" title="The durable-cluster recipe">
+`replication.factor=3`, `min.insync.replicas=2`, producer `acks=all` with idempotence on, and `unclean.leader.election.enable=false`. This tolerates one broker failure with no data loss and no write outage, and refuses writes rather than losing them if two fail.
+</Callout>
+
+### Unclean leader election
+
+If every ISR member is dead, Kafka can either wait (unavailable) or elect an out-of-sync replica (available, but **committed records are lost**). `unclean.leader.election.enable` chooses between them: a CAP trade-off made per topic ([CAP and PACELC](/distributed-systems/cap-and-pacelc)).
+
+## The controller: from ZooKeeper to KRaft
+
+One broker-side component, the **controller**, manages cluster metadata: topics, partitions, replica assignments, ISR changes and leader elections.
+
+- **Old design**: metadata lived in ZooKeeper, and one broker was elected controller through it. Failover required the new controller to reload all metadata from ZooKeeper, which was slow for clusters with hundreds of thousands of partitions.
+- **KRaft (Kafka 3.3+ production-ready, ZooKeeper removed in 4.0)**: a quorum of **controller nodes** runs Raft over an internal `__cluster_metadata` log ([Raft](/distributed-systems/consensus-and-raft)). Brokers replicate that log and keep metadata in memory. Failover is near-instant because standby controllers already have the state, and clusters scale to millions of partitions.
+
+Note the layering: Kafka uses **Raft for metadata** but its own **ISR protocol for data**. ISR lets data partitions stay available with only f + 1 replicas to tolerate f failures (as long as the controller has a quorum), whereas a Raft-style majority needs 2f + 1.
+
+## Retention and log compaction
+
+Each topic has a **cleanup policy**:
+
+- **`delete`** (default): drop segments older than `retention.ms` (7 days by default) or beyond `retention.bytes`.
+- **`compact`**: keep at least the **latest record for every key**. Older records with the same key are removed in the background. A record with a `null` value is a **tombstone** that deletes the key after `delete.retention.ms`.
+
+```text
+before compaction:  k1=a  k2=b  k1=c  k3=d  k2=null  k1=e
+after compaction:   k3=d  k2=null  k1=e        (tombstone removed later)
+```
+
+A compacted topic is a **changelog**: replaying it rebuilds the current state of a table. Kafka itself uses compacted topics for consumer offsets (`__consumer_offsets`), and Kafka Streams uses them to back its state stores.
+
+## Tiered storage
+
+With **tiered storage** (KIP-405, production-ready in 3.9), older segments move to object storage (S3, GCS) while recent ones stay on local disks. Brokers become lighter, retention can be months or years cheaply, and rebalancing a broker moves only the local tail. Reads of old data fetch from the remote tier transparently.
+
+## Rebalancing partitions across brokers
+
+Adding a broker does **not** move existing partitions automatically. Operators reassign partitions (with `kafka-reassign-partitions.sh` or Cruise Control), which copies data to new replicas, adds them to the ISR, then removes the old ones. Throttle the copy so it doesn't starve production traffic.
+
+## Kafka's guarantees in one place
+
+- Records within a partition are stored and delivered in the order they were appended.
+- A committed record (replicated to all ISR members) survives as long as one ISR member survives.
+- Consumers never see uncommitted records.
+- With idempotent producers, retries don't create duplicates within a partition; with transactions, writes across partitions are atomic ([next lesson](/distributed-systems/kafka-producers-consumers-and-delivery-guarantees)).
+
+<Interview>
+<QA q="How does Kafka guarantee ordering, and what are the limits?" level="medium">
+Ordering is guaranteed only within a partition, because each partition is a single append-only log with one leader. Records with the same key hash to the same partition, so per-key order holds. There is no order across partitions, and adding partitions changes key placement. Producer retries could also reorder records unless idempotence is enabled, which lets up to five in-flight requests keep their order.
+</QA>
+<QA q="What is the ISR and how does it interact with acks and min.insync.replicas?" level="hard">
+The in-sync replica set is the leader plus followers that have caught up recently. With acks set to all, the leader acknowledges only after every ISR member has the record. Because the ISR can shrink to the leader alone, min.insync.replicas sets a floor: if fewer replicas are in sync, writes are rejected rather than accepted with weak durability. Replication factor 3 with min.insync.replicas 2 tolerates one failure without loss or write unavailability.
+</QA>
+<QA q="What is the high watermark?" level="medium">
+It is the offset up to which all in-sync replicas have replicated the partition, which marks records as committed. Consumers can read only below it, so they never observe records that a leader failover could truncate.
+</QA>
+<QA q="Why is Kafka so fast despite writing everything to disk?" level="medium">
+It appends sequentially and reads sequentially, relies on the OS page cache instead of its own cache, sends data from page cache to sockets with zero-copy sendfile, batches and compresses records end to end without broker-side recompression, and spreads load over many partitions. It gets durability from replication instead of fsyncing every write.
+</QA>
+<QA q="Why did Kafka replace ZooKeeper with KRaft?" level="medium">
+Keeping metadata in an external ZooKeeper meant two systems to operate and secure, and a new controller had to reload all metadata on failover, which limited partition counts and slowed recovery. KRaft stores metadata in a Raft-replicated log inside Kafka's own controller quorum, so standby controllers are always up to date, failover is fast and clusters can hold millions of partitions.
+</QA>
+<QA q="What is log compaction used for?" level="medium">
+Compaction keeps the latest record per key and eventually removes older ones, with null-valued tombstones deleting keys. The topic becomes a changelog of current state that can be replayed to rebuild a table, which is how Kafka stores consumer offsets and how Kafka Streams backs its state stores.
+</QA>
+</Interview>
+
+<KeyPoints>
+- Kafka is a replicated, partitioned, append-only log; consumers track their own offsets and can replay.
+- Ordering holds per partition; keys choose partitions; partitions are the unit of parallelism.
+- Partitions are stored as segment files with sparse indexes; sequential I/O, page cache, zero-copy and batching make it fast.
+- Leaders replicate to followers; the ISR and high watermark define committed data that consumers may read.
+- Durability recipe: replication factor 3, min.insync.replicas 2, acks all, idempotent producers, no unclean election.
+- KRaft replaces ZooKeeper with a Raft metadata quorum; compaction turns topics into changelogs; tiered storage moves old data to object storage.
+</KeyPoints>
