@@ -224,6 +224,15 @@ track("kotlin", "Kotlin", "Modern, null-safe Kotlin: idioms, sealed types, gener
   ("Interview Prep", ["kotlin-interview-questions"]),
 ])
 
+track("csharp", "C# and .NET", "Modern C# and the .NET runtime: types, records, LINQ, async/await, GC and Span, ASP.NET Core, EF Core and testing.",
+  "C# and .NET from the language to production: value and reference types, classes, records and interfaces, generics, delegates and events, LINQ, nullable reference types and pattern matching, async/await and Tasks, the garbage collector, Span and performance, CLR, JIT and Native AOT internals, ASP.NET Core web APIs, Entity Framework Core, dependency injection, configuration and testing, and interview questions.",
+  "hash", "#512bd4", "Languages & Runtimes", 12.7, [
+  ("Language", ["csharp-and-dotnet-overview", "types-values-and-references", "classes-records-and-interfaces", "generics-delegates-and-events", "linq-in-depth", "nullable-reference-types-and-pattern-matching"]),
+  ("Runtime & Performance", ["async-await-and-tasks", "memory-gc-span-and-performance", "clr-jit-and-runtime-internals"]),
+  ("Building Applications", ["aspnet-core-web-apis", "entity-framework-core", "dependency-injection-configuration-and-testing"]),
+  ("Interview Prep", ["csharp-interview-questions"]),
+])
+
 track("python", "Python", "Pythonic code and CPython internals — data model, GIL, generators, async.",
   "Python from idioms to internals: the data model and dunder methods, how CPython compiles to bytecode, reference counting and the GIL, iterators and generators, decorators, context managers, asyncio and typing.",
   "feather", "#3776ab", "Languages & Runtimes", 15, [
