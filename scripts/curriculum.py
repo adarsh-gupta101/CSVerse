@@ -257,6 +257,16 @@ track("web", "Web Development", "HTML, CSS, browsers, React, Node, APIs, auth, s
   ("Hands-On & Interviews", ["frontend-support-search-capstone", "web-development-interview-questions"]),
 ])
 
+track("react", "React, Next.js & React Native", "React in depth, full-stack apps with Next.js, and native mobile apps with React Native and Expo.",
+  "One track for the whole React ecosystem. React from the mental model to state, effects, refs, reconciliation and Fiber, custom hooks, state architecture, React 19 actions, concurrent rendering and Suspense, server components, TanStack Query, performance and the React Compiler, and testing. Then Next.js: App Router routing, data fetching and caching, server actions, middleware and auth, performance, SEO and deployment. Then React Native: architecture and Expo, navigation with Expo Router, styling, lists, animation and gestures, device APIs and offline storage, performance and native modules, and shipping with EAS. Ends with a full-stack web plus mobile project and interview questions.",
+  "atom", "#149eca", "Web & Cloud", 18.2, [
+  ("React Foundations", ["react-mental-model-and-jsx", "components-props-and-composition", "state-and-the-render-cycle", "effects-and-synchronization", "refs-portals-and-escape-hatches", "lists-keys-and-reconciliation"]),
+  ("Advanced React", ["custom-hooks-and-hook-patterns", "context-and-state-architecture", "react-19-actions-use-and-forms", "concurrent-react-suspense-and-transitions", "react-server-components-explained", "data-fetching-with-tanstack-query", "react-performance-profiling-and-memoization", "testing-react-applications"]),
+  ("Next.js", ["nextjs-fundamentals-routing-and-layouts", "nextjs-data-fetching-caching-and-revalidation", "nextjs-server-actions-and-mutations", "nextjs-middleware-auth-and-route-handlers", "nextjs-performance-seo-and-deployment"]),
+  ("React Native", ["react-native-fundamentals-and-architecture", "react-native-navigation-and-expo-router", "react-native-styling-lists-and-gestures", "react-native-native-apis-storage-and-offline", "react-native-performance-and-native-modules", "react-native-shipping-eas-and-app-stores"]),
+  ("Projects & Interviews", ["project-full-stack-nextjs-app", "react-and-nextjs-interview-questions", "react-native-interview-questions"]),
+])
+
 track("nodejs", "Node.js Backend Engineering", "Express APIs, async and streams, databases, real-time, queues, testing and production.",
   "Build and run backend services in Node.js: Express APIs with validation and error handling, async patterns, streams and performance, databases and ORMs, WebSockets and job queues, event-driven services, testing, Docker and Kubernetes deployment.",
   "server", "#5fa04e", "Web & Cloud", 18.5, [
