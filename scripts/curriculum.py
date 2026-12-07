@@ -391,6 +391,15 @@ track("gcp", "Google Cloud (GCP)", "Projects and IAM, Cloud Run, GKE, Compute En
   ("AI, Operations & Architecture", ["vertex-ai-and-gemini", "gcp-devops-observability-and-iac", "gcp-architecture-and-interview-questions"]),
 ])
 
+track("azure", "Microsoft Azure", "Entra ID and RBAC, App Service, Functions, Container Apps, AKS, VNets, Storage, Azure SQL, Cosmos DB, Service Bus, Azure OpenAI and Bicep.",
+  "Microsoft Azure in practice: the tenant, management group, subscription and resource group hierarchy, Entra ID, RBAC, managed identities and Key Vault, virtual machines and scale sets, VNets, private endpoints and load balancing, App Service and Azure Functions, Container Apps and AKS, Storage, Azure SQL, PostgreSQL and Cosmos DB, Service Bus, Event Grid and Event Hubs, Azure OpenAI and AI Foundry, Bicep, DevOps, Azure Monitor and governance, and architecture scenarios with interview questions.",
+  "blocks", "#0078d4", "Web & Cloud", 20.2, [
+  ("Foundations", ["azure-fundamentals-and-resource-hierarchy", "entra-id-rbac-and-security"]),
+  ("Compute & Networking", ["azure-virtual-machines-and-scale-sets", "azure-networking", "app-service-and-azure-functions", "aks-and-container-apps"]),
+  ("Data & Integration", ["azure-storage", "azure-databases", "azure-messaging-and-integration", "azure-openai-and-ai-foundry"]),
+  ("Operations & Architecture", ["bicep-and-infrastructure-as-code", "azure-devops-monitoring-and-governance", "azure-architecture-and-interview-questions"]),
+])
+
 track("c", "C Programming", "Pointers, memory, structs, the preprocessor, system calls and undefined behaviour.",
   "C from first principles: compilation, types, pointers and arrays, strings, dynamic memory, structs and unions, the preprocessor and build tools, file and system-call I/O, and the undefined behaviour and debugging skills that systems work demands, then under the hood: process memory layout, how C compiles to assembly and the calling convention, processes, signals and IPC, event-driven I/O with epoll and io_uring, embedded and bare-metal C, and a JSON parser project.",
   "chip", "#64748b", "Languages & Runtimes", 16.1, [
