@@ -118,6 +118,16 @@ track("cpu-gpu", "CPUs & GPUs", "Inside modern CPUs and GPUs — microarchitectu
   ("Interviews", ["cpu-and-gpu-interview-questions"]),
 ])
 
+track("graphics", "Computer Graphics & Game Dev", "3D math, the GPU pipeline, shaders, PBR, ray tracing, Vulkan and WebGPU, plus game loops, ECS, physics, AI and netcode.",
+  "Real-time graphics and game development from the math up: vectors, matrices, transforms, cameras and quaternions, rasterization and the rendering pipeline, GLSL, HLSL and WGSL shaders, lighting, textures and mipmapping, physically based rendering, shadows, deferred rendering and post-processing, ray tracing and path tracing, Vulkan, Direct3D 12, Metal and WebGPU, then game loops and engine architecture with ECS, game physics and collision detection, pathfinding and behavior trees, multiplayer netcode, and interview questions.",
+  "gamepad", "#e11d48", "Systems", 7.5, [
+  ("Foundations", ["graphics-and-game-dev-overview", "math-for-graphics-vectors-and-matrices", "transforms-cameras-and-projection"]),
+  ("Real-Time Rendering", ["rasterization-and-the-rendering-pipeline", "shaders-glsl-hlsl-and-wgsl", "lighting-and-shading", "textures-sampling-and-mipmapping", "physically-based-rendering", "shadows-deferred-rendering-and-post-processing"]),
+  ("Advanced Graphics", ["ray-tracing-and-path-tracing", "modern-graphics-apis-vulkan-d3d12-metal-and-webgpu"]),
+  ("Game Development", ["game-loop-and-engine-architecture", "game-physics-and-collision-detection", "game-ai-pathfinding-and-behavior", "multiplayer-game-networking"]),
+  ("Interview Prep", ["graphics-and-game-dev-interview-questions"]),
+])
+
 track("os", "Operating Systems", "Processes, threads, scheduling, memory, file systems and concurrency.",
   "What the operating system does for every program you run: processes and threads, CPU scheduling, synchronisation and deadlocks, virtual memory and paging, file systems, I/O, and virtualisation.",
   "terminal", "#22c55e", "Systems", 8, [

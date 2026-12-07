@@ -4,7 +4,7 @@ const LANGS = [
   "java", "python", "typescript", "javascript", "tsx", "jsx", "c", "cpp", "rust", "go", "kotlin",
   "csharp", "sql", "bash", "shellscript", "powershell", "json", "jsonc", "yaml", "toml", "ini", "html", "css",
   "dockerfile", "asm", "diff", "http", "graphql", "proto", "makefile", "markdown", "xml", "nginx", "regex", "lua", "hcl", "scala", "glsl", "wgsl", "hlsl",
-  "vue", "svelte", "astro", "swift", "bicep",
+  "vue", "svelte", "astro", "swift", "bicep", "kusto",
 ] as const;
 
 const ALIASES: Record<string, string> = {
@@ -40,5 +40,5 @@ export const LANG_LABELS: Record<string, string> = {
   c: "C", cpp: "C++", rust: "Rust", go: "Go", kotlin: "Kotlin", csharp: "C#", sql: "SQL", bash: "Shell",
   powershell: "PowerShell", json: "JSON", yaml: "YAML", html: "HTML", css: "CSS", dockerfile: "Dockerfile",
   asm: "Assembly", text: "Text", http: "HTTP", graphql: "GraphQL", proto: "Protobuf", toml: "TOML", glsl: "GLSL", wgsl: "WGSL", hlsl: "HLSL",
-  vue: "Vue", svelte: "Svelte", astro: "Astro", swift: "Swift", bicep: "Bicep",
+  vue: "Vue", svelte: "Svelte", astro: "Astro", swift: "Swift", bicep: "Bicep", kusto: "KQL",
 };
