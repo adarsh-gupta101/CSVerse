@@ -362,10 +362,11 @@ track("architecture", "Software Architecture", "Clean architecture, DDD, microse
   "How to structure larger systems: layered, hexagonal and clean architecture, domain-driven design, monolith versus microservices and their patterns, API design, gRPC and Protocol Buffers, and GraphQL.",
   "blocks", "#0ea5e9", "Engineering Practice", 23.5, [
   ("Thinking Like an Architect", ["architecture-characteristics-and-tradeoffs", "architecture-decision-records-and-c4", "cloud-native-and-twelve-factor"]),
-  ("Structure", ["layered-hexagonal-and-clean-architecture", "domain-driven-design", "modular-monolith", "monolith-vs-microservices"]),
+  ("Structure", ["layered-hexagonal-and-clean-architecture", "domain-driven-design", "modular-monolith", "monolith-vs-microservices", "micro-frontends"]),
   ("Services & Data", ["microservices-patterns", "data-management-in-microservices", "event-driven-architecture-and-event-sourcing", "serverless-architecture"]),
-  ("APIs & Integration", ["api-design-best-practices", "grpc-and-protobuf", "graphql-fundamentals", "realtime-apis-websockets-sse-and-webhooks", "api-gateway-bff-and-service-mesh"]),
-  ("Evolution & Interviews", ["legacy-modernization-and-strangler-fig", "architecture-interview-questions"]),
+  ("APIs & Integration", ["api-design-best-practices", "grpc-and-protobuf", "graphql-fundamentals", "realtime-apis-websockets-sse-and-webhooks", "api-gateway-bff-and-service-mesh", "enterprise-integration-patterns"]),
+  ("Scale, Tenancy & Data", ["multi-tenancy-and-saas-architecture", "cell-based-architecture-and-blast-radius", "data-architecture-warehouses-lakehouses-and-data-mesh", "architecting-llm-applications"]),
+  ("Evolution & Interviews", ["evolutionary-architecture-and-fitness-functions", "legacy-modernization-and-strangler-fig", "architecture-interview-questions"]),
 ])
 
 track("career", "Career & Interview Toolkit", "Interview strategy, behavioural answers, CS fundamentals Q&A, offers and growth.",
