@@ -1,0 +1,355 @@
+---
+title: "Design a Thread Pool and a Connection Pool"
+description: "LLD of two classic object pools built from scratch: a thread pool with a bounded task queue, worker threads, futures for results, rejection policies (abort, caller-runs, discard), graceful and immediate shutdown; and a database connection pool with a maximum size, borrowing with timeout, returning connections, validation of broken connections, idle eviction and leak detection. Covers locks, conditions, semaphores and blocking queues, plus how java.util.concurrent and HikariCP do it."
+difficulty: advanced
+tags: [lld, concurrency, thread pool, connection pool, object pool pattern, producer consumer]
+---
+
+Creating a thread or a database connection is expensive: a thread needs memory for its stack, and a database connection needs a network handshake, authentication and session setup (often 10–100 ms). A **pool** creates a limited number up front and **reuses** them. This is the **Object Pool** pattern ([creational patterns](/lld/creational-patterns-for-lld)), and building one tests real concurrency skills ([concurrency in LLD](/lld/concurrency-in-lld)).
+
+Both pools share one shape: **a limited set of resources, callers who wait when none are free, and careful rules for handing them back.**
+
+## Part 1: Thread pool
+
+### Requirements
+
+1. Fixed number of worker threads (core size).
+2. `submit(task)` returns a `Future` for the result.
+3. Tasks wait in a **bounded** queue; when it's full, apply a rejection policy.
+4. `shutdown()`: stop accepting, finish queued tasks. `shutdownNow()`: stop accepting, interrupt workers, return unstarted tasks.
+5. A task throwing an exception must not kill its worker.
+6. `awaitTermination(timeout)`.
+
+### How it works
+
+```
+submit(task) ──► [ bounded queue ] ──► worker 1 ─┐
+                                   ──► worker 2  ├─ take a task, run it, repeat
+                                   ──► worker 3 ─┘
+queue full? → rejection policy (throw / run in caller / drop)
+```
+
+This is the **producer–consumer** pattern: callers produce tasks, workers consume them, and the queue in between absorbs bursts.
+
+### Code
+
+```java
+public interface RejectionPolicy {
+    void reject(Runnable task, SimpleThreadPool pool);
+
+    RejectionPolicy ABORT = (t, p) -> { throw new RejectedExecutionException("Queue full"); };
+    RejectionPolicy CALLER_RUNS = (t, p) -> { if (!p.isShutdown()) t.run(); };   // slows down the producer: natural back-pressure
+    RejectionPolicy DISCARD = (t, p) -> {};
+}
+
+public final class SimpleThreadPool {
+    private enum RunState { RUNNING, SHUTDOWN, STOPPED }
+
+    private final BlockingQueue<Runnable> queue;
+    private final List<Thread> workers = new ArrayList<>();
+    private final RejectionPolicy rejection;
+    private final CountDownLatch terminated;
+    private volatile RunState state = RunState.RUNNING;
+    private final Object submitLock = new Object();
+
+    public SimpleThreadPool(int threads, int queueCapacity, RejectionPolicy rejection) {
+        if (threads <= 0 || queueCapacity <= 0) throw new IllegalArgumentException();
+        this.queue = new ArrayBlockingQueue<>(queueCapacity);
+        this.rejection = rejection;
+        this.terminated = new CountDownLatch(threads);
+        for (int i = 0; i < threads; i++) {
+            Thread t = new Thread(this::workerLoop, "pool-worker-" + i);
+            workers.add(t);
+            t.start();
+        }
+    }
+
+    public <T> Future<T> submit(Callable<T> task) {
+        FutureTask<T> future = new FutureTask<>(task);
+        execute(future);
+        return future;
+    }
+
+    public void execute(Runnable task) {
+        Objects.requireNonNull(task);
+        synchronized (submitLock) {                      // so shutdown can't slip in between check and offer
+            if (state != RunState.RUNNING) { rejection.reject(task, this); return; }
+            if (queue.offer(task)) return;               // offer: don't block if full
+        }
+        rejection.reject(task, this);
+    }
+
+    private void workerLoop() {
+        try {
+            while (true) {
+                Runnable task;
+                if (state == RunState.STOPPED) return;
+                if (state == RunState.SHUTDOWN) {
+                    task = queue.poll();                 // drain what's left, then exit
+                    if (task == null) return;
+                } else {
+                    task = queue.poll(100, TimeUnit.MILLISECONDS);   // wake periodically to notice shutdown
+                    if (task == null) continue;
+                }
+                try {
+                    task.run();
+                } catch (Throwable t) {
+                    // FutureTask stores exceptions for the caller; plain Runnables land here.
+                    System.err.println(Thread.currentThread().getName() + " task failed: " + t);
+                }
+                if (Thread.interrupted() && state == RunState.STOPPED) return;   // clear stray interrupts
+            }
+        } catch (InterruptedException e) {
+            // shutdownNow interrupted us while waiting for work
+        } finally {
+            terminated.countDown();
+        }
+    }
+
+    public void shutdown() {
+        synchronized (submitLock) { if (state == RunState.RUNNING) state = RunState.SHUTDOWN; }
+    }
+
+    public List<Runnable> shutdownNow() {
+        synchronized (submitLock) { state = RunState.STOPPED; }
+        List<Runnable> notStarted = new ArrayList<>();
+        queue.drainTo(notStarted);
+        workers.forEach(Thread::interrupt);              // tasks must respond to interrupts to stop quickly
+        return notStarted;
+    }
+
+    public boolean awaitTermination(long timeout, TimeUnit unit) throws InterruptedException {
+        return terminated.await(timeout, unit);
+    }
+
+    public boolean isShutdown() { return state != RunState.RUNNING; }
+}
+```
+
+### Key decisions explained
+
+- **Bounded queue.** An unbounded queue hides overload: memory fills up and latency grows silently. A bound forces a decision (the rejection policy) when the system is overloaded.
+- **`offer`, not `put`.** `put` would block the caller forever when the queue is full; `offer` returns immediately so we can apply the policy.
+- **CALLER_RUNS** makes the submitting thread do the work itself. It can't submit more while busy, so it naturally slows down: free **back-pressure**.
+- **Catch everything around `task.run()`.** Otherwise one bad task kills a worker and the pool slowly shrinks to zero.
+- **`FutureTask`** wraps a `Callable`, captures its result or exception, and lets callers `get()` it later.
+- **Shutdown** uses a state flag; workers notice it after each task or poll timeout. `shutdownNow` also interrupts, which only helps if tasks check for interruption.
+
+### Using it
+
+```java
+var pool = new SimpleThreadPool(4, 100, RejectionPolicy.CALLER_RUNS);
+List<Future<Integer>> results = new ArrayList<>();
+for (int i = 1; i <= 10; i++) {
+    int n = i;
+    results.add(pool.submit(() -> n * n));
+}
+int sum = 0;
+for (Future<Integer> f : results) sum += f.get();
+System.out.println(sum);                       // 385
+pool.shutdown();
+pool.awaitTermination(5, TimeUnit.SECONDS);
+```
+
+### Compared with `ThreadPoolExecutor`
+
+Java's real pool adds a **core size** (threads kept alive) and a **max size** (extra threads created only when the queue is full), **keep-alive** for extra threads, thread factories for naming, and hooks (`beforeExecute`, `afterExecute`). In interviews, explain this order: **core threads first → then queue → then extra threads up to max → then reject**.
+
+| Workload | Sizing rule of thumb |
+|---|---|
+| CPU-bound | threads ≈ number of cores |
+| I/O-bound | threads ≈ cores × (1 + wait time / compute time) |
+| Very many blocking tasks | virtual threads (Java 21+) instead of a big pool |
+
+## Part 2: Connection pool
+
+### Requirements
+
+1. At most `maxSize` connections open; create lazily up to that limit.
+2. `borrow(timeout)`: get a connection, waiting up to the timeout if all are busy.
+3. Return the connection with `close()` on a wrapper (so normal try-with-resources works).
+4. Validate connections: a broken connection (database restarted) is discarded and replaced.
+5. Evict connections idle for too long; keep a minimum number ready.
+6. Detect leaks: warn if a connection is held too long.
+7. Thread-safe; never give one connection to two callers.
+
+### Entities
+
+| Class | Responsibility |
+|---|---|
+| `ConnectionFactory` | creates a raw connection, checks if it's alive |
+| `PooledConnection` | wrapper: real connection, borrowed time; `close()` returns to the pool |
+| `ConnectionPool` | idle deque, semaphore for capacity, borrow/return/evict |
+
+### Code
+
+```java
+public interface ConnectionFactory<C> {
+    C create() throws Exception;
+    boolean isValid(C conn);              // e.g. JDBC isValid(1) or "SELECT 1"
+    void destroy(C conn);
+}
+
+public final class ConnectionPool<C> implements AutoCloseable {
+    private final ConnectionFactory<C> factory;
+    private final int maxSize;
+    private final Duration maxIdle, leakThreshold;
+    private final Semaphore permits;                                  // one permit per connection that may exist in use
+    private final Deque<Idle<C>> idle = new ConcurrentLinkedDeque<>();
+    private final Set<PooledConnection> borrowed = ConcurrentHashMap.newKeySet();
+    private volatile boolean closed;
+
+    private record Idle<C>(C conn, Instant since) {}
+
+    public final class PooledConnection implements AutoCloseable {
+        private final C raw;
+        private final Instant borrowedAt = Instant.now();
+        private final StackTraceElement[] borrowerStack = Thread.currentThread().getStackTrace();   // for leak reports
+        private final AtomicBoolean returned = new AtomicBoolean();
+        private volatile boolean broken;
+
+        private PooledConnection(C raw) { this.raw = raw; }
+        public C get() {
+            if (returned.get()) throw new IllegalStateException("Connection already returned to the pool");
+            return raw;
+        }
+        public void markBroken() { broken = true; }                   // caller saw a fatal error
+        @Override public void close() {
+            if (returned.compareAndSet(false, true)) giveBack(this);  // closing twice is harmless
+        }
+    }
+
+    public ConnectionPool(ConnectionFactory<C> factory, int maxSize, int minIdle, Duration maxIdle, Duration leakThreshold) throws Exception {
+        this.factory = factory; this.maxSize = maxSize; this.maxIdle = maxIdle; this.leakThreshold = leakThreshold;
+        this.permits = new Semaphore(maxSize, true);                  // fair: longest waiter goes first
+        for (int i = 0; i < minIdle; i++) idle.add(new Idle<>(factory.create(), Instant.now()));
+    }
+
+    public PooledConnection borrow(Duration timeout) throws Exception {
+        if (closed) throw new IllegalStateException("Pool closed");
+        if (!permits.tryAcquire(timeout.toMillis(), TimeUnit.MILLISECONDS))
+            throw new TimeoutException("No connection available within " + timeout + " (pool size " + maxSize + ")");
+        try {
+            Idle<C> candidate;
+            while ((candidate = idle.pollFirst()) != null) {          // most recently used first: likely still warm
+                if (factory.isValid(candidate.conn())) return lend(candidate.conn());
+                factory.destroy(candidate.conn());                    // dead: throw away, try the next
+            }
+            return lend(factory.create());                            // none idle: open a new one (we hold a permit)
+        } catch (Exception e) {
+            permits.release();                                        // never lose a permit on failure
+            throw e;
+        }
+    }
+
+    private PooledConnection lend(C raw) {
+        PooledConnection pc = new PooledConnection(raw);
+        borrowed.add(pc);
+        return pc;
+    }
+
+    private void giveBack(PooledConnection pc) {
+        borrowed.remove(pc);
+        try {
+            if (closed || pc.broken || !factory.isValid(pc.raw)) factory.destroy(pc.raw);
+            else idle.addFirst(new Idle<>(pc.raw, Instant.now()));
+        } finally {
+            permits.release();                                        // wake one waiter
+        }
+    }
+
+    /** Run periodically by a scheduler. */
+    public void maintenance(int minIdle) {
+        Instant now = Instant.now();
+        // 1. Evict connections idle too long, keeping at least minIdle
+        Iterator<Idle<C>> it = idle.descendingIterator();             // oldest at the tail
+        while (it.hasNext() && idle.size() > minIdle) {
+            Idle<C> i = it.next();
+            if (Duration.between(i.since(), now).compareTo(maxIdle) > 0 && idle.remove(i)) factory.destroy(i.conn());
+        }
+        // 2. Report leaks
+        for (PooledConnection pc : borrowed) {
+            if (Duration.between(pc.borrowedAt, now).compareTo(leakThreshold) > 0) {
+                System.err.println("Possible connection leak, borrowed at:\n  " +
+                    Arrays.stream(pc.borrowerStack).skip(2).limit(5).map(Object::toString).collect(Collectors.joining("\n  ")));
+            }
+        }
+    }
+
+    public int available() { return permits.availablePermits(); }
+
+    @Override public void close() {
+        closed = true;
+        Idle<C> i;
+        while ((i = idle.pollFirst()) != null) factory.destroy(i.conn());
+        // borrowed connections are destroyed as they are returned
+    }
+}
+```
+
+### Why a semaphore?
+
+The **semaphore** counts how many more connections may be handed out. `tryAcquire(timeout)` gives us waiting with a timeout and fairness (first come, first served) for free. Idle connections sit in a lock-free deque. Creation happens **outside** any lock, so a slow database handshake never blocks other borrowers who could take an idle connection. The rule "every successful acquire is matched by exactly one release" is guarded by `try/catch` in `borrow` and the `AtomicBoolean` in `close()`.
+
+### Using it
+
+```java
+var pool = new ConnectionPool<>(jdbcFactory, 10, 2, Duration.ofMinutes(10), Duration.ofSeconds(60));
+try (var pc = pool.borrow(Duration.ofSeconds(2))) {
+    try (var stmt = pc.get().prepareStatement("SELECT name FROM users WHERE id = ?")) {
+        stmt.setLong(1, 42);
+        // ...
+    } catch (SQLException e) {
+        if (isFatal(e)) pc.markBroken();      // don't return a broken connection for reuse
+        throw e;
+    }
+}                                             // close() → back to the pool
+```
+
+### How many connections?
+
+More is not better. A database with 8 cores can only run about 8 queries truly at once; hundreds of connections just add context switching and memory. HikariCP's well-known starting point is `connections ≈ (cores × 2) + effective disks`, often 10–20. Also remember the total across **all app instances**: 50 pods × 20 connections = 1,000 connections, which can overwhelm the database. That's when you add a server-side pooler such as PgBouncer or RDS Proxy.
+
+## Comparing the two pools
+
+| | Thread pool | Connection pool |
+|---|---|---|
+| Resource | worker threads | database connections |
+| Waiting callers | tasks wait in a queue | callers block in `borrow` |
+| When full | rejection policy | timeout exception |
+| Health checks | catch task exceptions | validate on borrow/return |
+| Cleanup | shutdown / shutdownNow | idle eviction, close |
+| Leak risk | tasks that never finish | callers that never return |
+| Real-world | ThreadPoolExecutor, ForkJoinPool | HikariCP, PgBouncer |
+
+## Extensions
+
+| Follow-up | Approach |
+|---|---|
+| Scheduled tasks | priority queue ordered by run time (see [task scheduler](/lld/design-task-scheduler)) |
+| Priority tasks | `PriorityBlockingQueue` with comparable tasks |
+| Dynamic resizing | adjust core size from queue length and latency metrics |
+| Per-tenant fairness | separate queues per tenant with round-robin workers |
+| Max connection lifetime | retire connections after e.g. 30 minutes to rebalance after failover |
+| Metrics | active, idle, waiting count, wait time histogram |
+
+<Interview>
+<QA q="Why use a bounded queue in a thread pool, and what happens when it's full?" level="medium">
+A bounded queue limits memory and makes overload visible instead of letting latency and memory grow without limit. When it is full, a rejection policy decides: throw an exception, run the task on the caller's thread (which slows the producer and gives back-pressure), or drop it.
+</QA>
+<QA q="How does ThreadPoolExecutor decide between creating threads and queueing?" level="medium">
+Below the core size it creates a new thread for each task. At core size it queues tasks. If the queue is full it creates extra threads up to the maximum size. Beyond that it rejects. With an unbounded queue the maximum is never reached, which surprises many people.
+</QA>
+<QA q="How do you make a connection pool safe and robust?" level="hard">
+Use a semaphore for the capacity with a timed acquire, keep idle connections in a concurrent deque and create new ones outside locks. Release the permit on every path, including failures. Validate connections on borrow and return, discard broken ones, evict idle ones, and track borrowed connections with timestamps and stack traces to detect leaks. Make close idempotent.
+</QA>
+</Interview>
+
+<KeyPoints>
+- Pools reuse expensive resources and cap how many exist at once.
+- A thread pool is producer–consumer: a bounded queue, workers that survive task failures, rejection policies and two kinds of shutdown.
+- ThreadPoolExecutor order: core threads → queue → extra threads up to max → reject.
+- A connection pool uses a semaphore for capacity, a deque of idle connections, validation, eviction and leak detection.
+- Every acquire needs exactly one release; make close idempotent.
+- Size pools from the workload and the database's real capacity, not "as many as possible".
+</KeyPoints>

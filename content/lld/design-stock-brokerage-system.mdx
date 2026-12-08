@@ -1,0 +1,391 @@
+---
+title: "Design a Stock Brokerage System (Zerodha / Robinhood)"
+description: "LLD of an online brokerage: accounts with cash balances and holdings, order types (market, limit, stop-loss), order validation and blocking funds before placing an order, the order life cycle as a state machine, sending orders to an exchange through an adapter, handling fills and partial fills, updating holdings with average buy price, watchlists and price alerts via observer, concurrency on account balances, full Java code and extensions."
+difficulty: advanced
+tags: [lld, brokerage, trading, state machine, adapter pattern, observer pattern, money]
+---
+
+A brokerage app lets people buy and sell shares. It does **not** match buyers and sellers itself; the stock exchange does that (see [order matching engine](/lld/design-order-matching-engine)). The broker's job is to **check the customer can afford the trade, block the money or shares, send the order to the exchange, and update the account when trades happen**.
+
+## Clarifying questions
+
+- Order types? → Market, limit, stop-loss (a trigger price that turns into a market order).
+- Partial fills? → Yes: an order for 100 shares may fill 40 now and 60 later.
+- Short selling or margin? → No; customers can only sell shares they own and buy with cash they have.
+- Cancel and modify? → Cancel open orders; modify is an extension.
+- Watchlists and price alerts? → Yes.
+
+## Requirements
+
+1. Accounts hold a cash balance and holdings (symbol → quantity, average price).
+2. Place buy and sell orders: market, limit, stop-loss.
+3. Validate: enough free cash for buys, enough free shares for sells.
+4. **Block** the money or shares when the order is placed so the same rupee can't be spent twice.
+5. Send orders to the exchange; receive fills (possibly partial) and rejections.
+6. On a fill: move cash, update holdings and average price, release unused blocks when done.
+7. Cancel open orders and release their blocks.
+8. Watchlists and price alerts.
+
+## Entities
+
+| Class | Responsibility |
+|---|---|
+| `Account` | cash, blocked cash, holdings; all money rules |
+| `Holding` | symbol, quantity, blocked quantity, average price |
+| `Order` | id, account, symbol, side, type, quantity, prices, filled quantity, status |
+| `OrderStatus` | PENDING_TRIGGER, OPEN, PARTIALLY_FILLED, FILLED, CANCELLED, REJECTED |
+| `Fill` | quantity and price of one trade |
+| `ExchangeGateway` | adapter to the exchange's API |
+| `MarketData` | latest prices; notifies listeners |
+| `PriceAlert` | user, symbol, condition |
+| `BrokerageService` | the API that ties it together |
+
+## Blocking funds: the key idea
+
+When you place a buy order for 10 shares at ₹100, the broker **blocks** ₹1,000 immediately. You still own the cash, but it is no longer **free** to use. When the trade fills, the blocked cash is spent. If you cancel, it is released.
+
+```
+cash 5,000  blocked 0      free 5,000
+buy 10 @ 100 (limit)     → blocked 1,000, free 4,000
+fill 4 @ 99              → cash 4,604, blocked 600, free 4,004  (saved ₹4)
+cancel remaining 6       → blocked 0, free 4,604
+```
+
+Without blocking, a customer could place two orders that each use the same ₹5,000.
+
+## Code
+
+### Money and holdings
+
+```java
+public enum Side { BUY, SELL }
+public enum OrderType { MARKET, LIMIT, STOP_LOSS }
+
+public final class Holding {
+    final String symbol;
+    long quantity, blockedQty;
+    long avgPricePaise;
+    Holding(String symbol) { this.symbol = symbol; }
+    long freeQty() { return quantity - blockedQty; }
+}
+
+public final class Account {
+    private final String id;
+    private long cashPaise, blockedPaise;
+    private final Map<String, Holding> holdings = new HashMap<>();
+
+    public Account(String id, long cashPaise) { this.id = id; this.cashPaise = cashPaise; }
+
+    public synchronized void deposit(long paise) { if (paise <= 0) throw new IllegalArgumentException(); cashPaise += paise; }
+    public synchronized long freeCash() { return cashPaise - blockedPaise; }
+
+    synchronized void blockCash(long paise) {
+        if (paise > freeCash()) throw new InsufficientFundsException(freeCash(), paise);
+        blockedPaise += paise;
+    }
+    synchronized void releaseCash(long paise) { blockedPaise -= Math.min(paise, blockedPaise); }
+
+    synchronized void blockShares(String symbol, long qty) {
+        Holding h = holdings.get(symbol);
+        if (h == null || h.freeQty() < qty) throw new InsufficientSharesException(symbol, qty);
+        h.blockedQty += qty;
+    }
+    synchronized void releaseShares(String symbol, long qty) {
+        Holding h = holdings.get(symbol);
+        if (h != null) h.blockedQty -= Math.min(qty, h.blockedQty);
+    }
+
+    /** Applies a buy fill: spend from blocked cash, add shares, update the average price. */
+    synchronized void settleBuy(String symbol, long qty, long pricePaise, long blockedForThisFill) {
+        long cost = qty * pricePaise;
+        blockedPaise -= blockedForThisFill;
+        cashPaise -= cost;
+        Holding h = holdings.computeIfAbsent(symbol, Holding::new);
+        h.avgPricePaise = (h.avgPricePaise * h.quantity + cost) / (h.quantity + qty);
+        h.quantity += qty;
+    }
+
+    /** Applies a sell fill: remove blocked shares, add cash. Average price doesn't change on sells. */
+    synchronized void settleSell(String symbol, long qty, long pricePaise) {
+        Holding h = holdings.get(symbol);
+        h.blockedQty -= qty; h.quantity -= qty;
+        cashPaise += qty * pricePaise;
+        if (h.quantity == 0) holdings.remove(symbol);
+    }
+
+    public synchronized Map<String, Long> positions() {
+        Map<String, Long> m = new TreeMap<>();
+        holdings.values().forEach(h -> m.put(h.symbol, h.quantity));
+        return m;
+    }
+    public String id() { return id; }
+}
+```
+
+Money is stored in **paise as `long`**, never `double`, so ₹0.10 + ₹0.20 is exactly ₹0.30 ([value objects](/lld/modeling-with-enums-value-objects-and-immutability)).
+
+### Order and its life cycle
+
+```
+PENDING_TRIGGER --price hits trigger--> OPEN
+OPEN --partial fill--> PARTIALLY_FILLED --fill rest--> FILLED
+OPEN / PARTIALLY_FILLED --cancel--> CANCELLED
+OPEN --exchange says no--> REJECTED
+```
+
+```java
+public enum OrderStatus { PENDING_TRIGGER, OPEN, PARTIALLY_FILLED, FILLED, CANCELLED, REJECTED;
+    boolean isActive() { return this == PENDING_TRIGGER || this == OPEN || this == PARTIALLY_FILLED; }
+}
+
+public final class Order {
+    final String id, accountId, symbol;
+    final Side side; final OrderType type;
+    final long quantity, limitPaise, triggerPaise;
+    long filledQty;
+    long blockedPaise;                        // for buys: cash still blocked for the unfilled part
+    OrderStatus status;
+    String exchangeOrderId;
+
+    Order(String id, String accountId, String symbol, Side side, OrderType type, long qty, long limitPaise, long triggerPaise) {
+        if (qty <= 0) throw new IllegalArgumentException("Quantity must be positive");
+        if (type == OrderType.LIMIT && limitPaise <= 0) throw new IllegalArgumentException("Limit price required");
+        if (type == OrderType.STOP_LOSS && triggerPaise <= 0) throw new IllegalArgumentException("Trigger price required");
+        this.id = id; this.accountId = accountId; this.symbol = symbol; this.side = side; this.type = type;
+        this.quantity = qty; this.limitPaise = limitPaise; this.triggerPaise = triggerPaise;
+        this.status = type == OrderType.STOP_LOSS ? OrderStatus.PENDING_TRIGGER : OrderStatus.OPEN;
+    }
+    long remaining() { return quantity - filledQty; }
+}
+
+public record Fill(String orderId, long quantity, long pricePaise) {}
+```
+
+### The exchange adapter
+
+The exchange speaks its own protocol (FIX, or a proprietary API). An **adapter** hides it behind a small interface, so we can swap exchanges or use a fake in tests ([structural patterns](/lld/structural-patterns-for-lld)).
+
+```java
+public interface ExchangeGateway {
+    /** Returns the exchange's order id, or throws if rejected. Fills arrive later via the listener. */
+    String submit(Order o);
+    void cancel(String exchangeOrderId);
+    void onFill(Consumer<Fill> listener);
+}
+```
+
+### Market data and alerts
+
+```java
+public interface PriceListener { void onPrice(String symbol, long pricePaise); }
+
+public final class MarketData {
+    private final Map<String, Long> last = new ConcurrentHashMap<>();
+    private final List<PriceListener> listeners = new CopyOnWriteArrayList<>();
+    public void subscribe(PriceListener l) { listeners.add(l); }
+    public void publish(String symbol, long pricePaise) { last.put(symbol, pricePaise); listeners.forEach(l -> l.onPrice(symbol, pricePaise)); }
+    public long lastPrice(String symbol) {
+        Long p = last.get(symbol);
+        if (p == null) throw new IllegalStateException("No price for " + symbol);
+        return p;
+    }
+}
+
+public record PriceAlert(String userId, String symbol, long thresholdPaise, boolean above) {
+    boolean triggeredBy(long price) { return above ? price >= thresholdPaise : price <= thresholdPaise; }
+}
+```
+
+### The service
+
+```java
+public final class BrokerageService implements PriceListener {
+    private static final double MARKET_BUFFER = 1.05;   // block 5% extra for market buys; price may move
+    private final Map<String, Account> accounts = new ConcurrentHashMap<>();
+    private final Map<String, Order> orders = new ConcurrentHashMap<>();
+    private final List<PriceAlert> alerts = new CopyOnWriteArrayList<>();
+    private final ExchangeGateway exchange;
+    private final MarketData market;
+    private final Consumer<String> notifier;
+
+    public BrokerageService(ExchangeGateway exchange, MarketData market, Consumer<String> notifier) {
+        this.exchange = exchange; this.market = market; this.notifier = notifier;
+        exchange.onFill(this::handleFill);
+        market.subscribe(this);
+    }
+
+    public void openAccount(Account a) { accounts.put(a.id(), a); }
+
+    public Order place(String accountId, String symbol, Side side, OrderType type, long qty, long limitPaise, long triggerPaise) {
+        Account acct = account(accountId);
+        Order o = new Order(UUID.randomUUID().toString(), accountId, symbol, side, type, qty, limitPaise, triggerPaise);
+
+        // 1. Block funds or shares first (throws if not enough)
+        if (side == Side.BUY) {
+            long perShare = switch (type) {
+                case LIMIT -> limitPaise;
+                case MARKET -> (long) (market.lastPrice(symbol) * MARKET_BUFFER);
+                case STOP_LOSS -> (long) (triggerPaise * MARKET_BUFFER);
+            };
+            o.blockedPaise = perShare * qty;
+            acct.blockCash(o.blockedPaise);
+        } else {
+            acct.blockShares(symbol, qty);
+        }
+        orders.put(o.id, o);
+
+        // 2. Send to exchange now, or wait for the trigger
+        if (o.status == OrderStatus.OPEN) submit(o);
+        return o;
+    }
+
+    private void submit(Order o) {
+        try {
+            o.exchangeOrderId = exchange.submit(o);
+        } catch (RuntimeException rejected) {
+            synchronized (o) { o.status = OrderStatus.REJECTED; }
+            releaseRemaining(o);
+            notifier.accept("Order " + o.id + " rejected: " + rejected.getMessage());
+        }
+    }
+
+    public void cancel(String orderId) {
+        Order o = order(orderId);
+        synchronized (o) {
+            if (!o.status.isActive()) throw new IllegalStateException("Order is " + o.status);
+            if (o.exchangeOrderId != null) exchange.cancel(o.exchangeOrderId);
+            o.status = OrderStatus.CANCELLED;
+        }
+        releaseRemaining(o);
+    }
+
+    private void handleFill(Fill f) {
+        Order o = order(f.orderId());
+        Account acct = account(o.accountId);
+        synchronized (o) {
+            if (f.quantity() > o.remaining()) throw new IllegalStateException("Overfill on " + o.id);
+            if (o.side == Side.BUY) {
+                long blockedPerShare = o.blockedPaise / o.remaining();
+                long blockedForFill = blockedPerShare * f.quantity();
+                acct.settleBuy(o.symbol, f.quantity(), f.pricePaise(), blockedForFill);
+                o.blockedPaise -= blockedForFill;
+            } else {
+                acct.settleSell(o.symbol, f.quantity(), f.pricePaise());
+            }
+            o.filledQty += f.quantity();
+            o.status = o.remaining() == 0 ? OrderStatus.FILLED : OrderStatus.PARTIALLY_FILLED;
+            if (o.status == OrderStatus.FILLED && o.side == Side.BUY && o.blockedPaise > 0) {
+                acct.releaseCash(o.blockedPaise);           // filled cheaper than blocked: give back the rest
+                o.blockedPaise = 0;
+            }
+        }
+        notifier.accept(String.format("%s %d %s @ ₹%.2f", o.side, f.quantity(), o.symbol, f.pricePaise() / 100.0));
+    }
+
+    private void releaseRemaining(Order o) {
+        Account acct = account(o.accountId);
+        synchronized (o) {
+            if (o.side == Side.BUY) { acct.releaseCash(o.blockedPaise); o.blockedPaise = 0; }
+            else acct.releaseShares(o.symbol, o.remaining());
+        }
+    }
+
+    // ---- stop-loss triggers and price alerts ----
+    @Override public void onPrice(String symbol, long price) {
+        for (Order o : orders.values()) {
+            boolean trigger;
+            synchronized (o) {
+                trigger = o.status == OrderStatus.PENDING_TRIGGER && o.symbol.equals(symbol)
+                    && (o.side == Side.SELL ? price <= o.triggerPaise : price >= o.triggerPaise);
+                if (trigger) o.status = OrderStatus.OPEN;
+            }
+            if (trigger) submit(o);
+        }
+        for (PriceAlert a : alerts) {
+            if (a.symbol().equals(symbol) && a.triggeredBy(price)) {
+                alerts.remove(a);
+                notifier.accept("Alert for " + a.userId() + ": " + symbol + " is at ₹" + price / 100);
+            }
+        }
+    }
+
+    public void addAlert(PriceAlert a) { alerts.add(a); }
+
+    private Account account(String id) { return Optional.ofNullable(accounts.get(id)).orElseThrow(); }
+    private Order order(String id) { return Optional.ofNullable(orders.get(id)).orElseThrow(); }
+}
+
+public class InsufficientFundsException extends RuntimeException {
+    public InsufficientFundsException(long free, long needed) { super("Need ₹" + needed / 100 + ", free ₹" + free / 100); }
+}
+public class InsufficientSharesException extends RuntimeException {
+    public InsufficientSharesException(String s, long q) { super("Not enough free " + s + " shares for " + q); }
+}
+```
+
+A real system would index stop-loss orders by symbol and trigger price (a sorted map) instead of scanning all orders on each tick; the scan keeps the example short.
+
+### Demo with a fake exchange
+
+```java
+class FakeExchange implements ExchangeGateway {
+    private Consumer<Fill> listener;
+    public String submit(Order o) {
+        // fill half now and half later, at ₹1 below the limit
+        long price = o.type == OrderType.LIMIT ? o.limitPaise - 100 : 100_00;
+        listener.accept(new Fill(o.id, o.quantity / 2, price));
+        listener.accept(new Fill(o.id, o.quantity - o.quantity / 2, price));
+        return "EX-" + o.id;
+    }
+    public void cancel(String id) {}
+    public void onFill(Consumer<Fill> l) { listener = l; }
+}
+
+var market = new MarketData();
+market.publish("INFY", 100_00);
+var broker = new BrokerageService(new FakeExchange(), market, System.out::println);
+var acct = new Account("A1", 5_000_00);
+broker.openAccount(acct);
+
+broker.place("A1", "INFY", Side.BUY, OrderType.LIMIT, 10, 100_00, 0);
+System.out.println(acct.positions() + " free cash ₹" + acct.freeCash() / 100);   // {INFY=10} free cash ₹4010
+```
+
+## Concurrency
+
+- Each `Account` is a monitor: blocking, releasing and settling happen under its lock, so two orders can't spend the same free cash.
+- Each `Order` is locked while its status and filled quantity change; fills, cancels and triggers can race, and the status check inside the lock decides the winner.
+- Lock order is always order → account, never the reverse, to avoid deadlock.
+- Fills from the exchange should be processed **idempotently** (keep fill IDs) because gateways can redeliver messages.
+
+## Extensions
+
+| Follow-up | Approach |
+|---|---|
+| Modify order | cancel-and-replace through the gateway; re-block the difference |
+| Margin and short selling | a `RiskPolicy` strategy calculating required margin |
+| Settlement (T+1) | separate "settled" and "unsettled" cash; sell proceeds usable for buys but not withdrawal |
+| Brokerage fees and taxes | a `ChargesCalculator` applied on each fill |
+| Multiple exchanges (NSE/BSE) | one gateway per exchange; smart order routing strategy |
+| Portfolio P&L | current price × quantity − average price × quantity, updated on price ticks |
+
+<Interview>
+<QA q="Why block funds when the order is placed rather than when it fills?" level="easy">
+Because the fill happens later and the customer could place more orders in between. Blocking reserves the money or shares immediately, so free balance always reflects commitments and the same funds can't back two orders. Blocks are spent on fills and released on cancellation, rejection or when a buy fills below the blocked price.
+</QA>
+<QA q="How do you handle partial fills?" level="medium">
+Track filled quantity on the order and process each fill separately: settle that quantity in the account, reduce the blocked amount proportionally and set status to PARTIALLY_FILLED until the remaining quantity is zero, then FILLED. Cancelling a partially filled order releases only the unfilled part.
+</QA>
+<QA q="How does the broker talk to the exchange?" level="medium">
+Through an adapter interface that submits and cancels orders and delivers fills asynchronously. It hides the exchange protocol, lets you support multiple exchanges and lets tests use a fake. Fill handling must be idempotent because messages can be redelivered.
+</QA>
+</Interview>
+
+<KeyPoints>
+- The broker validates, blocks funds or shares, forwards to the exchange and settles fills; the exchange matches.
+- Free = total − blocked; block on placement, spend on fill, release on cancel or reject.
+- Orders follow a state machine with partial fills; stop-loss waits for a trigger.
+- Use integer paise, never floating point, for money; update average price on buys.
+- An adapter hides the exchange; observers drive stop-loss triggers and price alerts.
+- Lock account and order consistently; make fill processing idempotent.
+</KeyPoints>
