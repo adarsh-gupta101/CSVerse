@@ -4,7 +4,7 @@ const LANGS = [
   "java", "python", "typescript", "javascript", "tsx", "jsx", "c", "cpp", "rust", "go", "kotlin",
   "csharp", "sql", "bash", "shellscript", "powershell", "json", "jsonc", "yaml", "toml", "ini", "html", "css",
   "dockerfile", "asm", "diff", "http", "graphql", "proto", "makefile", "markdown", "xml", "nginx", "regex", "lua", "hcl", "scala", "glsl", "wgsl", "hlsl",
-  "vue", "svelte", "astro", "swift", "bicep", "kusto",
+  "vue", "svelte", "astro", "swift", "bicep", "kusto", "cypher",
 ] as const;
 
 const ALIASES: Record<string, string> = {
