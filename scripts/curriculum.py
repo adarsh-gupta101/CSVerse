@@ -59,14 +59,15 @@ track("patterns", "Coding Patterns", "The 20+ patterns behind nearly every codin
   ("Dynamic Programming Patterns", ["knapsack-dp", "dp-on-sequences", "dp-on-grids-and-intervals", "bitmask-dp", "dp-on-trees-and-state-machines", "dp-subsequence-partition-and-decision-patterns", "dp-string-matching-and-edit-patterns", "dp-optimization-techniques"]),
 ])
 
-track("design-patterns", "Design Patterns & OOP", "OOP, SOLID and all the GoF patterns with real-world code.",
-  "Object-oriented design from first principles: the four pillars, SOLID, composition vs inheritance, and every Gang-of-Four pattern with the problem it solves, a diagram, and code.",
+track("design-patterns", "Design Patterns & OOP", "OOP, SOLID and all 23 GoF patterns explained simply, with several real-world examples each.",
+  "Object-oriented design from first principles: the four pillars, SOLID, composition vs inheritance, then every Gang-of-Four pattern with the problem it solves, a diagram, step-by-step code and several real-world examples, plus modern patterns (dependency injection, repository, MVC/MVVM, null object, functional and concurrency patterns), side-by-side comparisons, patterns inside real frameworks, an end-to-end refactoring case study and interview questions.",
   "shapes", "#14b8a6", "Core CS", 5, [
-  ("Foundations", ["oop-fundamentals", "solid-principles", "uml-and-relationships"]),
+  ("Start Here", ["what-are-design-patterns", "oop-fundamentals", "solid-principles", "uml-and-relationships", "composition-over-inheritance-and-delegation"]),
   ("Creational", ["singleton", "factory-method-and-abstract-factory", "builder", "prototype"]),
-  ("Structural", ["adapter", "decorator", "facade", "proxy", "composite", "bridge-and-flyweight"]),
-  ("Behavioral", ["strategy", "observer", "command", "state", "template-method", "iterator", "chain-of-responsibility", "mediator-memento-visitor"]),
-  ("Beyond GoF", ["dependency-injection", "concurrency-and-functional-patterns", "anti-patterns-and-clean-code", "low-level-design-interviews"]),
+  ("Structural", ["adapter", "decorator", "facade", "proxy", "composite", "bridge", "flyweight"]),
+  ("Behavioral", ["strategy", "observer", "command", "state", "template-method", "iterator", "chain-of-responsibility", "mediator", "memento", "visitor", "interpreter"]),
+  ("Beyond GoF", ["dependency-injection", "null-object-specification-and-small-patterns", "repository-unit-of-work-and-data-patterns", "mvc-mvp-mvvm-and-ui-patterns", "concurrency-and-functional-patterns", "anti-patterns-and-clean-code"]),
+  ("Putting It Together", ["comparing-similar-patterns", "patterns-in-real-frameworks", "refactoring-to-patterns-case-study", "low-level-design-interviews", "design-patterns-cheatsheet-and-interview-questions"]),
 ])
 
 track("lld", "Low-Level Design", "OOP, SOLID, class relationships, design patterns and 45+ interview problems solved end to end in Java.",
