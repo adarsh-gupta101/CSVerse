@@ -1,113 +1,253 @@
 ---
 title: Leader Election & Coordination
-description: Coordinating distributed processes in practice — leader election with etcd and ZooKeeper, leases and fencing tokens, distributed locks (and why Redis locks are subtle), service discovery, configuration, and membership via gossip.
-difficulty: advanced
-tags: [leader election, distributed locks, leases, fencing tokens, zookeeper, etcd, gossip, coordination]
+description: "How a group of servers picks exactly one leader and stays safe when it gets it wrong, with analogies, recipes and code: why we want a single leader, classic algorithms (bully, ring), leases, leader election with etcd, ZooKeeper/Curator and Kubernetes Lease objects, failover timing, split brain and epochs/fencing, what a leader must do when it loses leadership, graceful handoff, service discovery and configuration on coordination services, and leaderless alternatives such as partitioned ownership."
+difficulty: intermediate
+tags: [leader election, coordination, leases, etcd, zookeeper, kubernetes, split brain, fencing, service discovery]
 ---
 
-Many systems need exactly one node to do something: run a scheduled job, own a shard, write to a resource, act as the primary database. Others need nodes to **find each other** and agree on configuration. Rather than implementing consensus yourself, you build these on a **coordination service** — etcd, ZooKeeper or Consul — that runs [Raft or Zab](/distributed-systems/consensus-and-raft) internally.
+Many jobs in a distributed system must be done by **exactly one** node at a time:
 
-## Leases: time-bounded ownership
+- run the nightly billing job (two runs would bill customers twice);
+- be the **primary** database that accepts writes;
+- own a Kafka partition, a shard or a queue;
+- act as the controller that decides where data lives (Kafka's controller, HDFS's NameNode, Kubernetes controllers).
 
-A **lease** is a lock with an expiry. The holder must **renew** it before it expires; if the holder crashes, the lease lapses and someone else can take over — no permanent deadlock.
+Picking that one node, and making sure the system stays safe when the choice goes wrong, is **leader election**. This lesson covers how to do it in practice, mostly by building on a **coordination service** (etcd, ZooKeeper, Consul) rather than inventing your own algorithm.
+
+## An analogy: the meeting room booking
+
+An office has one big meeting room. Rules:
+
+- You book it for a **fixed time** (a lease), say 1 hour, and must **extend** the booking if you're running over.
+- If you leave without saying anything, the booking **expires** and the next team gets the room. Nobody is stuck forever.
+- Each booking gets a **ticket number** that goes up every time (1, 2, 3…). If an old team wanders back in with ticket 17 while the room is booked under ticket 18, reception sends them away. That's a **fencing token**.
+
+Leader election is "who has the room right now", leases are "bookings that expire", and fencing tokens are "reception checks the ticket".
+
+## Why a single leader?
+
+A leader makes many things simple:
+
+- **Ordering:** the leader decides the order of writes, so there are no conflicts.
+- **Decisions:** one node decides where shards go, which jobs run, when to fail over.
+- **Avoiding duplicate work:** one scheduler, one cleanup job.
+
+The costs: the leader is a **throughput bottleneck** (so big systems have many leaders, one per partition), and **failover takes time** (seconds during which leader-only work pauses).
+
+## Classic algorithms (and why you rarely write them)
+
+Textbooks describe algorithms that assume a reliable failure detector:
+
+- **Bully algorithm:** when a node notices the leader is gone, it messages all nodes with **higher IDs**. If none answer, it declares itself leader; if one answers, that node takes over the election. The highest-ID live node wins.
+- **Ring algorithm:** nodes form a logical ring; an election message travels around collecting live IDs; the highest becomes leader.
+
+Both break under real network conditions: a slow node looks dead, a partition produces two "highest live nodes", and you get **two leaders** (split brain). Production systems therefore use **consensus**, either built in (Raft elects its own leader) or through a coordination service that runs consensus for you.
+
+## Leases: ownership that expires
+
+A **lease** is a lock with a timeout. The holder must **renew** it before it expires. If the holder crashes or is cut off, the lease lapses and someone else can take over automatically.
 
 <Sequence actors={["Node A","Coordinator","Node B"]} messages={[
   {from:0,to:1,label:"acquire lease 'scheduler' (TTL 10 s)"},
-  {from:1,to:0,label:"granted",dashed:true},
+  {from:1,to:0,label:"granted, token 41",dashed:true},
   {from:0,to:1,label:"renew every 3 s"},
   {from:0,to:0,label:"crashes ✗"},
   {from:1,to:1,label:"TTL expires"},
   {from:2,to:1,label:"acquire lease"},
-  {from:1,to:2,label:"granted — B is leader",dashed:true}
+  {from:1,to:2,label:"granted, token 42: B is leader",dashed:true}
 ]} />
 
-## Leader election recipes
+Choosing the TTL is a trade-off:
 
-**etcd** (keys with leases + compare-and-swap + watches):
+- **Short TTL** (a few seconds): fast failover, but a GC pause or brief network blip loses leadership and triggers churn.
+- **Long TTL** (30–60 seconds): stable, but up to a minute of no leader after a crash.
+
+Renew at about **one third of the TTL** so two missed renewals still leave time.
+
+## Recipe 1: etcd
+
+etcd provides keys attached to **leases**, atomic **compare-and-swap transactions** and **watches**. The `concurrency` package wraps them into an election:
 
 ```go
-// Using etcd's concurrency package (Go)
-session, _ := concurrency.NewSession(client, concurrency.WithTTL(10))
-election := concurrency.NewElection(session, "/services/scheduler/leader")
+// Go, using go.etcd.io/etcd/client/v3/concurrency
+session, err := concurrency.NewSession(client, concurrency.WithTTL(10)) // keep-alive renews the lease
+if err != nil { return err }
+defer session.Close()
 
-if err := election.Campaign(ctx, nodeID); err != nil { ... }   // blocks until elected
-runAsLeader(ctx)                       // when the session's lease is lost, ctx should be cancelled
+election := concurrency.NewElection(session, "/services/billing/leader")
+if err := election.Campaign(ctx, nodeID); err != nil { return err } // blocks until we're leader
+
+leaderCtx, cancel := context.WithCancel(ctx)
+go func() { <-session.Done(); cancel() }()     // lease lost → stop leader work immediately
+runBillingLoop(leaderCtx, election.Rev())      // the creation revision doubles as a fencing token
 ```
 
-**ZooKeeper** (ephemeral sequential znodes):
+How it works underneath: each candidate creates a key under the prefix with its lease; the key with the **lowest creation revision** is the leader; others watch the key just before theirs.
+
+## Recipe 2: ZooKeeper (with Apache Curator)
+
+ZooKeeper's **ephemeral sequential znodes** make a neat election:
 
 <Steps>
-1. Each candidate creates an **ephemeral sequential** node: `/election/n_0000000017`. Ephemeral nodes vanish when the creator's session dies.
+
+1. Each candidate creates an ephemeral sequential node such as `/election/n_0000000017`. Ephemeral nodes disappear when the creator's session dies.
 2. The candidate with the **lowest** sequence number is the leader.
-3. Every other candidate **watches the node just before its own** (not the leader — avoiding a thundering herd when the leader dies).
-4. When that node disappears, re-check: if you're now the lowest, you're the leader.
+3. Every other candidate **watches only the node just before its own**, not the leader's. When the leader dies, only one node wakes up, avoiding a thundering herd.
+4. When the watched node disappears, re-check: if you're now the lowest, you're the leader.
+
 </Steps>
 
-Kubernetes controllers use **Lease objects** in the API server (backed by etcd) for the same purpose; libraries like Spring Integration, Apache Curator and `client-go` provide ready-made election.
+Curator wraps this:
 
-## The hard part: knowing you're still the leader
-
-A leader can be **paused** (GC, VM stall) or **partitioned** long enough for its lease to expire and a new leader to be elected — while it still believes it's in charge. If both write to shared storage, data is corrupted.
-
-<Callout type="danger" title="Fencing tokens">
-Each time a lease or lock is granted, the coordinator issues a **monotonically increasing token** (etcd's revision, ZooKeeper's zxid or the znode's sequence number). The holder sends the token with every write, and the **storage rejects** any write with a token lower than the highest it has seen.
-
-Old leader (token 33) wakes up and writes → rejected, because the new leader already wrote with token 34. The protection lives in the resource, not in the client's belief.
-</Callout>
-
-## Distributed locks
-
-A distributed lock is a lease used for **mutual exclusion**. Two very different purposes:
-
-| Purpose | If the lock fails occasionally… | Requirement |
-| --- | --- | --- |
-| **Efficiency** (avoid doing the same work twice, e.g. a cron job) | Some duplicate work — annoying but harmless | A simple lock is fine (single Redis `SET NX PX`) |
-| **Correctness** (two holders would corrupt data) | Data corruption | Consensus-based lock (etcd/ZooKeeper) **plus fencing tokens** |
-
-```python
-# Simple Redis lock for efficiency purposes
-import uuid, redis
-r = redis.Redis()
-token = str(uuid.uuid4())
-
-if r.set("lock:daily-report", token, nx=True, px=30_000):   # only if not held; 30 s expiry
-    try:
-        generate_report()
-    finally:
-        # release only if we still own it (atomic check-and-delete)
-        r.eval("if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) end return 0",
-               1, "lock:daily-report", token)
+```java
+LeaderSelector selector = new LeaderSelector(curator, "/services/billing/leader",
+    new LeaderSelectorListenerAdapter() {
+        @Override
+        public void takeLeadership(CuratorFramework client) throws Exception {
+            // We're the leader for as long as this method runs.
+            // Curator interrupts this thread if the ZooKeeper session is suspended or lost.
+            while (!Thread.currentThread().isInterrupted()) {
+                runOneBillingBatch();
+            }
+        }
+    });
+selector.autoRequeue();   // rejoin the election after giving up leadership
+selector.start();
 ```
 
-**Redlock** (acquiring the lock on a majority of independent Redis nodes) has been debated: it relies on bounded clock drift and process pauses and provides no fencing token, so it's unsuitable for correctness-critical locking. Use it, if at all, only for efficiency.
+## Recipe 3: Kubernetes Lease objects
 
-Better still: **avoid distributed locks** when you can — use database constraints and transactions, conditional writes (`UPDATE … WHERE version = 7`), idempotent operations, or partition work so each item has a single owner (e.g. Kafka partitions assigned to consumers).
+Inside Kubernetes you don't need a separate coordination service: the API server (backed by etcd) offers **Lease** objects. Controllers and operators use them via `client-go`'s `leaderelection` package, or the Java and Python equivalents.
 
-## Service discovery and configuration
+```python
+# Python sketch of the Lease algorithm (real code would use a library)
+def try_acquire_or_renew(api, name, me, lease_seconds=15):
+    lease = api.read_namespaced_lease(name, "default")
+    now = utcnow()
+    expired = lease.spec.renew_time + timedelta(seconds=lease.spec.lease_duration_seconds) < now
+    if lease.spec.holder_identity == me or expired:
+        if lease.spec.holder_identity != me:
+            lease.spec.lease_transitions += 1           # new holder: acts like an epoch
+        lease.spec.holder_identity = me
+        lease.spec.renew_time = now
+        # resourceVersion makes this a compare-and-swap: fails if someone else updated first
+        api.replace_namespaced_lease(name, "default", lease)
+        return True
+    return False
+```
 
-Coordination services also store **small, critical metadata**:
+The `resourceVersion` check makes the update a **compare-and-swap**: if two nodes race, only one update succeeds.
 
-- **Service discovery**: instances register themselves (with leases, so dead instances disappear); clients **watch** the registry for changes. Consul, etcd, ZooKeeper, Eureka; Kubernetes Services/Endpoints do this for you.
-- **Dynamic configuration and feature flags**: change a key, every watcher reacts within milliseconds.
-- **Cluster metadata**: which node owns which shard, the current primary.
+## Failover timing: how long is the gap?
 
-Keep them for metadata only: they're optimised for small values and consistency, not high-volume data.
+After a leader dies, the time until a new leader is working is roughly:
 
-## Membership without a coordinator: gossip
+```
+detection (lease TTL or election timeout)
++ election (one or two round trips)
++ new leader's start-up (load state, warm caches, re-establish connections)
+```
 
-Large clusters (thousands of nodes) often track membership with **gossip protocols** instead: every second, each node exchanges state with a few **random** peers. Information spreads like an epidemic — reaching all N nodes in about **O(log N)** rounds — with no central point of failure.
+| System | Typical gap |
+|---|---|
+| Raft group inside a database (etcd defaults) | ~1–2 s |
+| Kubernetes controller with 15 s lease | ~15–20 s |
+| PostgreSQL with Patroni (TTL 30 s) | ~30 s |
+| Manual failover | Minutes to hours |
 
-<GraphViz nodes={["A","B","C","D","E","F"]} edges={[["A","C"],["A","E"],["C","B"],["E","F"],["B","D"]]} directed width={420} height={240} label="Round 1: A tells C and E. Round 2: they tell B and F. Round 3: D hears it." />
+Design the system so that work **pauses safely** during the gap (requests queue or fail fast and are retried) rather than doing something unsafe.
 
-- **Failure detection**: SWIM-style protocols ping random members, ask others to ping indirectly before declaring a node suspect, and gossip the result. The **phi accrual detector** (Cassandra, Akka) outputs a suspicion level based on heartbeat inter-arrival history instead of a fixed timeout.
-- Used by Cassandra, DynamoDB internals, Consul (Serf), Redis Cluster, and HashiCorp's memberlist.
-- Gossip gives **eventual** agreement — fine for membership and load information, not for decisions needing a single answer.
+## The hard part: split brain
+
+The dangerous situation isn't "no leader"; it's **two nodes acting as leader at once**. It happens when the old leader is **paused** (GC, VM stall) or **partitioned** long enough for its lease to expire and someone else to be elected, but it doesn't know yet.
+
+```
+t=0s   A holds the lease (TTL 10 s), token 41
+t=2s   A enters a 15 s GC pause
+t=12s  Lease expires; B acquires it, token 42; B starts writing
+t=17s  A resumes. Its code checked "am I leader?" at t=1s, so it carries on writing
+       → A and B both write: corruption
+```
+
+Checking "am I still leader?" more often doesn't fix this; the pause can always happen **between** the check and the write.
+
+### Epochs and fencing tokens
+
+Every leadership term gets a **monotonically increasing number**: Raft's term, ZooKeeper's zxid, etcd's revision, Kafka's controller epoch, Kubernetes' `leaseTransitions`. The leader attaches it to every action, and **the resource being protected rejects any number lower than the highest it has seen**:
+
+```sql
+-- Storage-side fencing with a conditional update
+UPDATE billing_state
+SET last_run = :run_id, epoch = :my_epoch
+WHERE id = 1 AND epoch <= :my_epoch;     -- 0 rows updated → we've been superseded; stop
+```
+
+A's write with token 41 arrives after B's with 42 and is refused. The safety lives in the **resource**, not in the client's belief about itself. See [distributed locks, leases and fencing](/distributed-systems/distributed-locks-leases-and-fencing).
+
+## What a leader must do when it loses leadership
+
+Libraries tell you when leadership is lost (session expired, lease not renewed, context cancelled). Your code must:
+
+1. **Stop leader-only work immediately**: cancel loops, stop accepting writes. Many teams simply **exit the process** and let it restart as a follower; it's the most reliable way to drop all in-flight state.
+2. **Not assume** that work it started will finish; the new leader must be able to resume or redo it (idempotent jobs, checkpoints).
+3. **Rejoin** the election as a candidate.
+
+A frequent bug: catching the "lost leadership" exception, logging it, and carrying on.
+
+## Graceful handoff
+
+For planned restarts and deploys, avoid waiting for a lease to expire:
+
+- **Resign** explicitly (`election.Resign()` in etcd, closing the LeaderSelector in Curator, deleting the Lease holder). Another candidate takes over within milliseconds.
+- Raft-based systems support **leadership transfer** to a chosen, caught-up follower.
+- Roll restarts so that the leader is restarted **last**.
+
+## Coordination services beyond elections
+
+The same services store **small, critical metadata** with strong consistency and watches:
+
+- **Service discovery:** instances register under a key with a lease, so dead ones vanish automatically; clients watch the prefix. (Kubernetes Services/EndpointSlices, Consul, etcd, ZooKeeper.)
+- **Dynamic configuration and feature flags:** update a key; every watcher reacts within milliseconds.
+- **Cluster metadata:** which node owns which shard, the current primary, schema versions.
+- **Barriers and counters:** "start the batch only when all 10 workers are ready".
+
+Keep them to metadata: they're built for small values (etcd's default request limit is 1.5 MiB, ZooKeeper's znodes 1 MB) and for consistency, not bulk throughput. See [ZooKeeper, etcd and Consul](/distributed-systems/zookeeper-etcd-and-consul).
+
+## Do you even need a leader?
+
+Leaders are simple to reason about, but often there's a design with **no global leader**:
+
+| Instead of… | Consider… |
+|---|---|
+| One leader running all scheduled jobs | Partition jobs by key across workers with [consistent hashing](/distributed-systems/consistent-hashing-and-data-placement); each job has one owner |
+| A leader assigning queue work | A queue with competing consumers; each message delivered to one consumer |
+| A lock around "process order 42" | A conditional write or unique constraint: `INSERT … ON CONFLICT DO NOTHING` |
+| Single leader for all writes | Per-partition leaders (Kafka, multi-Raft), or leaderless quorums (Dynamo) |
+| Leader-based counters | CRDT counters merged across replicas |
+
+Kafka consumer groups are a good example: partitions are assigned to consumers, so each partition has exactly one processing owner without a separate election per job.
+
+<Interview>
+<QA q="How would you ensure only one instance of a scheduled job runs across a cluster?" level="medium">
+Use leader election on a coordination service (an etcd lease, a ZooKeeper ephemeral node via Curator, or a Kubernetes Lease) so one instance holds a time-bounded lease and renews it. Stop work as soon as the lease is lost, make the job idempotent, and fence its writes with the lease's epoch so a paused former leader can't double-apply. For efficiency-only cases a Redis SET NX PX lock may be enough.
+</QA>
+<QA q="What is split brain and how do you prevent damage from it?" level="medium">
+Two nodes simultaneously believing they're leader, typically because the old leader was paused or partitioned past its lease expiry. Preventing it entirely is impossible from the old leader's side, so protect the resources: every leadership term gets an increasing epoch or fencing token, every write carries it, and storage rejects writes with stale tokens. Election via majority consensus also ensures only one leader can be elected per term.
+</QA>
+<QA q="How does ZooKeeper leader election avoid a thundering herd?" level="medium">
+Candidates create ephemeral sequential znodes; the lowest is the leader. Each other candidate watches only the znode immediately before its own, so when the leader's node disappears only the next candidate is notified and checks whether it's now lowest, instead of every candidate waking up and querying.
+</QA>
+<QA q="How do you choose a lease TTL?" level="medium">
+Balance failover speed against false failovers. It must comfortably exceed expected GC pauses and network blips, and renewals should happen about every third of the TTL. Short TTLs (a few seconds) suit latency-critical leaders with well-tuned runtimes; longer TTLs suit jobs where a minute of no leader is fine but churn is costly. Always add fencing, because no TTL rules out a pause longer than itself.
+</QA>
+</Interview>
 
 <KeyPoints>
-- Use a coordination service (etcd, ZooKeeper, Consul) instead of implementing consensus.
-- Leases give time-bounded ownership that recovers automatically when the holder dies.
-- A paused or partitioned leader may still act: fencing tokens checked by the resource prevent damage.
-- Distinguish locks for efficiency (simple Redis lock) from locks for correctness (consensus + fencing).
-- Prefer avoiding locks: conditional writes, idempotency, partitioned ownership.
-- Gossip spreads membership and failure information in O(log N) rounds without a central coordinator.
+- Leader election picks exactly one node for ordering, decisions or singleton jobs; build it on a coordination service or Raft, not on bully/ring algorithms.
+- Leases make ownership expire automatically; renew at about a third of the TTL.
+- etcd, ZooKeeper/Curator and Kubernetes Leases offer ready-made election recipes.
+- Failover leaves a gap of detection + election + start-up; design work to pause safely.
+- Split brain can't be ruled out at the old leader, so fence resources with epochs.
+- On losing leadership, stop immediately (often by exiting); hand off gracefully on planned restarts.
+- Often you can avoid a global leader with partitioned ownership, queues or conditional writes.
 </KeyPoints>

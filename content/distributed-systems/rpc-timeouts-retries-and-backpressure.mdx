@@ -1,0 +1,302 @@
+---
+title: "RPC, Timeouts, Retries and Backpressure"
+description: "How services talk to each other safely over an unreliable network: what an RPC really is and why it isn't a local call, choosing timeouts from latency percentiles, deadlines and deadline propagation, retries with exponential backoff and jitter, retry budgets, which errors are retryable, idempotency keys, circuit breakers, bulkheads, load shedding and admission control, and backpressure in queues and streams, with Python, Java and TypeScript examples."
+difficulty: intermediate
+tags: [distributed systems, rpc, timeouts, retries, exponential backoff, jitter, circuit breaker, backpressure, load shedding]
+---
+
+Almost everything a distributed system does is one machine asking another to do something: a **remote procedure call (RPC)**. HTTP/JSON APIs, gRPC, database queries and cache lookups are all RPCs. This lesson is about the small set of techniques that decide whether those calls make your system **resilient** or make it **collapse**.
+
+**Analogy:** phoning a busy office. You need to decide how long to wait on hold (timeout), whether and when to call back (retry with backoff), whether to stop calling a number that's always engaged (circuit breaker), and the office needs a way to say "we're full, call tomorrow" instead of letting the queue grow forever (backpressure and load shedding).
+
+## An RPC is not a local function call
+
+RPC frameworks make `inventory.reserve(sku, 2)` look like a normal method. It isn't:
+
+| Local call | Remote call |
+|---|---|
+| Returns or throws, quickly | May return, throw, or **hang forever** |
+| Takes nanoseconds | Takes 0.5–500 ms, with a long tail |
+| Exactly once | May execute **zero, one or several times** |
+| Passes pointers | Copies and serialises everything |
+| Failure means a bug | Failure is **normal**, several times a day |
+| Same version of code | Caller and callee deploy independently |
+
+Hiding these differences behind a clean interface is convenient, but your code must still handle the extra outcomes. The worst one is the **unknown** outcome: the call timed out and you don't know if it happened.
+
+## Timeouts: never wait forever
+
+Every remote call needs a timeout. Without one, a single stuck dependency holds threads, connections and memory until the whole caller seizes up.
+
+### Choosing a timeout value
+
+Base it on **measured latency**, not guesses:
+
+- Look at the dependency's p99 or p99.9 latency under normal load. Say p99 = 80 ms, p99.9 = 200 ms.
+- Set the timeout a bit above the tail you're willing to wait for, e.g. **250 ms**.
+- Too short: you time out healthy requests, retry them, and add load exactly when the server is slow.
+- Too long: callers pile up waiting for a dead server.
+
+Use separate **connect** and **request** timeouts. Connecting should be fast (tens of milliseconds within a data centre); if it isn't, the host is probably gone.
+
+### Deadlines and propagation
+
+A request often fans through several services: gateway → orders → inventory → database. If the user's request has a 1-second budget, each hop shouldn't independently wait 1 second.
+
+**Deadline propagation** passes the remaining time along:
+
+<Sequence actors={["Gateway","Orders","Inventory","DB"]} messages={[
+  {from:0,to:1,label:"deadline = now + 1000 ms"},
+  {from:1,to:1,label:"spent 150 ms"},
+  {from:1,to:2,label:"deadline = 850 ms left"},
+  {from:2,to:2,label:"spent 50 ms"},
+  {from:2,to:3,label:"query timeout = 800 ms left"},
+  {from:3,to:2,label:"rows",dashed:true}
+]} />
+
+gRPC does this automatically: a client deadline travels in the request metadata, and servers can check `context.deadline()` and stop work as soon as the caller has given up. Without propagation, a downstream service keeps working on requests whose callers left long ago, burning capacity during exactly the overload you need it for.
+
+## Retries: helpful, until they aren't
+
+Many failures are **transient**: a dropped packet, a server restarting during a deploy, a leader election. Retrying a moment later succeeds. But retries multiply load, so they need rules.
+
+### Rule 1: only retry what's safe and useful
+
+| Error | Retry? |
+|---|---|
+| Connection refused / reset, timeout | Yes, **if the operation is idempotent** |
+| HTTP 503 Service Unavailable, 429 Too Many Requests | Yes, after the `Retry-After` delay if given |
+| gRPC `UNAVAILABLE` | Yes |
+| HTTP 500 | Maybe, once; it often signals a bug that won't fix itself |
+| HTTP 400, 401, 403, 404, 409, 422 | **No**: the same request will fail the same way |
+| gRPC `DEADLINE_EXCEEDED` | Only if the overall deadline still has room |
+
+**Idempotent** operations (GET, PUT "set X to 5", DELETE) are safe to repeat. **Non-idempotent** ones (POST "charge ₹499", "increment counter") need an **idempotency key** that the server deduplicates on before they can be retried.
+
+### Rule 2: exponential backoff with jitter
+
+Retrying instantly hammers a server that's struggling. **Exponential backoff** waits longer each time: 100 ms, 200 ms, 400 ms, 800 ms…
+
+But if 10,000 clients all failed at the same moment, they'd all retry at 100 ms, then all at 200 ms: synchronised waves (the **thundering herd**). **Jitter** randomises each wait to spread them out. AWS's analysis found "full jitter" (a random wait between 0 and the exponential cap) works very well.
+
+<CodeTabs>
+
+```python
+import random, time
+
+class RetryableError(Exception): ...
+
+def call_with_retries(fn, *, attempts=4, base=0.1, cap=2.0, deadline=None):
+    for attempt in range(attempts):
+        try:
+            return fn()
+        except RetryableError:
+            if attempt == attempts - 1:
+                raise
+            backoff = min(cap, base * 2 ** attempt)
+            sleep_for = random.uniform(0, backoff)          # full jitter
+            if deadline and time.monotonic() + sleep_for > deadline:
+                raise                                      # no time left in the caller's budget
+            time.sleep(sleep_for)
+```
+
+```java
+public <T> T callWithRetries(Supplier<T> fn, int attempts, Duration base, Duration cap) {
+    for (int attempt = 0; ; attempt++) {
+        try {
+            return fn.get();
+        } catch (RetryableException e) {
+            if (attempt == attempts - 1) throw e;
+            long backoff = Math.min(cap.toMillis(), base.toMillis() << attempt);
+            long sleep = ThreadLocalRandom.current().nextLong(backoff + 1);   // full jitter
+            try { Thread.sleep(sleep); } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt(); throw e;
+            }
+        }
+    }
+}
+```
+
+```typescript
+async function callWithRetries<T>(fn: () => Promise<T>, attempts = 4, baseMs = 100, capMs = 2000): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      if (!isRetryable(err) || attempt === attempts - 1) throw err;
+      const backoff = Math.min(capMs, baseMs * 2 ** attempt);
+      await new Promise((r) => setTimeout(r, Math.random() * backoff));   // full jitter
+    }
+  }
+}
+```
+
+</CodeTabs>
+
+### Rule 3: retry at one layer only
+
+Suppose a request passes through 4 layers and **each** retries 3 times (4 attempts). If the bottom service fails, it receives 4 × 4 × 4 × 4 = **256 attempts** for one user click. This **retry amplification** turns a small hiccup into a self-inflicted denial of service.
+
+Retry at **one** layer, usually the one closest to the failure that knows the operation is idempotent, and let others fail fast.
+
+### Rule 4: use a retry budget
+
+Even with backoff, retries can double the load on an already overloaded service. A **retry budget** caps retries to a fraction of normal traffic: "retries may add at most 10% to requests sent". When the server is healthy, the few failures get retried; when it's failing broadly, retries stop instead of piling on. Envoy, Finagle and gRPC support this.
+
+```python
+class RetryBudget:
+    """Allow retries up to `ratio` of recent successful requests (token bucket)."""
+    def __init__(self, ratio=0.1, min_tokens=10):
+        self.ratio, self.tokens, self.max = ratio, min_tokens, 100
+
+    def on_request(self):
+        self.tokens = min(self.max, self.tokens + self.ratio)   # every request earns 0.1 token
+
+    def can_retry(self) -> bool:
+        if self.tokens >= 1:
+            self.tokens -= 1
+            return True
+        return False                                            # budget spent: fail fast
+```
+
+## Circuit breakers: stop calling a broken dependency
+
+If the recommendations service is down, every product page waiting 250 ms for it, then retrying, wastes time and keeps the dead service under pressure while it tries to restart.
+
+A **circuit breaker** wraps the call and tracks failures:
+
+<BoxDiagram width={720} height={230} nodes={[
+  {id:"c",label:"CLOSED",sub:"calls flow; count failures",x:120,y:110,w:180,h:60,tone:"emerald"},
+  {id:"o",label:"OPEN",sub:"fail fast; no calls",x:600,y:110,w:180,h:60,tone:"rose"},
+  {id:"h",label:"HALF-OPEN",sub:"let a few probes through",x:360,y:190,w:200,h:56,tone:"amber"}
+]} edges={[{from:"c",to:"o",label:"failure rate > 50%"},{from:"o",to:"h",label:"after 30 s"},{from:"h",to:"c",label:"probes succeed"},{from:"h",to:"o",label:"probe fails"}]} />
+
+- **Closed:** normal. If the failure rate over a sliding window (say 50% of the last 100 calls) crosses a threshold, trip to open.
+- **Open:** calls fail immediately with a fallback (cached recommendations, an empty panel). No load reaches the dependency.
+- **Half-open:** after a cool-down, let a few trial calls through. Success closes the breaker; failure re-opens it.
+
+Always pair a breaker with a **fallback** that makes sense for the product: stale cached data, a default value, a degraded page, or a clear error.
+
+## Bulkheads: keep one failure in its own compartment
+
+Ships have watertight compartments so one hole doesn't sink the ship. In software, **bulkheads** give each dependency its **own limited pool** of threads or connections.
+
+Without bulkheads: one slow dependency (say, a PDF generator) holds all 200 request threads, and the checkout page, which doesn't even use PDFs, stops responding.
+
+With bulkheads: the PDF client may use at most 20 concurrent calls. When they're busy, new PDF requests fail fast; the other 180 threads keep checkout alive.
+
+```java
+// Resilience4j: limit concurrent calls to the PDF service
+Bulkhead pdfBulkhead = Bulkhead.of("pdf", BulkheadConfig.custom()
+        .maxConcurrentCalls(20)
+        .maxWaitDuration(Duration.ofMillis(10))
+        .build());
+Supplier<byte[]> guarded = Bulkhead.decorateSupplier(pdfBulkhead, () -> pdfClient.render(invoice));
+```
+
+## Load shedding: say no early
+
+When a server receives more work than it can do, queues grow, every request gets slower, timeouts fire, clients retry, and the server ends up doing work for callers that have already left: **goodput** (useful completed work) falls toward zero even though the CPU is at 100%.
+
+**Load shedding** rejects excess work **at the door**, cheaply, so the work that is accepted finishes quickly:
+
+- Cap in-flight requests (a concurrency limit) and return **503 / 429** beyond it.
+- **Shed by priority:** drop analytics and prefetch traffic before checkout.
+- **Drop stale work:** if a request has waited in the queue longer than its deadline, discard it without processing.
+- **Adaptive limits:** algorithms like Netflix's concurrency-limits adjust the cap from observed latency, like TCP congestion control.
+
+```python
+import asyncio
+MAX_IN_FLIGHT = 200
+in_flight = 0
+
+async def handle(request):
+    global in_flight
+    if in_flight >= MAX_IN_FLIGHT and request.priority != "critical":
+        return Response(status=503, headers={"Retry-After": "1"})   # cheap rejection
+    if request.deadline < asyncio.get_running_loop().time():
+        return Response(status=504)                                 # caller already gave up
+    in_flight += 1
+    try:
+        return await process(request)
+    finally:
+        in_flight -= 1
+```
+
+## Backpressure: slow the producer instead of drowning the consumer
+
+Load shedding drops work. **Backpressure** pushes the "slow down" signal **back upstream** so producers produce less. It's the difference between a restaurant turning people away and one telling the waiters to stop taking orders until the kitchen catches up.
+
+Examples:
+
+- **Bounded queues:** a producer blocks (or gets an error) when the queue is full, instead of the queue growing until memory runs out.
+- **TCP flow control:** the receiver advertises a window; the sender can't send more than the receiver has room for.
+- **Reactive Streams / gRPC streaming:** the consumer requests N items; the producer sends at most N.
+- **Kafka consumers** pull at their own pace; the log absorbs bursts durably instead of pushing them into a slow consumer.
+
+```typescript
+// A bounded async queue: producers await when it's full (backpressure)
+class BoundedQueue<T> {
+  private items: T[] = [];
+  private waiters: (() => void)[] = [];
+  constructor(private capacity: number) {}
+
+  async put(item: T) {
+    while (this.items.length >= this.capacity) {
+      await new Promise<void>((resolve) => this.waiters.push(resolve));   // producer waits
+    }
+    this.items.push(item);
+  }
+
+  take(): T | undefined {
+    const item = this.items.shift();
+    this.waiters.shift()?.();   // wake one waiting producer
+    return item;
+  }
+}
+```
+
+**Unbounded queues are a bug.** They hide overload until the process runs out of memory, and they make latency grow without limit (a request queued behind 100,000 others is useless by the time it's served).
+
+## Putting it together: a resilient client
+
+A production-grade call from the checkout service to inventory typically stacks these layers:
+
+<Steps>
+
+1. **Deadline** from the incoming request (e.g. 800 ms left).
+2. **Bulkhead:** at most 50 concurrent inventory calls.
+3. **Circuit breaker:** fail fast if inventory is broadly failing; fall back to "reserve later" with an async queue.
+4. **Timeout** per attempt: min(250 ms, remaining deadline).
+5. **Retry** up to 2 times on `UNAVAILABLE`, with full jitter, within a **10% retry budget**, using an **idempotency key**.
+6. **Metrics:** count attempts, retries, breaker state and latency percentiles.
+
+</Steps>
+
+Libraries do most of this: Resilience4j (Java), Polly (.NET), `tenacity` (Python), `cockatiel` (TypeScript), and service meshes like Envoy/Istio can enforce timeouts, retries and outlier ejection without code changes.
+
+<Interview>
+<QA q="How do you choose a timeout?" level="medium">
+From measured latency of the dependency under normal load: a bit above the p99 or p99.9 you're willing to wait for, with a separate short connect timeout. It must fit inside the caller's overall deadline, so propagate deadlines and use the minimum of the per-attempt timeout and the remaining budget. Too short causes spurious retries under load; too long lets callers pile up on a dead dependency.
+</QA>
+<QA q="Why add jitter to exponential backoff?" level="easy">
+Without jitter, many clients that failed together retry at the same moments, producing synchronised load spikes (a thundering herd) that can keep a recovering service down. Randomising each delay, for example uniformly between zero and the exponential cap, spreads retries out over time.
+</QA>
+<QA q="What is retry amplification and how do you prevent it?" level="hard">
+When several layers each retry, attempts multiply: four layers with four attempts each send 256 requests to the bottom service for one user request. Prevent it by retrying at a single layer, using retry budgets that cap retries to a small fraction of traffic, propagating deadlines so work stops when callers give up, and using circuit breakers to stop calling a failing dependency.
+</QA>
+<QA q="What's the difference between load shedding and backpressure?" level="medium">
+Load shedding rejects excess work at the server, cheaply and early, to protect latency for accepted work. Backpressure propagates a slow-down signal upstream so producers send less, for example with bounded queues, TCP windows or request-n in reactive streams. Both prevent unbounded queues; backpressure keeps the work, shedding drops it.
+</QA>
+<QA q="Explain the circuit breaker states." level="easy">
+Closed: calls go through and failures are counted. When the failure rate crosses a threshold it opens: calls fail immediately and a fallback is used, giving the dependency room to recover. After a cool-down it goes half-open and lets a few trial calls through; success closes it, failure opens it again.
+</QA>
+</Interview>
+
+<KeyPoints>
+- An RPC can succeed, fail, hang or run more than once; code must handle the unknown outcome.
+- Every call needs a timeout based on measured tail latency, and deadlines should propagate downstream.
+- Retry only idempotent operations (or ones with idempotency keys), with exponential backoff, jitter, a retry budget, and at one layer only.
+- Circuit breakers fail fast with a fallback; bulkheads isolate dependencies' resource pools.
+- Shed load early and by priority; prefer bounded queues and backpressure to unbounded buffering.
+</KeyPoints>

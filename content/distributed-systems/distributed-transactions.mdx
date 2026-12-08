@@ -1,22 +1,41 @@
 ---
 title: Distributed Transactions
-description: Atomic commits across multiple nodes or services — two-phase commit and its blocking problem, three-phase commit, consensus-backed commit (Spanner, CockroachDB), sagas with compensation, the outbox pattern, and idempotency.
+description: "How to make a change across several machines all-or-nothing, explained with a wedding analogy, failure walk-throughs and code: atomic commit, two-phase commit in detail with the coordinator and participant logs, every crash case, the blocking problem, presumed abort, three-phase commit and why it isn't used, making 2PC fault-tolerant with consensus, Percolator-style transactions with timestamps and intents (TiKV), Spanner, CockroachDB parallel commits, deterministic transactions (Calvin), isolation across shards, XA, and when to use sagas instead."
 difficulty: advanced
-tags: [distributed transactions, two phase commit, 2pc, saga, outbox, atomic commit, xa]
+tags: [distributed transactions, two phase commit, 2pc, atomic commit, percolator, spanner, sagas, xa, calvin]
 ---
 
-A transaction that touches data on **several nodes** — shards of one database, or databases owned by different services — must still be **atomic**: either every participant commits, or none does. With independent failures, that's hard.
+A transaction that changes data on **several nodes** (shards of one database, or databases belonging to different services) must still be **atomic**: either every participant commits, or none does. On one machine, atomicity comes from a single log: the transaction is committed the instant its commit record hits disk. With several machines that fail independently, there's no single log, and that's what makes this problem hard.
+
+**Example:** transfer ₹500 from account A (on shard 1) to account B (on shard 2). If shard 1 debits A and shard 2 crashes before crediting B, ₹500 disappears. If shard 2 credits B and shard 1 fails to debit A, ₹500 is created from nothing.
+
+## An analogy: a wedding ceremony
+
+A wedding is a classic atomic commit between two participants:
+
+1. The officiant asks each person: "Do you take…?" Each answers **"I do"**. Once you've said "I do", you can't walk out on your own; you've promised to go through with it.
+2. Only when **both** have said "I do" does the officiant declare them married. If either says no, the wedding is off for both.
+
+If the officiant faints after both said "I do" but before the declaration, the couple is stuck **in doubt**: they've promised, but they don't know whether they're married. They must wait for the officiant to wake up. That's two-phase commit, including its main weakness.
+
+## Atomic commit: what we need
+
+- **Agreement:** all participants reach the same decision (commit or abort).
+- **Validity:** commit only if **every** participant voted yes; if any votes no, abort.
+- **Termination:** eventually everyone decides (ideally even if some nodes fail).
+- **Durability:** a decided commit is never undone.
 
 ## Two-phase commit (2PC)
 
-A **coordinator** drives the commit in two phases:
+A **coordinator** drives the protocol. Each participant is a node holding some of the data.
 
 <Sequence actors={["Coordinator","Participant A","Participant B"]} messages={[
-  {from:0,to:1,label:"PREPARE"},
-  {from:0,to:2,label:"PREPARE"},
-  {from:1,to:0,label:"YES (locked, durably logged)",dashed:true},
+  {from:0,to:1,label:"PREPARE txn 91"},
+  {from:0,to:2,label:"PREPARE txn 91"},
+  {from:1,to:1,label:"lock rows, write changes + PREPARED to log, fsync"},
+  {from:1,to:0,label:"YES",dashed:true},
   {from:2,to:0,label:"YES",dashed:true},
-  {from:0,to:0,label:"write COMMIT decision to log"},
+  {from:0,to:0,label:"write COMMIT 91 to log, fsync  ← commit point"},
   {from:0,to:1,label:"COMMIT"},
   {from:0,to:2,label:"COMMIT"},
   {from:1,to:0,label:"ack",dashed:true},
@@ -24,56 +43,136 @@ A **coordinator** drives the commit in two phases:
 ]} />
 
 <Steps>
-1. **Prepare (voting)**: the coordinator asks every participant whether it can commit. A participant that votes **YES** must durably record its changes and keep its locks — it promises to commit if told to, even after crashing and restarting.
-2. **Commit (decision)**: if **all** vote YES, the coordinator logs COMMIT and tells everyone to commit; if **any** votes NO (or times out), it tells everyone to abort.
+
+1. **Phase 1, prepare (voting):** the coordinator sends PREPARE to every participant. A participant that can commit **locks** the affected rows, writes the changes and a PREPARED record to its log, fsyncs, and votes **YES**. By voting yes it promises: "I will commit if told to, even if I crash and restart." If it can't (constraint violation, deadlock, out of space), it votes **NO** and aborts locally.
+2. **Phase 2, commit (decision):** if **all** vote yes, the coordinator writes **COMMIT** to its own log (the **commit point**) and sends COMMIT to everyone. If any vote is no or missing (timeout), it writes ABORT and sends ABORT.
+3. Participants apply the decision, release locks and acknowledge. When all have acknowledged, the coordinator can forget the transaction.
+
 </Steps>
+
+### A sketch of the coordinator
+
+```python
+def two_phase_commit(txn_id, participants, coord_log):
+    coord_log.write(("BEGIN", txn_id, [p.id for p in participants]))
+
+    votes = []
+    for p in participants:                          # in practice, in parallel with timeouts
+        try:
+            votes.append(p.prepare(txn_id, timeout=2.0))
+        except Timeout:
+            votes.append("NO")
+
+    decision = "COMMIT" if all(v == "YES" for v in votes) else "ABORT"
+    coord_log.write((decision, txn_id))             # fsync: THIS is the moment of commit
+    for p in participants:
+        retry_forever(lambda: p.finish(txn_id, decision))   # must eventually reach everyone
+    coord_log.write(("END", txn_id))
+    return decision
+```
+
+## Every crash case
+
+| When the crash happens | Who crashed | What happens |
+|---|---|---|
+| Before sending PREPARE | Coordinator | Nothing was promised; participants time out and abort |
+| Participant crashes before voting | Participant | Coordinator times out waiting, decides ABORT |
+| Participant crashes after voting YES | Participant | On restart it finds PREPARED in its log, **must ask the coordinator** for the decision, keeps locks meanwhile |
+| After votes, **before** logging the decision | Coordinator | On restart, no decision in log → it may abort (nothing was decided) |
+| After logging COMMIT, before telling everyone | Coordinator | Participants that voted YES are **in doubt**; they hold locks and wait until the coordinator recovers and resends COMMIT |
+| Network partition during phase 2 | Either | Participants that haven't heard the decision stay in doubt; the coordinator retries until it reaches them |
 
 ### The blocking problem
 
-After voting YES, a participant **cannot decide on its own**. If the coordinator crashes after collecting votes but before announcing the decision, participants are stuck **in doubt**: holding locks, unable to commit (maybe someone voted NO) or abort (maybe the coordinator logged COMMIT). They must wait until the coordinator recovers — possibly a long time, blocking other transactions on those rows.
+The dangerous case is the coordinator crashing after the votes: after voting YES, a participant **cannot decide on its own**. It can't commit (maybe someone else voted no) and it can't abort (maybe the coordinator already logged COMMIT and others have committed). So it **waits**, holding locks, possibly for as long as the coordinator is down. Other transactions that need those rows block too.
 
-Other drawbacks: at least two round trips plus forced disk writes per transaction, and every participant must be available (availability is the product of all participants').
+Participants can sometimes ask **each other** ("did you hear the decision?"): if any participant knows the outcome, or any voted NO, the rest can proceed. But if all voted YES and none heard the decision, they're stuck until the coordinator returns.
 
-**XA** is the standard API for 2PC across heterogeneous resources (a database and a message broker); it's rarely used across services today because of these costs.
+Other costs of 2PC:
 
-**Three-phase commit** adds a pre-commit phase to avoid blocking, but it assumes bounded network delays and breaks under partitions — so it's mostly of theoretical interest.
+- **Latency:** two round trips plus several forced log writes per transaction.
+- **Availability:** every participant must be up; the transaction's availability is the **product** of all participants' availability.
+- **Locks held** across network round trips reduce throughput on hot rows.
 
-## Making 2PC fault-tolerant: consensus-backed commit
+### Presumed abort
 
-Modern distributed SQL databases remove the single-coordinator problem by making **every participant and the coordinator state itself a Raft/Paxos group** ([Consensus](/distributed-systems/consensus-and-raft)). A "participant" never really disappears: if a node dies, another replica of its group takes over with the same durable state.
+An optimisation used by most implementations: if the coordinator has **no record** of a transaction, the answer to "what happened to txn 91?" is **abort**. So the coordinator needn't fsync anything for aborts, and can forget a transaction as soon as it's aborted. Commits still require a durable record.
 
-- **Spanner**: 2PC over Paxos groups, with TrueTime timestamps for global ordering ([Clocks](/distributed-systems/clocks-and-ordering)).
-- **CockroachDB**: "parallel commits" — a transaction record and write intents in Raft groups, committing in roughly one round of consensus.
-- **TiDB/TiKV**: Percolator-style 2PC over Raft.
+### Three-phase commit (3PC)
 
-Inside one database system, this gives you real ACID transactions across shards, at the cost of extra latency for cross-shard (and especially cross-region) transactions.
+3PC adds a **pre-commit** phase so that no participant is ever in a state where it can't decide alone. But it assumes **bounded network delays** and a perfect failure detector; under a real network partition it can reach **inconsistent** decisions. It's taught but almost never used.
 
-## Across services: sagas
+## XA: 2PC across different products
 
-Between microservices with separate databases, holding locks across services for the duration of a 2PC is rarely acceptable. Instead, use a **saga**: a sequence of **local** transactions, each publishing an event or triggering the next step, with a **compensating transaction** for each step to undo it if a later step fails ([Microservices](/system-design/microservices)).
+**XA** (from the X/Open standard) is an API that lets a transaction manager run 2PC across heterogeneous resources: a PostgreSQL database and an IBM MQ queue, for example. Java's JTA, .NET's `System.Transactions` and many app servers support it.
+
+It works, but: every resource must support XA, in-doubt transactions need manual resolution tools when a coordinator is lost, throughput is poor, and few cloud services or modern brokers (Kafka, for instance) support it. Across microservices it's rarely chosen today.
+
+## Making 2PC fault-tolerant: consensus underneath
+
+The blocking problem comes from a **single** coordinator machine whose state is lost while it's down. Modern distributed databases fix this by making **the coordinator's state and every participant a replicated consensus group** ([Raft](/distributed-systems/consensus-and-raft), Paxos). If the machine running the coordinator dies, another replica of the same group takes over **with the same durable log**, in seconds. "The coordinator is down" stops being a long-lived state.
+
+### Percolator-style transactions (TiKV/TiDB)
+
+Google's **Percolator** (2010, built on Bigtable) and TiKV use this structure:
+
+<Steps>
+
+1. Get a **start timestamp** from a timestamp oracle.
+2. **Prewrite:** for each key, write a **lock** and the new value (an **intent**) at the start timestamp. One key is chosen as the **primary**; other locks point to it. If any key has a newer committed version or an existing lock, abort (write-write conflict).
+3. Get a **commit timestamp**.
+4. **Commit the primary:** replace the primary's lock with a commit record at the commit timestamp. **This single write is the atomic commit point.**
+5. Commit the secondaries asynchronously (replace their locks with commit records).
+6. A reader that hits a secondary's lock checks the **primary**: committed → treat the secondary as committed (and clean it up); still locked and expired → roll back; still active → wait.
+
+</Steps>
+
+Because the decision lives in one replicated key, there's no separate coordinator to lose, and any client can finish or roll back an abandoned transaction.
+
+### CockroachDB: transaction records and parallel commits
+
+CockroachDB writes **intents** on each key and keeps a **transaction record** in one range. Normally that's two rounds of consensus (write intents, then flip the record to COMMITTED). **Parallel commits** collapse this: the record is written as **STAGING** together with the intents, and the transaction is considered committed as soon as all those writes succeed, which any reader can verify. Commit latency drops to roughly **one** consensus round.
+
+### Spanner
+
+Spanner runs **2PC over Paxos groups**. Each participant is a Paxos group; the coordinator is one of them. Commit timestamps come from **TrueTime** with commit wait, so transactions are **externally consistent** (strictly serializable) worldwide ([clocks](/distributed-systems/clocks-and-ordering)). Read-only transactions take a timestamp and read a consistent snapshot from any sufficiently up-to-date replica, without locks.
+
+## Deterministic transactions (Calvin)
+
+A completely different approach, from the **Calvin** paper (2012), used by FaunaDB:
+
+1. A sequencing layer **agrees on the order** of all transactions first (via a replicated log).
+2. Every replica executes transactions **deterministically** in that order.
+
+Because every replica knows the global order in advance, nobody needs a commit protocol at the end: they all reach the same result. The catch: a transaction's **read and write set must be known up front** (or discovered with a "reconnaissance" step), which suits stored-procedure-style transactions better than interactive ones.
+
+## Isolation across shards
+
+Atomicity is half the story; transactions also need **isolation** across shards.
+
+- **Multi-version concurrency control (MVCC) with timestamps:** every value is stored with a version timestamp. A transaction reads a consistent **snapshot** at its start timestamp across all shards, and writes at its commit timestamp. This is how Spanner, CockroachDB, TiKV and YugabyteDB provide snapshot isolation or serializability.
+- **Clock uncertainty** matters: if shard 2's clock is behind shard 1's, a read could miss a write that "already happened". CockroachDB handles this with **uncertainty intervals** (restart the read at a higher timestamp if a value falls in the uncertainty window); Spanner waits out uncertainty at commit.
+- **Serializability** additionally needs read-write conflict detection: tracking reads (CockroachDB's timestamp cache) or using locks.
+
+See [isolation levels](/databases/isolation-levels) and [consistency models](/distributed-systems/consistency-models).
+
+## Cost in practice
+
+| Transaction type | Typical latency |
+|---|---|
+| Single-shard, single-region | ~2–5 ms (one consensus round + fsync) |
+| Multi-shard, single-region | ~5–15 ms |
+| Multi-shard, multi-region | ~100–300 ms+ |
+
+The best optimisation is **avoiding** cross-shard transactions: choose partition keys so data that changes together lives together (same customer, same tenant, interleaved tables).
+
+## Across services: sagas instead
+
+Between **microservices** with separate databases, holding locks across services for a 2PC is usually unacceptable: services may be owned by different teams, use different databases, and be unavailable independently. Instead use a **saga**: a sequence of **local** transactions, each with a **compensating** action to undo it if a later step fails.
 
 <Matrix data={[["Create order (PENDING)","Cancel order"],["Reserve inventory","Release inventory"],["Charge payment","Refund payment"],["Mark order CONFIRMED","—"]]} rowLabels={["1","2","3","4"]} colLabels={["Step (T)","Compensation (C)"]} cell={190} label="If step 3 fails: run C2 then C1, in reverse order." />
 
-| Coordination style | How | Pros | Cons |
-| --- | --- | --- | --- |
-| **Orchestration** | A central orchestrator (often a workflow engine: Temporal, AWS Step Functions, Camunda) calls each step and compensations | Flow is explicit and observable; easy to change | The orchestrator is another component |
-| **Choreography** | Each service reacts to the previous service's events | Loose coupling, no central component | The overall flow is implicit; hard to follow and debug |
-
-### What sagas give up
-
-Sagas provide **ACD without I**: intermediate states are **visible** to other transactions (another request might see the order PENDING, or inventory reserved before payment fails). Countermeasures:
-
-- **Semantic locks**: mark records as pending (`status = PENDING`) so other operations treat them carefully.
-- **Commutative updates** and **reread-before-commit** checks.
-- Order steps so the ones most likely to fail come first, and irreversible actions (sending an email, shipping) come **last** (pivot transactions).
-- Compensations must be **idempotent and retryable** — they can't "fail" permanently.
-
-## Reliable messaging between steps
-
-Every saga step does "update my database **and** publish an event". Doing these as two separate operations risks a crash in between (the **dual-write problem**). Fixes:
-
-- **Transactional outbox**: write the event to an `outbox` table in the **same** local transaction; a relay process (or CDC with Debezium) publishes it to the broker. Delivery becomes at-least-once.
-- **Idempotent consumers**: dedupe by event ID so redelivered events have no extra effect ([Message queues](/system-design/message-queues)).
+Sagas give up **isolation**: other requests can see intermediate states (an order PENDING, stock reserved before payment fails). Countermeasures include semantic locks (`status = PENDING`), ordering steps so irreversible ones come last, and idempotent, retryable compensations. Each step's "update my database and publish an event" must be reliable, which is what the **transactional outbox** provides:
 
 ```sql
 BEGIN;
@@ -81,31 +180,45 @@ UPDATE orders SET status = 'PAID' WHERE id = 42;
 INSERT INTO outbox (id, aggregate_id, type, payload)
 VALUES (gen_random_uuid(), 42, 'OrderPaid', '{"orderId": 42, "amount": 1999}');
 COMMIT;
--- a relay reads new outbox rows and publishes them to Kafka, then marks them sent
+-- a relay (or CDC such as Debezium) publishes new outbox rows to Kafka
 ```
+
+Orchestration vs choreography, compensation design, and workflow engines (Temporal, Step Functions) are covered in depth in [sagas and workflow orchestration](/architecture/sagas-and-workflow-orchestration) and [Temporal and durable execution](/distributed-systems/temporal-and-durable-execution).
 
 ## Choosing
 
 | Situation | Use |
-| --- | --- |
-| Multiple rows/shards inside one distributed database | The database's transactions (Spanner, CockroachDB, Vitess with care) |
-| Across services you control, long-running business processes | Saga with outbox + idempotent consumers, ideally on a workflow engine |
-| Two systems that both support XA, low throughput, same data centre | 2PC can be acceptable |
-| Avoidable? | Often the best option: redesign boundaries so one service owns the data that must change atomically |
-
-<KeyPoints>
-- 2PC: prepare (vote) then commit; atomic but blocking if the coordinator fails after votes.
-- Distributed SQL makes 2PC fault-tolerant by running participants and coordinator on consensus groups.
-- Across services, sagas replace one big transaction with local transactions plus compensations.
-- Sagas lack isolation: use semantic locks, ordering of steps and idempotent compensations.
-- The transactional outbox and idempotent consumers make "update + publish" reliable.
-</KeyPoints>
+|---|---|
+| Several rows or shards inside one distributed database | The database's own transactions (Spanner, CockroachDB, TiDB, YugabyteDB) |
+| Across services you control; long-running business processes | Saga with an outbox and idempotent consumers, ideally on a workflow engine |
+| Two systems that both support XA, low throughput, same data centre | 2PC/XA can be acceptable |
+| Kafka read-process-write pipelines | Kafka transactions ([exactly-once](/distributed-systems/exactly-once-idempotency-and-delivery-semantics)) |
+| Can it be avoided? | Often the best option: redraw boundaries so one service or partition owns the data that must change atomically |
 
 <Interview>
+<QA q="Walk through two-phase commit." level="medium">
+The coordinator sends prepare to all participants. Each that can commit durably logs its changes and a prepared record, keeps its locks and votes yes; otherwise it votes no. If all vote yes, the coordinator durably logs commit, which is the commit point, and tells everyone to commit; otherwise it logs abort and tells everyone to abort. Participants apply the decision, release locks and acknowledge.
+</QA>
 <QA q="What is the main problem with two-phase commit?" level="medium">
-It's blocking: once a participant votes yes it must wait for the coordinator's decision while holding locks. If the coordinator crashes after collecting votes, participants remain in doubt until it recovers. It also adds latency (two round trips and forced log writes) and reduces availability, since every participant must be up. Production systems mitigate this by replicating the coordinator and participants with consensus, or avoid it across services by using sagas.
+It's blocking: a participant that voted yes can't decide alone, so if the coordinator fails after collecting votes, participants stay in doubt holding locks until it recovers. It also costs two round trips and forced log writes, and availability is the product of all participants'. Distributed databases mitigate this by replicating the coordinator and participants with consensus; across services, sagas avoid it.
+</QA>
+<QA q="How do Percolator-style transactions avoid a separate coordinator?" level="hard">
+All writes are prewritten as locks with intents at a start timestamp, and one key is the primary that the other locks point to. Committing means atomically replacing the primary's lock with a commit record at the commit timestamp; secondaries are resolved afterwards. Any reader encountering a lock checks the primary to decide whether to commit or roll it back, so the decision lives in replicated storage, not in a coordinator's memory.
+</QA>
+<QA q="Why isn't three-phase commit used in practice?" level="hard">
+It avoids blocking only under a synchronous model with bounded delays and accurate failure detection. In real networks with partitions it can make inconsistent decisions, so systems instead make 2PC fault-tolerant by replicating its state with consensus.
 </QA>
 <QA q="How do you keep data consistent across microservices without distributed transactions?" level="hard">
-Use a saga: break the operation into local transactions per service, each publishing an event (reliably, via a transactional outbox) that triggers the next step, with compensating actions to undo completed steps if a later one fails. Make consumers and compensations idempotent, use semantic locks such as pending states to handle the lack of isolation, and consider an orchestrator or workflow engine to make the flow explicit.
+Use a saga: local transactions per service, each publishing an event via a transactional outbox to trigger the next step, with compensating actions to undo completed steps on failure. Make consumers and compensations idempotent, handle the lack of isolation with semantic locks and step ordering, and consider an orchestrator or workflow engine to make the flow explicit.
 </QA>
 </Interview>
+
+<KeyPoints>
+- Atomic commit across nodes needs all participants to agree on commit or abort.
+- 2PC: prepare (durable yes votes) then a logged decision; the coordinator's log write is the commit point.
+- 2PC blocks if the coordinator dies after votes; presumed abort saves work, 3PC doesn't survive partitions.
+- Distributed databases replicate coordinator and participant state with consensus (Spanner, CockroachDB, TiKV/Percolator).
+- MVCC with timestamps provides cross-shard isolation; clock uncertainty must be handled.
+- Calvin-style systems order transactions first and execute deterministically.
+- Across services, use sagas with outboxes and idempotent compensations, or redraw boundaries to avoid the need.
+</KeyPoints>

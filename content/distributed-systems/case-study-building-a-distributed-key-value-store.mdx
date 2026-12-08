@@ -1,0 +1,309 @@
+---
+title: "Case Study: Building a Distributed Key-Value Store Step by Step"
+description: "An end-to-end walkthrough that applies the whole track to one system: a key-value store that grows from a single process to a replicated, partitioned, multi-region service. Each stage shows the design, code, the failure that forces the next step, and the trade-offs: durability with a WAL and snapshots, primary-backup replication and its failover bugs, Raft for consensus, partitioning into ranges with multi-Raft and a placement service, routing with epochs, rebalancing and splits, cross-range transactions, multi-region placement and follower reads, a Dynamo-style alternative design, and how to test it."
+difficulty: advanced
+tags: [case study, key value store, raft, replication, partitioning, multi raft, distributed database, system design]
+---
+
+This lesson builds one system, a **key-value store** called **KiteKV**, from a single process to a distributed database, one problem at a time. Each stage uses ideas from earlier lessons, and each ends with the failure that forces the next stage. It's the same path that etcd, TiKV, CockroachDB and FoundationDB walked.
+
+**The product:** a store with `get(key)`, `put(key, value)`, `delete(key)` and `cas(key, expected, new)`, used by a payments company for idempotency keys, user sessions and account metadata. Requirements, which will grow:
+
+- **Correct:** a `put` that returned OK must never be lost; reads see the latest write (linearizable).
+- **Available:** survive machine failures, later a whole zone failure.
+- **Scalable:** grow from 10 GB to 50 TB and from 1,000 to 500,000 ops/s.
+
+## Stage 1: one process, durable
+
+### Design
+
+A single server holds a hash map in memory. To survive crashes, every write goes to a [write-ahead log](/distributed-systems/patterns-of-distributed-systems) first, with `fsync`, then to the map. Periodic **snapshots** let the log be truncated.
+
+```python
+class KiteNode:
+    def __init__(self, wal, snapshots):
+        self.wal, self.snapshots = wal, snapshots
+        self.data, self.applied = snapshots.load_latest()          # (dict, last_index)
+        for index, entry in wal.entries_after(self.applied):        # replay the tail
+            self._apply(index, entry)
+
+    def put(self, key, value):
+        index = self.wal.append({"op": "put", "k": key, "v": value})   # fsync inside
+        return self._apply(index, {"op": "put", "k": key, "v": value})
+
+    def cas(self, key, expected, new):
+        entry = {"op": "cas", "k": key, "exp": expected, "v": new}
+        index = self.wal.append(entry)
+        return self._apply(index, entry)
+
+    def _apply(self, index, e):
+        if e["op"] == "put":
+            self.data[e["k"]] = e["v"]; result = True
+        elif e["op"] == "delete":
+            result = self.data.pop(e["k"], None) is not None
+        elif e["op"] == "cas":
+            result = self.data.get(e["k"]) == e["exp"]
+            if result:
+                self.data[e["k"]] = e["v"]
+        self.applied = index
+        if index % 100_000 == 0:
+            self.snapshots.save(self.data, index)
+            self.wal.truncate_before(index)                         # low-water mark
+        return result
+```
+
+### Numbers
+
+One NVMe disk does roughly 20,000–50,000 fsyncs per second with group commit; memory holds tens of GB. For the first year, this is plenty.
+
+### What forces the next step
+
+The machine's motherboard fails at 3 a.m. The data is safe on disk, but the disk is inside a dead server. **Two hours** of downtime while someone moves the disk. Every payment needing an idempotency check fails. Durability isn't availability.
+
+## Stage 2: primary-backup replication
+
+### Design
+
+Add two **backups**. The primary streams its WAL to them ([replication strategies](/distributed-systems/replication-strategies)). A monitoring script promotes a backup if the primary stops answering health checks for 10 seconds.
+
+<BoxDiagram width={720} height={200} nodes={[
+  {id:"c",label:"Clients",x:90,y:100,w:120,h:44,tone:"slate"},
+  {id:"p",label:"Primary",sub:"WAL + map",x:330,y:100,w:160,h:56,tone:"violet"},
+  {id:"b1",label:"Backup 1",x:600,y:50,w:140,h:46,tone:"emerald"},
+  {id:"b2",label:"Backup 2",x:600,y:150,w:140,h:46,tone:"emerald"}
+]} edges={[{from:"c",to:"p"},{from:"p",to:"b1",label:"async WAL stream"},{from:"p",to:"b2"}]} />
+
+Replication is **asynchronous** to keep latency low.
+
+### What goes wrong (three incidents in one quarter)
+
+1. **Lost writes.** The primary crashes 150 ms after acknowledging a batch of idempotency keys that hadn't reached the backups yet. After failover those keys are unknown, so retried payments are **charged twice**. (Async replication loses the tail of the log.)
+2. **Split brain.** A network blip isolates the primary from the monitor but not from some clients. The monitor promotes Backup 1. For 40 seconds, **both** accept writes; their logs diverge and someone has to reconcile them by hand.
+3. **Flapping.** A GC pause on the primary trips the health check; failover; then the new primary's GC pause trips it again. Each failover loses a few writes.
+
+Patches suggest themselves (synchronous replication, fencing tokens, a smarter monitor), and each patch is a piece of a consensus protocol, built badly. Time to use a real one.
+
+## Stage 3: Raft
+
+### Design
+
+Replace primary-backup with a **Raft group of 3 nodes**, one per availability zone ([Raft](/distributed-systems/consensus-and-raft)). The WAL becomes the Raft log; the map becomes the [state machine](/distributed-systems/replicated-logs-and-state-machine-replication).
+
+- A `put` is acknowledged only when **committed on a majority** (2 of 3): no lost acknowledged writes.
+- Leader election is built in, with terms acting as **fencing**: a deposed leader can't commit.
+- **Linearizable reads** use the read-index protocol: the leader confirms it's still leader with a heartbeat round before serving.
+- Client requests carry a **client ID and sequence number** so retries after a leader change are applied once ([idempotent receiver](/distributed-systems/patterns-of-distributed-systems)).
+
+```python
+def handle_client_put(self, client_id, seq, key, value):
+    if not self.is_leader():
+        return Redirect(self.known_leader)
+    entry = {"op": "put", "k": key, "v": value, "client": client_id, "seq": seq}
+    index = self.raft.propose(entry)                 # append locally + replicate
+    self.raft.wait_committed(index, timeout=2.0)     # majority has it
+    return self.wait_applied(index)                  # state machine dedups by (client, seq)
+```
+
+### Results
+
+| Scenario | Stage 2 | Stage 3 |
+|---|---|---|
+| Leader crash | Recent writes lost | Nothing acknowledged is lost |
+| Network partition | Split brain | Minority side can't commit; majority continues |
+| Failover time | 10 s + manual cleanup | ~1–2 s, automatic |
+| Write latency | ~0.5 ms | ~2–4 ms (cross-zone round trip + fsync) |
+
+### What forces the next step
+
+Two years later: **8 TB** of data and **120,000 writes/s**. A single Raft group means one leader handles every write, every node stores every byte, and a snapshot of 8 TB takes hours to send to a replacement node. The group is a ceiling on both **throughput** and **size**.
+
+## Stage 4: partitioning into ranges (multi-Raft)
+
+### Design
+
+Split the key space into **ranges** of up to 512 MB each, sorted by key ([partitioning](/distributed-systems/partitioning-and-rebalancing)). Each range is its **own Raft group** of 3 replicas. A cluster of 30 nodes holds about 16,000 ranges × 3 replicas, spread so every node leads some ranges and follows others.
+
+<BoxDiagram width={720} height={290} nodes={[
+  {id:"pd",label:"Placement service",sub:"range → replicas, epochs (itself a Raft group)",x:360,y:40,w:380,h:54,tone:"amber"},
+  {id:"n1",label:"Node 1",sub:"leads R1, R7 · follows R2, R5",x:130,y:200,w:220,h:56,tone:"violet"},
+  {id:"n2",label:"Node 2",sub:"leads R2 · follows R1, R7",x:370,y:200,w:210,h:56,tone:"violet"},
+  {id:"n3",label:"Node 3",sub:"leads R5 · follows R1, R2, R7",x:600,y:200,w:210,h:56,tone:"violet"}
+]} edges={[{from:"pd",to:"n1",label:"assignments"},{from:"pd",to:"n2"},{from:"pd",to:"n3"}]} />
+
+Why ranges rather than hashing? KiteKV's users want **prefix scans** (`list keys with prefix session:user42:`), so sorted ranges win. Hot spots from sequential keys are handled by splitting (below) and by advising clients to avoid monotonic keys.
+
+### The placement service
+
+A small **placement driver** (like TiKV's PD or CockroachDB's meta ranges) keeps the authoritative **range map**: `[start_key, end_key) → replicas, leader hint, epoch`. It's itself a Raft group, because this metadata must be strongly consistent.
+
+It also:
+
+- watches node load and disk usage via heartbeats;
+- **splits** ranges that exceed 512 MB or get hot;
+- **moves** replicas to balance load and keep each range's 3 replicas in 3 different zones ([data placement](/distributed-systems/consistent-hashing-and-data-placement));
+- **transfers leadership** to spread write load.
+
+### Routing with epochs
+
+Clients cache the range map. Each range carries an **epoch** that increments whenever its boundaries or membership change.
+
+```python
+def route(self, key):
+    rng = self.cache.lookup(key)                        # cached: [start, end) → leader, epoch
+    try:
+        return rng.leader.call(key, epoch=rng.epoch)
+    except (NotLeader, StaleEpoch, KeyNotInRange) as e:
+        self.cache.invalidate(rng)
+        if e.hint:                                      # server tells us the new owner
+            self.cache.update(e.hint)
+        else:
+            self.cache.refresh_from_placement(key)
+        return self.route(key)                          # bounded retries in real code
+```
+
+A node rejects any request whose epoch doesn't match its own view, so a client with a stale map can never write to the wrong place: it gets an error and refreshes.
+
+### Splitting a range
+
+When R7 (`m`–`t`) grows past 512 MB:
+
+<Steps>
+
+1. The leader of R7 picks a split key, e.g. `p`.
+2. It proposes a **split command** through R7's own Raft log, so all replicas split at the same log position.
+3. Each replica now has R7 (`m`–`p`) and a new R8 (`p`–`t`), with the same replicas; both get epoch + 1.
+4. The placement map is updated; later, R8's replicas may be moved elsewhere to spread load.
+
+</Steps>
+
+Splitting is cheap (no data copied at the moment of split); moving replicas afterwards is the expensive part, using Raft's **add learner → catch up via snapshot → promote → remove old replica** sequence.
+
+### What forces the next step
+
+A payment operation must update **two keys atomically**: mark an idempotency key used **and** record the payment's metadata, which live in **different ranges**. Doing two separate puts risks one succeeding and the other failing.
+
+## Stage 5: cross-range transactions
+
+### Design
+
+Use **two-phase commit across Raft groups** ([distributed transactions](/distributed-systems/distributed-transactions)), with a **transaction record** stored in one of the ranges acting as the coordinator's durable state:
+
+<Steps>
+
+1. Begin: create a transaction record `txn-91: PENDING` in the first key's range.
+2. Write **intents** (provisional values tagged with `txn-91`) to every key, each through its range's Raft group.
+3. Commit: flip the transaction record to `COMMITTED` with a single Raft write. **This is the atomic commit point.**
+4. Asynchronously resolve intents into normal values.
+5. A reader that encounters an intent checks the transaction record: committed → use the new value; pending → wait or push; aborted → ignore.
+
+</Steps>
+
+Because every participant (each range, and the transaction record) is itself replicated by Raft, there's no single coordinator whose crash blocks everyone, the classic weakness of 2PC. Timestamps from a [hybrid logical clock](/distributed-systems/clocks-and-ordering) order transactions for snapshot isolation or serializability. This is essentially CockroachDB's and TiKV's (Percolator-style) design.
+
+Cost: a cross-range transaction takes 2–3 consensus rounds instead of 1. KiteKV encourages users to keep related keys under a **shared prefix** so they usually land in one range, where a transaction is a single Raft write.
+
+## Stage 6: multi-region
+
+### Requirements
+
+KiteKV expands to India, Europe and the US. Users in each region want **low-latency reads**, and the business wants to survive a **whole region** failing.
+
+### Options
+
+| Placement | Survives | Write latency | Read latency |
+|---|---|---|---|
+| All 3 replicas in one region, 3 zones | Zone failure | ~3 ms | Fast locally, ~100–200 ms from other regions |
+| 3 replicas in 3 regions | Region failure | ~70–150 ms (majority round trip across regions) | Fast only at the leader |
+| 5 replicas: 2 + 2 + 1 across regions, leader in the home region | Region failure | ~majority round trip to the nearest region | Fast with follower reads |
+
+KiteKV chooses **per data type** ([multi-region](/distributed-systems/multi-region-and-geo-distribution)):
+
+- **User sessions:** "regional" tables, replicas in the user's home region only. Fast; survives zone failures; a region outage logs those users out (acceptable).
+- **Account metadata:** replicas across 3 regions, **leader pinned to the user's home region** (via the placement service), so writes need one cross-region round trip to the nearest other region.
+- **Reference data** (currency tables, rarely written): replicas everywhere with **follower reads** at a slightly stale timestamp (`AS OF 5 seconds ago`), so every region reads locally with no coordination.
+
+This is the [PACELC](/distributed-systems/cap-and-pacelc) trade-off chosen deliberately per table, rather than once for the whole system.
+
+## An alternative path: Dynamo-style KiteKV
+
+At Stage 3, a different product might choose differently. Suppose the store is for **shopping carts and user activity**, where availability matters more than linearizability. Then:
+
+- **Consistent hashing** with vnodes places each key on N = 3 nodes ([consistent hashing](/distributed-systems/consistent-hashing-and-data-placement)).
+- **Quorums** (W = 2, R = 2, or `LOCAL_QUORUM` per region) instead of a leader ([quorums](/distributed-systems/quorums-and-leaderless-replication)).
+- **Version vectors** or CRDTs for concurrent updates; **hinted handoff, read repair and Merkle-tree anti-entropy** for convergence ([anti-entropy](/distributed-systems/anti-entropy-merkle-trees-and-read-repair)).
+- **Gossip** for membership ([failure detection](/distributed-systems/failure-detection-gossip-and-membership)).
+
+| | Raft + ranges (KiteKV) | Dynamo-style |
+|---|---|---|
+| Consistency | Linearizable, transactions | Eventual / tunable; conflicts to merge |
+| Writes during partition | Majority side only | Both sides |
+| Failover | Leader election (~seconds) | None needed |
+| Range scans | Yes | Only within a partition |
+| Best for | Payments, metadata, anything with invariants | Carts, activity, time series, very high write availability |
+
+Neither is "better"; they serve different promises.
+
+## Operating KiteKV
+
+Running it taught the team as much as building it:
+
+- **Observability:** per-range metrics (QPS, size, leader location, Raft log lag), per-node fsync latency, commit latency histograms. Slow fsync on one disk shows up as high p99 commit latency for every range it leads.
+- **Tail latency:** reads use **follower reads** when staleness is allowed; scans fan out across ranges with deadlines; slow nodes lose leaderships automatically ([tail latency](/distributed-systems/tail-latency-and-performance-at-scale)).
+- **Overload protection:** per-tenant admission control, bounded proposal queues, and clients with retry budgets, after a retry storm during a node restart caused a 20-minute brownout ([cascading failures](/distributed-systems/cascading-failures-and-metastability)).
+- **Upgrades:** rolling, one node at a time, transferring leaderships away first; new log entry formats gated behind a cluster version that's bumped only when every node runs the new code.
+- **Backups:** consistent snapshots at an HLC timestamp across all ranges, stored in object storage; restores tested monthly.
+
+## Testing it
+
+The team's test pyramid ([testing distributed systems](/distributed-systems/testing-and-verifying-distributed-systems)):
+
+<Steps>
+
+1. **Unit and property tests** for the state machine and range-split logic.
+2. **Deterministic simulation:** run the whole cluster in one process with a fake network, disk and clock driven by a seeded random generator; inject drops, delays, crashes and partitions; replay any failing seed exactly (FoundationDB's approach).
+3. **Model checking** of the transaction protocol in TLA+.
+4. **Jepsen-style tests:** a real cluster with partitions, clock skew and kills while clients record operations; a checker (such as Elle or Knossos) verifies the history is linearizable / serializable.
+5. **Chaos in staging and production:** kill nodes and zones on a schedule; game days for region failover.
+
+</Steps>
+
+The single most valuable test found a bug where a range split racing with a leadership transfer let a stale leader serve a read for 200 ms: invisible in unit tests, found by simulation in hours.
+
+## Lessons from the journey
+
+| Stage | Problem solved | Idea used | New problem it created |
+|---|---|---|---|
+| 1 | Crashes losing data | WAL, snapshots | Single machine = downtime |
+| 2 | Machine failure | Primary-backup | Lost writes, split brain |
+| 3 | Safe failover | Raft consensus | One group caps size and throughput |
+| 4 | Scale | Ranges, multi-Raft, placement service, epochs | Multi-key atomicity |
+| 5 | Atomic multi-key updates | 2PC over Raft groups, HLC | Global latency |
+| 6 | Global users, region failure | Per-table placement, follower reads | Operational complexity |
+
+Each step was justified by a concrete failure, and each brought new costs. That is distributed-systems engineering in one table: **add only the distribution you need, and know what it costs.**
+
+<Interview>
+<QA q="Design a distributed key-value store." level="hard">
+Clarify consistency and availability needs first. For strong consistency: partition keys into ranges (or hash partitions), replicate each with a Raft group across zones, keep a consensus-backed placement map with epochs that clients cache, split and move ranges for balance, use read-index or leases for linearizable reads, client IDs and sequence numbers for idempotent retries, and 2PC over Raft groups for multi-key transactions. For high availability over consistency: consistent hashing, N/W/R quorums, version vectors or CRDTs, hinted handoff, read repair and Merkle-tree anti-entropy, with gossip membership. Discuss failure scenarios, hot keys, multi-region placement and testing.
+</QA>
+<QA q="Why not just use primary-backup replication with automatic failover?" level="medium">
+With async replication, failover loses recently acknowledged writes; without fencing, a partitioned old primary and a newly promoted backup can both accept writes (split brain); and naive health-check-based failover flaps under GC pauses or load. Fixing all three properly means majority-based commits, terms or epochs and safe elections, which is consensus.
+</QA>
+<QA q="How do clients find the right range after splits and moves?" level="medium">
+They cache a range map from the placement service. Every range has an epoch that changes on split or membership change; nodes reject requests with a mismatched epoch or keys outside their range and return a hint. The client invalidates its cache entry, refreshes, and retries, so stale routing causes a retry, never a wrong write.
+</QA>
+<QA q="How would you make a 2PC coordinator not a single point of failure?" level="hard">
+Store the transaction's state in a replicated record (a key in one of the participating Raft groups) so the commit decision is a single consensus write and survives any minority failure. Participants hold provisional intents that point to the record; anyone encountering an intent can check or resolve it. This is the approach of Percolator, CockroachDB and TiKV.
+</QA>
+</Interview>
+
+<KeyPoints>
+- Start simple: one node with a WAL and snapshots is durable but not available.
+- Primary-backup adds availability but brings lost writes, split brain and flapping; consensus fixes them properly.
+- One Raft group caps throughput and size; partition into ranges, each its own Raft group, with a consensus-backed placement service.
+- Epochs on ranges make stale client routing safe; split ranges through the log and move replicas with learners.
+- Cross-range atomicity needs 2PC over replicated participants with a transaction record as the commit point.
+- Multi-region is a per-dataset choice of placement, leader location and follower reads.
+- A Dynamo-style design is the right answer when availability beats consistency.
+- Test with deterministic simulation, Jepsen-style checking and chaos.
+</KeyPoints>

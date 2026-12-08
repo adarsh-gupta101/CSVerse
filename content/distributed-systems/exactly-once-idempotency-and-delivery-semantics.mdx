@@ -1,134 +1,306 @@
 ---
-title: Delivery Semantics, Idempotency & "Exactly-Once"
-description: At-most-once, at-least-once and effectively-once processing — why exactly-once delivery is impossible but exactly-once effects are achievable, idempotency keys, deduplication, the transactional outbox and inbox, Kafka transactions, and end-to-end design.
-difficulty: advanced
-tags: [exactly once, at least once, idempotency, deduplication, outbox pattern, kafka transactions, retries, message delivery]
+title: "Exactly-Once, Idempotency & Delivery Semantics"
+description: "How to make operations happen exactly once in effect when messages can be lost, duplicated and retried, with analogies, crash-point walk-throughs and code: at-most-once, at-least-once and exactly-once explained, why exactly-once delivery is impossible, idempotent operations, idempotency keys with concurrency handling in Python, Java and TypeScript, consumer deduplication and the inbox, the transactional outbox, Kafka's idempotent producer and transactions, Flink's two-phase-commit sinks, ordering and versions, the end-to-end argument, and a design checklist."
+difficulty: intermediate
+tags: [exactly once, idempotency, at least once, idempotency key, transactional outbox, inbox pattern, kafka transactions, deduplication]
 ---
 
-Networks drop, duplicate and delay messages, and senders crash after doing work but before recording it. Every distributed interaction must choose what happens when a request's outcome is **unknown**.
+Networks drop, duplicate and delay messages, and processes crash after doing work but before recording that they did it. So every interaction between machines has to decide: **what happens when we don't know whether something happened?**
 
-## The three semantics
+## An analogy: paying a bill by post
 
-| Semantics | How | Risk |
-|---|---|---|
-| **At-most-once** | send once, never retry | message lost |
-| **At-least-once** | retry until acknowledged | duplicates |
-| **Exactly-once** (effectively-once) | at-least-once delivery + idempotent or deduplicated processing | complexity |
+You post a cheque to pay your electricity bill and hear nothing.
 
-**Exactly-once delivery** over an unreliable network is impossible: it is the Two Generals problem. If an acknowledgement is lost, the sender cannot know whether the receiver processed the message. What we build is **exactly-once processing (effect)**: the message may arrive many times, but its effect is applied once.
+- **At-most-once:** you never send another cheque. If the first was lost, the bill stays unpaid.
+- **At-least-once:** you keep sending cheques until you get a receipt. The bill will be paid, possibly **twice**.
+- **Exactly-once (in effect):** you keep sending, but every cheque says "Payment for invoice #7781". The company pays attention to the invoice number and ignores duplicates. Paid once, no matter how many cheques arrive.
+
+The invoice number is an **idempotency key**. Most of this lesson is about where to put that number and how to check it reliably.
+
+## The three delivery semantics
+
+| Semantics | How it's achieved | Risk | Good for |
+|---|---|---|---|
+| **At-most-once** | Send once, never retry | Messages lost | Metrics samples, logs you can afford to lose, live video frames |
+| **At-least-once** | Retry until acknowledged | Duplicates | The default for queues and RPC with retries |
+| **Exactly-once (effectively-once)** | At-least-once delivery **plus** idempotent or deduplicated processing | Complexity | Payments, orders, inventory, anything with money or counts |
+
+**Exactly-once delivery** over an unreliable network is impossible; it's the [two generals problem](/distributed-systems/why-distributed-is-hard). If an acknowledgement is lost, the sender can't know whether the receiver processed the message. What we build is **exactly-once processing** or **effect**: the message may arrive several times, but its **effect** is applied once.
 
 ## Why retries create duplicates
 
 ```
-client -> POST /payments (charge $50)
-server charges card, commits, response lost (timeout)
-client retries -> server charges again -> customer billed twice
+1. Client → POST /payments {amount: 50}
+2. Server charges the card, commits to its database
+3. Server's response is lost (load balancer restart)
+4. Client times out → retries the POST
+5. Server charges the card again → customer billed twice
 ```
 
-Timeouts make the client's knowledge ambiguous. The fix is never "don't retry", because retries are essential for reliability ([Reliability Patterns](/system-design/reliability-patterns)). The fix is to make retries **safe**.
+The fix is **never** "don't retry"; retries are essential for reliability ([RPC, timeouts and retries](/distributed-systems/rpc-timeouts-retries-and-backpressure)). The fix is to make retries **safe**.
 
 ## Idempotency
 
-An operation is **idempotent** if applying it many times has the same effect as applying it once.
+An operation is **idempotent** if doing it many times has the same effect as doing it once.
 
-- Naturally idempotent: `SET balance = 100`, `DELETE item 7`, HTTP `PUT` and `DELETE` semantics, "mark order shipped".
-- Not idempotent: `balance += 50`, "append row", HTTP `POST` creating a resource.
+| Naturally idempotent | Not idempotent |
+|---|---|
+| `SET balance = 100` | `balance = balance + 50` |
+| `DELETE item 7` | `INSERT a new row` |
+| "Mark order 42 as shipped" | "Ship order 42" (triggers a courier each time) |
+| HTTP `PUT` / `DELETE` (by design) | HTTP `POST` creating a resource |
+| Upsert by natural key | Append to a list |
 
-### Idempotency keys
+Prefer designing operations to be naturally idempotent: **state** ("set status to PAID") rather than **deltas** ("add a payment"), and upserts keyed by a natural ID. When that's impossible, use idempotency keys.
 
-The client generates a unique key, such as a UUID, per logical operation and sends it with every retry. Stripe, Adyen and PayPal do this.
+## Idempotency keys
+
+The **client** generates a unique key (a UUID) once per **logical operation** and sends it with every retry. Stripe, Adyen, PayPal and most payment APIs work this way.
 
 ```
 POST /payments
-Idempotency-Key: 6f1c2...e9
+Idempotency-Key: 6f1c2a4e-8b0d-4c5e-9f31-2b7d0e9a11e9
 ```
 
-Server:
+The server's algorithm:
 
-1. Within one transaction, insert the key into an `idempotency_keys` table with a unique constraint, together with the business write.
-2. If the key already exists, return the **stored response** instead of re-executing.
-3. Handle the in-progress case: a concurrent duplicate sees a "processing" row and waits or returns 409.
-4. Expire keys after a retention window, such as 24 hours to 7 days.
+<Steps>
 
-```sql
-BEGIN;
-INSERT INTO idempotency_keys(key, request_hash, status) VALUES (:k, :h, 'processing');  -- unique violation => duplicate
-INSERT INTO payments(...) VALUES (...);
-UPDATE idempotency_keys SET status='done', response=:resp WHERE key=:k;
-COMMIT;
+1. In **one database transaction**, insert the key into an `idempotency_keys` table (unique constraint) along with the business write.
+2. If the insert hits a **duplicate**, don't re-execute: return the **stored response**.
+3. Handle **concurrent** duplicates: a second request arriving while the first is still processing sees a `processing` row and waits or gets `409 Conflict`.
+4. Store a **hash of the request body** and reject reuse of a key with different parameters (`422`).
+5. **Expire** keys after a retention window (24 hours to 7 days) longer than any client's retry period.
+
+</Steps>
+
+<CodeTabs>
+
+```python
+# FastAPI + PostgreSQL (psycopg)
+import hashlib, json
+from fastapi import FastAPI, Header, HTTPException
+
+app = FastAPI()
+
+@app.post("/payments")
+def create_payment(body: dict, idempotency_key: str = Header(...)):
+    req_hash = hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
+    with db.transaction() as tx:
+        row = tx.fetchone(
+            """INSERT INTO idempotency_keys(key, request_hash, status)
+               VALUES (%s, %s, 'processing')
+               ON CONFLICT (key) DO NOTHING
+               RETURNING key""", (idempotency_key, req_hash))
+        if row is None:                                    # duplicate key
+            existing = tx.fetchone("SELECT request_hash, status, response FROM idempotency_keys WHERE key=%s",
+                                   (idempotency_key,))
+            if existing.request_hash != req_hash:
+                raise HTTPException(422, "Idempotency-Key reused with a different request")
+            if existing.status == "processing":
+                raise HTTPException(409, "Request with this key is still in progress")
+            return json.loads(existing.response)           # replay the original answer
+
+        payment = tx.fetchone("INSERT INTO payments(amount, status) VALUES (%s, 'captured') RETURNING id, amount, status",
+                              (body["amount"],))
+        response = {"id": payment.id, "amount": payment.amount, "status": payment.status}
+        tx.execute("UPDATE idempotency_keys SET status='done', response=%s WHERE key=%s",
+                   (json.dumps(response), idempotency_key))
+        return response
 ```
 
-Store a hash of the request body, and reject reuse of a key with different parameters.
+```java
+// Spring: the unique constraint on idempotency_keys.key does the real work
+@Transactional
+public PaymentResponse createPayment(String key, PaymentRequest req) {
+    String hash = DigestUtils.sha256Hex(json(req));
+    int inserted = jdbc.update(
+        "INSERT INTO idempotency_keys(key, request_hash, status) VALUES (?, ?, 'processing') ON CONFLICT (key) DO NOTHING",
+        key, hash);
+    if (inserted == 0) {
+        IdemRow row = idemRepo.find(key);
+        if (!row.requestHash().equals(hash)) throw new UnprocessableEntity("key reused with different body");
+        if (row.status().equals("processing")) throw new Conflict("still in progress");
+        return fromJson(row.response());
+    }
+    Payment p = payments.save(Payment.captured(req.amount()));
+    PaymentResponse resp = PaymentResponse.of(p);
+    jdbc.update("UPDATE idempotency_keys SET status='done', response=? WHERE key=?", json(resp), key);
+    return resp;
+}
+```
+
+```typescript
+// Client side: generate the key ONCE per user action, reuse it on every retry
+async function pay(amount: number) {
+  const key = crypto.randomUUID();                  // not inside the retry loop!
+  return callWithRetries(() =>
+    fetch("/payments", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Idempotency-Key": key },
+      body: JSON.stringify({ amount }),
+    }).then((r) => (r.ok ? r.json() : Promise.reject(r)))
+  );
+}
+```
+
+</CodeTabs>
+
+The most common bug is generating a **new** key on each retry, which defeats the whole mechanism.
+
+### External calls inside an idempotent operation
+
+If the payment handler calls a card network, the card network must also be protected: pass **your** idempotency key (or a derived one) to the provider. Otherwise a crash between "card charged" and "our transaction committed" leads to a retry that charges again. Every hop must be idempotent, end to end.
 
 ## Deduplication in consumers
 
-Message brokers mostly give **at-least-once** delivery: a consumer may crash after processing but before acknowledging ([Message Queues](/system-design/message-queues)). Consumers must dedupe:
+Most message brokers deliver **at least once**: a consumer can crash after processing a message but before acknowledging it, and the broker redelivers it ([message queues](/system-design/message-queues)).
 
-- **Processed-message table (inbox)**: record message IDs in the same transaction as the side effect, and skip IDs already seen.
-- **Natural keys and upserts**: `INSERT ... ON CONFLICT DO NOTHING`, writing state rather than deltas.
-- **Version or sequence checks**: apply an event only if its sequence number is greater than the last applied one for that entity.
-- **Bloom filters or TTL caches** to drop most duplicates cheaply, backed by a durable check for correctness.
+| Crash point | Result without dedup |
+|---|---|
+| Before processing | Redelivered, processed once ✅ |
+| After processing, before ack | Redelivered, **processed twice** ❌ |
+| After ack, before processing finished (auto-ack too early) | **Lost** ❌ |
+
+So: acknowledge **after** processing (at-least-once), and make processing idempotent. Techniques:
+
+- **Inbox / processed-messages table:** record each message ID in the **same transaction** as the side effect; skip IDs already recorded.
+- **Natural keys and upserts:** `INSERT … ON CONFLICT DO NOTHING`; write state, not deltas.
+- **Version checks:** apply an event only if its sequence number is greater than the last applied one for that entity.
+- **Fast filters:** a Bloom filter or TTL cache drops most duplicates cheaply, backed by the durable check for correctness.
+
+```python
+def handle_order_paid(msg):
+    with db.transaction() as tx:
+        inserted = tx.execute(
+            "INSERT INTO inbox(message_id, consumer) VALUES (%s, 'shipping') ON CONFLICT DO NOTHING",
+            (msg.id,)).rowcount
+        if inserted == 0:
+            return                                   # already processed: do nothing
+        tx.execute("INSERT INTO shipments(order_id, status) VALUES (%s, 'pending')", (msg.order_id,))
+    msg.ack()                                        # ack only after the transaction committed
+```
 
 ## The dual-write problem and the transactional outbox
 
-A service must update its database **and** publish an event. Doing both separately fails:
+A service often needs to update its database **and** publish an event ("order paid"). Two separate operations can't be atomic:
 
-- Commit the DB, then crash before publishing: the event is lost.
-- Publish first, then fail the DB commit: a phantom event.
+- Commit the database, then crash before publishing: the event is **lost**; downstream never ships the order.
+- Publish first, then the database commit fails: a **phantom** event for an order that was never paid.
 
-**Transactional outbox**: write the business change and an `outbox` row in the **same local transaction**. A relay process (a poller, or CDC such as Debezium tailing the WAL) publishes outbox rows to the broker and marks them sent. The relay is at-least-once, so consumers dedupe by event ID.
+The **transactional outbox**: write the business change **and** an `outbox` row in the **same local transaction**. A separate **relay** publishes outbox rows to the broker and marks them sent.
 
+<BoxDiagram width={720} height={200} nodes={[
+  {id:"s",label:"Order service",sub:"one local transaction",x:120,y:100,w:180,h:56,tone:"violet"},
+  {id:"db",label:"Database",sub:"orders + outbox",x:340,y:100,w:160,h:56,tone:"slate",shape:"db"},
+  {id:"r",label:"Relay / CDC",sub:"Debezium or poller",x:530,y:100,w:150,h:56,tone:"amber"},
+  {id:"k",label:"Kafka",x:670,y:100,w:80,h:44,tone:"emerald"}
+]} edges={[{from:"s",to:"db",label:"write both"},{from:"db",to:"r",label:"read new rows"},{from:"r",to:"k",label:"publish"}]} />
+
+```sql
+BEGIN;
+UPDATE orders SET status = 'PAID' WHERE id = 42;
+INSERT INTO outbox(id, topic, key, payload)
+VALUES (gen_random_uuid(), 'orders', '42', '{"type":"OrderPaid","orderId":42}');
+COMMIT;
 ```
-BEGIN; UPDATE orders SET status='paid'; INSERT INTO outbox(id, topic, payload) VALUES (...); COMMIT;
-relay: SELECT * FROM outbox WHERE sent=false -> publish -> UPDATE sent=true
-```
 
-The **inbox** pattern is the mirror image on the consumer side. Together they give effectively-once processing across services. Sagas build on them for multi-service workflows ([Distributed Transactions](/distributed-systems/distributed-transactions)).
+The relay is itself at-least-once (it may publish and crash before marking the row sent), so **consumers dedupe by event ID** using the inbox. Outbox + inbox together give effectively-once processing across services. CDC-based relays (Debezium reading the WAL) avoid polling and preserve commit order.
 
 ## Kafka's exactly-once semantics
 
-- **Idempotent producer** (`enable.idempotence=true`, default since Kafka 3.0): each producer has an ID, and each partition gets sequence numbers, so brokers drop duplicate retries.
-- **Transactions**: a producer atomically writes to several partitions **and** commits consumer offsets (`sendOffsetsToTransaction`). Consumers with `isolation.level=read_committed` see only committed data.
-- The result is **exactly-once for read-process-write pipelines within Kafka**, which Kafka Streams enables with `processing.guarantee=exactly_once_v2`.
-- Side effects **outside** Kafka (sending emails, calling APIs, writing to another DB) are not covered. They still need idempotency or an outbox.
+Kafka offers exactly-once **within Kafka**:
 
-Flink achieves end-to-end exactly-once with **checkpoints** (consistent snapshots, see [Distributed Snapshots](/distributed-systems/distributed-snapshots-and-global-state)) plus transactional or idempotent sinks using two-phase commit ([Stream Processing](/distributed-systems/stream-processing)).
+- **Idempotent producer** (`enable.idempotence=true`, the default since Kafka 3.0): the broker assigns each producer an ID, and each message carries a per-partition sequence number. A retried send with a sequence the broker has already written is dropped.
+- **Transactions:** a producer atomically writes to several partitions **and** commits its consumer offsets. Consumers with `isolation.level=read_committed` see only committed data.
+
+```java
+producer.initTransactions();
+while (true) {
+    ConsumerRecords<String, Order> records = consumer.poll(Duration.ofMillis(200));
+    if (records.isEmpty()) continue;
+    producer.beginTransaction();
+    try {
+        for (var rec : records) {
+            producer.send(new ProducerRecord<>("invoices", rec.key(), toInvoice(rec.value())));
+        }
+        producer.sendOffsetsToTransaction(currentOffsets(records), consumer.groupMetadata());
+        producer.commitTransaction();          // outputs + input offsets commit atomically
+    } catch (ProducerFencedException e) {
+        producer.close(); throw e;             // a newer instance with the same transactional.id took over
+    } catch (KafkaException e) {
+        producer.abortTransaction();           // nothing visible; records will be re-polled
+        resetToLastCommitted(consumer);
+    }
+}
+```
+
+Note `ProducerFencedException`: the `transactional.id` carries an **epoch**, so a zombie instance that comes back after a newer one started is fenced off, the [generation clock](/distributed-systems/patterns-of-distributed-systems) pattern.
+
+Kafka Streams enables all of this with `processing.guarantee=exactly_once_v2`. See [Kafka delivery guarantees](/distributed-systems/kafka-producers-consumers-and-delivery-guarantees).
+
+**What it doesn't cover:** side effects **outside** Kafka. If the loop above also sends an email, an aborted and retried transaction sends it again. External effects still need idempotency (a "sent" record keyed by message ID, or a provider-side idempotency key).
+
+## Flink: exactly-once end to end
+
+Apache Flink takes periodic **checkpoints**: consistent snapshots of every operator's state and the source offsets ([distributed snapshots](/distributed-systems/distributed-snapshots-and-global-state)). On failure, it restores the last checkpoint and replays from those offsets, so **state** is exactly-once.
+
+For **outputs**, Flink uses **two-phase-commit sinks**: writes made between checkpoints go into a pending transaction (a Kafka transaction, a temporary file); when the checkpoint completes, the sink commits them; on failure, they're aborted. Alternatively, **idempotent sinks** (upserts by key) make replayed writes harmless. See [stream processing](/distributed-systems/stream-processing).
 
 ## Ordering interacts with duplicates
 
-- Retries can reorder messages. Kafka keeps order per partition with idempotent producers (with `max.in.flight.requests.per.connection ≤ 5`).
-- Consumers may see "update v2" before "update v1" in other systems. Include versions and ignore older ones.
-- Commutative operations (CRDT counters, sets) tolerate reordering ([CRDTs](/distributed-systems/crdts-and-eventual-consistency)).
+- Retries can **reorder** messages. Kafka preserves per-partition order for idempotent producers with up to 5 in-flight requests.
+- In other systems, "update v2" can arrive before "update v1". Include a **version** or sequence number and ignore anything older than what you've applied.
+- **Commutative** operations (CRDT counters and sets) tolerate both duplicates and reordering ([CRDTs](/distributed-systems/crdts-and-eventual-consistency)).
 
-## End-to-end argument
+```sql
+-- Apply an event only if it's newer than what we have
+UPDATE product_view SET price = :price, version = :version
+WHERE product_id = :id AND version < :version;
+```
 
-Saltzer, Reed and Clark: reliability guarantees in lower layers (TCP, broker exactly-once) cannot replace an **end-to-end check** at the application level. TCP dedupes packets, but not your user's double click. Put the idempotency key in the request from the **originating client**, and carry it through every hop.
+## The end-to-end argument
+
+Saltzer, Reed and Clark (1984): guarantees provided by lower layers (TCP's reliable delivery, a broker's exactly-once) **can't replace** a check at the application's ends. TCP removes duplicate packets, but not your user's double-click or the mobile app's retry after switching from Wi-Fi to 4G. So:
+
+- Generate the idempotency key at the **true origin** of the intent (the client or UI).
+- **Carry it through every hop**: API → service → queue → consumer → external provider.
+- Check it where the **effect** happens.
 
 ## Design checklist
 
 - Classify each operation: naturally idempotent, or needing a key.
-- Generate idempotency keys at the origin (client or UI), persist them with the effect atomically, and return stored results for duplicates.
-- Use the outbox for DB-plus-event writes and the inbox or dedupe tables for consumers.
+- Generate idempotency keys at the origin, once per logical operation; store them atomically with the effect; replay stored responses.
+- Handle concurrent duplicates and mismatched bodies; expire keys after the retry horizon.
+- Use the outbox for "database + event" and the inbox (or upserts, or version checks) in consumers.
 - Retry with exponential backoff and jitter, cap retries, and send poison messages to a dead-letter queue.
-- Make external side effects idempotent too: payment providers accept idempotency keys, and email sends are recorded before sending.
-- Test failure points: crash after commit but before ack, duplicate delivery and reordering ([Testing Distributed Systems](/distributed-systems/testing-and-verifying-distributed-systems)).
-
-<KeyPoints>
-- Exactly-once delivery is impossible over unreliable networks; exactly-once effect is at-least-once delivery plus idempotent or deduplicated processing.
-- Idempotency keys generated by the client and stored atomically with the effect make retries safe.
-- The transactional outbox solves the dual-write problem; the inbox or a processed-ID table dedupes consumers.
-- Kafka idempotent producers and transactions give exactly-once inside Kafka; external side effects still need idempotency.
-- Apply the end-to-end argument: carry the deduplication identity from the original request.
-</KeyPoints>
+- Make external side effects idempotent too: pass keys to payment providers; record emails before sending.
+- Test the crash points: after commit but before ack, duplicate delivery, reordering ([testing distributed systems](/distributed-systems/testing-and-verifying-distributed-systems)).
 
 <Interview>
+<QA q="Is exactly-once delivery possible?" level="medium">
+Not over an unreliable network: when an acknowledgement is lost, the sender can't know whether the message was processed, so it must either risk loss or risk duplicates. What systems provide is exactly-once effect: at-least-once delivery combined with idempotent processing or deduplication, so duplicates have no additional effect.
+</QA>
 <QA q="How do you make a payment API safe to retry?" level="medium">
-Require an idempotency key per logical payment. In one transaction, insert the key (unique constraint) and perform the charge record. On a duplicate key, return the stored response. Handle concurrent in-flight duplicates, validate that the request body matches, expire keys after a window, and pass the key to the payment provider too.
+Require a client-generated idempotency key per logical payment. In one transaction, insert the key with a unique constraint and record the payment; on a duplicate key, return the stored response. Handle concurrent in-flight duplicates, reject key reuse with a different body, expire keys after a window, and pass a key to the payment provider so the external charge is idempotent too.
 </QA>
 <QA q="What is the transactional outbox pattern?" level="medium">
-Instead of writing to the database and publishing to a broker separately, the service writes the event into an outbox table in the same local transaction as the business change. A relay (poller or CDC) publishes outbox rows to the broker. This guarantees the event is published if and only if the change committed, with at-least-once delivery that consumers dedupe.
+Instead of writing to the database and publishing to a broker separately, the service writes the event into an outbox table in the same local transaction as the business change. A relay (poller or CDC) publishes outbox rows to the broker. The event is published if and only if the change committed, with at-least-once delivery that consumers deduplicate.
 </QA>
 <QA q="Does Kafka's exactly-once guarantee that an email is sent only once?" level="hard">
-No. Kafka transactions make reads, writes and offset commits atomic within Kafka. An email or external API call made during processing can be repeated if the transaction aborts and retries, so the side effect needs its own idempotency, such as a sent-record keyed by message ID.
+No. Kafka transactions make writes to Kafka and consumer offset commits atomic. An email or external API call during processing can repeat if the transaction aborts and the records are reprocessed, so the side effect needs its own idempotency, such as a sent-record keyed by message ID or a provider idempotency key.
+</QA>
+<QA q="When should a consumer acknowledge a message?" level="easy">
+After the processing's effects are durably committed, giving at-least-once semantics; acknowledging before processing risks losing the message if the consumer crashes. Because redelivery is then possible, processing must be idempotent, typically by recording the message ID in the same transaction as the effect.
 </QA>
 </Interview>
+
+<KeyPoints>
+- Exactly-once delivery is impossible; exactly-once effect is at-least-once delivery plus idempotent or deduplicated processing.
+- Prefer naturally idempotent operations (set state, upsert by key) over deltas.
+- Idempotency keys generated once at the origin and stored atomically with the effect make retries safe.
+- Acknowledge after processing and dedupe in consumers with an inbox, upserts or version checks.
+- The transactional outbox solves the dual-write problem.
+- Kafka's idempotent producer and transactions give exactly-once within Kafka; Flink adds checkpoints and two-phase-commit sinks; external side effects still need their own idempotency.
+- Carry the deduplication identity end to end.
+</KeyPoints>
