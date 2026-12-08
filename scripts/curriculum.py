@@ -162,15 +162,17 @@ track("networks", "Computer Networks", "From cables to HTTP/3: how data crosses 
   ("Operations & Interviews", ["network-security-basics", "network-tools", "packet-analysis-with-tcpdump-and-wireshark", "network-troubleshooting-scenarios-lab", "networking-interview-questions"]),
 ])
 
-track("databases", "Databases", "SQL, indexing, transactions, isolation, NoSQL, replication and sharding.",
-  "Relational databases from the ground up — the relational model, SQL from basics to window functions, normalisation, B+tree indexes, transactions and isolation levels, MVCC, query planning — and then NoSQL, replication and sharding.",
+track("databases", "Databases", "SQL, data modelling, indexing, transactions, internals, NoSQL, replication and sharding.",
+  "Databases end to end, explained simply with analogies and one running bookshop example: what a database is and the relational model, data modelling and normalisation, SQL from the basics through data types and constraints, joins, aggregation, subqueries and recursive CTEs, window functions, views, procedures and triggers, and JSON; how databases work inside, from storage engines and write-ahead logging to indexes, query planning and MVCC; transactions, isolation levels, concurrency control, locking and deadlocks; using databases well from applications with connection pooling, ORMs, security and safe migrations; replication, partitioning and sharding; Redis, MongoDB, Cassandra, graph, time-series, search and vector databases, and columnar warehouses; and an end-to-end e-commerce database case study with interview questions.",
   "database", "#eab308", "Systems", 10, [
-  ("Relational Model & SQL", ["relational-model", "sql-basics", "sql-joins", "sql-advanced", "normalization", "sql-interview-patterns-and-practice", "data-modeling-and-schema-design"]),
-  ("Internals", ["storage-engines", "indexing", "query-processing", "query-optimization-and-explain", "mvcc-and-postgres-internals"]),
-  ("Transactions", ["transactions-and-acid", "isolation-levels", "concurrency-control"]),
-  ("Beyond a Single Node", ["nosql-databases", "replication", "sharding-and-partitioning", "backups-recovery-and-schema-migrations"]),
-  ("Specific Databases in Depth", ["redis-in-depth", "mongodb-and-document-databases", "cassandra-and-wide-column-stores", "graph-time-series-and-search-databases", "olap-columnar-storage-and-data-warehouses"]),
-  ("Interview Prep", ["database-interview-questions"]),
+  ("Foundations", ["what-is-a-database", "relational-model", "data-modeling-and-schema-design", "normalization"]),
+  ("SQL", ["sql-basics", "sql-data-types-and-constraints", "sql-joins", "sql-aggregation-and-grouping", "sql-advanced", "sql-window-functions", "views-stored-procedures-and-triggers", "json-and-semi-structured-data-in-sql", "sql-interview-patterns-and-practice"]),
+  ("Internals", ["storage-engines", "write-ahead-logging-and-crash-recovery", "indexing", "query-processing", "query-optimization-and-explain", "mvcc-and-postgres-internals"]),
+  ("Transactions", ["transactions-and-acid", "isolation-levels", "concurrency-control", "locking-and-deadlocks"]),
+  ("Databases in Applications", ["connection-pooling-orms-and-the-n-plus-1-problem", "database-security-and-access-control", "backups-recovery-and-schema-migrations"]),
+  ("Beyond a Single Node", ["replication", "sharding-and-partitioning", "nosql-databases"]),
+  ("Specific Databases in Depth", ["redis-in-depth", "mongodb-and-document-databases", "cassandra-and-wide-column-stores", "graph-time-series-and-search-databases", "vector-databases-and-embeddings", "olap-columnar-storage-and-data-warehouses"]),
+  ("Practice & Interview Prep", ["case-study-designing-an-ecommerce-database", "database-interview-questions"]),
 ])
 
 track("distributed-systems", "Distributed Systems", "Consistency, consensus, clocks and failure in systems of many machines.",

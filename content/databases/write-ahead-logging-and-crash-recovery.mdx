@@ -1,0 +1,231 @@
+---
+title: Write-Ahead Logging & Crash Recovery
+description: "How databases keep committed data safe through power cuts and crashes, explained with analogies: the durability problem, the write-ahead rule, what a log record contains, LSNs, commit and fsync, group commit, checkpoints, the ARIES recovery algorithm (analysis, redo, undo, CLRs), steal/no-force buffer policies, torn pages and full-page writes, and everything else the WAL powers: replication, point-in-time recovery and change data capture. With PostgreSQL and InnoDB settings."
+difficulty: advanced
+tags: [wal, write-ahead log, crash recovery, aries, checkpoint, fsync, durability, redo log, undo log, lsn, group commit, pitr, cdc]
+---
+
+A database tells you "committed" and you trust that the order exists. One millisecond later, the power goes out. When the server restarts, that order **must** still be there, and an order that was half-written but never committed must **not** be.
+
+That's the **D** (durability) and part of the **A** (atomicity) in [ACID](/databases/transactions-and-acid). Almost every serious database achieves it the same way: a **write-ahead log (WAL)**.
+
+**Analogy:** a shopkeeper keeps a **ledger** by the till. Before moving any stock or money, they write a line: "Sold 2 × Dune to Priya, ₹998". The shelves and cash box (the data pages) might be tidied later. If the shop floods mid-day, the ledger (kept in a waterproof box) tells them exactly what happened, so they can redo the sales that were completed and reverse any that were half-done.
+
+## The problem: pages are slow, crashes are sudden
+
+Data lives in 8–16 KB [pages](/databases/storage-engines) cached in the buffer pool. A transaction that adds an order might modify:
+
+- a page of `orders`, two pages of `order_items`, a page of `books` (stock)
+- pages of five or six indexes
+
+Writing all of those pages to disk at commit would be:
+
+- **Slow:** a dozen random writes per transaction.
+- **Not atomic:** a crash after writing 4 of 12 pages leaves the database corrupt, with an order but no items, or stock reduced with no order.
+
+## The write-ahead rule
+
+> **Before a modified data page is written to disk, the log records describing that modification must already be on disk. And a transaction is committed only once its commit record is on disk.**
+
+<Steps>
+1. The transaction changes pages **in the buffer pool** only (fast, in memory) and appends a **log record** for each change to the in-memory WAL buffer.
+2. At `COMMIT`, the engine appends a commit record and **flushes the WAL to disk** (`fsync`). This is one **sequential** write.
+3. Only after the fsync returns does the client hear "committed".
+4. Dirty data pages are written back **later**, whenever convenient (background writer, checkpoints, eviction).
+</Steps>
+
+Because the log is append-only, the commit cost is one sequential write, no matter how many pages the transaction touched. The real page writes happen later and get batched.
+
+## What's in a log record
+
+Each record gets a **Log Sequence Number (LSN)**: its position in the log, always increasing.
+
+| Field | Example |
+|---|---|
+| LSN | 0/16B3F28 |
+| Transaction id | 7841 |
+| Page id | orders, page 912 |
+| Type | INSERT / UPDATE / DELETE / COMMIT / ABORT / CHECKPOINT |
+| **Redo** information | "insert this tuple at slot 14" (or the after-image) |
+| **Undo** information | "remove slot 14" (or the before-image) |
+| prevLSN | Previous record of the same transaction (a backwards chain) |
+
+Every data page stores **pageLSN**: the LSN of the last change applied to it. That's how recovery knows whether a change already reached the page.
+
+```text
+LSN   txn   record
+100   T1    BEGIN
+110   T1    UPDATE books p7: stock 12 -> 10
+120   T2    BEGIN
+130   T1    INSERT orders p912 slot 14
+140   T2    UPDATE customers p3: city 'Pune' -> 'Mumbai'
+150   T1    COMMIT          <- fsync'd: T1 is durable
+--- crash here: T2 never committed ---
+```
+
+After restart: T1's changes must be present (redo if needed); T2's change must be gone (undo if it reached disk).
+
+## Commit, fsync and group commit
+
+`fsync` is the expensive part: it waits until the storage device confirms the bytes are persistent, typically 0.1–1 ms on a good SSD, several ms on network storage.
+
+**Group commit** amortises it: when many transactions commit at once, the engine flushes all their commit records with **one** fsync. Throughput climbs with concurrency.
+
+Knobs that trade durability for speed:
+
+| Setting | Effect | Risk |
+|---|---|---|
+| PostgreSQL `synchronous_commit = off` | Return before the WAL fsync | Lose the last ~few hundred ms of commits on crash (no corruption) |
+| MySQL `innodb_flush_log_at_trx_commit = 2` | Write to OS at commit, fsync once per second | Lose up to ~1 s on OS crash or power loss |
+| MySQL `innodb_flush_log_at_trx_commit = 0` | Write and fsync once per second | Lose up to ~1 s even on a MySQL crash |
+| `fsync = off` (PostgreSQL) | Never fsync | **Corruption** possible after a crash: never in production |
+
+```sql
+-- PostgreSQL: relax durability for one unimportant transaction only
+BEGIN;
+SET LOCAL synchronous_commit = off;
+INSERT INTO page_views (book_id, viewed_at) VALUES (42, now());
+COMMIT;
+```
+
+Durability also depends on the hardware honouring fsync. Disks with volatile write caches that lie about flushing have caused real data loss; enterprise SSDs have power-loss protection for this reason.
+
+## Buffer policies: steal and force
+
+Two questions decide how hard recovery has to work:
+
+| | Meaning | If yes | If no |
+|---|---|---|---|
+| **Steal** | Can a dirty page of an **uncommitted** transaction be written to disk (e.g. evicted)? | Recovery needs **undo** | Must keep all uncommitted changes in RAM |
+| **Force** | Must all of a transaction's dirty pages be written to disk **at commit**? | No redo needed, but commit is slow | Recovery needs **redo** |
+
+Real engines choose **steal + no-force**: maximum flexibility and speed at runtime, at the price of a recovery that does both **redo and undo**. That's what ARIES handles.
+
+(PostgreSQL is a special case: because of MVCC, an uncommitted tuple on disk is simply invisible, as its transaction is marked aborted in the commit log, so PostgreSQL recovery is **redo-only**. InnoDB uses redo logs plus undo logs.)
+
+## Checkpoints
+
+Without checkpoints, recovery would have to replay the log from the beginning of time. A **checkpoint** bounds the work:
+
+<Steps>
+1. Write a checkpoint-begin record to the WAL.
+2. Flush dirty pages to disk (spread over time to avoid an I/O spike: PostgreSQL's `checkpoint_completion_target`; InnoDB's fuzzy checkpoints flush continuously).
+3. Record where recovery must start (the **redo point**: the oldest change not yet guaranteed to be on disk).
+4. Older WAL segments are no longer needed for crash recovery and can be recycled (or archived).
+</Steps>
+
+The trade-off:
+
+- **Frequent checkpoints:** short recovery, but more page writes (and in PostgreSQL, more full-page images in the WAL).
+- **Infrequent checkpoints:** less I/O, but a longer recovery after a crash.
+
+PostgreSQL: `checkpoint_timeout` (default 5 min) and `max_wal_size`. InnoDB: redo log capacity (`innodb_redo_log_capacity`).
+
+## ARIES: how recovery works
+
+**ARIES** (IBM, 1992) is the recovery algorithm most engines descend from. It runs in three passes:
+
+<Steps>
+1. **Analysis.** Read forward from the last checkpoint. Rebuild the **transaction table** (which transactions were active at the crash) and the **dirty page table** (which pages may have had changes not on disk, and the earliest LSN that dirtied each).
+2. **Redo ("repeat history").** From the earliest LSN in the dirty page table, re-apply **every** logged change, from committed and uncommitted transactions alike, but only where `pageLSN` is less than the record's LSN (otherwise the page already has it). Now the database looks exactly as it did at the moment of the crash.
+3. **Undo.** Roll back every transaction that was still active (no commit record), following each one's prevLSN chain backwards. Each undo step writes a **Compensation Log Record (CLR)**, so if the system crashes **during recovery**, the next recovery doesn't undo the same change twice.
+</Steps>
+
+Applied to the example log above:
+
+| Pass | Action |
+|---|---|
+| Analysis | T1 committed (LSN 150); T2 active. Dirty pages: books p7, orders p912, customers p3 |
+| Redo | Re-apply LSNs 110, 130, 140 to any page whose pageLSN is older |
+| Undo | Roll back T2: restore customers p3 city to 'Pune', write a CLR, write T2 ABORT |
+
+Result: T1's order and stock change exist; T2's change doesn't. **Atomic and durable.**
+
+## Torn pages and full-page writes
+
+A page is 8 KB, but the disk may only guarantee atomic writes of 512 bytes or 4 KB. A crash **mid-page-write** can leave a page half old, half new: a **torn page**. Redo records like "insert at slot 14" can't fix a page whose structure is garbage.
+
+| Engine | Defence |
+|---|---|
+| PostgreSQL | **Full-page writes**: the first time a page is modified after a checkpoint, the WAL stores an image of the whole page. Recovery restores the image and then replays changes. (This is why WAL volume spikes right after checkpoints.) |
+| InnoDB | **Doublewrite buffer**: pages are first written to a doublewrite area, fsynced, then written to their real location. A torn real page is restored from the copy. |
+| Both | Page **checksums** detect corruption. |
+
+## Everything else the WAL powers
+
+Once you have a complete, ordered log of every change, a lot follows:
+
+<BoxDiagram width={660} height={260} nodes={[
+  {id:"db",label:"Primary database",x:110,y:130,w:170,h:56,tone:"blue",shape:"db"},
+  {id:"wal",label:"WAL stream",x:320,y:130,w:130,h:44,tone:"rose"},
+  {id:"rep",label:"Replicas",sub:"physical/streaming",x:540,y:45,w:180,h:50,tone:"green"},
+  {id:"arc",label:"WAL archive",sub:"PITR with base backup",x:540,y:130,w:180,h:50,tone:"amber"},
+  {id:"cdc",label:"CDC (Debezium)",sub:"→ Kafka, search, cache",x:540,y:215,w:180,h:50,tone:"violet"}
+]} edges={[{from:"db",to:"wal"},{from:"wal",to:"rep"},{from:"wal",to:"arc"},{from:"wal",to:"cdc"}]} />
+
+- **Crash recovery**, as above.
+- **[Replication](/databases/replication):** ship the WAL to replicas and replay it; PostgreSQL streaming replication and MySQL's redo/binlog-based replication work this way.
+- **Point-in-time recovery (PITR):** restore a base backup, then replay archived WAL up to any moment, say just before someone ran `DELETE FROM orders` without a WHERE. See [backups and recovery](/databases/backups-recovery-and-schema-migrations).
+- **Change data capture (CDC):** logical decoding (PostgreSQL) or the binlog (MySQL) turns committed changes into an event stream that tools like Debezium publish to Kafka, to update search indexes, caches and warehouses without dual writes.
+
+MySQL has **two** logs: InnoDB's **redo log** (crash recovery, physical) and the server's **binlog** (replication and PITR, logical). A two-phase commit between them keeps them consistent.
+
+### Logical vs physical logging
+
+| | Physical ("byte X of page 7 became Y") | Logical ("INSERT row into orders") | Physiological (ARIES; most engines) |
+|---|---|---|---|
+| Replay | Fast, exact | Must re-execute operations | Physical to a page, logical within it |
+| Size | Can be large | Small | Medium |
+| Use | PostgreSQL WAL, InnoDB redo | MySQL row-based binlog, logical decoding | Recovery logs |
+
+## The same idea elsewhere
+
+The write-ahead pattern shows up all over systems:
+
+- **LSM engines** (RocksDB, Cassandra): a commit log protects the in-memory memtable.
+- **Redis**: the append-only file (AOF) logs every write ([Redis](/databases/redis-in-depth)).
+- **Kafka**: the log **is** the database.
+- **File systems**: ext4 and NTFS journal metadata changes the same way.
+- **Consensus**: Raft replicates a log, then applies it to a state machine ([replicated logs](/distributed-systems/replicated-logs-and-state-machine-replication)).
+
+## Operational notes
+
+```sql
+-- PostgreSQL: where is the WAL now, and how much has been generated?
+SELECT pg_current_wal_lsn();
+SELECT pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), '0/0')) AS total_wal;
+
+-- Checkpoint behaviour (PostgreSQL 17+: pg_stat_checkpointer)
+SELECT num_timed, num_requested, write_time, sync_time FROM pg_stat_checkpointer;
+```
+
+- Many "requested" checkpoints mean `max_wal_size` is too small for the write rate.
+- A full WAL disk stops the database. Common causes: a stuck **replication slot** for a dead replica or CDC consumer, or failing WAL archiving. Monitor slot lag.
+- Put the WAL on fast, low-latency storage; commit latency is roughly WAL fsync latency.
+
+<Interview>
+<QA q="What is write-ahead logging and why is it used?" level="easy">
+Every change is appended to a sequential log before the modified data pages are written, and a transaction commits once its commit record is flushed to disk. Commits cost one sequential fsync instead of many random page writes, and after a crash the log is replayed to restore committed changes and roll back uncommitted ones, providing durability and atomicity.
+</QA>
+<QA q="Walk through ARIES recovery." level="hard">
+Analysis reads forward from the last checkpoint to find the transactions active at the crash and the dirty pages. Redo repeats history from the earliest relevant LSN, reapplying all logged changes whose LSN is greater than the page's pageLSN, so the database matches its state at the crash. Undo rolls back the uncommitted transactions by following their log chains backwards, writing compensation log records so a crash during recovery doesn't repeat work.
+</QA>
+<QA q="What do checkpoints do, and what's the trade-off in their frequency?" level="medium">
+A checkpoint flushes dirty pages and records a redo point, so crash recovery only replays the log from there and older WAL can be recycled. Frequent checkpoints mean faster recovery but more I/O (and in PostgreSQL more full-page images); infrequent ones mean less I/O but longer recovery.
+</QA>
+<QA q="What happens if you set synchronous_commit = off in PostgreSQL?" level="medium">
+COMMIT returns before the WAL is flushed. A crash can lose the most recent fraction of a second of acknowledged transactions, but the database stays consistent, unlike fsync = off, which risks corruption. It's reasonable for low-value data such as analytics events, and can be set per transaction.
+</QA>
+<QA q="Besides crash recovery, what is the WAL used for?" level="easy">
+Physical streaming replication, point-in-time recovery from a base backup plus archived WAL, and change data capture through logical decoding or the binlog to stream changes to Kafka, search indexes, caches and warehouses.
+</QA>
+</Interview>
+
+<KeyPoints>
+- Write-ahead rule: log first, flush the log at commit, write data pages later.
+- Commits cost one sequential fsync; group commit batches many transactions per fsync.
+- Steal + no-force buffering is fastest at runtime and requires redo and undo at recovery.
+- Checkpoints bound recovery time; ARIES recovers with analysis, redo (repeat history) and undo (with CLRs).
+- Full-page writes (PostgreSQL) and the doublewrite buffer (InnoDB) protect against torn pages.
+- The same log powers replication, point-in-time recovery and change data capture.
+</KeyPoints>

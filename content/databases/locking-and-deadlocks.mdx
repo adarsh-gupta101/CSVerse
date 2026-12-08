@@ -1,0 +1,284 @@
+---
+title: Locking & Deadlocks
+description: "A practical guide to database locks, with analogies and PageTurner examples: why locks still matter with MVCC, row-level locks (FOR UPDATE, FOR NO KEY UPDATE, FOR SHARE, FOR KEY SHARE), NOWAIT and SKIP LOCKED, job queues in SQL, table-level lock modes and why ALTER TABLE can freeze a whole application (and how lock_timeout prevents it), InnoDB record, gap and next-key locks, how deadlocks happen with step-by-step examples, how databases detect them, how to prevent them, advisory locks, and how to inspect locks and blocked queries in PostgreSQL and MySQL."
+difficulty: advanced
+tags: [locks, row locks, select for update, skip locked, nowait, table locks, gap locks, next-key locks, deadlock, advisory locks, lock_timeout, pg_locks, job queue]
+---
+
+[MVCC](/databases/mvcc-and-postgres-internals) means plain reads don't take locks. But locks haven't gone away:
+
+- Two transactions **writing the same row** must take turns.
+- Sometimes you **want** to lock rows you read, so nobody changes them while you decide.
+- Schema changes (`ALTER TABLE`) need to stop others from using a table while its structure changes.
+
+Locks are where concurrency turns into **waiting**, and occasionally into **deadlock**. Most "the database froze" incidents are lock problems, not CPU or disk problems.
+
+**Analogy:** meeting rooms with booking signs. You hang a sign on the door (take a lock); others who need that room wait in the corridor (lock wait). A deadlock is two people each holding one room's sign and waiting for the other's room, forever, until a manager (the deadlock detector) tells one of them to give up.
+
+## Row-level locks
+
+Every `UPDATE` and `DELETE` locks the rows it changes until the transaction ends. You can also lock rows **you read**:
+
+| PostgreSQL clause | Blocks | Use for |
+|---|---|---|
+| `FOR UPDATE` | All other row locks and writes to the row | "I'm going to change or delete this row" |
+| `FOR NO KEY UPDATE` | Like FOR UPDATE, but allows FOR KEY SHARE (foreign key checks) | Updates that don't change the key (what a plain UPDATE takes) |
+| `FOR SHARE` | Writers; allows other FOR SHARE | "Nobody may change this row while I rely on it" |
+| `FOR KEY SHARE` | Deletes and key changes only | Taken automatically by foreign key checks |
+
+MySQL has `FOR UPDATE` and `FOR SHARE` (formerly `LOCK IN SHARE MODE`).
+
+```sql
+-- Reserve a specific seat at an author event safely
+BEGIN;
+SELECT id, status FROM event_seats WHERE event_id = 7 AND seat = 'B12' FOR UPDATE;
+-- if status = 'free'...
+UPDATE event_seats SET status = 'held', held_by = 42, held_until = now() + interval '10 minutes'
+WHERE event_id = 7 AND seat = 'B12';
+COMMIT;
+```
+
+A second transaction running the same `SELECT ... FOR UPDATE` **waits** at that line until the first commits, then sees the updated status.
+
+<Callout type="tip" title="Use the weakest lock that's enough">
+`FOR UPDATE` on a parent row (an author, say) blocks inserts of child rows (books) that reference it, because the foreign-key check takes `FOR KEY SHARE` on the parent. If you're only updating non-key columns, `FOR NO KEY UPDATE` avoids that contention.
+</Callout>
+
+### Don't wait: NOWAIT and SKIP LOCKED
+
+```sql
+-- Fail immediately instead of waiting
+SELECT * FROM event_seats WHERE event_id = 7 AND seat = 'B12' FOR UPDATE NOWAIT;
+-- ERROR: could not obtain lock on row  -> tell the user "someone is booking this seat"
+
+-- Skip rows that are locked and take the next free ones
+SELECT * FROM event_seats WHERE event_id = 7 AND status = 'free'
+ORDER BY seat LIMIT 2 FOR UPDATE SKIP LOCKED;
+```
+
+### A job queue in plain SQL
+
+`SKIP LOCKED` turns a table into a reliable work queue that many workers can consume concurrently without handing the same job to two of them:
+
+```sql
+CREATE TABLE jobs (
+  id          bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  kind        text NOT NULL,
+  payload     jsonb NOT NULL,
+  status      text NOT NULL DEFAULT 'queued',
+  run_after   timestamptz NOT NULL DEFAULT now(),
+  attempts    int NOT NULL DEFAULT 0
+);
+CREATE INDEX jobs_ready ON jobs (run_after) WHERE status = 'queued';
+
+-- Each worker, in a loop:
+BEGIN;
+SELECT id, kind, payload FROM jobs
+WHERE status = 'queued' AND run_after <= now()
+ORDER BY run_after
+LIMIT 1
+FOR UPDATE SKIP LOCKED;
+-- ... do the work (keep it short, or mark 'running' and commit first) ...
+UPDATE jobs SET status = 'done' WHERE id = $1;
+COMMIT;
+```
+
+If a worker crashes, its transaction rolls back, the row unlocks, and another worker picks the job up. Libraries such as Oban, Solid Queue, graphile-worker, River and pg-boss are built on this.
+
+## Table-level locks
+
+Every statement also takes a **table-level** lock. Most are mild and compatible with each other; schema changes take strong ones.
+
+| PostgreSQL lock mode | Taken by | Conflicts with |
+|---|---|---|
+| `ACCESS SHARE` | `SELECT` | Only ACCESS EXCLUSIVE |
+| `ROW SHARE` | `SELECT ... FOR UPDATE/SHARE` | EXCLUSIVE, ACCESS EXCLUSIVE |
+| `ROW EXCLUSIVE` | `INSERT`, `UPDATE`, `DELETE` | SHARE and stronger |
+| `SHARE UPDATE EXCLUSIVE` | `VACUUM`, `ANALYZE`, `CREATE INDEX CONCURRENTLY` | Itself and stronger |
+| `SHARE` | `CREATE INDEX` (non-concurrent) | Writes (ROW EXCLUSIVE) |
+| `ACCESS EXCLUSIVE` | Most `ALTER TABLE`, `DROP`, `TRUNCATE`, `VACUUM FULL` | **Everything**, including SELECT |
+
+### The ALTER TABLE lock queue trap
+
+This is one of the most common production outages:
+
+<Sequence actors={["Long report","ALTER TABLE","Every other query","books table"]} messages={[
+  {from:0,to:3,label:"SELECT … (ACCESS SHARE, runs 10 min)"},
+  {from:1,to:3,label:"ALTER TABLE books ADD COLUMN … (wants ACCESS EXCLUSIVE)"},
+  {from:3,to:1,label:"wait: conflicts with the report",dashed:true},
+  {from:2,to:3,label:"SELECT … (ACCESS SHARE)"},
+  {from:3,to:2,label:"wait: queued behind the ALTER",dashed:true}
+]} />
+
+The `ALTER TABLE` itself would take a millisecond, but it **waits** for the long report. Every new query on `books`, even a plain SELECT, then **queues behind the ALTER** (locks are granted in order). The site's book pages hang for ten minutes and connection pools fill up.
+
+The fix is to never let DDL wait for long:
+
+```sql
+SET lock_timeout = '2s';                 -- give up quickly if the lock isn't available
+ALTER TABLE books ADD COLUMN subtitle text;
+-- If it fails, retry a few times with backoff, during quieter traffic
+```
+
+Also: run migrations that add columns with no default or a constant default (fast in PostgreSQL 11+), build indexes `CONCURRENTLY`, and add constraints as `NOT VALID` then `VALIDATE` separately. More in [schema migrations](/databases/backups-recovery-and-schema-migrations).
+
+## InnoDB: record, gap and next-key locks
+
+MySQL InnoDB locks **index records**, not rows directly, and in Repeatable Read it also locks the **gaps** between them to prevent phantoms:
+
+| Lock | Locks | Example on an index over `price` with values 299, 499, 799 |
+|---|---|---|
+| **Record lock** | One index entry | The entry 499 |
+| **Gap lock** | The space between two entries (no inserts there) | Between 299 and 499 |
+| **Next-key lock** | A record plus the gap before it | (299, 499] |
+| **Insert intention lock** | A special gap lock taken by INSERT | Waits if someone holds a gap lock there |
+
+```sql
+-- MySQL, Repeatable Read
+BEGIN;
+SELECT * FROM books WHERE price BETWEEN 400 AND 600 FOR UPDATE;
+-- Locks the entry 499 and the gaps around it: an INSERT of a book priced 450 in another
+-- session now waits until this transaction ends.
+```
+
+Consequences:
+
+- **Locking reads and writes without a good index lock much more**, sometimes every row scanned, because InnoDB locks every index record it examines.
+- Gap locks cause surprising waits and deadlocks with concurrent inserts.
+- Under **Read Committed**, InnoDB mostly disables gap locking (except for foreign key and duplicate checks), which is one reason many MySQL shops switch to it.
+
+## Deadlocks
+
+A **deadlock** is a cycle of waiting: T1 holds a lock T2 needs while T2 holds a lock T1 needs. Neither can proceed. (The general theory is in [operating systems deadlocks](/os/deadlocks).)
+
+### Example 1: opposite order
+
+Two customers' carts update the same two books' stock, in different orders:
+
+<Matrix data={[["UPDATE books … WHERE id=10 (locks 10)",""],["","UPDATE books … WHERE id=11 (locks 11)"],["UPDATE books … WHERE id=11 → waits for T2",""],["","UPDATE books … WHERE id=10 → waits for T1"],["",  "DEADLOCK: one is aborted"]]} colLabels={["T1 (cart: 10, 11)","T2 (cart: 11, 10)"]} cell={240} label="Each holds one row and waits for the other's." />
+
+```text
+ERROR:  deadlock detected
+DETAIL: Process 4021 waits for ShareLock on transaction 1601; blocked by process 4022.
+        Process 4022 waits for ShareLock on transaction 1600; blocked by process 4021.
+HINT:  See server log for query details.
+```
+
+**Fix:** always lock in a consistent order. Sort the cart lines by `book_id` before updating; then both transactions lock 10 first, and the second simply waits.
+
+### Example 2: lock upgrade
+
+Both transactions take a shared lock, then both try to upgrade to exclusive:
+
+```sql
+-- T1 and T2 both run:
+BEGIN;
+SELECT * FROM books WHERE id = 10 FOR SHARE;      -- both succeed (shared locks are compatible)
+UPDATE books SET stock = stock - 1 WHERE id = 10; -- each waits for the other's share lock: deadlock
+```
+
+**Fix:** take the strongest lock you'll need up front (`FOR UPDATE`), or just do the atomic `UPDATE`.
+
+### Example 3: foreign keys and gap locks
+
+In MySQL, two transactions inserting `order_items` for different orders can deadlock through gap locks on the same index range, or through shared locks taken on parent rows by foreign key checks. These are harder to see; the deadlock report shows which indexes and locks were involved.
+
+### How databases handle deadlocks
+
+| Database | Mechanism |
+|---|---|
+| PostgreSQL | After waiting `deadlock_timeout` (1 s), builds the **wait-for graph**; if there's a cycle, aborts one transaction (SQLSTATE `40P01`) |
+| MySQL InnoDB | Detects cycles immediately and rolls back the transaction that changed the fewest rows (error 1213); also `innodb_lock_wait_timeout` (50 s) for plain long waits |
+| SQL Server | Background monitor chooses a victim by `DEADLOCK_PRIORITY` and rollback cost (error 1205) |
+
+A deadlock costs one aborted transaction, which the application should **retry**. Occasional deadlocks are normal under concurrency; frequent ones are a design bug.
+
+### Preventing deadlocks
+
+<Steps>
+1. **Lock in a consistent order** (by primary key, by table order) everywhere in the code.
+2. **Keep transactions short** so locks are held briefly; never wait on users or external calls while holding locks.
+3. **Take the needed lock first** (`FOR UPDATE`) rather than upgrading later.
+4. **Use atomic statements** instead of read-then-write sequences.
+5. **Index the columns** you filter on in updates, deletes and locking reads, so fewer rows are locked.
+6. **Batch carefully:** big multi-row updates should process rows in a deterministic order.
+7. **Retry on deadlock** with jittered backoff.
+</Steps>
+
+## Advisory locks
+
+Sometimes you need a lock on something that **isn't a row**: "only one instance may run the nightly report", "only one worker may rebuild the search index for author 7".
+
+```sql
+-- PostgreSQL: session-level (held until released or disconnect)
+SELECT pg_try_advisory_lock(hashtext('nightly-sales-report'));   -- true = we got it
+-- ... run the job ...
+SELECT pg_advisory_unlock(hashtext('nightly-sales-report'));
+
+-- Transaction-level: released automatically at COMMIT/ROLLBACK
+BEGIN;
+SELECT pg_advisory_xact_lock(7);   -- serialise work per author id 7
+-- ...
+COMMIT;
+
+-- MySQL
+SELECT GET_LOCK('nightly-sales-report', 0);   -- 1 = acquired, 0 = busy
+SELECT RELEASE_LOCK('nightly-sales-report');
+```
+
+Advisory locks are fast and released automatically if the session dies, which makes them handy for simple leader election among workers. Beware connection poolers in **transaction** mode: session-level advisory locks can end up on the wrong server connection; prefer transaction-level ones there.
+
+## Seeing locks and blocked queries
+
+```sql
+-- PostgreSQL: who is blocked, and by whom?
+SELECT blocked.pid                  AS blocked_pid,
+       left(blocked.query, 60)      AS blocked_query,
+       blocking.pid                 AS blocking_pid,
+       left(blocking.query, 60)     AS blocking_query,
+       now() - blocked.query_start  AS waiting_for
+FROM pg_stat_activity AS blocked
+JOIN pg_stat_activity AS blocking
+  ON blocking.pid = ANY (pg_blocking_pids(blocked.pid))
+ORDER BY waiting_for DESC;
+
+-- End a stuck session (cancel the query first; terminate if needed)
+SELECT pg_cancel_backend(12345);
+SELECT pg_terminate_backend(12345);
+```
+
+```sql
+-- MySQL 8
+SELECT * FROM sys.innodb_lock_waits\G
+SHOW ENGINE INNODB STATUS\G          -- includes the LATEST DETECTED DEADLOCK section
+```
+
+Useful settings: `log_lock_waits = on` (PostgreSQL logs waits longer than `deadlock_timeout`), `statement_timeout` and `lock_timeout` per role or per transaction, and `innodb_print_all_deadlocks = ON` in MySQL.
+
+<Interview>
+<QA q="How would you implement a job queue in a relational database?" level="medium">
+A jobs table with a status and run_after column and a partial index on queued jobs. Workers select the next job with SELECT ... FOR UPDATE SKIP LOCKED LIMIT 1 inside a transaction, so each job is claimed by exactly one worker and locked rows are skipped rather than waited on; the worker marks the job done and commits. A crashed worker's transaction rolls back, releasing the job.
+</QA>
+<QA q="What causes deadlocks and how do you prevent them?" level="medium">
+Transactions acquiring the same locks in different orders, or upgrading shared locks to exclusive, form a wait cycle. Prevent them by locking in a consistent order, taking the strongest lock first, keeping transactions short, using atomic statements, indexing filtered columns so fewer rows are locked, and retrying the victim transaction when the database breaks a deadlock.
+</QA>
+<QA q="Why can a quick ALTER TABLE take down an application?" level="hard">
+It needs an ACCESS EXCLUSIVE lock. If a long-running query holds even a weak lock on the table, the ALTER waits, and every later query on the table queues behind the waiting ALTER, so the table is effectively unavailable until the long query finishes. Setting a short lock_timeout and retrying avoids it.
+</QA>
+<QA q="What are gap and next-key locks in InnoDB?" level="hard">
+In Repeatable Read, InnoDB locks the index records it scans plus the gaps between them, so other transactions can't insert rows that would appear as phantoms in a repeated locking read. A next-key lock is a record lock plus the gap before it. They prevent phantoms but cause extra waits and deadlocks with concurrent inserts, especially without good indexes.
+</QA>
+<QA q="What is the difference between FOR UPDATE, FOR SHARE and SKIP LOCKED?" level="easy">
+FOR UPDATE takes an exclusive row lock for rows you intend to change; FOR SHARE takes a shared lock that blocks writers but allows other sharers; SKIP LOCKED makes the query skip rows already locked by others instead of waiting, and NOWAIT makes it error immediately.
+</QA>
+</Interview>
+
+<KeyPoints>
+- MVCC removes read locks, but writers, locking reads and DDL still take locks.
+- Row locks: FOR UPDATE, FOR NO KEY UPDATE, FOR SHARE, FOR KEY SHARE; NOWAIT and SKIP LOCKED avoid waiting.
+- FOR UPDATE SKIP LOCKED makes a reliable multi-worker job queue.
+- DDL needs strong table locks; a waiting ALTER blocks everything behind it, so always set lock_timeout.
+- InnoDB uses record, gap and next-key locks in Repeatable Read; poor indexes mean more locking.
+- Deadlocks are wait cycles; databases abort a victim. Prevent them with consistent lock order, short transactions and atomic statements, and retry.
+- Advisory locks coordinate non-row resources; pg_blocking_pids and InnoDB status show who blocks whom.
+</KeyPoints>

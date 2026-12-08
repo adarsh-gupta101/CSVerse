@@ -1,114 +1,279 @@
 ---
 title: Storage Engines
-description: How databases store data on disk — pages and heap files, the buffer pool, write-ahead logging, B-tree vs LSM-tree engines, and row vs column storage.
+description: "How databases actually keep data on disk, explained with analogies: the memory hierarchy and why disk access shapes everything, pages and slotted page layout, heap files vs clustered tables, the buffer pool and eviction, B+ tree engines step by step (search, insert, page split), LSM-tree engines (memtable, SSTables, compaction, Bloom filters, tombstones), read/write/space amplification, row vs column storage, how MVCC affects storage, and how PostgreSQL, InnoDB, RocksDB, Cassandra and ClickHouse choose."
 difficulty: advanced
-tags: [storage engine, b-tree, lsm tree, wal, buffer pool, pages, column store, rocksdb, innodb]
+tags: [storage engine, b-tree, lsm tree, buffer pool, pages, heap file, clustered index, sstable, compaction, column store, rocksdb, innodb, amplification]
 ---
 
-Underneath SQL, a **storage engine** decides how rows are laid out on disk, how they're found, and how changes survive crashes. Its design determines whether a database is fast at reads, writes, point lookups or big scans.
+When you run `SELECT * FROM books WHERE id = 42`, SQL describes **what** you want. Underneath, a **storage engine** decides **how** rows are laid out in files, how they're found, how changes are written, and how they survive a crash. Its design is why one database handles a million writes a second and another answers range queries in microseconds.
 
-## Pages and the buffer pool
+**Analogy:** SQL is the librarian's catalogue desk. The storage engine is the shelving system behind it: how books are arranged on shelves, which shelves are kept near the desk, and how new books are slotted in. Two libraries can have the same catalogue desk and very different shelving.
 
-Databases read and write disk in fixed-size **pages** (8 KB in PostgreSQL, 16 KB in InnoDB). A page holds a header, a slot directory and the rows (tuples).
+## Why disk shapes everything
 
-<MemoryRow cells={[{v:"header",tone:"slate",w:2},{v:"slot 1",tone:"amber"},{v:"slot 2",tone:"amber"},{v:"free space",w:4},{v:"row 2",tone:"blue",w:2},{v:"row 1",tone:"blue",w:2}]} />
+| Where data lives | Typical access time | Relative |
+|---|---|---|
+| CPU cache | ~1 ns | 1× |
+| RAM | ~100 ns | 100× |
+| NVMe SSD (random read) | ~20–100 µs | ~100,000× |
+| Spinning disk (random seek) | ~5–10 ms | ~10,000,000× |
 
-The **slot directory** grows from the front and rows from the back, so rows can move within a page without changing their address (page id, slot number).
+Two consequences drive every storage engine design:
 
-The **buffer pool** caches pages in RAM. Queries work on pages in the pool; modified ("dirty") pages are written back later. Eviction uses LRU-like policies (PostgreSQL uses clock sweep). A well-sized buffer pool holding the working set is the single biggest performance factor for most databases.
+1. **Read and write in big chunks.** Fetching one byte from disk costs about as much as fetching 8 KB, so data is grouped into **pages**.
+2. **Sequential beats random.** Appending to the end of a file is much faster than writing to scattered places (dramatically on spinning disks, still noticeably on SSDs, which also wear out from small random writes).
 
-## Write-ahead logging (WAL)
+So engines try to **keep hot pages in RAM** and **turn random writes into sequential ones**.
 
-How can a database promise durability without writing every modified page to disk at commit (which would be very slow and random)?
+## Pages: the unit of everything
+
+Databases read and write disk in fixed-size **pages** (8 KB in PostgreSQL, 16 KB in InnoDB, 4 KB in SQLite by default). A table file is just a sequence of pages, and a row's physical address is (page number, slot number).
+
+A **slotted page** layout:
+
+<MemoryRow cells={[{v:"header",tone:"slate",w:2},{v:"slot 1",tone:"amber"},{v:"slot 2",tone:"amber"},{v:"slot 3",tone:"amber"},{v:"free space",w:4},{v:"row 3",tone:"blue",w:2},{v:"row 2",tone:"blue",w:2},{v:"row 1",tone:"blue",w:2}]} />
+
+- The **header** stores the page's LSN (last change applied, used in [crash recovery](/databases/write-ahead-logging-and-crash-recovery)), free space pointers and a checksum.
+- The **slot directory** grows from the front; each slot points to where a row starts.
+- **Rows** grow from the back. Free space sits in the middle.
+- Because indexes point to (page, slot), the engine can move a row **within** the page (to compact free space) by updating only the slot.
+
+Rows larger than a page are split or moved out of line: PostgreSQL's **TOAST** compresses and stores big values (long text, large JSON) in a side table; InnoDB uses overflow pages.
+
+Practical consequence: a query that reads 10 rows scattered across 10 pages costs 10 page reads; 10 rows packed in one page cost 1. **Physical layout matters.**
+
+## Heap files vs clustered tables
+
+Two ways to arrange rows in a table:
+
+<Compare left="Heap (PostgreSQL)" right="Clustered / index-organised (InnoDB, SQL Server with a clustered index)">
+<div>
+
+Rows go wherever there's free space, in no particular order.
+
+- Every index, including the primary key, is a separate structure pointing to (page, slot).
+- Inserts are cheap (find any free space).
+- A primary key lookup = index lookup + one heap page read.
+- `CLUSTER` can reorder once, but the order isn't maintained.
+
+</div>
+<div>
+
+The table **is** a B+ tree ordered by the primary key; leaves hold whole rows.
+
+- Primary key lookups and PK range scans are very fast (rows are adjacent).
+- Secondary indexes store the **primary key**, so a secondary lookup does two tree searches.
+- Random primary keys (UUIDv4) cause page splits all over the tree; sequential keys (auto-increment, UUIDv7) append at the right edge.
+
+</div>
+</Compare>
+
+This is why "use a time-ordered key" is a real performance tip for MySQL, and why wide primary keys make every InnoDB secondary index bigger.
+
+## The buffer pool
+
+The **buffer pool** (PostgreSQL: shared buffers) is a big array of page-sized frames in RAM. Every read and write goes through it.
 
 <Steps>
-1. Every change is first appended to the **write-ahead log** — a sequential file — describing what changed.
-2. At commit, only the log is **fsynced**. Sequential appends are fast.
-3. Dirty pages are written to their real locations later, in the background (**checkpoints**).
-4. After a crash, **redo** the log from the last checkpoint to recover committed changes (and undo uncommitted ones, as ARIES-style recovery does).
+1. A query asks for page 7 of `books`. The engine looks it up in the buffer pool's hash table.
+2. **Hit:** use the frame directly, and **pin** it so it can't be evicted while in use.
+3. **Miss:** choose a victim frame to evict. If the victim is **dirty** (modified), it must be written to disk first (after its log records are durable). Then read page 7 into the frame.
+4. Modifications change the page in memory and mark it dirty. Background writers and **checkpoints** flush dirty pages later.
 </Steps>
 
-The WAL does more than crash recovery: it drives **replication** (ship the log to replicas), point-in-time recovery, and change data capture (Debezium reads the log to stream changes to Kafka).
+**Eviction policies:** plain LRU is fooled by one big table scan that flushes all the hot pages. Real engines defend against this: PostgreSQL uses a **clock sweep** with usage counts and a small ring buffer for big scans; InnoDB splits its LRU list into "young" and "old" parts, so pages read once by a scan stay in the old part.
 
-## B-tree engines
+The **hit ratio** is the headline metric. If the working set (hot indexes and rows) fits in memory, most queries never touch disk. PostgreSQL also relies on the OS page cache, so it's typically given about 25% of RAM for shared buffers; InnoDB manages its own cache and is usually given 50–75% of RAM.
 
-The classic design (PostgreSQL, MySQL InnoDB, SQL Server, Oracle, SQLite). Data and indexes are **B+ trees**: balanced trees with high fan-out (hundreds of keys per page), so even billions of rows are only 3–4 levels deep.
+## B+ tree engines
 
-<TreeViz tree={{v:"[30 | 60]",c:[{v:"[10 | 20]",c:[{v:"5,8"},{v:"12,15"},{v:"22,25"}]},{v:"[40 | 50]",c:[{v:"33,37"},{v:"42,47"},{v:"52,55"}]},{v:"[70 | 80]",c:[{v:"62,66"},{v:"72,75"},{v:"85,90"}]}]}} label="B+ tree: internal nodes route, leaves hold the keys and are linked for range scans." />
+The classic design used by PostgreSQL, MySQL InnoDB, SQL Server, Oracle and SQLite. Tables and indexes are **B+ trees**: balanced trees where each node is one page.
 
-- Updates modify pages **in place** (logged in the WAL first).
-- **Reads are fast and predictable**: O(log n) page reads, usually with the upper levels cached.
-- Writes cause random I/O and page splits; each change may rewrite a whole page (write amplification).
+<TreeViz tree={{v:"[30 | 60]",c:[{v:"[10 | 20]",c:[{v:"5,8"},{v:"12,15"},{v:"22,25"}]},{v:"[40 | 50]",c:[{v:"33,37"},{v:"42,47"},{v:"52,55"}]},{v:"[70 | 80]",c:[{v:"62,66"},{v:"72,75"},{v:"85,90"}]}]}} label="B+ tree: internal nodes hold separator keys that route the search; leaves hold the keys (and rows or row pointers) and are linked left to right for range scans." />
 
-InnoDB stores the table itself as a B+ tree ordered by the **primary key** (a clustered index); PostgreSQL stores rows in an unordered **heap** and every index points into it.
+**Why so shallow?** A page holds hundreds of keys (high **fan-out**). With fan-out 500: 1 level = 500 keys, 2 levels = 250,000, 3 levels = 125 million, 4 levels = 62 billion. The top levels are almost always in the buffer pool, so a lookup among a billion rows costs about **one or two disk reads**.
+
+### Searching
+
+To find key 47: at the root `[30 | 60]`, 47 is between 30 and 60 → middle child. At `[40 | 50]`, 47 is between 40 and 50 → middle leaf. Scan the leaf: found. For a **range** (`BETWEEN 42 AND 66`), find 42 and then walk the linked leaves rightwards until passing 66.
+
+### Inserting and page splits
+
+<Steps>
+1. Search down to the leaf where the key belongs.
+2. If the leaf has room, insert the key in sorted position. Done.
+3. If it's full, **split**: allocate a new page, move the upper half of the keys into it, and insert a separator key into the parent.
+4. If the parent is full too, split it as well. Splits can ripple up; a root split adds a level, which is the **only** way the tree grows taller (so it stays balanced).
+</Steps>
+
+Deletes remove keys from leaves; underfull pages may be merged (many engines are lazy about this and rely on later reuse or rebuilds).
+
+### Strengths and costs
+
+- **Reads are fast and predictable:** O(log n) pages, excellent for point lookups and range scans.
+- **Updates in place:** change the row in its page (after logging the change in the [WAL](/databases/write-ahead-logging-and-crash-recovery)).
+- **Write amplification:** changing a 100-byte row dirties an entire 8–16 KB page that must eventually be written, and random keys touch random pages.
+- **Fragmentation:** after splits and deletes, pages are partly empty (often ~70% full).
 
 ## LSM-tree engines
 
-**Log-structured merge trees** (RocksDB, LevelDB, Cassandra, ScyllaDB, HBase, the storage of CockroachDB and TiDB) are optimised for **writes**:
+**Log-structured merge trees** take the opposite trade-off: never update in place, turn **all writes into sequential writes**. Used by RocksDB, LevelDB, Cassandra, ScyllaDB, HBase, and as the storage layer of CockroachDB, TiDB (TiKV) and YugabyteDB.
 
-<BoxDiagram width={660} height={250} nodes={[
-  {id:"w",label:"write",x:60,y:40,w:90,h:36,tone:"slate",shape:"pill"},
-  {id:"mem",label:"memtable (RAM)",sub:"sorted; + WAL for durability",x:270,y:40,w:220,h:56,tone:"blue"},
-  {id:"l0",label:"L0 SSTables",x:270,y:125,w:220,h:36,tone:"green"},
-  {id:"l1",label:"L1 (larger, sorted, non-overlapping)",x:270,y:175,w:300,h:36,tone:"amber"},
-  {id:"l2",label:"L2 … (10× bigger each level)",x:270,y:222,w:360,h:36,tone:"violet"}
-]} edges={[{from:"w",to:"mem"},{from:"mem",to:"l0",label:"flush when full"},{from:"l0",to:"l1",label:"compaction"}]} />
+**Analogy:** instead of filing every letter into the right folder as it arrives (B-tree), you drop letters into an in-tray (memtable). When the tray is full, you sort it and box it up (SSTable). Every so often you merge several boxes into one big sorted box (compaction), throwing away superseded letters.
+
+<BoxDiagram width={680} height={290} nodes={[
+  {id:"w",label:"write",x:70,y:45,w:100,h:36,tone:"slate"},
+  {id:"wal",label:"WAL (append)",x:70,y:130,w:120,h:40,tone:"rose"},
+  {id:"mem",label:"memtable (RAM)",sub:"sorted (skip list)",x:300,y:45,w:220,h:54,tone:"blue"},
+  {id:"imm",label:"immutable memtable",x:300,y:130,w:220,h:40,tone:"slate"},
+  {id:"l0",label:"L0: SSTables (may overlap)",x:420,y:190,w:280,h:36,tone:"green"},
+  {id:"l1",label:"L1: sorted, non-overlapping",x:420,y:235,w:320,h:34,tone:"amber"},
+  {id:"l2",label:"L2…: each level ~10× bigger",x:420,y:272,w:380,h:28,tone:"violet"}
+]} edges={[{from:"w",to:"mem"},{from:"w",to:"wal",dashed:true},{from:"mem",to:"imm",label:"full"},{from:"imm",to:"l0",label:"flush"},{from:"l0",to:"l1",label:"compact"}]} />
+
+### Writing
 
 <Steps>
-1. Writes go to an in-memory sorted **memtable** (and the WAL). No random disk writes at all.
-2. A full memtable is flushed as an immutable sorted file, an **SSTable**.
-3. Background **compaction** merges SSTables into larger sorted files, dropping overwritten and deleted (tombstoned) entries.
-4. Reads check the memtable, then SSTables from newest to oldest. **Bloom filters** skip files that can't contain the key, and sparse indexes find the block within a file.
+1. Append the change to the **WAL** (for durability) and insert it into the **memtable**, an in-memory sorted structure (usually a skip list). Writes never read the old value first.
+2. When the memtable fills (e.g. 64 MB), it becomes immutable and a new one takes over.
+3. The immutable memtable is **flushed** to disk as an **SSTable** (sorted string table): an immutable file of sorted key-value pairs plus a block index and a Bloom filter.
+4. **Updates** are just new entries with the same key; the newest wins. **Deletes** write a **tombstone** marker.
 </Steps>
 
-| | B-tree | LSM tree |
-| --- | --- | --- |
-| Writes | Random, in place | Sequential, batched — **much higher write throughput** |
-| Reads | Fast, predictable | May check several files (Bloom filters help) |
-| Space | Fragmentation in pages | Temporary duplicates until compaction; compresses well |
-| Background work | Vacuum (Postgres), page splits | Compaction (can cause latency spikes) |
-| Best for | Read-heavy OLTP, range queries | Write-heavy workloads: logs, time series, messaging, IoT |
+### Reading
+
+To read key `k`: check the memtable, then the immutable memtable, then SSTables from **newest to oldest**, stopping at the first hit (a tombstone means "deleted"). To avoid opening every file:
+
+- Each SSTable has a **Bloom filter**: a compact bit array that answers "definitely not here" or "maybe here". Most files are skipped without a disk read.
+- A sparse **block index** finds the right 4–64 KB block inside a file.
+- Key **ranges** per file (min/max) skip files whose range can't contain `k`.
+
+Range scans merge sorted streams from the memtable and the relevant SSTables, which is why they cost more than in a B-tree.
+
+### Compaction
+
+Without cleanup, files pile up, reads slow down, and dead versions waste space. **Compaction** merges SSTables (a merge sort of sorted files), keeps only the newest version of each key, and drops tombstones once nothing older can still contain the key.
+
+| Strategy | How | Good for | Cost |
+|---|---|---|---|
+| **Leveled** (RocksDB default, LevelDB) | Each level is one sorted run ~10× the previous; files merge into the next level | Read-heavy, space-efficient | More write amplification |
+| **Size-tiered** (Cassandra default) | Merge several similarly sized files into one bigger file | Write-heavy | More space (up to 2× temporarily) and slower reads |
+| **Time-window** (Cassandra TWCS) | Group by time window; never merge across windows | Time series with TTL | Only suits append-mostly, time-ordered data |
+
+Compaction runs in the background but competes for disk and CPU; when it falls behind, reads slow down and engines **stall writes** to catch up. Tuning compaction is a large part of operating Cassandra or RocksDB.
+
+**Tombstone trouble:** a queue-like pattern (insert, then delete) in Cassandra leaves piles of tombstones that every read has to step over until compaction removes them, a classic production incident. See [Cassandra](/databases/cassandra-and-wide-column-stores).
+
+## The amplification trade-off
+
+Every engine trades among three costs (the **RUM conjecture**: Read, Update, Memory; you can optimise two at the expense of the third):
+
+| | Meaning | B+ tree | LSM tree |
+|---|---|---|---|
+| **Read amplification** | Disk reads per logical read | Low (1–2 pages) | Higher (several files; Bloom filters help) |
+| **Write amplification** | Bytes written to disk per byte of data written | High (whole pages, plus WAL) | Lower per write, but compaction rewrites data several times |
+| **Space amplification** | Disk used / live data size | Medium (partly full pages) | Varies: low with leveled, high with size-tiered |
+
+| | B+ tree | LSM tree |
+|---|---|---|
+| Writes | Random, in place | Sequential, batched: **much higher write throughput** |
+| Point reads | Fast, predictable | Usually fast; worse tail latency during compaction |
+| Range scans | Excellent | Good, but merges several sources |
+| Compression | Per page, limited | Excellent: immutable sorted files compress well |
+| Background work | Vacuum (Postgres), page splits | Compaction |
+| Best for | Read-heavy OLTP, mixed workloads, range queries | Write-heavy: event logs, time series, messaging, IoT, large key-value stores |
+
+MySQL can even swap engines: **MyRocks** (Facebook) puts RocksDB under MySQL to cut storage and write amplification for huge, write-heavy tables.
 
 ## Row vs column storage
+
+The B-tree vs LSM question is about **how rows are organised over time**. A separate question is **which values sit next to each other**.
+
+```text
+Row store (each line = one page region)
+[1, Dune, Herbert, sci-fi, 499] [2, Emma, Austen, classic, 299] [3, ...]
+
+Column store (each column stored separately)
+id:     [1, 2, 3, ...]
+title:  [Dune, Emma, ...]
+genre:  [sci-fi, classic, sci-fi, sci-fi, ...]
+price:  [499, 299, 349, ...]
+```
 
 <Compare left="Row store" right="Column store">
 <div>
 
 All of a row's columns stored together.
 
-- Fetching or updating whole rows is efficient
-- Great for OLTP: "get order 42"
+- Fetching, inserting or updating a whole row touches one place
+- Ideal for OLTP: "get order 1001", "insert this order"
 - A query reading 2 of 50 columns still reads all 50
 
 </div>
 <div>
 
-Each column stored separately (in large chunks).
+Each column stored separately in large compressed chunks.
 
-- Read only the columns a query needs
-- Similar values compress extremely well (run-length, dictionary encoding)
-- Vectorised execution processes thousands of values per instruction
-- Great for analytics: "average price per region over 5 billion rows"
+- Read only the columns the query needs
+- Similar values compress extremely well (dictionary, run-length, delta encoding), often 5–10×
+- **Vectorised** execution processes thousands of values per CPU instruction batch
+- Min/max per chunk lets the engine skip whole chunks
+- Single-row updates are expensive
 
 </div>
 </Compare>
 
-Column stores and formats: ClickHouse, DuckDB, Snowflake, BigQuery, Redshift, and the open file formats **Parquet** and ORC used in data lakes. Many databases are now hybrid (HTAP), keeping both forms.
+Example: `SELECT genre, AVG(price) FROM book_sales GROUP BY genre` over 2 billion rows with 40 columns. A row store reads all 40 columns; a column store reads 2 compressed columns, often **50–100× less data**.
 
-## MVCC storage
+Column stores and formats: ClickHouse, DuckDB, Snowflake, BigQuery, Redshift, and the open formats **Parquet** and ORC. Hybrid (HTAP) systems keep both (SQL Server columnstore indexes, TiDB with TiFlash, SingleStore). More in [OLAP & data warehouses](/databases/olap-columnar-storage-and-data-warehouses).
 
-To let readers and writers run without blocking each other, most engines keep **multiple versions** of rows ([Concurrency control](/databases/concurrency-control)). PostgreSQL writes a new tuple version for every update and later **vacuums** dead ones; InnoDB updates in place and keeps old versions in **undo logs**. This is why long-running transactions cause bloat in Postgres and growing undo history in MySQL.
+## MVCC and storage
 
-<KeyPoints>
-- Data lives in fixed-size pages, cached in the buffer pool.
-- WAL: log first and fsync the log at commit; write pages lazily; replay after crashes.
-- B-trees update in place and excel at reads and range scans.
-- LSM trees buffer writes in memory, flush sorted files and compact — excellent for write-heavy loads.
-- Row stores suit OLTP; column stores (and Parquet) suit analytics.
-</KeyPoints>
+To let readers and writers proceed without blocking each other, most engines keep **multiple versions** of rows ([MVCC](/databases/mvcc-and-postgres-internals)). Where old versions live is a storage decision:
+
+| | PostgreSQL | MySQL InnoDB | LSM engines |
+|---|---|---|---|
+| On UPDATE | Writes a **new tuple** in the heap; old one stays | Updates **in place**; old version copied to the **undo log** | Writes a new entry; old ones remain in older SSTables |
+| Cleanup | **VACUUM** reclaims dead tuples | Purge thread trims undo | Compaction |
+| Symptom of long transactions | Table and index **bloat** | Growing undo history, slow reads | Old versions retained longer |
+
+## Who uses what
+
+| Database | Engine | Layout |
+|---|---|---|
+| PostgreSQL | B+ tree indexes over a heap | Row |
+| MySQL (InnoDB) | Clustered B+ tree | Row |
+| SQLite | B-tree (tables clustered by rowid) | Row |
+| MongoDB (WiredTiger) | B-tree (LSM optional historically) | Document (row-like) |
+| RocksDB / LevelDB | LSM | Key-value |
+| Cassandra / ScyllaDB | LSM | Wide rows |
+| CockroachDB / TiDB / YugabyteDB | LSM (Pebble / RocksDB) under distributed SQL | Row |
+| ClickHouse | MergeTree: LSM-like merges of sorted column parts | Column |
+| Snowflake / BigQuery / Parquet | Immutable column files | Column |
 
 <Interview>
 <QA q="Why is Cassandra (or RocksDB) fast at writes?" level="medium">
-It uses an LSM tree: writes are appended to a commit log and inserted into an in-memory memtable, with no random disk I/O or read-before-write. Memtables are flushed as sorted immutable files, and compaction merges them in the background with large sequential I/O.
+It uses an LSM tree: a write is an append to the commit log plus an insert into an in-memory memtable, with no random disk I/O and no read-before-write. Full memtables are flushed as sorted immutable SSTables, and compaction merges them in the background using large sequential I/O.
+</QA>
+<QA q="Compare B-tree and LSM-tree storage engines." level="medium">
+B-trees update fixed-size pages in place: low read amplification, predictable point and range reads, but random writes and page-level write amplification. LSM trees buffer writes in memory and write immutable sorted files sequentially, giving high write throughput and good compression, at the cost of read amplification (several files, mitigated by Bloom filters) and background compaction that can hurt tail latency. B-trees suit read-heavy OLTP; LSMs suit write-heavy workloads.
+</QA>
+<QA q="Why do random UUID primary keys hurt InnoDB performance?" level="medium">
+InnoDB tables are clustered B+ trees ordered by primary key. Random keys insert into random leaf pages across the tree, causing page splits, half-empty pages, poor buffer pool locality and more I/O. Sequential keys (auto-increment, UUIDv7) always append at the right edge. And since secondary indexes store the primary key, wide keys bloat every index.
+</QA>
+<QA q="What is the buffer pool and why does it matter?" level="easy">
+An in-memory cache of disk pages that all reads and writes go through. Hits avoid disk I/O entirely; dirty pages are flushed later by background writers and checkpoints. Sizing it to hold the working set is often the single biggest performance factor, and eviction policies are designed so large scans don't flush hot pages.
+</QA>
+<QA q="When would you choose a column store?" level="easy">
+For analytical queries that scan many rows but few columns and aggregate them, such as reporting and dashboards over billions of rows. Columnar layout reads only the needed columns, compresses well and enables vectorised execution. It's a poor fit for frequent single-row inserts, updates and lookups, which row stores handle better.
 </QA>
 </Interview>
+
+<KeyPoints>
+- Disk is slow and prefers big sequential I/O, so engines work in pages and keep hot pages in a buffer pool.
+- Slotted pages let rows move within a page; heap tables (PostgreSQL) and clustered tables (InnoDB) arrange rows differently.
+- B+ trees are shallow because of high fan-out: fast point and range reads, in-place updates, page splits.
+- LSM trees buffer writes in a memtable, flush immutable SSTables and compact them; Bloom filters keep reads fast.
+- Every engine trades read, write and space amplification.
+- Row stores suit OLTP; column stores suit analytics. MVCC decides where old row versions live and how they're cleaned up.
+</KeyPoints>

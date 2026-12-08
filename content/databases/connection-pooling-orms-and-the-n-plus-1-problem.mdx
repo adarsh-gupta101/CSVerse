@@ -1,0 +1,343 @@
+---
+title: Connection Pooling, ORMs & the N+1 Problem
+description: "How applications actually talk to databases, and the performance traps along the way, with analogies and PageTurner examples: what a connection costs, connection pools and how to size them, PgBouncer session/transaction modes and their gotchas, serverless and connection limits, timeouts, prepared statements and SQL injection, what ORMs do well and badly, the N+1 query problem with fixes in Hibernate/JPA, Django, SQLAlchemy, Prisma and GraphQL DataLoader, batching, pagination with OFFSET vs keyset, and a checklist for healthy database access."
+difficulty: intermediate
+tags: [connection pool, pgbouncer, hikaricp, orm, n+1 problem, hibernate, django orm, sqlalchemy, prisma, dataloader, prepared statements, sql injection, keyset pagination]
+---
+
+Most database performance problems in real applications aren't about clever indexes or storage engines. They're about **how the application uses the database**: opening too many connections, running hundreds of tiny queries where one would do, or holding connections while waiting on something else.
+
+**Analogy:** a restaurant kitchen (the database) with a fixed number of **order windows** (connections). Waiters (application threads) bring orders to a window. If every waiter builds a brand-new window for each order, the kitchen spends its time on construction. If a waiter brings 101 separate slips for one table's meal instead of one combined order, the kitchen is swamped with trips. Pools fix the first problem; fixing N+1 fixes the second.
+
+## What a connection costs
+
+Opening a database connection involves:
+
+<Steps>
+1. A TCP handshake (and TLS handshake, several round trips).
+2. Authentication (password hashing like SCRAM, or certificate checks).
+3. The server setting up a session: in PostgreSQL, **forking a new OS process** using several MB of memory.
+4. Session setup: search path, time zone, prepared statements.
+</Steps>
+
+That can take 5–50 ms: far more than a typical 0.5 ms query. And each open connection costs server memory even when idle. PostgreSQL commonly struggles beyond a few hundred active connections; MySQL uses threads and copes better, but still degrades from contention.
+
+**Throughput doesn't grow with connections.** A database server with 16 CPU cores can only run about 16 queries truly in parallel (more if they wait on disk). Thousands of connections just add context switching, lock contention and memory pressure.
+
+## Connection pools
+
+A **connection pool** keeps a set of open connections and lends them out:
+
+<Sequence actors={["Request handler","Pool","Database"]} messages={[
+  {from:0,to:1,label:"borrow connection"},
+  {from:1,to:0,label:"idle connection #3 (no handshake)",dashed:true},
+  {from:0,to:2,label:"SELECT … / BEGIN … COMMIT"},
+  {from:2,to:0,label:"rows",dashed:true},
+  {from:0,to:1,label:"return connection #3"}
+]} />
+
+Popular pools: **HikariCP** (Java, Spring Boot's default), SQLAlchemy's `QueuePool`, `pg.Pool` (Node), Go's `database/sql`, Prisma's built-in pool.
+
+<CodeTabs>
+
+```java
+// HikariCP (Spring Boot: spring.datasource.hikari.*)
+HikariConfig config = new HikariConfig();
+config.setJdbcUrl("jdbc:postgresql://db:5432/pageturner");
+config.setUsername("app");
+config.setPassword(System.getenv("DB_PASSWORD"));
+config.setMaximumPoolSize(10);            // per application instance
+config.setMinimumIdle(10);                // a fixed-size pool is simplest
+config.setConnectionTimeout(2_000);       // ms to wait for a free connection before failing
+config.setMaxLifetime(30 * 60_000);       // recycle connections periodically
+HikariDataSource ds = new HikariDataSource(config);
+```
+
+```python
+# SQLAlchemy
+from sqlalchemy import create_engine
+
+engine = create_engine(
+    "postgresql+psycopg://app@db/pageturner",
+    pool_size=10,          # connections kept open
+    max_overflow=5,        # extra connections allowed under bursts
+    pool_timeout=2,        # seconds to wait for a connection
+    pool_recycle=1800,     # replace connections older than 30 minutes
+    pool_pre_ping=True,    # check a connection is alive before using it
+)
+```
+
+```typescript
+// node-postgres
+import { Pool } from "pg";
+
+export const pool = new Pool({
+  host: "db",
+  database: "pageturner",
+  max: 10,                       // per process
+  idleTimeoutMillis: 30_000,
+  connectionTimeoutMillis: 2_000,
+  statement_timeout: 5_000,      // server-side cap per statement
+});
+```
+
+</CodeTabs>
+
+### How big should the pool be?
+
+Smaller than you think. A widely used starting point (from the PostgreSQL wiki and HikariCP's documentation):
+
+$$
+\text{connections} \approx (\text{CPU cores} \times 2) + \text{effective disks}
+$$
+
+A 16-core database server might be best served by **30–40 active connections in total**, across **all** application instances. If you run 20 app instances with a pool of 50 each, that's 1,000 connections: the database thrashes.
+
+| Symptom | Likely cause |
+|---|---|
+| Requests time out waiting for a connection, database CPU is low | Connections held too long (slow external calls inside transactions, leaks) |
+| Database CPU pegged, many active connections, high latency | Too many concurrent queries; pool too big, or slow queries |
+| "too many connections" errors on deploy | Old and new instances both holding full pools |
+| Many connections `idle in transaction` | Code opens transactions and forgets to commit |
+
+**Don't hold connections across slow work.** Borrow, run the queries, return. Calling a payment API while holding a pooled connection (worse, inside a transaction) is the classic way to exhaust a pool.
+
+### External poolers: PgBouncer and friends
+
+With many application instances (or serverless functions), per-process pools aren't enough. An **external pooler** sits between apps and the database and multiplexes many client connections onto a few server connections:
+
+<BoxDiagram width={660} height={220} nodes={[
+  {id:"a1",label:"App instance 1",x:90,y:40,w:150,h:36,tone:"slate"},
+  {id:"a2",label:"App instance 2",x:90,y:95,w:150,h:36,tone:"slate"},
+  {id:"a3",label:"… 50 instances",x:90,y:150,w:150,h:36,tone:"slate"},
+  {id:"pb",label:"PgBouncer",sub:"2,000 client connections",x:340,y:95,w:170,h:56,tone:"amber"},
+  {id:"db",label:"PostgreSQL",sub:"40 server connections",x:560,y:95,w:160,h:60,tone:"blue",shape:"db"}
+]} edges={[{from:"a1",to:"pb"},{from:"a2",to:"pb"},{from:"a3",to:"pb"},{from:"pb",to:"db"}]} />
+
+| PgBouncer mode | A server connection is assigned for | Gotchas |
+|---|---|---|
+| **Session** | The whole client session | Little multiplexing benefit |
+| **Transaction** | One transaction; returned at COMMIT | Session state doesn't survive between transactions: `SET` (use `SET LOCAL`), session advisory locks, `LISTEN`, temp tables; prepared statements need PgBouncer 1.21+ support |
+| **Statement** | One statement | No multi-statement transactions at all |
+
+Transaction mode is what you usually want. Alternatives: Pgpool-II, Odyssey, PgCat, Supavisor, RDS Proxy, and ProxySQL for MySQL. Serverless platforms (Lambda, edge functions) almost always need one of these, or a database with an HTTP/connection-proxy driver (Neon, PlanetScale, Prisma Accelerate, Cloudflare Hyperdrive).
+
+## Timeouts: fail fast instead of piling up
+
+| Timeout | What it protects |
+|---|---|
+| Pool **acquire** timeout (HikariCP `connectionTimeout`) | Requests don't wait forever for a connection |
+| `statement_timeout` (PostgreSQL), `max_execution_time` (MySQL) | One runaway query can't run for hours |
+| `lock_timeout` | Queries and migrations don't queue forever behind locks |
+| `idle_in_transaction_session_timeout` | Forgotten open transactions get killed |
+| TCP keepalives / `pool_pre_ping` | Dead connections (after failover or firewall idle timeouts) are detected |
+
+Set them per role: `ALTER ROLE web_app SET statement_timeout = '5s';` and give the reporting role a longer limit.
+
+## Prepared statements and SQL injection
+
+Always send values as **parameters**, never by building SQL strings:
+
+```python
+# NEVER: string formatting lets input become SQL
+title = request.args["q"]                       # "x'; DROP TABLE books; --"
+conn.execute(f"SELECT * FROM books WHERE title = '{title}'")
+
+# ALWAYS: placeholders; the driver sends the value separately from the SQL text
+conn.execute("SELECT * FROM books WHERE title = %s", (title,))
+```
+
+Parameters also let the database **reuse query plans** (prepared statements), saving planning time. Identifiers (table or column names, sort direction) can't be parameters; pick them from an allow-list. More in [database security](/databases/database-security-and-access-control).
+
+## ORMs: what they're good and bad at
+
+An **ORM** (object-relational mapper) maps tables to classes and rows to objects: Hibernate/JPA (Java), Django ORM and SQLAlchemy (Python), Prisma, TypeORM, Drizzle and Sequelize (TypeScript), ActiveRecord (Ruby), Entity Framework (C#).
+
+| Good at | Bad at (or easy to misuse) |
+|---|---|
+| CRUD without boilerplate | Hiding how many queries run (**N+1**) |
+| Type-safe queries, refactoring | Complex reporting SQL (window functions, CTEs) |
+| Migrations, relationships, validation | Fetching too much (`SELECT *`, whole object graphs) |
+| Unit of work, change tracking | Bulk updates (loading 100,000 objects to change a field) |
+| Preventing SQL injection by default | Making transactions and locking visible |
+
+Rule of thumb: use the ORM for everyday CRUD, drop to SQL (or a query builder) for reports and bulk operations, and **always look at the SQL it generates** (enable query logging in development).
+
+## The N+1 problem
+
+The most common ORM performance bug. The "Recent orders" admin page:
+
+```python
+orders = Order.objects.order_by("-ordered_at")[:50]       # 1 query
+for order in orders:
+    print(order.id, order.customer.name)                     # +1 query per order (lazy load)
+```
+
+```sql
+SELECT * FROM orders ORDER BY ordered_at DESC LIMIT 50;
+SELECT * FROM customers WHERE id = 17;
+SELECT * FROM customers WHERE id = 42;
+SELECT * FROM customers WHERE id = 17;     -- again!
+... 50 of these
+```
+
+**1 + N queries.** Each is fast (0.3 ms), but each also costs a **network round trip** (0.5–2 ms, more across availability zones). 51 queries × 1 ms = 51 ms instead of 2 ms. Add `order.items` and each item's `book`, and the page runs 1 + 50 + 50 + 150 = 251 queries.
+
+### Fixes
+
+There are two strategies: **join** the related rows in one query, or load them in **one batched query** per relationship.
+
+<CodeTabs>
+
+```java
+// JPA / Hibernate
+// 1. JOIN FETCH: one query with a join
+@Query("SELECT o FROM Order o JOIN FETCH o.customer ORDER BY o.orderedAt DESC")
+List<Order> findRecentWithCustomer(Pageable page);
+
+// 2. Entity graph
+@EntityGraph(attributePaths = {"customer", "items", "items.book"})
+List<Order> findTop50ByOrderByOrderedAtDesc();
+
+// 3. Batch fetching: lazy loads are grouped into "WHERE id IN (...)" batches
+// application.properties: spring.jpa.properties.hibernate.default_batch_fetch_size=50
+```
+
+```python
+# Django
+orders = (Order.objects
+          .select_related("customer")                       # JOIN for to-one relations
+          .prefetch_related("items__book")                  # 1 extra IN query per to-many relation
+          .order_by("-ordered_at")[:50])                     # total: 3 queries
+
+# SQLAlchemy 2.0
+from sqlalchemy import select
+from sqlalchemy.orm import joinedload, selectinload
+
+stmt = (select(Order)
+        .options(joinedload(Order.customer),                 # JOIN
+                 selectinload(Order.items).joinedload(OrderItem.book))   # IN (...) + JOIN
+        .order_by(Order.ordered_at.desc())
+        .limit(50))
+orders = session.scalars(stmt).unique().all()
+```
+
+```typescript
+// Prisma: include loads relations in batched queries
+const orders = await prisma.order.findMany({
+  take: 50,
+  orderBy: { orderedAt: "desc" },
+  include: {
+    customer: true,
+    items: { include: { book: true } },
+  },
+});
+
+// GraphQL: DataLoader batches every customer lookup made in one tick into one query
+import DataLoader from "dataloader";
+const customerLoader = new DataLoader(async (ids: readonly number[]) => {
+  const rows = await db.query("SELECT * FROM customers WHERE id = ANY($1)", [ids]);
+  const byId = new Map(rows.rows.map((c) => [c.id, c]));
+  return ids.map((id) => byId.get(id) ?? null);     // same order as the input ids
+});
+// resolver: Order.customer = (order) => customerLoader.load(order.customerId)
+```
+
+</CodeTabs>
+
+| Strategy | SQL | Watch out for |
+|---|---|---|
+| Join (`JOIN FETCH`, `select_related`, `joinedload`) | One query | Joining several **to-many** relations multiplies rows (a "cartesian explosion"): 50 orders × 5 items × 3 payments = 750 rows |
+| Batched IN (`prefetch_related`, `selectinload`, Prisma `include`, DataLoader) | One extra query per relationship | Very long IN lists; split into chunks |
+| Hand-written SQL returning JSON | One query | Covered in [JSON in SQL](/databases/json-and-semi-structured-data-in-sql) |
+
+### Catching N+1 early
+
+- Log SQL in development and look at the count per request.
+- Tools: Django Debug Toolbar, `nplusone`, Bullet (Rails), Hibernate statistics, Sentry / APM traces showing repeated queries.
+- Tests that assert a query count: `assertNumQueries(3)` in Django.
+- Hibernate: set associations to `LAZY` by default and fetch explicitly per use case.
+
+## Other chatty-access traps
+
+**Loops of single-row writes.** Inserting 10,000 rows one at a time is 10,000 round trips and, in autocommit mode, 10,000 commits (fsyncs).
+
+```python
+# Slow: one round trip and one commit per row
+for row in rows:
+    conn.execute("INSERT INTO page_views (book_id, viewed_at) VALUES (%s, %s)", row)
+
+# Fast: one statement with many rows, or COPY
+with conn.cursor() as cur:
+    cur.executemany("INSERT INTO page_views (book_id, viewed_at) VALUES (%s, %s)", rows)
+with conn.cursor().copy("COPY page_views (book_id, viewed_at) FROM STDIN") as copy:
+    for row in rows:
+        copy.write_row(row)
+```
+
+**Loading objects to update them.** `for b in Book.objects.filter(genre="sci-fi"): b.price *= 0.9; b.save()` runs a SELECT and N UPDATEs. Use `Book.objects.filter(genre="sci-fi").update(price=F("price") * 0.9)`: one UPDATE.
+
+**Selecting everything.** Fetch only the columns you need (`.only()`, `select`, projections), especially when rows have large text or JSON columns.
+
+## Pagination: OFFSET vs keyset
+
+```sql
+-- OFFSET: page 5,000 makes the database produce and discard 100,000 rows
+SELECT id, title FROM books ORDER BY id LIMIT 20 OFFSET 100000;
+
+-- Keyset (seek) pagination: jump straight to the position using the index
+SELECT id, title FROM books WHERE id > 100020 ORDER BY id LIMIT 20;
+
+-- With a non-unique sort key, add a tie-breaker and compare tuples
+SELECT id, title, published_year FROM books
+WHERE (published_year, id) < (2019, 4812)
+ORDER BY published_year DESC, id DESC
+LIMIT 20;
+```
+
+| | OFFSET | Keyset |
+|---|---|---|
+| Deep pages | Slower and slower | Constant time |
+| Jump to page N | Yes | No (next/previous only) |
+| Rows inserted while paging | Duplicates or skipped rows | Stable |
+| Fits | Small admin tables | Feeds, APIs, infinite scroll |
+
+## A checklist for healthy database access
+
+<Steps>
+1. A **pool per process**, small and fixed-size; an **external pooler** when instances or functions are many.
+2. **Timeouts** everywhere: pool acquire, statement, lock, idle-in-transaction.
+3. Borrow late, return early; **no external calls** while holding a connection or transaction.
+4. **Parameters**, never string-built SQL.
+5. Watch **queries per request**; eager-load or batch relations; no N+1.
+6. **Bulk** writes in batches or with COPY; bulk updates in SQL.
+7. **Keyset pagination** for anything users can page deeply.
+8. Read the generated SQL and its plans for every important endpoint ([EXPLAIN](/databases/query-optimization-and-explain)).
+</Steps>
+
+<Interview>
+<QA q="What is the N+1 query problem and how do you fix it?" level="easy">
+Loading a list with one query and then lazily loading a relation for each item, causing one extra query and round trip per item. Fix it by eager loading with a join (JOIN FETCH, select_related, joinedload) or a batched IN query per relationship (prefetch_related, selectinload, Prisma include, DataLoader), and detect it by logging or asserting query counts.
+</QA>
+<QA q="Why use a connection pool, and how big should it be?" level="medium">
+Opening connections is expensive (TCP, TLS, authentication, a server process), and each idle connection costs server memory. A pool reuses a small set. Size it from what the database can run concurrently, roughly twice the core count plus disks for the whole fleet, divided across instances; bigger pools add contention, not throughput. Use an external pooler like PgBouncer when there are many instances.
+</QA>
+<QA q="What breaks when you use PgBouncer in transaction mode?" level="hard">
+Anything relying on session state across transactions, since consecutive transactions may use different server connections: session-level SET, session advisory locks, LISTEN/NOTIFY, temporary tables, and (in older versions) named prepared statements. Use SET LOCAL and transaction-level advisory locks instead.
+</QA>
+<QA q="Why is OFFSET pagination slow for deep pages, and what's the alternative?" level="medium">
+The database must produce and discard all the skipped rows, so cost grows with the offset, and inserts between requests shift pages. Keyset pagination filters past the last seen sort key (with a unique tie-breaker) using an index, so every page costs the same.
+</QA>
+<QA q="Your service times out waiting for database connections, but database CPU is low. What's happening?" level="medium">
+Connections are being held without doing database work: slow external calls inside transactions, leaked connections not returned to the pool, idle-in-transaction sessions, or lock waits. Check pool metrics and pg_stat_activity for idle in transaction and waiting sessions, shorten transactions, fix leaks, and add acquire and idle-in-transaction timeouts.
+</QA>
+</Interview>
+
+<KeyPoints>
+- Connections are expensive; pools reuse a small number, and more connections don't mean more throughput.
+- Size pools from database cores across the whole fleet; use PgBouncer (transaction mode) for many clients, minding session state.
+- Set timeouts and never hold connections across slow external work.
+- Always pass values as parameters: it prevents SQL injection and enables plan reuse.
+- ORMs are great for CRUD but hide query counts; fix N+1 with joins or batched IN loading.
+- Batch writes, update in SQL rather than object by object, and use keyset pagination.
+</KeyPoints>

@@ -1,105 +1,300 @@
 ---
-title: MVCC, WAL & PostgreSQL Internals
-description: How PostgreSQL stores rows, implements MVCC snapshots, vacuum and bloat, write-ahead logging, checkpoints, HOT updates, TOAST, locks and what differs in MySQL InnoDB.
+title: MVCC & PostgreSQL Internals
+description: "How multi-version concurrency control lets readers and writers work without blocking each other, explained with analogies and worked examples: row versions with xmin and xmax, snapshots and the visibility rules, what UPDATE and DELETE really do, how READ COMMITTED and REPEATABLE READ use snapshots, write-write conflicts, VACUUM and autovacuum, bloat and long transactions, HOT updates and fillfactor, the visibility map and index-only scans, transaction ID wraparound and freezing, TOAST, the process model, and how MySQL InnoDB does MVCC with undo logs and read views instead."
 difficulty: advanced
-tags: [mvcc, postgres, wal, vacuum, bloat, snapshot isolation, innodb, undo log, locks, checkpoint]
+tags: [mvcc, postgres, postgresql internals, xmin, xmax, snapshot, vacuum, autovacuum, bloat, hot update, wraparound, innodb, undo log, read view]
 ---
 
-Knowing what the database does under the hood explains the strange behaviours: why `UPDATE` makes tables bigger, why long transactions hurt, why `COUNT(*)` is slow and how crash recovery works.
+Two customers are browsing PageTurner while an admin updates book prices. A reporting query is summing a year of orders while thousands of new orders arrive. If every reader had to wait for every writer (or the other way round), the shop would crawl.
 
-## Physical layout (PostgreSQL)
+**Multi-version concurrency control (MVCC)** solves this by keeping **several versions** of a row. Writers create new versions; readers see the version that was current when their **snapshot** was taken. **Readers never block writers, and writers never block readers.**
 
-- Data lives in **8 KB pages** inside heap files. Each table is a heap of tuples; there is no clustering by primary key unless you `CLUSTER` once.
-- A tuple's address is a **TID** `(page, slot)`. Indexes (B-tree, hash, GIN, GiST, BRIN) store key → TID.
-- Large values (> ~2 KB) are compressed and moved out of line into **TOAST** tables.
-- A **visibility map** marks pages where all tuples are visible to everyone (enables index-only scans and cheap vacuum). A **free space map** tracks reusable space.
+**Analogy:** a shared document with **version history**. When you start reading, you get a frozen copy as of that moment. Others keep editing and saving new versions. Your copy doesn't change under you, and their saves don't wait for you to finish reading. Old versions are thrown away only once nobody is reading them any more, which is exactly what VACUUM does.
 
-## MVCC: readers do not block writers
+## Row versions: xmin and xmax
 
-Multi-version concurrency control keeps **multiple versions of a row** so each transaction sees a consistent snapshot.
+Every transaction in PostgreSQL gets a **transaction ID** (XID), an increasing 32-bit number. Every row version (a **tuple**) in the table carries two hidden header fields:
 
-Every tuple header carries:
+| Field | Meaning |
+|---|---|
+| `xmin` | The XID of the transaction that **created** this version |
+| `xmax` | The XID of the transaction that **deleted or replaced** it (0 if still live) |
 
-- `xmin`: the transaction id that created this version.
-- `xmax`: the transaction id that deleted (or updated) it, or 0.
+You can see them:
 
-`UPDATE` = mark the old tuple's `xmax` and **insert a new tuple** with new `xmin`. `DELETE` = set `xmax`. Nothing is overwritten.
+```sql
+SELECT xmin, xmax, ctid, id, title, price FROM books WHERE id = 42;
+--  xmin  | xmax | ctid   | id | title | price
+--  1500  |  0   | (7,3)  | 42 | Dune  | 499
+```
 
-A **snapshot** records which transaction ids were in progress when it was taken. A tuple is visible iff its `xmin` committed before the snapshot and its `xmax` is unset, aborted or not yet visible to the snapshot. In `READ COMMITTED` a new snapshot is taken per statement; in `REPEATABLE READ` per transaction; `SERIALIZABLE` adds predicate-conflict detection (SSI). See [Isolation Levels](/databases/isolation-levels).
+`ctid` is the physical address: page 7, slot 3.
 
-Consequences:
+### What each statement really does
 
-- Readers never block writers and vice versa.
-- Writers conflict only on **the same row** (row-level lock via `xmax`); the second writer waits, then re-evaluates (READ COMMITTED) or fails with a serialization error (REPEATABLE READ).
-- Dead tuples accumulate and must be cleaned: **VACUUM**.
+| Statement | What PostgreSQL does |
+|---|---|
+| `INSERT` | Writes a new tuple with `xmin` = my XID, `xmax` = 0 |
+| `DELETE` | Sets `xmax` = my XID on the existing tuple. **Nothing is removed.** |
+| `UPDATE` | Sets `xmax` on the old tuple **and inserts a brand-new tuple** with the new values and `xmin` = my XID. The old tuple points to the new one. |
 
-## Vacuum and bloat
+Walk through an update by transaction 1600:
 
-**Dead tuples** (old versions no longer visible to any transaction) occupy space until **VACUUM** marks it reusable. Autovacuum triggers per table by thresholds. Problems:
+```sql
+BEGIN;                                          -- txid 1600
+UPDATE books SET price = 449 WHERE id = 42;
+COMMIT;
+```
 
-- **Long-running transactions** (or idle-in-transaction sessions, abandoned replication slots, lagging standbys with `hot_standby_feedback`) hold back the "oldest xmin", so vacuum cannot remove anything newer: tables bloat.
-- **Bloat** wastes disk and cache, slows scans. `VACUUM FULL` or `pg_repack` rewrite tables (heavy locks for the first).
-- **Transaction id wraparound**: ids are 32-bit; vacuum "freezes" old tuples; failing to vacuum for ~2 billion transactions forces the database to stop accepting writes. Monitor `age(datfrozenxid)`.
-- **HOT updates** (heap-only tuples): if an update changes no indexed column and the new version fits on the same page, no index entries are created: cheaper. Keep `fillfactor` below 100 on hot-updated tables.
+```text
+ctid   xmin   xmax   id  title  price
+(7,3)  1500   1600   42  Dune   499    <- old version, "deleted" by 1600
+(7,9)  1600   0      42  Dune   449    <- new version, created by 1600
+```
 
-## Write-ahead log (WAL)
+Both versions physically exist. Which one a transaction sees depends on its **snapshot**.
 
-Rule: **log first, data later.** Before a modified page can be flushed to disk, the WAL record describing the change must be durably written. On commit, the database `fsync`s the WAL (sequential writes, fast); data pages are written lazily.
+## Snapshots and visibility
 
-- **Crash recovery**: replay WAL from the last **checkpoint** (redo) to rebuild lost in-memory changes.
-- **Checkpoints** flush dirty pages periodically (`checkpoint_timeout`, `max_wal_size`), bounding recovery time. Spread out to avoid I/O spikes (`checkpoint_completion_target`).
-- **Full-page writes**: the first modification of a page after a checkpoint logs the whole page to protect against torn writes.
-- **Replication**: streaming replicas apply the same WAL ([Replication](/databases/replication)); **logical decoding** turns WAL into row changes for CDC (Debezium) and logical replication.
-- **PITR** (point-in-time recovery): base backup + archived WAL replayed to a chosen timestamp.
-- Durability knobs: `synchronous_commit`, `fsync`, `wal_level`. Turning them off trades safety for speed.
+A **snapshot** records which transactions had committed at the moment it was taken:
 
-## Locks
+- `xmin` of the snapshot: every XID below this had finished.
+- `xmax` of the snapshot: every XID at or above this hadn't started yet.
+- The list of XIDs that were **in progress** in between.
 
-| Level | Examples | Notes |
+```sql
+SELECT pg_current_snapshot();   -- e.g. 1598:1603:1598,1601
+-- XIDs below 1598 finished; 1603 and above not yet started; 1598 and 1601 in progress
+```
+
+**Visibility rule** (simplified): a tuple is visible to my snapshot if
+
+1. its `xmin` transaction **committed** and was **not in progress** when my snapshot was taken (or `xmin` is my own transaction), **and**
+2. its `xmax` is 0, **or** the `xmax` transaction **aborted**, **or** it was still in progress or started after my snapshot.
+
+Whether a transaction committed or aborted is looked up in the **commit log** (`pg_xact`), and cached in hint bits on the tuple.
+
+### A worked example
+
+<Sequence actors={["Reader (txid 1599)","Database","Writer (txid 1600)"]} messages={[
+  {from:0,to:1,label:"BEGIN REPEATABLE READ; snapshot taken"},
+  {from:0,to:1,label:"SELECT price WHERE id=42"},
+  {from:1,to:0,label:"499 (tuple xmin=1500 visible)",dashed:true},
+  {from:2,to:1,label:"UPDATE price=449 (new tuple xmin=1600)"},
+  {from:2,to:1,label:"COMMIT"},
+  {from:0,to:1,label:"SELECT price WHERE id=42"},
+  {from:1,to:0,label:"499 (1600 was in progress at snapshot)",dashed:true},
+  {from:0,to:1,label:"COMMIT; new transaction"},
+  {from:0,to:1,label:"SELECT price WHERE id=42"},
+  {from:1,to:0,label:"449",dashed:true}
+]} />
+
+| Tuple | Reader's snapshot (1600 in progress) | A snapshot taken after 1600 committed |
 |---|---|---|
-| Row locks | `SELECT ... FOR UPDATE / SHARE / SKIP LOCKED` | stored in tuple headers; `SKIP LOCKED` is the job-queue idiom |
-| Table locks | `ACCESS SHARE` ... `ACCESS EXCLUSIVE` | DDL takes strong locks; `ALTER TABLE` can queue behind a long query and block everything behind it |
-| Advisory locks | `pg_advisory_lock(key)` | application-defined mutexes |
-| Predicate locks | SSI in `SERIALIZABLE` | detect read-write dependency cycles |
+| (7,3) xmin 1500, xmax 1600 | **Visible**: created by a committed transaction; deleter 1600 not visible yet | Not visible: deleted by committed 1600 |
+| (7,9) xmin 1600, xmax 0 | Not visible: creator 1600 not visible | **Visible** |
 
-Deadlocks are detected by a graph check after `deadlock_timeout`; one victim aborts. Avoid by locking rows in a consistent order and keeping transactions short.
+The reader never waited for the writer, and the writer never waited for the reader.
 
-## Planner and executor pipeline
+### Snapshots per isolation level
 
-Parser → rewriter → planner/optimizer → executor, with shared buffers (page cache inside Postgres) layered over the OS page cache. `pg_stat_statements`, `EXPLAIN (ANALYZE, BUFFERS)` and `auto_explain` reveal where time goes ([Query Optimization](/databases/query-optimization-and-explain)).
+| Level | When the snapshot is taken | Effect |
+|---|---|---|
+| `READ COMMITTED` (default) | At the start of **each statement** | Each statement sees everything committed before it began; two SELECTs in one transaction can disagree |
+| `REPEATABLE READ` | At the **first statement** of the transaction | The whole transaction sees one frozen view |
+| `SERIALIZABLE` | Like REPEATABLE READ, plus tracking of read/write dependencies (SSI) | Aborts transactions that could produce a non-serializable result |
 
-## Process model and connections
+More in [isolation levels](/databases/isolation-levels).
 
-PostgreSQL forks **one process per connection** (memory-heavy), so use a pooler (**PgBouncer**) rather than thousands of direct connections. `max_connections` is not a throughput knob.
+## When writers meet: write-write conflicts
 
-## MySQL InnoDB differences
+MVCC removes reader-writer blocking, but two transactions updating **the same row** still conflict. The first to update locks the row (its XID in the tuple's `xmax` acts as the lock); the second **waits** for the first to finish.
 
-- **Clustered index**: rows are stored in the **primary key B-tree**; secondary indexes store the primary key, not a TID. Primary key choice affects everything (use a short, monotonic key).
-- MVCC via **undo logs**: the latest version lives in place; older versions are reconstructed from undo records. Updates are in place (no table bloat of the Postgres kind), but long transactions keep large undo histories (history list length).
-- **Redo log** (like WAL) + **doublewrite buffer** for torn pages; **binlog** for replication.
-- Default isolation is `REPEATABLE READ` with **gap and next-key locks** that prevent phantoms (and cause surprising lock waits).
+```sql
+-- Session A                                  -- Session B
+BEGIN;
+UPDATE books SET stock = stock - 1 WHERE id = 42;
+                                              BEGIN;
+                                              UPDATE books SET stock = stock - 1 WHERE id = 42;
+                                              -- waits...
+COMMIT;
+                                              -- READ COMMITTED: re-reads the new version
+                                              -- (stock already reduced by A) and applies -1 again. Correct.
+                                              -- REPEATABLE READ: ERROR: could not serialize access
+                                              -- due to concurrent update  -> retry the transaction
+```
+
+So in REPEATABLE READ and SERIALIZABLE, the application **must retry** on serialization failures (SQLSTATE `40001`). More on locks in [locking and deadlocks](/databases/locking-and-deadlocks).
+
+## The price of versions: dead tuples and VACUUM
+
+Old versions don't disappear by themselves. Once **no running transaction** could still see a version (its `xmax` committed before the oldest active snapshot), it's a **dead tuple**, wasting space in the table and in every index pointing to it.
+
+**VACUUM** cleans up:
+
+<Steps>
+1. Scan the table (skipping pages the visibility map says are all-visible) and find dead tuples.
+2. Remove index entries pointing to them.
+3. Mark their space in the heap as free for reuse (recorded in the **free space map**).
+4. Update the **visibility map** and **freeze** old tuples (see wraparound below).
+</Steps>
+
+Plain VACUUM doesn't shrink the file; it makes space **reusable**. `VACUUM FULL` rewrites the table compactly but takes an exclusive lock for the whole time; `pg_repack` does it online.
+
+**Autovacuum** runs VACUUM and ANALYZE automatically when enough rows change:
+
+```text
+vacuum when dead tuples > autovacuum_vacuum_threshold (50)
+                         + autovacuum_vacuum_scale_factor (0.2) × table rows
+```
+
+For a 100 M-row table, 20% is 20 M dead rows before vacuum even starts, far too late. Tune busy, big tables individually:
+
+```sql
+ALTER TABLE orders SET (autovacuum_vacuum_scale_factor = 0.01, autovacuum_vacuum_cost_limit = 2000);
+
+-- Which tables have the most dead tuples, and when were they last vacuumed?
+SELECT relname, n_live_tup, n_dead_tup, last_autovacuum
+FROM pg_stat_user_tables ORDER BY n_dead_tup DESC LIMIT 10;
+```
+
+### Bloat and the long-running transaction problem
+
+VACUUM can only remove versions older than the **oldest snapshot still in use** anywhere in the database. One transaction left open holds back cleanup for **every table**:
+
+| Culprit | Why |
+|---|---|
+| A long report or analytics query on the primary | Its snapshot keeps old versions alive for hours |
+| A session `idle in transaction` (app forgot to commit) | Same, indefinitely |
+| An abandoned **replication slot** | Retains old versions (logical) and WAL |
+| A replica with `hot_standby_feedback = on` running long queries | Reports its snapshot to the primary |
+| A forgotten prepared transaction (`PREPARE TRANSACTION`) | Same |
+
+The result is **bloat**: tables and indexes several times larger than their live data, slower scans and a lower cache hit rate.
+
+```sql
+-- Find long-running and idle-in-transaction sessions
+SELECT pid, state, now() - xact_start AS xact_age, left(query, 60)
+FROM pg_stat_activity
+WHERE xact_start IS NOT NULL
+ORDER BY xact_start LIMIT 10;
+
+-- Guard rails
+ALTER DATABASE pageturner SET idle_in_transaction_session_timeout = '5min';
+```
+
+Run long analytics on a replica or in a warehouse, not on the primary.
+
+## HOT updates and fillfactor
+
+An UPDATE normally adds a new entry to **every index** on the table (the new tuple has a new ctid). With 8 indexes, changing just `stock` means 1 heap write + 8 index writes.
+
+**HOT (heap-only tuple)** updates avoid this when:
+
+1. **no indexed column** changed, and
+2. the new version fits **on the same page**.
+
+Then the old tuple simply points to the new one within the page; indexes are untouched and vacuum can prune the chain cheaply.
+
+```sql
+-- Leave 20% free space on each page so updated versions fit on the same page
+ALTER TABLE books SET (fillfactor = 80);
+
+-- Check how many updates are HOT
+SELECT relname, n_tup_upd, n_tup_hot_upd FROM pg_stat_user_tables WHERE relname = 'books';
+```
+
+This is a concrete reason not to index columns you update constantly (like a `view_count`) unless you really query by them.
+
+## The visibility map and index-only scans
+
+The **visibility map** has two bits per heap page: **all-visible** (every tuple visible to every transaction) and **all-frozen**. It lets:
+
+- **Index-only scans** skip the heap: an index entry doesn't carry visibility information, so PostgreSQL must check the heap unless the page is all-visible. Frequently changing tables get fewer true index-only scans until vacuum runs.
+- **VACUUM** skip pages that need no work.
+
+Look for `Heap Fetches: 0` in `EXPLAIN ANALYZE` output for an index-only scan.
+
+## Transaction ID wraparound and freezing
+
+XIDs are 32-bit: about 4 billion values, compared in a circle where half are "in the past" and half "in the future". After ~2 billion transactions, old XIDs would suddenly appear to be **in the future**, and their rows would vanish.
+
+To prevent it, VACUUM **freezes** old tuples: marks them as "visible to everyone, forever", so their XID no longer matters. Autovacuum launches aggressive anti-wraparound vacuums as tables age. If freezing falls too far behind (usually because vacuum is blocked by a long transaction or can't keep up), PostgreSQL eventually **refuses new writes** to protect data, a famous kind of outage.
+
+```sql
+-- Age of the oldest unfrozen XID per database (alert well before ~1.5 billion)
+SELECT datname, age(datfrozenxid) FROM pg_database ORDER BY 2 DESC;
+```
+
+## Other internals worth knowing
+
+**TOAST.** Values over about 2 KB (long text, big JSON) are compressed and/or moved out of line into a TOAST table, so the main heap stays compact. `SELECT *` on wide rows reads TOAST too, another reason to select only the columns you need.
+
+**Process model.** PostgreSQL forks **one OS process per connection**, each using several MB of memory, so thousands of direct connections hurt. Put a pooler such as PgBouncer in front ([connection pooling](/databases/connection-pooling-orms-and-the-n-plus-1-problem)).
+
+**Memory.** `shared_buffers` (the shared page cache, often ~25% of RAM) sits on top of the OS page cache; `work_mem` is **per sort or hash operation**, so a complex query with many connections can multiply it.
+
+**WAL.** Every change is logged before data pages are written; covered in [write-ahead logging](/databases/write-ahead-logging-and-crash-recovery).
+
+## MySQL InnoDB: MVCC with undo logs
+
+InnoDB reaches the same goal differently:
+
+| | PostgreSQL | MySQL InnoDB |
+|---|---|---|
+| Where the newest version lives | A new tuple elsewhere in the heap | **In place**, in the clustered primary-key B-tree |
+| Where old versions live | Old tuples stay in the heap | Reconstructed from **undo log** records (a chain of "how to go back") |
+| Snapshot | Snapshot of in-progress XIDs | **Read view**, same idea |
+| Cleanup | VACUUM / autovacuum | **Purge** threads discard undo no read view needs |
+| Long transaction symptom | Heap and index bloat | Growing **history list length**; old reads walk long undo chains |
+| Secondary indexes | Point to ctid; new entry per non-HOT update | Store the primary key; secondary entries are delete-marked and purged |
+| Default isolation | READ COMMITTED | REPEATABLE READ (with gap and next-key locks for locking reads) |
+
+```sql
+-- MySQL: watch the undo backlog
+SHOW ENGINE INNODB STATUS;    -- look for "History list length"
+```
+
+A reader in InnoDB finds the current row and, if it's too new for its read view, follows the undo chain back to the version it should see. Updates are in place, so there's no heap bloat; the cost moves to undo storage and to slow reads after long transactions.
+
+Oracle uses undo segments similarly; SQL Server offers snapshot isolation with a version store in tempdb.
 
 ## Practical guidance
 
-- Keep transactions **short**; never leave them `idle in transaction`.
-- Tune autovacuum per hot table; monitor dead tuples, bloat and wraparound age.
-- Use `FOR UPDATE SKIP LOCKED` for queues; use unique constraints (not read-then-insert) for idempotency.
-- Batch updates to reduce WAL volume; avoid updating every row ("rewrite the table").
-- Test crash recovery and PITR restores; an untested backup is not a backup.
-
-<KeyPoints>
-- MVCC keeps old row versions; `xmin` and `xmax` plus a snapshot decide visibility.
-- `UPDATE` inserts a new tuple, so vacuum is required to reclaim dead versions.
-- Long transactions block vacuum and cause bloat; wraparound is a real operational risk.
-- WAL logs changes before data pages for crash recovery, replication and PITR.
-- InnoDB clusters data by primary key and uses undo logs instead of dead heap tuples.
-</KeyPoints>
+<Steps>
+1. **Keep transactions short.** Never hold one open across user think-time or network calls; set `idle_in_transaction_session_timeout`.
+2. **Retry on serialization failures** (40001) and deadlocks (40P01) when using REPEATABLE READ or SERIALIZABLE.
+3. **Tune autovacuum** on big, busy tables (lower scale factors, higher cost limits); monitor dead tuples, bloat and `age(datfrozenxid)`.
+4. **Watch replication slots** and replicas with `hot_standby_feedback`.
+5. **Help HOT:** lower fillfactor on update-heavy tables; avoid indexing frequently updated columns.
+6. **Batch big updates and deletes** (e.g. 10,000 rows per transaction) so vacuum can keep up and locks are short.
+7. **Use a connection pooler.**
+</Steps>
 
 <Interview>
-<QA q="Why does PostgreSQL need VACUUM?" level="medium">
-Because MVCC never overwrites rows: updates and deletes leave old versions behind. Vacuum finds versions invisible to every transaction, makes their space reusable, updates the visibility map and freezes old transaction ids to prevent wraparound.
+<QA q="How does MVCC let readers and writers avoid blocking each other?" level="medium">
+Writers never overwrite data in place; they create new row versions tagged with their transaction ID. Each reader uses a snapshot of which transactions had committed when it started and sees only the versions visible to that snapshot, so it never needs to wait for writers, and writers don't wait for readers. Only two writers on the same row conflict.
 </QA>
-<QA q="What does the WAL guarantee?" level="medium">
-Durability and atomic crash recovery: a committed transaction's log records are flushed before commit returns, so after a crash the database replays them from the last checkpoint to restore committed changes and discards uncommitted ones. The same log feeds replicas and point-in-time recovery.
+<QA q="What does an UPDATE do in PostgreSQL?" level="medium">
+It marks the old tuple's xmax with the updating transaction's ID and inserts a new tuple version with that ID as xmin, typically adding entries to all indexes unless it qualifies as a HOT update (no indexed column changed and space on the same page). The old version becomes dead once no snapshot can see it, and VACUUM reclaims it.
+</QA>
+<QA q="Why does PostgreSQL need VACUUM, and what goes wrong without it?" level="medium">
+Because updates and deletes leave old versions behind. VACUUM removes dead tuples and their index entries, makes the space reusable, updates the visibility map and freezes old transaction IDs. Without it tables and indexes bloat, index-only scans degrade, and eventually transaction ID wraparound forces the database to stop accepting writes.
+</QA>
+<QA q="Why are long-running transactions harmful in an MVCC database?" level="hard">
+Cleanup can only remove versions older than the oldest active snapshot, so one long or idle-in-transaction session prevents vacuum (or InnoDB purge) from reclaiming anything newer across the whole database. That causes bloat, long undo chains, slower queries, and in PostgreSQL can push towards wraparound. Long analytics should run on replicas or warehouses and idle transactions should time out.
+</QA>
+<QA q="How does InnoDB's MVCC differ from PostgreSQL's?" level="hard">
+InnoDB updates rows in place in the clustered index and keeps old versions as undo log records; readers with an older read view reconstruct their version by following the undo chain, and purge threads discard undo no longer needed. PostgreSQL keeps old versions as separate tuples in the heap and relies on VACUUM. InnoDB avoids heap bloat but long transactions grow the history list.
 </QA>
 </Interview>
+
+<KeyPoints>
+- MVCC keeps multiple row versions so readers and writers don't block each other.
+- PostgreSQL tags tuples with xmin and xmax; a snapshot decides which version each transaction sees.
+- UPDATE writes a new tuple and DELETE sets xmax; nothing is overwritten.
+- READ COMMITTED takes a snapshot per statement, REPEATABLE READ per transaction; same-row writers still conflict.
+- VACUUM reclaims dead tuples, maintains the visibility map and freezes XIDs to prevent wraparound.
+- Long transactions block cleanup and cause bloat; HOT updates and fillfactor reduce index churn.
+- InnoDB does MVCC with in-place updates, undo logs, read views and purge.
+</KeyPoints>

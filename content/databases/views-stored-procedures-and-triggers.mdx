@@ -1,0 +1,298 @@
+---
+title: Views, Stored Procedures & Triggers
+description: "Putting logic inside the database, with analogies, PageTurner examples and honest trade-offs: views for simplicity and security, updatable views and WITH CHECK OPTION, materialised views and refreshing them concurrently, user-defined functions in SQL and PL/pgSQL, stored procedures with transaction control, triggers (BEFORE/AFTER, row/statement) for audit logs, updated_at timestamps and derived data, event triggers, the performance and debugging costs of triggers, LISTEN/NOTIFY, and guidelines for what belongs in the database vs the application."
+difficulty: intermediate
+tags: [sql, views, materialized views, stored procedures, triggers, plpgsql, functions, audit log]
+---
+
+Databases can hold more than tables. **Views** save queries under a name, **functions and stored procedures** run code next to the data, and **triggers** run code automatically when rows change. Used well, they make data safer and queries simpler. Used badly, they hide logic where nobody looks for it.
+
+**Analogy:** a shop.
+
+- A **view** is a display window: it shows a curated arrangement of stock without moving anything in the storeroom.
+- A **materialised view** is a printed catalogue: fast to flip through, but it shows the stock as of the print date.
+- A **stored procedure** is a trained shop assistant you can ask to "process a return": a fixed routine done the same way every time.
+- A **trigger** is the bell on the door: it rings automatically whenever someone enters, whether or not anyone asked it to.
+
+## Views
+
+A **view** is a named, saved query that behaves like a table when you read from it. It stores **no data**; each time you query the view, its query runs.
+
+```sql
+CREATE VIEW book_catalogue AS
+SELECT b.id, b.title, a.name AS author, b.genre, b.price,
+       COALESCE(r.avg_rating, 0) AS avg_rating,
+       COALESCE(r.reviews, 0)    AS reviews
+FROM books b
+JOIN authors a ON a.id = b.author_id
+LEFT JOIN (
+  SELECT book_id, ROUND(AVG(rating), 1) AS avg_rating, COUNT(*) AS reviews
+  FROM reviews GROUP BY book_id
+) r ON r.book_id = b.id;
+
+-- Use it like a table
+SELECT title, author, avg_rating FROM book_catalogue WHERE genre = 'fantasy' ORDER BY avg_rating DESC;
+```
+
+The optimiser **inlines** the view's query into yours, so the `genre = 'fantasy'` filter is pushed down; a simple view costs nothing extra.
+
+### Why use views
+
+- **Simplicity:** hide a complex join behind a friendly name; analysts and reports use `book_catalogue` instead of re-deriving it (and getting it subtly wrong).
+- **A stable interface:** refactor the underlying tables, keep the view's columns the same, and readers don't break.
+- **Security:** grant access to a view that exposes only some columns or rows, not to the base table:
+
+```sql
+CREATE VIEW customer_directory AS
+SELECT id, name, city FROM customers;              -- no email, no phone
+GRANT SELECT ON customer_directory TO support_team;
+-- support_team has no privilege on customers itself
+```
+
+### Updatable views
+
+Simple views (one table, no aggregates or `DISTINCT`) can be written through in PostgreSQL and MySQL. `WITH CHECK OPTION` stops writes that would make the row disappear from the view:
+
+```sql
+CREATE VIEW fantasy_books AS
+SELECT * FROM books WHERE genre = 'fantasy'
+WITH CHECK OPTION;
+
+UPDATE fantasy_books SET price = 450 WHERE id = 10;            -- fine
+UPDATE fantasy_books SET genre = 'sci-fi' WHERE id = 10;       -- rejected: row would leave the view
+```
+
+Complex views can be made writable with `INSTEAD OF` triggers, but at that point consider whether the logic belongs in the application.
+
+## Materialised views
+
+A **materialised view** runs its query once and **stores the result** like a table. Reads are fast; the data is as fresh as the last refresh.
+
+```sql
+CREATE MATERIALIZED VIEW genre_monthly_sales AS
+SELECT date_trunc('month', o.ordered_at) AS month,
+       b.genre,
+       SUM(oi.quantity)                   AS copies,
+       SUM(oi.quantity * oi.unit_price)   AS revenue
+FROM orders o
+JOIN order_items oi ON oi.order_id = o.id
+JOIN books b        ON b.id = oi.book_id
+WHERE o.status IN ('paid', 'shipped')
+GROUP BY 1, 2;
+
+CREATE UNIQUE INDEX ON genre_monthly_sales (month, genre);   -- needed for CONCURRENTLY
+
+-- Refresh (e.g. every 10 minutes from a scheduler such as pg_cron)
+REFRESH MATERIALIZED VIEW CONCURRENTLY genre_monthly_sales;
+```
+
+- A plain `REFRESH` locks out readers while it rebuilds. `CONCURRENTLY` builds a new version and swaps in the differences, so readers keep working (it needs a unique index and takes longer).
+- PostgreSQL refreshes **the whole thing**. For incremental maintenance, use summary tables updated by triggers or jobs, or systems built for it (Materialize, RisingWave, ClickHouse materialised views, Oracle fast refresh).
+- Good for dashboards, leaderboards and expensive reports where minutes of staleness are fine.
+
+## Functions
+
+A **user-defined function** packages a calculation for reuse in queries.
+
+```sql
+-- A simple SQL function
+CREATE FUNCTION price_with_gst(p numeric) RETURNS numeric
+LANGUAGE sql IMMUTABLE
+AS $$ SELECT ROUND(p * 1.18, 2) $$;
+
+SELECT title, price_with_gst(price) FROM books;
+
+-- A PL/pgSQL function with logic and variables
+CREATE FUNCTION customer_tier(cid bigint) RETURNS text
+LANGUAGE plpgsql STABLE
+AS $$
+DECLARE
+  spend numeric;
+BEGIN
+  SELECT COALESCE(SUM(oi.quantity * oi.unit_price), 0) INTO spend
+  FROM orders o JOIN order_items oi ON oi.order_id = o.id
+  WHERE o.customer_id = cid AND o.status IN ('paid', 'shipped');
+
+  RETURN CASE WHEN spend >= 20000 THEN 'gold'
+              WHEN spend >= 5000  THEN 'silver'
+              ELSE 'bronze' END;
+END $$;
+```
+
+**Volatility** labels help the optimiser:
+
+| Label | Meaning | Example |
+|---|---|---|
+| `IMMUTABLE` | Same inputs always give the same output; no database reads | Arithmetic, string formatting |
+| `STABLE` | Same output within one statement; may read tables | Lookups |
+| `VOLATILE` (default) | Can change anytime or have side effects | `random()`, inserts |
+
+Only `IMMUTABLE` functions can be used in index expressions (`CREATE INDEX … ON books (lower(title))`).
+
+<Callout type="warning" title="Functions in WHERE can hide performance problems">
+`WHERE customer_tier(c.id) = 'gold'` runs a full aggregation **for every customer row**. The planner can't see inside PL/pgSQL to optimise it. Prefer set-based SQL (a join to a grouped subquery) for bulk work.
+</Callout>
+
+## Stored procedures
+
+A **stored procedure** is called on its own (`CALL`) rather than inside a query, and in PostgreSQL 11+ it can **commit** in the middle, which is useful for batch jobs:
+
+```sql
+CREATE PROCEDURE archive_old_orders(batch_size int DEFAULT 5000)
+LANGUAGE plpgsql
+AS $$
+DECLARE
+  moved int;
+BEGIN
+  LOOP
+    WITH batch AS (
+      DELETE FROM orders
+      WHERE id IN (SELECT id FROM orders
+                   WHERE status = 'cancelled' AND ordered_at < now() - INTERVAL '2 years'
+                   LIMIT batch_size)
+      RETURNING *
+    )
+    INSERT INTO orders_archive SELECT * FROM batch;
+    GET DIAGNOSTICS moved = ROW_COUNT;
+    COMMIT;                          -- release locks between batches
+    EXIT WHEN moved = 0;
+  END LOOP;
+END $$;
+
+CALL archive_old_orders();
+```
+
+Stored procedures are heavily used in banks and enterprise systems on Oracle (PL/SQL) and SQL Server (T-SQL): logic runs next to the data with one round trip, and DBAs can grant "execute this procedure" without granting direct table access.
+
+## Triggers
+
+A **trigger** runs a function **automatically** when rows are inserted, updated or deleted.
+
+| Option | Choices |
+|---|---|
+| When | `BEFORE` (can modify or reject the row), `AFTER` (sees the final row), `INSTEAD OF` (views) |
+| Event | `INSERT`, `UPDATE` (optionally `OF column`), `DELETE`, `TRUNCATE` |
+| Granularity | `FOR EACH ROW` (once per row) or `FOR EACH STATEMENT` (once per statement) |
+| Condition | `WHEN (OLD.price IS DISTINCT FROM NEW.price)` |
+
+Inside a row trigger, `NEW` is the new row and `OLD` the old one.
+
+### Example 1: keep updated_at accurate
+
+```sql
+CREATE FUNCTION set_updated_at() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  NEW.updated_at := now();
+  RETURN NEW;                 -- BEFORE triggers return the row to store
+END $$;
+
+CREATE TRIGGER books_updated_at
+BEFORE UPDATE ON books
+FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+```
+
+### Example 2: an audit log of price changes
+
+```sql
+CREATE TABLE price_audit (
+  id          bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  book_id     bigint NOT NULL,
+  old_price   numeric(10,2),
+  new_price   numeric(10,2),
+  changed_by  text NOT NULL DEFAULT current_user,
+  changed_at  timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE FUNCTION audit_price() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  INSERT INTO price_audit (book_id, old_price, new_price) VALUES (NEW.id, OLD.price, NEW.price);
+  RETURN NULL;                -- AFTER triggers' return value is ignored
+END $$;
+
+CREATE TRIGGER books_price_audit
+AFTER UPDATE OF price ON books
+FOR EACH ROW
+WHEN (OLD.price IS DISTINCT FROM NEW.price)
+EXECUTE FUNCTION audit_price();
+```
+
+Because the trigger runs **in the same transaction**, every price change is audited, whether it came from the app, a script or a console, and the audit row commits or rolls back with the change.
+
+### Example 3: enforce a rule a CHECK can't express
+
+```sql
+CREATE FUNCTION prevent_shipped_edit() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF OLD.status = 'shipped' AND NEW.status <> 'shipped' THEN
+    RAISE EXCEPTION 'Order % is already shipped and cannot change status', OLD.id;
+  END IF;
+  RETURN NEW;
+END $$;
+
+CREATE TRIGGER orders_no_unship BEFORE UPDATE OF status ON orders
+FOR EACH ROW EXECUTE FUNCTION prevent_shipped_edit();
+```
+
+Triggers can also maintain denormalised counters, as in the review-count example in [normalisation](/databases/normalization).
+
+### The costs of triggers
+
+- **Invisible logic:** a developer runs `UPDATE books SET price = …` and doesn't know three triggers fired. Document them and keep them few.
+- **Performance:** row triggers run once **per row**; updating a million rows fires a million function calls. Statement triggers with **transition tables** (`REFERENCING NEW TABLE AS new_rows`) process a whole statement's rows in one go.
+- **Cascades and recursion:** triggers that update other tables with their own triggers can chain unpredictably.
+- **Hot rows:** a trigger incrementing one counter row serialises all writers on that row.
+- **Bulk loads and replication:** some tools disable triggers during loads; logical replication doesn't fire triggers on subscribers by default.
+- **Testing:** logic split between app and database is harder to test and deploy; keep trigger and function code in your migrations, under version control.
+
+## Notifications: LISTEN/NOTIFY
+
+PostgreSQL can push lightweight notifications to connected clients, often from a trigger:
+
+```sql
+CREATE FUNCTION notify_order_paid() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM pg_notify('order_paid', NEW.id::text);
+  RETURN NULL;
+END $$;
+
+CREATE TRIGGER orders_paid_notify AFTER UPDATE OF status ON orders
+FOR EACH ROW WHEN (NEW.status = 'paid') EXECUTE FUNCTION notify_order_paid();
+```
+
+A worker running `LISTEN order_paid` is woken immediately. Notifications are delivered only **after commit** and only to **currently connected** listeners, so they're a wake-up signal, not a durable queue. For durable events, use the [transactional outbox](/distributed-systems/exactly-once-idempotency-and-delivery-semantics).
+
+## What belongs in the database?
+
+| Good fit for the database | Better in the application |
+|---|---|
+| Integrity rules that every writer must obey (constraints first, triggers when constraints can't) | Business workflows that call other services, send emails, call APIs |
+| Audit trails that must not be bypassed | Complex domain logic that changes often and needs unit tests |
+| `updated_at`, generated values | Logic needing libraries, HTTP, or the app's language features |
+| Views for reporting and access control | Anything you want to deploy and roll back independently of schema changes |
+| Batch data jobs close to the data (procedures) | Per-request logic in a horizontally scaled service |
+
+A healthy default: **constraints everywhere, views for reading, a few well-documented triggers for audit and bookkeeping, and business logic in the application.** Some organisations (and some products like PostgREST and Supabase) deliberately put far more logic in the database; it can work well with discipline and good tooling.
+
+<Interview>
+<QA q="What's the difference between a view and a materialised view?" level="easy">
+A view is a saved query with no stored data; it runs each time it's queried and is always current. A materialised view stores the query's result physically, so reads are fast but the data is only as fresh as the last refresh; PostgreSQL can refresh it concurrently given a unique index.
+</QA>
+<QA q="When would you use a trigger?" level="medium">
+For rules that must apply to every write regardless of which application makes it: audit logs, updated_at timestamps, maintaining derived columns or counters, and integrity rules that constraints can't express. Keep them few, documented and fast, because they're invisible to developers and run per row.
+</QA>
+<QA q="Stored procedures: pros and cons?" level="medium">
+Pros: logic runs next to the data with fewer round trips, consistent behaviour for all clients, and fine-grained permissions (grant execute, not table access). Cons: harder to version, test and debug, tied to one database's language, scale only with the database, and split logic between app and database.
+</QA>
+<QA q="How can views help with security?" level="easy">
+Grant users access to a view that exposes only permitted columns or rows (for example a customer directory without emails) and no privilege on the base table. Combined with row-level security it can restrict data per user or tenant.
+</QA>
+</Interview>
+
+<KeyPoints>
+- Views are saved queries that simplify access, provide stable interfaces and restrict columns; they store nothing.
+- Materialised views store results for fast reads and need refreshing; use CONCURRENTLY to avoid blocking readers.
+- Functions package calculations (mark volatility correctly); procedures run batch logic and can commit between batches.
+- Triggers run automatically on writes: great for audit logs, timestamps and derived data, costly when overused.
+- LISTEN/NOTIFY is a wake-up signal, not a durable queue.
+- Keep integrity and audit in the database, business workflows in the application.
+</KeyPoints>

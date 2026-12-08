@@ -1,0 +1,479 @@
+---
+title: "Case Study: Designing an E-commerce Database"
+description: "An end-to-end walkthrough that brings the whole databases track together on PageTurner, an online bookshop growing from launch to millions of customers: gathering requirements and access patterns, the conceptual and logical model, the full PostgreSQL schema with constraints, money and prices, inventory without overselling, the checkout transaction, order state machine and audit history, indexes for every key query, search, carts and sessions in Redis, reporting without hurting checkout, scaling with replicas, partitioning and caching, multi-tenant marketplace sellers with row-level security, migrations, backups and security, and the decisions summarised with their trade-offs."
+difficulty: advanced
+tags: [case study, database design, e-commerce, schema design, inventory, checkout, indexes, partitioning, replication, redis, row level security, data modelling]
+---
+
+This case study designs the database behind **PageTurner**, the online bookshop used throughout this track, from the first version to a large-scale system. Each step points back to the lesson that explains the technique in depth.
+
+**Analogy:** designing a database is like designing a warehouse before the stock arrives. You decide where each kind of item goes, how labels work, which aisles need to be wide (indexes on busy paths), what rules prevent mistakes (constraints), and how you'll expand when the business grows. A good layout makes daily work quick and keeps mistakes from happening.
+
+## Step 1: Requirements and access patterns
+
+Good database design starts from **what the system must do** and **how data will be read and written**, not from tables.
+
+**Functional requirements**
+
+- Customers browse and search books, see details, reviews and ratings.
+- Customers keep a cart and wishlist, check out and pay, track orders, request returns.
+- Staff manage the catalogue, prices, stock, and fulfil orders.
+- Marketing runs coupons and campaigns; finance needs revenue reports.
+- (Phase 3) Independent bookshops sell through PageTurner as a marketplace.
+
+**Non-functional requirements**
+
+| Requirement | Target |
+|---|---|
+| Catalogue | 2 M books, growing |
+| Customers | 5 M registered, 200 K daily active |
+| Orders | 50 K/day normally, 10× on sale days |
+| Book page latency | p99 under 100 ms |
+| Checkout | **Never oversell, never lose a paid order, never charge twice** |
+| Availability | 99.95% |
+| Reports | Must not slow down the shop |
+
+**Key access patterns** (these drive the indexes later):
+
+| # | Pattern | Frequency |
+|---|---|---|
+| A1 | Get book by id with author, price, stock, rating | Very high |
+| A2 | Search books by text, filter by genre/price/format | Very high |
+| A3 | List a book's reviews, newest first, paged | High |
+| A4 | Get/update a customer's cart | High |
+| A5 | Place an order (checkout) | Medium, spiky |
+| A6 | List a customer's orders, newest first | Medium |
+| A7 | Fulfilment queue: paid orders not yet shipped, oldest first | Medium |
+| A8 | Revenue by day, genre, city | Low (analytics) |
+
+## Step 2: Conceptual model
+
+The main entities and relationships ([data modelling](/databases/data-modeling-and-schema-design)):
+
+<BoxDiagram width={680} height={300} nodes={[
+  {id:"cu",label:"Customer",x:90,y:60,w:130,h:40,tone:"blue"},
+  {id:"ad",label:"Address",x:90,y:150,w:130,h:40,tone:"slate"},
+  {id:"or",label:"Order",x:300,y:60,w:130,h:40,tone:"amber"},
+  {id:"oi",label:"Order item",x:300,y:150,w:130,h:40,tone:"amber"},
+  {id:"pa",label:"Payment",x:300,y:245,w:130,h:40,tone:"rose"},
+  {id:"bo",label:"Book",x:510,y:150,w:130,h:40,tone:"green"},
+  {id:"au",label:"Author",x:610,y:60,w:110,h:40,tone:"green"},
+  {id:"rv",label:"Review",x:485,y:245,w:130,h:40,tone:"violet"},
+  {id:"ca",label:"Category",x:620,y:245,w:110,h:40,tone:"slate"}
+]} edges={[{from:"cu",to:"ad",label:"1:N"},{from:"cu",to:"or",label:"1:N"},{from:"or",to:"oi",label:"1:N"},{from:"or",to:"pa",label:"1:N"},{from:"oi",to:"bo",label:"N:1"},{from:"bo",to:"au",label:"N:M"},{from:"bo",to:"rv",label:"1:N"},{from:"bo",to:"ca",label:"N:M"}]} />
+
+Notable decisions:
+
+- **Books ↔ authors is many-to-many** (anthologies, co-authors): a `book_authors` junction table.
+- **Books ↔ categories is many-to-many**, and categories form a **tree** (Fiction → Sci-fi → Space opera).
+- An order has **several payments** possibly (a failed attempt, then a success; partial refunds).
+- An **order item copies the price** at the time of purchase; it doesn't reference the current book price.
+
+## Step 3: The core schema
+
+PostgreSQL, normalised to 3NF ([normalization](/databases/normalization)), with constraints doing as much of the validation as possible ([data types and constraints](/databases/sql-data-types-and-constraints)).
+
+```sql
+CREATE SCHEMA shop;
+SET search_path = shop;
+
+-- Customers and addresses
+CREATE TABLE customers (
+  id            bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  email         text NOT NULL,
+  name          text NOT NULL,
+  password_hash text NOT NULL,                       -- Argon2id, computed by the app
+  created_at    timestamptz NOT NULL DEFAULT now(),
+  deleted_at    timestamptz                          -- soft delete for GDPR workflows
+);
+CREATE UNIQUE INDEX customers_email_uniq ON customers (lower(email)) WHERE deleted_at IS NULL;
+
+CREATE TABLE addresses (
+  id           bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  customer_id  bigint NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
+  line1        text NOT NULL,
+  city         text NOT NULL,
+  postal_code  text NOT NULL,
+  country      char(2) NOT NULL,
+  is_default   boolean NOT NULL DEFAULT false
+);
+CREATE INDEX ON addresses (customer_id);
+CREATE UNIQUE INDEX one_default_address ON addresses (customer_id) WHERE is_default;
+
+-- Catalogue
+CREATE TABLE authors (
+  id      bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  name    text NOT NULL,
+  country char(2)
+);
+
+CREATE TABLE books (
+  id              bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  isbn13          char(13) UNIQUE CHECK (isbn13 ~ '^[0-9]{13}$'),
+  title           text NOT NULL,
+  description     text,
+  format          text NOT NULL CHECK (format IN ('paperback','hardcover','ebook','audiobook')),
+  price           numeric(10,2) NOT NULL CHECK (price >= 0),
+  currency        char(3) NOT NULL DEFAULT 'INR',
+  published_year  int CHECK (published_year BETWEEN 1450 AND 2100),
+  attributes      jsonb NOT NULL DEFAULT '{}' CHECK (jsonb_typeof(attributes) = 'object'),
+  rating_count    int NOT NULL DEFAULT 0,
+  rating_sum      int NOT NULL DEFAULT 0,
+  is_active       boolean NOT NULL DEFAULT true,
+  updated_at      timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE book_authors (
+  book_id   bigint NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+  author_id bigint NOT NULL REFERENCES authors(id),
+  position  smallint NOT NULL DEFAULT 1,
+  PRIMARY KEY (book_id, author_id)
+);
+CREATE INDEX ON book_authors (author_id);
+
+CREATE TABLE categories (
+  id        bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  name      text NOT NULL,
+  parent_id bigint REFERENCES categories(id)
+);
+CREATE TABLE book_categories (
+  book_id     bigint NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+  category_id bigint NOT NULL REFERENCES categories(id),
+  PRIMARY KEY (book_id, category_id)
+);
+CREATE INDEX ON book_categories (category_id);
+
+-- Inventory kept separate from the catalogue: different update rates and locking
+CREATE TABLE inventory (
+  book_id    bigint PRIMARY KEY REFERENCES books(id),
+  on_hand    int NOT NULL CHECK (on_hand >= 0),
+  reserved   int NOT NULL DEFAULT 0 CHECK (reserved >= 0),
+  CHECK (reserved <= on_hand)
+);
+
+-- Orders
+CREATE TABLE orders (
+  id               bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  customer_id      bigint NOT NULL REFERENCES customers(id),
+  status           text NOT NULL DEFAULT 'pending'
+                   CHECK (status IN ('pending','paid','shipped','delivered','cancelled','refunded')),
+  currency         char(3) NOT NULL,
+  subtotal         numeric(12,2) NOT NULL CHECK (subtotal >= 0),
+  discount         numeric(12,2) NOT NULL DEFAULT 0 CHECK (discount >= 0),
+  shipping_fee     numeric(12,2) NOT NULL DEFAULT 0,
+  tax              numeric(12,2) NOT NULL DEFAULT 0,
+  total            numeric(12,2) NOT NULL CHECK (total >= 0),
+  shipping_address jsonb NOT NULL,                     -- snapshot, not a reference
+  idempotency_key  text NOT NULL UNIQUE,               -- one order per checkout attempt
+  ordered_at       timestamptz NOT NULL DEFAULT now(),
+  updated_at       timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE order_items (
+  order_id    bigint NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+  book_id     bigint NOT NULL REFERENCES books(id),
+  title       text NOT NULL,                           -- snapshot for invoices
+  quantity    int NOT NULL CHECK (quantity > 0),
+  unit_price  numeric(10,2) NOT NULL CHECK (unit_price >= 0),
+  PRIMARY KEY (order_id, book_id)
+);
+CREATE INDEX ON order_items (book_id);
+
+CREATE TABLE payments (
+  id              bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  order_id        bigint NOT NULL REFERENCES orders(id),
+  provider        text NOT NULL,
+  provider_ref    text NOT NULL,                       -- the payment provider's id
+  amount          numeric(12,2) NOT NULL,              -- negative for refunds
+  status          text NOT NULL CHECK (status IN ('authorised','captured','failed','refunded')),
+  created_at      timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (provider, provider_ref)                      -- webhooks may arrive twice
+);
+CREATE INDEX ON payments (order_id);
+
+-- Reviews
+CREATE TABLE reviews (
+  id          bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  book_id     bigint NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+  customer_id bigint NOT NULL REFERENCES customers(id),
+  rating      smallint NOT NULL CHECK (rating BETWEEN 1 AND 5),
+  body        text,
+  created_at  timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (book_id, customer_id)                        -- one review per customer per book
+);
+```
+
+### Design notes
+
+| Decision | Why |
+|---|---|
+| `bigint` identity keys | Compact, fast joins; never run out. (UUIDv7 would suit if ids are generated outside the database or exposed publicly) |
+| `numeric(10,2)` for money, plus `currency` | Exact decimal arithmetic; never floats for money |
+| `timestamptz` everywhere | Unambiguous instants across time zones |
+| Order items copy `title` and `unit_price`; orders snapshot the address | The order must show what was bought at what price, even after the catalogue changes. **Deliberate denormalisation of historical facts** |
+| `rating_count` / `rating_sum` on books | A **computed pattern**: avoid aggregating 100,000 reviews on every book page; maintained by a trigger or the application in the same transaction |
+| `attributes jsonb` | Format-specific fields (narrator, page count) without dozens of nullable columns ([JSON in SQL](/databases/json-and-semi-structured-data-in-sql)) |
+| Inventory in its own table | Stock changes constantly; keeping those hot updates away from the wide `books` row reduces lock contention and keeps book updates HOT-friendly ([MVCC](/databases/mvcc-and-postgres-internals)) |
+| `idempotency_key UNIQUE` on orders | A retried checkout request can't create a second order |
+| `UNIQUE (provider, provider_ref)` on payments | Duplicate webhooks are harmless |
+| Indexes on every foreign key | PostgreSQL doesn't create them automatically; needed for joins and cascading deletes |
+
+## Step 4: Checkout without overselling or double charging
+
+The most important transaction ([transactions](/databases/transactions-and-acid)). Requirements: never sell stock that doesn't exist, never create two orders for one click, never leave a paid order behind.
+
+<Sequence actors={["Customer","API","PostgreSQL","Payment provider"]} messages={[
+  {from:0,to:1,label:"Place order (Idempotency-Key: k1)"},
+  {from:1,to:2,label:"BEGIN; reserve stock; INSERT order (pending); COMMIT"},
+  {from:1,to:3,label:"Create payment for order 1001 (idempotent on k1)"},
+  {from:3,to:1,label:"payment succeeded",dashed:true},
+  {from:1,to:2,label:"BEGIN; mark paid; record payment; outbox event; COMMIT"},
+  {from:1,to:0,label:"Order confirmed",dashed:true}
+]} />
+
+Phase 1: reserve stock and create a pending order in **one transaction**:
+
+```sql
+BEGIN;
+
+-- 1. Idempotency: a retry with the same key returns the existing order
+INSERT INTO orders (customer_id, currency, subtotal, total, shipping_address, idempotency_key, status)
+VALUES ($customer, 'INR', 0, 0, $address_json, $idem_key, 'pending')
+ON CONFLICT (idempotency_key) DO NOTHING
+RETURNING id;
+-- no row returned → it's a retry: SELECT the existing order and return it; stop here
+
+-- 2. Reserve stock atomically, books sorted by id to avoid deadlocks
+UPDATE inventory SET reserved = reserved + $qty
+WHERE book_id = $book_id AND on_hand - reserved >= $qty;
+-- 0 rows → out of stock → ROLLBACK and tell the customer
+
+-- 3. Items with snapshot prices, then totals
+INSERT INTO order_items (order_id, book_id, title, quantity, unit_price)
+SELECT $order_id, b.id, b.title, $qty, b.price FROM books b WHERE b.id = $book_id;
+
+UPDATE orders o SET subtotal = s.sum, total = s.sum - o.discount + o.shipping_fee + o.tax
+FROM (SELECT sum(quantity * unit_price) AS sum FROM order_items WHERE order_id = $order_id) s
+WHERE o.id = $order_id;
+
+COMMIT;
+```
+
+Why each piece:
+
+- **Conditional UPDATE** (`on_hand - reserved >= qty`) makes check-and-reserve atomic; the `CHECK (reserved <= on_hand)` constraint is the backstop ([isolation levels](/databases/isolation-levels)).
+- **Sorted lock order** prevents deadlocks between two carts containing the same books ([locking and deadlocks](/databases/locking-and-deadlocks)).
+- **The payment call happens outside the transaction**, so no database locks are held while waiting on a slow external service.
+- **Idempotency keys** on both our API and the payment provider make retries safe ([idempotency](/distributed-systems/exactly-once-idempotency-and-delivery-semantics)).
+
+Phase 2: when the payment succeeds (from the API response or a webhook):
+
+```sql
+BEGIN;
+UPDATE orders SET status = 'paid', updated_at = now()
+WHERE id = $order_id AND status = 'pending';            -- state machine guard
+
+INSERT INTO payments (order_id, provider, provider_ref, amount, status)
+VALUES ($order_id, 'razorpay', $ref, $amount, 'captured')
+ON CONFLICT (provider, provider_ref) DO NOTHING;
+
+-- Convert reservation into a real stock reduction
+UPDATE inventory i SET on_hand = on_hand - oi.quantity, reserved = reserved - oi.quantity
+FROM order_items oi WHERE oi.order_id = $order_id AND i.book_id = oi.book_id;
+
+-- Transactional outbox: email, analytics, warehouse system pick this up
+INSERT INTO outbox (aggregate_id, event_type, payload)
+VALUES ($order_id, 'OrderPaid', jsonb_build_object('order_id', $order_id));
+COMMIT;
+```
+
+A background job **releases reservations** for orders still `pending` after 30 minutes (payment abandoned) and cancels them.
+
+### Order state machine and history
+
+```text
+pending ──paid──▶ paid ──ship──▶ shipped ──deliver──▶ delivered
+   │                │                                     │
+   └──cancel──▶ cancelled     paid/shipped ──refund──▶ refunded
+```
+
+Every transition is a guarded update (`WHERE status = 'paid'` when shipping), so two workers can't ship the same order and a cancelled order can't be shipped. A trigger records history for support and audits ([triggers](/databases/views-stored-procedures-and-triggers)):
+
+```sql
+CREATE TABLE order_status_history (
+  order_id   bigint NOT NULL REFERENCES orders(id),
+  from_status text,
+  to_status  text NOT NULL,
+  changed_at timestamptz NOT NULL DEFAULT now(),
+  changed_by text NOT NULL DEFAULT current_user
+);
+
+CREATE FUNCTION log_order_status() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF NEW.status IS DISTINCT FROM OLD.status THEN
+    INSERT INTO order_status_history (order_id, from_status, to_status)
+    VALUES (NEW.id, OLD.status, NEW.status);
+  END IF;
+  RETURN NEW;
+END $$;
+
+CREATE TRIGGER orders_status_history AFTER UPDATE OF status ON orders
+FOR EACH ROW EXECUTE FUNCTION log_order_status();
+```
+
+## Step 5: Indexes for the access patterns
+
+Indexes come from the access patterns, not guesswork ([indexing](/databases/indexing)):
+
+| Pattern | Query shape | Index |
+|---|---|---|
+| A1 book page | `WHERE id = ?` | Primary key |
+| A3 reviews | `WHERE book_id = ? ORDER BY created_at DESC LIMIT 20` | `(book_id, created_at DESC) INCLUDE (rating)` |
+| A6 my orders | `WHERE customer_id = ? ORDER BY ordered_at DESC LIMIT 20` | `(customer_id, ordered_at DESC) INCLUDE (status, total)` |
+| A7 fulfilment queue | `WHERE status = 'paid' ORDER BY ordered_at LIMIT 50 FOR UPDATE SKIP LOCKED` | Partial: `(ordered_at) WHERE status = 'paid'` |
+| Category listing | `JOIN book_categories WHERE category_id = ?` | `book_categories (category_id)` |
+| Login | `WHERE lower(email) = lower(?)` | Unique expression index (already there) |
+| Abandoned checkouts job | `WHERE status = 'pending' AND ordered_at < now() - interval '30 min'` | Partial: `(ordered_at) WHERE status = 'pending'` |
+
+```sql
+CREATE INDEX reviews_book_recent    ON reviews (book_id, created_at DESC) INCLUDE (rating);
+CREATE INDEX orders_customer_recent ON orders (customer_id, ordered_at DESC) INCLUDE (status, total);
+CREATE INDEX orders_to_ship         ON orders (ordered_at) WHERE status = 'paid';
+CREATE INDEX orders_pending         ON orders (ordered_at) WHERE status = 'pending';
+```
+
+Each one is verified with `EXPLAIN ANALYZE` on production-sized data ([query optimisation](/databases/query-optimization-and-explain)). Fulfilment workers claim orders with `FOR UPDATE SKIP LOCKED`, so many workers never pick the same order.
+
+## Step 6: Search, carts and sessions
+
+**Search (A2).** Version 1 uses PostgreSQL full-text search with a weighted `tsvector` generated column and a trigram index for typos ([search](/databases/graph-time-series-and-search-databases)). When relevance tuning, facets and synonyms become important, book data is streamed via CDC into **OpenSearch**, with PostgreSQL remaining the source of truth. Semantic "books like this" uses **pgvector** embeddings on `books` ([vector search](/databases/vector-databases-and-embeddings)).
+
+**Carts and sessions (A4).** Carts change constantly and matter only until checkout, so they live in **Redis** hashes with a 30-day TTL (`HINCRBY cart:42 book:10 1`), mirrored to PostgreSQL for logged-in users so carts survive across devices and cache loss. Sessions are Redis keys with sliding expiry ([Redis](/databases/redis-in-depth)).
+
+**Book page cache (A1).** The assembled book page data (book, authors, rating summary, first reviews) is cached in Redis for 5 minutes with cache-aside, deleted when an admin edits the book. Stock is **not** cached in that blob; it's read live (or cached for a few seconds) so customers don't see stale availability.
+
+## Step 7: Reporting without hurting checkout
+
+Analysts' queries (A8) never run on the primary:
+
+<Steps>
+1. **Day 1:** reports run on an asynchronous **read replica** ([replication](/databases/replication)), with a longer `statement_timeout` for the reporting role.
+2. **Growth:** **CDC** (Debezium) streams changes into a warehouse; dbt builds `fact_sales`, `dim_book`, `dim_customer` (Type 2 for city changes) and `dim_date` ([OLAP](/databases/olap-columnar-storage-and-data-warehouses)).
+3. **Operational dashboards** ("orders in the last 5 minutes") use a small materialised view refreshed every minute, or ClickHouse fed from the event stream.
+</Steps>
+
+```sql
+-- A daily revenue rollup for the admin dashboard, refreshed without blocking readers
+CREATE MATERIALIZED VIEW daily_revenue AS
+SELECT ordered_at::date AS day, currency, count(*) AS orders, sum(total) AS revenue
+FROM orders WHERE status IN ('paid','shipped','delivered')
+GROUP BY 1, 2;
+CREATE UNIQUE INDEX ON daily_revenue (day, currency);
+REFRESH MATERIALIZED VIEW CONCURRENTLY daily_revenue;
+```
+
+## Step 8: Scaling as PageTurner grows
+
+| Stage | Load | What changes |
+|---|---|---|
+| **Launch** | Thousands of orders/day | One PostgreSQL primary + a standby, PgBouncer, daily backups + WAL archiving |
+| **Growth** | 50 K orders/day, heavy browsing | Read replicas for browsing and search pages; Redis caching; query tuning; connection pooling sized to cores ([pooling](/databases/connection-pooling-orms-and-the-n-plus-1-problem)) |
+| **Big data volumes** | Billions of page views, years of orders | **Partition** `page_views` and `order_status_history` by month; archive old partitions to object storage ([partitioning](/databases/sharding-and-partitioning)) |
+| **Sale days** | 10× write spikes | Queue-based checkout smoothing, pre-warmed caches, larger primary, hot-book inventory **split into buckets** if one row becomes a bottleneck |
+| **Very large scale** | Write volume beyond one primary | Shard by `customer_id` (Citus) with `books` as a **reference table**, or move to distributed SQL; inventory as a separate service |
+
+The **hot row** problem: a new Harry Potter release means thousands of checkouts per second updating **one** `inventory` row; they serialise on its row lock. Fix: split stock into N buckets (`inventory_buckets(book_id, bucket, on_hand)`); each checkout picks a random bucket with stock. Or reserve stock in Redis with an atomic Lua decrement, then confirm in PostgreSQL asynchronously, with reconciliation.
+
+## Step 9: The marketplace: multi-tenant sellers
+
+Phase 3 lets independent shops list their own copies (new and used) through PageTurner.
+
+```sql
+CREATE TABLE sellers (
+  id    bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  name  text NOT NULL,
+  tier  text NOT NULL DEFAULT 'standard'
+);
+
+CREATE TABLE listings (
+  id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  seller_id  bigint NOT NULL REFERENCES sellers(id),
+  book_id    bigint NOT NULL REFERENCES books(id),
+  condition  text NOT NULL CHECK (condition IN ('new','like_new','good','acceptable')),
+  price      numeric(10,2) NOT NULL CHECK (price >= 0),
+  quantity   int NOT NULL CHECK (quantity >= 0),
+  UNIQUE (seller_id, book_id, condition)
+);
+CREATE INDEX ON listings (book_id, price);              -- "cheapest offers for this book"
+
+ALTER TABLE listings ENABLE ROW LEVEL SECURITY;
+CREATE POLICY seller_isolation ON listings
+  USING (seller_id = current_setting('app.seller_id')::bigint)
+  WITH CHECK (seller_id = current_setting('app.seller_id')::bigint);
+```
+
+The **seller portal** connects with a role subject to **row-level security** and sets `app.seller_id` per transaction, so a bug in the portal can't expose or modify another seller's listings ([database security](/databases/database-security-and-access-control)). The customer-facing shop reads listings through a different role (with `BYPASSRLS` or a policy allowing reads of active listings). `order_items` gains a nullable `listing_id`, and payouts to sellers become their own ledger tables.
+
+## Step 10: Operations: migrations, backups, security
+
+**Schema migrations** are versioned (Flyway, Alembic, Prisma Migrate) and backward compatible, using **expand and contract** ([migrations](/databases/backups-recovery-and-schema-migrations)):
+
+<Steps>
+1. Add the new column as nullable (fast), with `lock_timeout` set.
+2. Deploy code that writes both old and new columns.
+3. Backfill in batches of 10,000 rows.
+4. Switch reads to the new column; add `NOT NULL` via a `NOT VALID` check constraint, then `VALIDATE`.
+5. Remove the old column in a later release.
+</Steps>
+
+Indexes are built with `CREATE INDEX CONCURRENTLY`.
+
+**Backups:** continuous WAL archiving plus nightly base backups (pgBackRest or the cloud provider's PITR), encrypted, in a separate account; **monthly restore drills** measure the actual recovery time. A synchronous standby in another zone gives RPO ≈ 0 for machine failures; PITR covers human error.
+
+**Security:** separate `migrator`, `web_app`, `seller_portal`, `readonly` and `analyst` roles; the app never uses a superuser; parameterised queries only; TLS with certificate verification; credentials from a secrets manager; PII masked in non-production copies; pgAudit on `customers` and `payments`.
+
+**Monitoring:** `pg_stat_statements` top queries by total time, replication lag, connection counts, lock waits, dead tuples and autovacuum activity, transaction ID age, disk growth, cache hit ratio.
+
+## The decisions, summarised
+
+| Area | Decision | Trade-off accepted |
+|---|---|---|
+| Database | PostgreSQL as the source of truth | One primary for writes until sharding is truly needed |
+| Schema | 3NF core, snapshots for historical facts, JSONB for variable attributes | Some deliberate duplication |
+| Money | `numeric` + currency; prices copied into orders | More columns |
+| Integrity | Constraints, FKs, unique idempotency keys, guarded state transitions | Slightly slower writes |
+| Checkout | Atomic conditional updates, sorted locking, payment outside the transaction, outbox | Two-phase flow, reservation expiry job |
+| Performance | Indexes per access pattern, Redis caching, replicas for reads | Cache invalidation and replica lag to handle |
+| Search | Postgres FTS first; OpenSearch + pgvector later via CDC | Derived systems to keep in sync |
+| Analytics | Replica → warehouse with CDC and dbt | Data is minutes behind |
+| Scale | Partition big append-only tables; shard by customer later | Cross-shard queries need care |
+| Multi-tenancy | Row-level security for sellers | Policies to maintain, tenant column indexed |
+
+<Interview>
+<QA q="How would you prevent overselling during checkout?" level="medium">
+Reserve stock with a single conditional update, UPDATE inventory SET reserved = reserved + qty WHERE book_id = ? AND on_hand - reserved >= qty, treating zero affected rows as out of stock, backed by a CHECK constraint. Lock items in a consistent order to avoid deadlocks, keep payment outside the transaction, convert reservations to stock reductions on payment, and expire stale reservations.
+</QA>
+<QA q="Why copy the price and title into order_items instead of referencing the book?" level="easy">
+An order is a historical record: it must show what was bought at what price even if the catalogue price or title changes later. Copying these values is deliberate denormalisation of facts that are true at a point in time, not duplication of current data.
+</QA>
+<QA q="How do you make checkout safe to retry?" level="medium">
+The client sends an idempotency key; the orders table has a unique constraint on it, so a retried request finds the existing order instead of creating another. The payment provider call uses the same key, and payment records are unique on the provider's reference so duplicate webhooks are ignored.
+</QA>
+<QA q="How would you design the schema for a marketplace with many sellers?" level="medium">
+Add sellers and listings tables with seller_id on every seller-owned row, index it, and enforce isolation with row-level security policies keyed on a per-transaction setting for the seller portal role. Link order items to listings, and keep seller payouts in their own ledger tables.
+</QA>
+<QA q="What would you do when one product's inventory row becomes a write hot spot?" level="hard">
+Split its stock into several bucket rows and have each checkout decrement a random bucket with stock, so updates spread across rows; or reserve stock atomically in Redis and reconcile with the database asynchronously. Also shorten the transaction holding the lock and consider queueing checkout requests during spikes.
+</QA>
+</Interview>
+
+<KeyPoints>
+- Start from requirements and access patterns; they drive the schema, constraints and indexes.
+- Normalise the core, snapshot historical facts (prices, addresses), and use JSONB for variable attributes.
+- Let constraints, unique idempotency keys and guarded state transitions protect integrity.
+- Make checkout atomic with conditional updates and consistent lock order; keep external calls outside transactions and use an outbox.
+- Index for each access pattern and verify with EXPLAIN; use Redis for carts, sessions and caches.
+- Keep analytics off the primary with replicas, CDC and a warehouse.
+- Scale in stages: tune, replicate, cache, partition, then shard; use row-level security for multi-tenant sellers.
+- Operate safely with expand-and-contract migrations, tested backups, least-privilege roles and monitoring.
+</KeyPoints>
