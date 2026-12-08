@@ -69,17 +69,22 @@ track("design-patterns", "Design Patterns & OOP", "OOP, SOLID and all the GoF pa
   ("Beyond GoF", ["dependency-injection", "concurrency-and-functional-patterns", "anti-patterns-and-clean-code", "low-level-design-interviews"]),
 ])
 
-track("lld", "Low-Level Design", "Object-oriented design interviews: a framework plus worked designs — parking lot, ATM, elevator, BookMyShow and more.",
-  "Low-level design interviews test class modelling, SOLID and design patterns under time pressure. Learn a five-step framework and work through the classic problems end to end with complete, extensible Java code.",
+track("lld", "Low-Level Design", "OOP, SOLID, class relationships, design patterns and 45+ interview problems solved end to end in Java.",
+  "Low-level design from the ground up: what LLD is, the four pillars of OOP, interfaces and abstract classes, class relationships and UML, every SOLID principle with refactoring examples, DRY, KISS, YAGNI, coupling and cohesion, creational, structural and behavioural patterns for interviews, enums and value objects, error handling and concurrency, the machine coding round, and more than 45 classic interview problems with requirements, class design, complete Java code, concurrency and follow-ups.",
   "blocks", "#d946ef", "Interview Prep", 4.5, [
-  ("Framework", ["lld-interview-framework"]),
-  ("State & Strategy Problems", ["design-parking-lot", "design-vending-machine", "design-atm"]),
-  ("Scheduling & Booking", ["design-elevator-system", "design-bookmyshow", "design-library-management", "design-hotel-booking-system", "design-meeting-room-scheduler"]),
-  ("Algorithms in Design", ["design-splitwise", "design-tic-tac-toe-and-chess", "design-logger-and-rate-limiter"]),
-  ("More Classic Problems", ["design-snake-and-ladder", "design-file-system", "design-text-editor-with-undo-redo"]),
-  ("Domain-Rich Systems", ["design-notification-service", "design-food-delivery-system", "design-order-matching-engine"]),
-  ("Commerce & Community", ["design-shopping-cart-and-checkout", "design-digital-wallet", "design-stack-overflow"]),
-  ("Concurrency & Infrastructure", ["design-pub-sub-message-queue", "design-task-scheduler", "design-key-value-store-with-transactions"]),
+  ("Start Here", ["what-is-low-level-design", "lld-interview-framework", "machine-coding-round-guide"]),
+  ("OOP Fundamentals", ["classes-and-objects", "encapsulation", "abstraction", "inheritance", "polymorphism", "interfaces-vs-abstract-classes"]),
+  ("Class Relationships & UML", ["class-relationships-association-aggregation-composition", "uml-class-and-sequence-diagrams"]),
+  ("SOLID & Design Principles", ["single-responsibility-principle", "open-closed-principle", "liskov-substitution-principle", "interface-segregation-principle", "dependency-inversion-principle", "dry-kiss-yagni-and-other-principles", "coupling-cohesion-and-composition-over-inheritance"]),
+  ("Design Patterns for LLD", ["creational-patterns-for-lld", "structural-patterns-for-lld", "behavioral-patterns-for-lld"]),
+  ("Writing Robust Designs", ["modeling-with-enums-value-objects-and-immutability", "error-handling-and-validation-in-lld", "concurrency-in-lld"]),
+  ("Problems: State & Strategy", ["design-parking-lot", "design-vending-machine", "design-atm", "design-traffic-signal-controller", "design-amazon-locker"]),
+  ("Problems: Booking & Scheduling", ["design-elevator-system", "design-bookmyshow", "design-library-management", "design-hotel-booking-system", "design-meeting-room-scheduler", "design-car-rental-system", "design-airline-reservation-system", "design-hospital-management-system"]),
+  ("Problems: Games", ["design-tic-tac-toe-and-chess", "design-snake-and-ladder", "design-deck-of-cards-and-blackjack", "design-minesweeper", "design-cricket-scoreboard"]),
+  ("Problems: Data Structures in Design", ["design-lru-and-lfu-cache", "design-logger-and-rate-limiter", "design-autocomplete-system", "design-url-shortener-lld", "design-file-system", "design-text-editor-with-undo-redo", "design-spreadsheet-with-formulas"]),
+  ("Problems: Money & Commerce", ["design-splitwise", "design-shopping-cart-and-checkout", "design-digital-wallet", "design-coupon-and-discount-engine", "design-inventory-management-system", "design-online-auction-system", "design-stock-brokerage-system", "design-order-matching-engine"]),
+  ("Problems: Platforms & Social", ["design-ride-sharing-app", "design-food-delivery-system", "design-restaurant-management-system", "design-notification-service", "design-chat-application", "design-social-media-feed", "design-stack-overflow", "design-music-player-and-playlist"]),
+  ("Problems: Concurrency & Infrastructure", ["design-pub-sub-message-queue", "design-task-scheduler", "design-key-value-store-with-transactions", "design-thread-pool-and-connection-pool"]),
   ("Review", ["lld-patterns-cheatsheet-and-interview-questions"]),
 ])
 
