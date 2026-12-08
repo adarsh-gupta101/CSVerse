@@ -12,6 +12,15 @@ export function Footer() {
           <Logo />
           <p>{siteConfig.tagline}</p>
           <p className="footer-small">Free forever. Learn in any order, track progress locally in your browser.</p>
+          {siteConfig.donate && (
+            <p className="footer-small">
+              Find it useful?{" "}
+              <a className="footer-donate" href={siteConfig.donate} target="_blank" rel="noopener noreferrer">
+                Buy me a coffee ☕
+              </a>{" "}
+              to help keep it free.
+            </p>
+          )}
         </div>
         <div className="footer-cols">
           {[tracks.slice(0, Math.ceil(tracks.length / 2)), tracks.slice(Math.ceil(tracks.length / 2))].map((col, i) => (

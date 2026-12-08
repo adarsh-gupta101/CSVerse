@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { Coffee } from "lucide-react";
 import { Logo } from "./logo";
 import { SearchButton } from "./search";
 import { ThemeToggle } from "./theme";
@@ -19,6 +20,12 @@ export function Header() {
         </nav>
         <div className="header-right">
           <SearchButton />
+          {siteConfig.donate && (
+            <a className="donate-btn" href={siteConfig.donate} target="_blank" rel="noopener noreferrer" aria-label="Support CSverse: buy me a coffee">
+              <Coffee size={16} aria-hidden />
+              <span className="donate-btn-text">Support</span>
+            </a>
+          )}
           {siteConfig.github && (
             <a className="icon-btn" href={siteConfig.github} target="_blank" rel="noreferrer" aria-label="Source code">
               <svg viewBox="0 0 24 24" width="17" height="17" fill="currentColor" aria-hidden>

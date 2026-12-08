@@ -16,6 +16,8 @@ export const siteConfig = {
   /** Letter(s) shown inside the logo mark. */
   logoMark: process.env.NEXT_PUBLIC_SITE_LOGO ?? "Cs",
   github: process.env.NEXT_PUBLIC_GITHUB_URL ?? "",
+  /** Buy Me a Coffee (or any donation) page. Leave empty to hide the Support buttons. */
+  donate: process.env.NEXT_PUBLIC_DONATE_URL ?? "https://buymeacoffee.com/adarshgupta",
   /** Key used for localStorage progress — change if you fork & rename and want fresh progress. */
   storageKey: "csverse",
 } as const;
