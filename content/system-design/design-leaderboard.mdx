@@ -1,0 +1,176 @@
+---
+title: "Case Study: Real-Time Gaming Leaderboard"
+description: "Design a leaderboard for a game with millions of players end to end: requirements and estimates, APIs, why SQL ORDER BY with rank is slow at scale, Redis sorted sets for score updates, top-N and rank lookups in O(log n), 'players around me', daily, weekly and all-time boards with key rotation, friends leaderboards, sharding sorted sets for hundreds of millions of players and computing global rank across shards, approximate ranks with histograms, ties, persistence and recovery, anti-cheat validation, real-time updates to clients, and trade-offs."
+difficulty: intermediate
+tags: [system design interview, leaderboard, redis, sorted set, ranking, gaming, case study]
+---
+
+A leaderboard looks trivial ("sort players by score") until you have **50 million players** updating scores constantly and everyone wants to see **their own rank** instantly. This case study is a favourite because it tests whether you know **which data structure** makes ranking fast. See also [Redis in system design](/system-design/redis-in-system-design).
+
+## 1. Requirements
+
+**Functional**
+
+- Update a player's score when they win a match (score increases).
+- Show the top 10 (or top 100) players.
+- Show a player's own rank and score.
+- Show players just above and below me ("around me").
+- Daily, weekly and all-time boards; a friends board.
+
+**Non-functional**
+
+- Real-time: rank changes visible within a second or two.
+- 50 M monthly players, 5 M daily active.
+- Highly available; scores must not be lost.
+
+## 2. Estimates
+
+- 5 M daily players × 10 matches = 50 M score updates/day ≈ **600/s**, peaks ~5k/s.
+- Leaderboard reads: top-10 views and rank checks ≈ **10k–50k/s** (cacheable top-N).
+- Storage: 50 M entries × ~40 bytes ≈ **2 GB** in a sorted set, which fits in one Redis node's memory.
+
+## 3. API
+
+```http
+POST /v1/scores            { player_id, match_id, points }        (called by game servers, not clients)
+GET  /v1/leaderboard/top?board=weekly&n=10
+GET  /v1/leaderboard/rank/{player_id}?board=weekly
+GET  /v1/leaderboard/around/{player_id}?board=weekly&range=5
+GET  /v1/leaderboard/friends/{player_id}?board=weekly
+```
+
+Scores come from **trusted game servers** after validating the match, never directly from clients (anti-cheat).
+
+## 4. Why SQL struggles
+
+```sql
+SELECT player_id, score, RANK() OVER (ORDER BY score DESC) AS rank FROM scores WHERE ...;
+```
+
+- Top 10 with an index on `score` is fine.
+- **"What's my rank?"** means counting everyone with a higher score: `SELECT COUNT(*) FROM scores WHERE score > :my_score`. That's an index range scan over potentially **millions of rows** per request. At 10k requests/s and constantly changing scores, the database can't keep up.
+
+Relational databases work for small boards (thousands of players) or periodic batch rankings, not real-time ranks for millions.
+
+## 5. Redis sorted sets
+
+A **sorted set** keeps members ordered by score using a skip list + hash map: updates, rank lookups and range queries are all **O(log n)**.
+
+```
+# player wins 25 points
+ZINCRBY lb:weekly:2026-W50 25 "player:42"
+
+# top 10
+ZREVRANGE lb:weekly:2026-W50 0 9 WITHSCORES
+
+# my rank (0-based) and score
+ZREVRANK lb:weekly:2026-W50 "player:42"
+ZSCORE   lb:weekly:2026-W50 "player:42"
+
+# around me: rank r → range r-5 .. r+5
+ZREVRANGE lb:weekly:2026-W50 (r-5) (r+5) WITHSCORES
+```
+
+With 50 M members, each operation takes microseconds. One Redis node handles ~100k operations/s, plenty for this load.
+
+## 6. Architecture
+
+<BoxDiagram width={780} height={280} nodes={[
+  {id:"gs",label:"Game servers",sub:"validate matches",x:80,y:80,w:140,h:56,tone:"slate"},
+  {id:"cl",label:"Players' apps",x:80,y:210,w:130,h:44,tone:"slate"},
+  {id:"lb",label:"Leaderboard service",x:300,y:140,w:160,h:56,tone:"blue"},
+  {id:"r",label:"Redis sorted sets",sub:"primary + replica",x:540,y:80,w:170,h:56,tone:"rose"},
+  {id:"db",label:"Score DB",sub:"durable history",x:540,y:210,w:160,h:56,tone:"green",shape:"db"},
+  {id:"k",label:"Kafka",sub:"score events",x:300,y:250,w:120,h:44,tone:"amber"}
+]} edges={[{from:"gs",to:"lb",label:"score update"},{from:"cl",to:"lb",label:"reads"},{from:"lb",to:"r"},{from:"lb",to:"k"},{from:"k",to:"db",dashed:true}]} />
+
+- Game server → leaderboard service: validate (match exists, points plausible, not already applied, using `match_id` for **idempotency**) → `ZINCRBY` in Redis → publish a score event to Kafka → durable store (Postgres/DynamoDB) for history and recovery.
+- Reads go to Redis replicas; the **top 100 is cached** for 1–2 seconds (everyone views it).
+
+## 7. Time-based boards
+
+Use a key per period: `lb:daily:2026-12-08`, `lb:weekly:2026-W50`, `lb:alltime`. Each update increments all relevant keys (pipeline the commands). Old period keys get a TTL (keep last weeks for history, then expire) or are archived to the database at period end. Rewards are computed from a **snapshot** taken at the deadline.
+
+## 8. Friends leaderboard
+
+A player has ~100–500 friends. Options:
+
+- Fetch friend IDs from the social service, then `ZMSCORE lb:weekly f1 f2 ...` in one call and sort in the service. Fast for hundreds of friends.
+- Or keep a per-user friends sorted set updated on friends' score changes (fan-out on write), only worthwhile for very read-heavy friend boards.
+
+## 9. Ties
+
+Sorted sets order equal scores **lexicographically by member**, which may be unfair. Common rule: **whoever reached the score first ranks higher**. Encode it into the score:
+
+```
+composite = points * 10^10 + (MAX_TS - timestamp_seconds)
+```
+
+Higher points win; for equal points, the earlier timestamp gives a bigger tiebreak value. Keep the real points separately for display.
+
+## 10. Scaling beyond one node
+
+At 500 M players, or huge write rates across many games, split the data:
+
+### Shard by game or region (easy)
+
+Separate boards per game, region or league are independent sorted sets on different nodes. Most real games do this anyway.
+
+### Shard one global board by score range
+
+Shard 1 holds scores 0–999, shard 2 holds 1,000–4,999, and so on. A player's global rank = (count in all higher shards) + rank within their shard. Higher-shard counts are cheap (`ZCARD`). Downside: players move between shards as scores grow, and the distribution is uneven.
+
+### Shard by player hash + approximate ranks
+
+Hash players across N sorted sets. Top 10 = merge each shard's top 10 (scatter-gather, cheap). An exact rank needs counting higher scores in every shard (`ZCOUNT key (score +inf` on each), which is N calls but each O(log n), so it's fine for N ≈ 10–50.
+
+### Approximate ranks for the long tail
+
+Few people care whether they're #3,456,789 or #3,456,800. Keep a **histogram** of score buckets (how many players per score range), updated as scores change, and report "top 12%" or an estimated rank for players outside the top 10,000. Exact ranks only for the top tier.
+
+## 11. Durability and recovery
+
+- Redis with AOF + replicas (or a durable variant like MemoryDB).
+- The **score database is the source of truth**: on catastrophic loss, rebuild sorted sets by replaying from it (or from Kafka with long retention).
+- Periodic snapshots for period-end rewards.
+
+## 12. Real-time updates to clients
+
+Most clients just refresh the top-N view (cached) every few seconds. For live events (tournament finals), push rank changes through WebSockets/SSE with throttling (at most one update per second per client) ([real-time communication](/system-design/real-time-communication-polling-websockets-sse)).
+
+## 13. Anti-cheat
+
+- Scores only from authoritative game servers.
+- Validate plausibility (max points per match, match duration).
+- Idempotency per match to avoid double counting.
+- Flag anomalies (sudden jumps) for review; ability to remove a player (`ZREM`) and recompute.
+
+## 14. Trade-offs
+
+| Choice | Trade-off |
+|---|---|
+| Redis sorted sets | fast O(log n) ranks vs memory cost and need for a durable backup store |
+| Exact vs approximate ranks | precision vs scalability for huge global boards |
+| Sharding by game/region vs one global board | simplicity vs a single global ranking |
+| Cached top-N | load reduction vs 1–2 s staleness |
+
+<Interview>
+<QA q="Why is 'what's my rank' slow in SQL, and what's better?" level="medium">
+Computing a rank means counting all players with a higher score, which is a range scan over possibly millions of index entries on every request while scores change constantly. A Redis sorted set keeps members ordered in a skip list, so ZREVRANK returns a rank in O(log n) and score updates are O(log n) too.
+</QA>
+<QA q="How do you break ties fairly?" level="medium">
+Decide the rule, usually that the first to reach a score ranks higher, and encode it into the sort score, such as points times a large factor plus the maximum timestamp minus the achievement time. Equal points then order by time. Keep the display points separately.
+</QA>
+<QA q="How would you scale to a single global board for 500 million players?" level="hard">
+Shard the sorted set, by score ranges where global rank equals the counts in higher shards plus the rank within the shard, or by player hash with scatter-gather for top-N and rank counts. Provide exact ranks for the top tier and approximate percentile ranks from score histograms for everyone else. Keep a durable store to rebuild from.
+</QA>
+</Interview>
+
+<KeyPoints>
+- Real-time ranks for millions need a sorted structure; Redis sorted sets give O(log n) updates, ranks and ranges.
+- Accept scores only from validated game servers, with idempotency per match.
+- Use one key per period (daily, weekly, all-time) with TTLs and snapshots for rewards.
+- Build friends boards with a multi-score lookup; break ties with composite scores.
+- Scale by game or region, by score-range shards, or by hash shards with approximate tail ranks.
+- Keep a durable source of truth and cache the top-N briefly.
+</KeyPoints>

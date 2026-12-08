@@ -1,0 +1,208 @@
+---
+title: "Distributed Transactions: 2PC, Sagas, Outbox and Idempotency"
+description: "How to keep data correct when one business action touches several databases or services, explained with an order-payment-inventory example: why local ACID transactions stop at one database, two-phase commit and its blocking problem, sagas with compensating actions (choreography versus orchestration), the dual-write problem and the transactional outbox, idempotency keys and deduplication, exactly-once myths, reservations and TCC, and workflow engines like Temporal and Step Functions."
+difficulty: advanced
+tags: [system design, distributed transactions, two-phase commit, saga, outbox, idempotency, microservices]
+---
+
+Inside one database, a transaction makes several changes **all-or-nothing** (ACID; see [transactions](/databases/transactions-and-acid)). But "place an order" in a microservice system touches the **order** service, **payment** service and **inventory** service, each with its own database. No single database can wrap them in one transaction. This lesson covers the tools for staying correct anyway.
+
+## The running example
+
+Placing an order must:
+
+1. Create the order (Order DB).
+2. Reserve stock (Inventory DB).
+3. Charge the card (Payment service → external payment provider).
+
+If payment fails after stock is reserved, we must release the stock. If the server crashes in the middle, we must not end up with a charged customer and no order.
+
+## Option 1: Two-phase commit (2PC)
+
+A **coordinator** asks every participant to get ready, then tells them all to commit.
+
+<Sequence actors={["Coordinator","Order DB","Inventory DB","Payment DB"]} messages={[
+  {from:0,to:1,label:"PREPARE"},
+  {from:0,to:2,label:"PREPARE"},
+  {from:0,to:3,label:"PREPARE"},
+  {from:1,to:0,label:"YES (locked, ready)",dashed:true},
+  {from:2,to:0,label:"YES",dashed:true},
+  {from:3,to:0,label:"YES",dashed:true},
+  {from:0,to:1,label:"COMMIT"},
+  {from:0,to:2,label:"COMMIT"},
+  {from:0,to:3,label:"COMMIT"}
+]} />
+
+- **Phase 1 (prepare):** each participant does the work, writes it durably, **holds its locks**, and votes yes or no.
+- **Phase 2 (commit/abort):** if all said yes, the coordinator says commit; otherwise abort.
+
+**Problems:**
+
+- **Blocking:** if the coordinator crashes after participants voted yes, they're stuck holding locks, unable to commit or abort, until it recovers.
+- **Latency:** several round trips while locks are held, which reduces throughput.
+- **Availability:** every participant must be up; any one failing aborts everything.
+- **Doesn't fit external systems:** Stripe doesn't take part in your 2PC.
+
+Where 2PC is used: **inside** distributed databases (Spanner, CockroachDB, YugabyteDB use 2PC over consensus groups, which removes the blocking problem), XA transactions between a database and a message broker in some enterprise stacks, and Kafka's transactions. Across microservices it's **rarely** the right choice.
+
+## Option 2: Sagas
+
+A **saga** splits the big transaction into a sequence of **local transactions**, each committed on its own. If a later step fails, you run **compensating actions** to undo the earlier steps.
+
+| Step | Action | Compensation |
+|---|---|---|
+| 1 | create order (PENDING) | mark order CANCELLED |
+| 2 | reserve stock | release stock |
+| 3 | charge payment | refund payment |
+| 4 | mark order CONFIRMED | — |
+
+If step 3 fails: release stock, cancel the order. The customer sees "payment failed", and nothing is left half-done.
+
+Important: sagas give **eventual** consistency, not isolation. Between steps, others can see in-between states (an order that's PENDING, stock that's reserved). Design for that with explicit states like `PENDING` and `RESERVED`, not hidden locks.
+
+### Choreography vs orchestration
+
+<Compare left="Choreography (events)" right="Orchestration (a coordinator)">
+<div>
+
+Each service listens for events and reacts:
+
+`OrderCreated` → inventory reserves → `StockReserved` → payment charges → `PaymentSucceeded` → order confirms.
+
+- No central brain; loosely coupled.
+- Hard to see the whole flow; risk of event spaghetti and cycles.
+- Fine for 2–4 steps.
+
+</div>
+<div>
+
+An **orchestrator** tells each service what to do and tracks the state:
+
+"reserve stock" → ok → "charge" → failed → "release stock" → "cancel order".
+
+- The flow lives in one place; easy to monitor, retry and change.
+- The orchestrator is another component to run.
+- Best for longer or business-critical flows.
+- Tools: **Temporal**, AWS Step Functions, Camunda, Netflix Conductor ([durable execution](/distributed-systems/temporal-and-durable-execution)).
+
+</div>
+</Compare>
+
+### Orchestrated saga sketch
+
+```python
+def place_order(order):
+    order_id = orders.create(order, status="PENDING")          # step 1
+    try:
+        reservation = inventory.reserve(order.items, idempotency_key=order_id)   # step 2
+    except OutOfStock:
+        orders.cancel(order_id, reason="out of stock")
+        return "FAILED"
+    try:
+        payments.charge(order.customer, order.total, idempotency_key=order_id)   # step 3
+    except PaymentDeclined:
+        inventory.release(reservation, idempotency_key=order_id)                 # compensate 2
+        orders.cancel(order_id, reason="payment declined")                       # compensate 1
+        return "FAILED"
+    orders.confirm(order_id)                                                     # step 4
+    return "CONFIRMED"
+```
+
+In a workflow engine like Temporal this exact code is **durable**: if the worker crashes after step 2, it resumes from step 3 on another machine, because the engine recorded each step's result.
+
+### Designing compensations
+
+- Compensations must be **idempotent** and **retryable** (they can run twice).
+- Some actions can't be undone (an email was sent). Do them **last**, or compensate semantically ("sorry, cancelled" email).
+- Put "can fail" steps early and "hard to undo" steps late. Prefer **reservations** (hold stock, authorise but don't capture payment) that are cheap to cancel; confirm at the end. This is the **TCC** pattern: Try (reserve), Confirm, Cancel.
+
+## The dual-write problem and the transactional outbox
+
+A very common bug:
+
+```python
+db.save(order)            # 1. commit to the database
+kafka.publish(OrderCreated(order))   # 2. publish event
+```
+
+If the process crashes between 1 and 2, the order exists but no event is ever sent; downstream services never hear about it. Reversing the order has the opposite problem. You can't atomically write to a database **and** a broker.
+
+**Fix: transactional outbox.**
+
+<Steps>
+1. In the **same local transaction**, insert the order **and** a row in an `outbox` table describing the event.
+2. A separate **relay** reads new outbox rows (by polling, or by tailing the database log with CDC such as Debezium) and publishes them to Kafka.
+3. Mark rows as sent (or rely on the log offset).
+</Steps>
+
+```sql
+BEGIN;
+INSERT INTO orders (id, customer_id, total, status) VALUES ('o-81', 'c-7', 4999, 'PENDING');
+INSERT INTO outbox (id, topic, key, payload) VALUES (gen_random_uuid(), 'orders', 'o-81', '{"type":"OrderCreated",...}');
+COMMIT;
+```
+
+The event is guaranteed to be published **at least once** if the order commits. Consumers must handle duplicates, which brings us to idempotency.
+
+The mirror pattern on the receiving side is the **inbox**: record processed message IDs in the same transaction as the state change, so a redelivered message is skipped.
+
+## Idempotency: the foundation
+
+Networks time out. When a client doesn't get a response, it retries, and the first attempt may actually have succeeded. Without protection you get **double charges, duplicate orders and double stock deductions**.
+
+**Idempotency key:** the client generates a unique key per logical operation (e.g. a UUID when the user presses "Pay") and sends it with every retry. The server:
+
+1. Looks up the key. If it's done, it returns the **stored result**.
+2. If not, it processes the request and stores key → result **atomically with the effect** (same transaction, or a unique constraint).
+
+```sql
+CREATE TABLE idempotency_keys (
+  key TEXT PRIMARY KEY,
+  request_hash TEXT NOT NULL,
+  response JSONB,
+  created_at TIMESTAMPTZ DEFAULT now()
+);
+-- INSERT ... ON CONFLICT (key) DO NOTHING; if no row inserted, return the stored response
+```
+
+Stripe's API works exactly this way (`Idempotency-Key` header). Other natural idempotency tools: unique constraints (`UNIQUE(order_id)` on payments), conditional updates (`UPDATE ... WHERE status = 'PENDING'`), and version numbers.
+
+## "Exactly once" in practice
+
+True exactly-once **delivery** across a network is impossible. What systems actually do is **at-least-once delivery + idempotent processing = effectively exactly-once effects**. Kafka's "exactly-once semantics" applies within Kafka (read-process-write to Kafka topics using transactions); as soon as you call an external API, you need idempotency again. More: [exactly-once and idempotency](/distributed-systems/exactly-once-idempotency-and-delivery-semantics).
+
+## Choosing
+
+| Situation | Use |
+|---|---|
+| All data in one database | a normal ACID transaction (best option, so design for it) |
+| One distributed SQL database across shards | its built-in transactions (Spanner, CockroachDB) |
+| Several microservices, business flow | saga (orchestrated for complex flows) + outbox + idempotency |
+| Database write + publish event | transactional outbox / CDC |
+| Calling external APIs (payments, email) | idempotency keys, retries, reconciliation jobs |
+| Short, internal, all participants support it | 2PC/XA (rare in modern designs) |
+
+Also add **reconciliation**: a periodic job that compares systems (our payments vs the provider's report; orders vs inventory) and fixes or flags mismatches. Real money systems always have this safety net ([payment system](/system-design/design-payment-system)).
+
+Deep dive: [distributed transactions](/distributed-systems/distributed-transactions).
+
+<Interview>
+<QA q="Why is two-phase commit rarely used across microservices?" level="medium">
+It holds locks across services during the protocol, adds round trips, requires every participant to be available, and blocks if the coordinator fails after the prepare phase. External systems such as payment providers don't take part. Sagas with compensations, outbox publishing and idempotency give eventual consistency with better availability.
+</QA>
+<QA q="What is the transactional outbox pattern and what problem does it solve?" level="medium">
+It solves the dual-write problem of updating a database and publishing an event atomically. The service writes its state change and an outbox row in one local transaction. A relay or CDC process then publishes outbox rows to the broker at least once, and consumers deduplicate. Events are never lost when the state change commits, and never sent when it rolls back.
+</QA>
+<QA q="How do you prevent double-charging when a client retries a payment request?" level="medium">
+The client sends a unique idempotency key with the request and its retries. The server records the key with the result atomically with the charge, using a unique constraint. A repeated key returns the stored result instead of charging again. Call the provider with the same idempotency key too, and reconcile against the provider's records.
+</QA>
+</Interview>
+
+<KeyPoints>
+- ACID stops at one database; keep transactions local where you can.
+- 2PC is atomic but blocking and slow; it's mostly used inside distributed databases.
+- Sagas chain local transactions with compensations, using choreography or orchestration (Temporal, Step Functions).
+- Prefer reservations (TCC) and put hard-to-undo steps last; compensations must be idempotent.
+- The transactional outbox (or CDC) fixes dual writes; the inbox deduplicates on the consumer side.
+- At-least-once delivery plus idempotency gives effectively exactly-once results; add reconciliation for money.
+</KeyPoints>

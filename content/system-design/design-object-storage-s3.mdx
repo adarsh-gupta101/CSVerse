@@ -1,0 +1,160 @@
+---
+title: "Case Study: Object Storage (Design Amazon S3)"
+description: "Design an S3-like object storage service end to end: requirements and durability targets, buckets, keys and the API, separating the metadata service from data storage nodes, how objects are placed and written, replication versus erasure coding and the cost/durability math, achieving eleven nines, large objects with multipart upload, listing keys by prefix, strong read-after-write consistency, versioning, garbage collection, data integrity with checksums and scrubbing, repair after disk failures, scaling metadata with sharding, storage tiers, and trade-offs."
+difficulty: advanced
+tags: [system design interview, object storage, s3, erasure coding, durability, metadata, case study]
+---
+
+Every other case study says "put the photos in S3". Here we design S3 itself: a service that stores **trillions of objects**, loses essentially **nothing**, and serves them over HTTP. The core ideas are **separating metadata from data**, **erasure coding** and **continuous repair**. Using object storage: [blob and object storage](/system-design/blob-and-object-storage).
+
+## 1. Requirements
+
+**Functional**
+
+- Buckets; objects addressed by `bucket/key`; sizes from bytes to 5 TB.
+- `PUT`, `GET` (including byte ranges), `DELETE`, `HEAD`, `LIST` by prefix.
+- Multipart upload for large objects.
+- Versioning; lifecycle rules; access control.
+
+**Non-functional**
+
+- **Durability: 99.999999999%** (11 nines) per object per year.
+- Availability: 99.9–99.99%.
+- Strong read-after-write consistency (modern S3 provides it).
+- Effectively unlimited scale; low cost per GB.
+
+## 2. Estimates
+
+- 100 PB stored this year, growing; 10 billion objects per PB at an average of 100 KB → **~1 trillion objects** total over time.
+- 1 M requests/s (mixed); throughput hundreds of GB/s.
+- Metadata per object ~1 KB → **~1 PB of metadata** across a trillion objects. Metadata is itself a big distributed database.
+
+## 3. High-level design
+
+<BoxDiagram width={820} height={320} nodes={[
+  {id:"c",label:"Clients",x:60,y:160,w:90,h:44,tone:"slate"},
+  {id:"lb",label:"Load balancers",x:190,y:160,w:120,h:50,tone:"violet"},
+  {id:"fe",label:"API front ends",sub:"auth, routing (stateless)",x:360,y:160,w:170,h:56,tone:"blue"},
+  {id:"md",label:"Metadata service",sub:"bucket/key → version → chunks",x:600,y:70,w:210,h:56,tone:"rose"},
+  {id:"pl",label:"Placement service",sub:"which nodes store chunks",x:600,y:160,w:200,h:50,tone:"amber"},
+  {id:"dn",label:"Storage nodes",sub:"disks across AZs",x:600,y:260,w:180,h:56,tone:"green",shape:"db"}
+]} edges={[{from:"c",to:"lb"},{from:"lb",to:"fe"},{from:"fe",to:"md"},{from:"fe",to:"pl"},{from:"fe",to:"dn",label:"data"}]} />
+
+- **API front ends:** stateless HTTP servers; authenticate (signature verification), authorise (bucket policies), route requests.
+- **Metadata service:** maps `bucket + key (+ version)` → object info (size, checksum, content type, **list of chunk locations**). A sharded, replicated, strongly consistent key-value store.
+- **Placement service:** decides where new chunks go (healthy nodes, free space, spread across failure domains).
+- **Storage nodes:** many servers with many disks; they store immutable chunks/fragments by ID and serve them.
+
+Separating metadata (small, many, needs ordered listings and strong consistency) from data (huge, immutable bytes) lets each scale independently.
+
+## 4. Writing an object
+
+<Steps>
+1. `PUT /bucket/photos/cat.jpg` arrives at a front end; it authenticates and authorises.
+2. Front end streams the body, splitting large objects into chunks (e.g. 64 MB), computing **checksums**.
+3. For each chunk, ask placement for target nodes; **erasure-code** (or replicate) the chunk and write the fragments to nodes in **different AZs**.
+4. Once enough fragments are durably written (fsync), **commit metadata**: write the key → new version → chunk list record in the metadata store, atomically.
+5. Return `200 OK` with the ETag (checksum).
+</Steps>
+
+Data is written **before** metadata, so a reader can never see a key pointing to missing data. If the client dies mid-upload, orphaned fragments without metadata are cleaned up by **garbage collection**.
+
+## 5. Durability: replication vs erasure coding
+
+### Replication
+
+Store 3 full copies in 3 AZs. Simple and fast to read and repair, but **200% overhead**: 1 PB of data needs 3 PB of disk.
+
+### Erasure coding
+
+Split a chunk into **k data fragments**, compute **m parity fragments** (Reed–Solomon), and store all k+m on different disks/nodes/AZs. **Any k of them** can rebuild the data.
+
+| Scheme | Overhead | Survives losing |
+|---|---|---|
+| 3× replication | 200% | 2 copies |
+| RS(6, 3) | 50% | any 3 of 9 fragments |
+| RS(10, 4) | 40% | any 4 of 14 fragments |
+| RS(17, 3) spread across 3 AZs | ~18% | 3 fragments |
+
+Erasure coding gives **more durability for less storage**. The costs: encoding CPU, reading requires k fragments (more network fan-out), and repairs read k fragments to rebuild one. Common practice: **replicate fresh/small/hot data** for speed, **erasure-code** larger or colder data.
+
+### Where eleven nines comes from
+
+Disks fail (~1–2% per year). Durability depends on how many fragments can be lost **before repair completes**. With 14 fragments spread across independent failure domains, needing 5 simultaneous losses before data is gone, and repairs finishing in minutes to hours, the probability of loss per object per year becomes astronomically small. Durability = **redundancy × independence of failures × speed of repair**.
+
+## 6. Reading an object
+
+1. Front end looks up metadata: version, size, chunk list, fragment locations (cached).
+2. For each chunk, read **k fragments** in parallel (often reading slightly more than k and taking the first k to respond, which **hedges** against slow disks), decode if needed, verify checksums, stream to the client.
+3. **Range GETs** fetch only the needed chunks: video seeking, reading a Parquet footer.
+
+## 7. Metadata service
+
+The hardest part at scale. Requirements: trillions of entries, strong consistency, **listing keys in sorted order by prefix** (`LIST bucket prefix=photos/2026/`).
+
+- Store entries in a **sorted, range-partitioned** distributed key-value store (key = `bucket/key/version`), like Bigtable/Spanner-style ranges, each replicated with **Paxos/Raft** ([consensus](/system-design/consensus-leader-election-and-coordination)).
+- Range partitioning makes prefix listing efficient (one range or a few adjacent ranges) and ranges **split automatically** when they grow or get hot.
+- Hot prefixes (millions of writes under `logs/2026-12-08/`) are spread by splitting ranges; that's why S3 scales request rates per prefix automatically.
+- Caches in front for hot objects' metadata.
+
+### Strong consistency
+
+A successful PUT commits metadata through consensus, so any later GET/LIST reads the latest version. Caches are invalidated or versioned so they never serve older metadata after a write. (S3 moved from eventual to strong read-after-write consistency in 2020 by adding a consistency layer to its metadata caching.)
+
+## 8. Multipart upload
+
+For big objects: `CreateMultipartUpload` → upload parts (5 MB–5 GB each) **in parallel**, each stored as independent chunks with their own checksums → `CompleteMultipartUpload` commits metadata listing parts in order. Failed parts are retried individually. Incomplete uploads are cleaned up by lifecycle rules.
+
+## 9. Versioning and deletes
+
+- With versioning, each PUT creates a new version entry; GET returns the latest; DELETE adds a **delete marker** (old versions remain until explicitly deleted).
+- Without versioning, overwrite/delete removes the metadata reference, and the old chunks become **garbage**.
+- **Garbage collection:** a background process finds chunks no longer referenced by any metadata (mark-and-sweep, or reference counts) and frees space after a safety delay.
+
+## 10. Integrity and repair
+
+- **Checksums** on every fragment, verified on read and write.
+- **Background scrubbing:** continuously read and verify all data to find silent corruption (bit rot).
+- **Failure detection:** nodes heartbeat; a dead disk/node triggers **repair**: rebuild its fragments from surviving ones onto other nodes, prioritised by how many fragments each chunk has lost (most at-risk first).
+- **Failure domains:** spread fragments across disks, servers, racks, power domains and AZs so one event can't take out too many.
+
+## 11. Scaling and tiers
+
+- Add storage nodes continually; placement steers new writes to emptier nodes; background **rebalancing** evens out.
+- **Storage classes:** hot (SSD/HDD, replication), infrequent access (higher EC ratios), archive (tape or very dense, powered-down disks; retrieval in hours). Lifecycle rules move data between tiers.
+- Front ends and metadata scale horizontally; heavy hitters (hot objects) are served via caches or a CDN.
+
+## 12. Security and access control
+
+Request signing (AWS SigV4), bucket policies and ACLs, encryption at rest (per-object data keys wrapped by KMS keys), TLS in transit, Block Public Access settings, audit logs ([auth and security](/system-design/auth-and-security-in-system-design)).
+
+## 13. Trade-offs
+
+| Decision | Trade-off |
+|---|---|
+| Metadata separate from data | independent scaling vs two systems to keep consistent |
+| Erasure coding vs replication | lower storage cost and higher durability vs CPU, read fan-out and slower repair |
+| Write data before metadata | no dangling references vs garbage to collect |
+| Range-partitioned metadata | efficient listing vs hot-range management |
+| Strong consistency | simpler clients vs more coordination in metadata and caches |
+
+<Interview>
+<QA q="How does object storage achieve eleven nines of durability?" level="hard">
+It spreads each object's data across independent failure domains using erasure coding or replication, so many simultaneous failures are needed to lose data. It verifies data continuously with checksums and scrubbing, detects failures quickly and repairs lost fragments fast, prioritising the most at-risk chunks. The chance of losing enough fragments before repair is vanishingly small.
+</QA>
+<QA q="Why use erasure coding instead of three replicas?" level="medium">
+A scheme like RS(10,4) tolerates four lost fragments with only 40% overhead, versus 200% for triple replication, giving better durability at much lower cost. The trade-offs are encoding CPU, reads needing k fragments over the network, and costlier repairs, so hot or small data is often replicated and the rest erasure-coded.
+</QA>
+<QA q="How would you support listing millions of keys by prefix?" level="medium">
+Store metadata in a sorted, range-partitioned key-value store keyed by bucket and object key, so a prefix maps to one or a few contiguous ranges that can be scanned in order with pagination tokens. Ranges split automatically when they grow or become hot, and each is replicated with consensus for strong consistency.
+</QA>
+</Interview>
+
+<KeyPoints>
+- Separate stateless front ends, a strongly consistent metadata service, placement and storage nodes.
+- Write data fragments first, then commit metadata; garbage-collect orphans.
+- Erasure coding gives high durability at low overhead; replicate hot data for speed.
+- Eleven nines comes from redundancy, independent failure domains, checksums, scrubbing and fast prioritised repair.
+- Metadata lives in a range-partitioned, consensus-replicated store for prefix listing and strong consistency.
+- Support multipart uploads, versioning with delete markers, lifecycle tiers and encryption with KMS.
+</KeyPoints>

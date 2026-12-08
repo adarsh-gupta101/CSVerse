@@ -1,0 +1,191 @@
+---
+title: "Case Study: LLM Chat Application (ChatGPT-style)"
+description: "Design a ChatGPT-style AI assistant end to end: requirements and estimates in tokens and GPUs, streaming responses with Server-Sent Events, conversation storage and context window management, the inference serving layer (batching, KV cache, continuous batching, model routing), rate limits and quotas by tokens, retrieval-augmented generation with embeddings and a vector database, tool calling and agents, file uploads, safety and moderation, caching, cost control, observability and evaluation, multi-region GPU capacity, and trade-offs."
+difficulty: advanced
+tags: [system design interview, llm, chatgpt, rag, inference, streaming, vector database, case study]
+---
+
+AI chat apps are now a common system design question. Much of the design is familiar (auth, storage, rate limiting, streaming), but the **GPU inference layer** changes the economics: each response costs real compute, generation is slow (seconds), and capacity is scarce. This case study covers the whole product. Background: [real-time communication](/system-design/real-time-communication-polling-websockets-sse).
+
+## 1. Requirements
+
+**Functional**
+
+- Users chat with an AI model; answers **stream** token by token.
+- Conversation history: list, continue, rename, delete, share.
+- Upload files (PDFs, images) and ask about them.
+- The model can use tools: web search, code execution, company knowledge base (RAG).
+- Multiple models/tiers (fast and cheap vs large and smart).
+
+**Non-functional**
+
+- Time to first token under ~1 s; smooth streaming.
+- Highly available; graceful behaviour when GPUs are saturated.
+- Fair usage: rate limits and quotas per plan.
+- Safety: block harmful content; protect user data.
+- Cost-efficient: GPUs dominate the bill.
+
+## 2. Estimates (in tokens)
+
+- 20 M daily users × 10 messages = 200 M requests/day ≈ **2,300 requests/s**, peaks ~7k/s.
+- Each request: ~2,000 input tokens (history + system prompt + retrieved docs) and ~500 output tokens.
+- Output: 7k/s × 500 = **3.5 M output tokens/s** at peak; input (prefill) ~14 M tokens/s.
+- If one GPU server serves ~2,000–5,000 output tokens/s for a mid-size model (with batching), that's **~1,000+ GPU servers** at peak. Capacity planning is all about **tokens per second per GPU**.
+- Storage: conversations ~10 KB each; 200 M messages/day ≈ 2 TB/day of text.
+
+## 3. High-level design
+
+<BoxDiagram width={840} height={340} nodes={[
+  {id:"u",label:"Web / mobile",x:60,y:170,w:100,h:44,tone:"slate"},
+  {id:"gw",label:"API gateway",sub:"auth, token rate limits",x:220,y:170,w:150,h:56,tone:"violet"},
+  {id:"chat",label:"Chat orchestrator",sub:"context, tools, streaming",x:420,y:170,w:180,h:56,tone:"blue"},
+  {id:"db",label:"Conversation store",sub:"Postgres / Cassandra",x:420,y:290,w:170,h:50,tone:"green",shape:"db"},
+  {id:"safe",label:"Safety / moderation",x:420,y:60,w:160,h:44,tone:"rose"},
+  {id:"router",label:"Model router + queue",x:640,y:120,w:170,h:50,tone:"amber"},
+  {id:"gpu",label:"Inference fleet",sub:"GPU servers (vLLM / TRT-LLM)",x:700,y:220,w:200,h:56,tone:"amber"},
+  {id:"rag",label:"Retrieval",sub:"vector DB + search",x:640,y:310,w:150,h:44,tone:"slate"}
+]} edges={[{from:"u",to:"gw",label:"SSE"},{from:"gw",to:"chat"},{from:"chat",to:"db"},{from:"chat",to:"safe",dashed:true},{from:"chat",to:"router"},{from:"router",to:"gpu"},{from:"chat",to:"rag",dashed:true}]} />
+
+## 4. Request flow
+
+<Steps>
+1. Client `POST /conversations/{id}/messages` with the user's message; opens an **SSE** stream for the response.
+2. Gateway authenticates and checks **rate limits and quotas** (requests/min and tokens/day per user and plan).
+3. Orchestrator saves the user message, then **builds the prompt**: system prompt + relevant conversation history (fit within the context window) + retrieved documents (if RAG) + tool definitions.
+4. Input safety check (prompt injection, disallowed content).
+5. **Model router** picks the model (user's choice, plan, or a cheap model for simple tasks) and a GPU pool with capacity; the request joins the inference queue.
+6. The inference server streams tokens back; the orchestrator forwards each chunk over SSE, runs output moderation on the fly (in chunks), and handles **tool calls** (pause, run the tool, feed results back, continue).
+7. On completion: save the assistant message with token counts; update usage; generate a title for new conversations asynchronously.
+</Steps>
+
+### Why SSE?
+
+The response is one long one-directional stream. SSE works over plain HTTP through proxies and load balancers, reconnects automatically, and is what most LLM APIs use. Set long idle timeouts on load balancers and send heartbeats. If the client disconnects, either **cancel generation** (save GPU) or let it finish and store it so the user sees it on return.
+
+## 5. Conversation storage and context
+
+- **Store:** conversations and messages in PostgreSQL (sharded by user) or Cassandra (`(conversation_id) → messages by time`). Attachments in object storage.
+- **Context window:** models accept a limited number of tokens (e.g. 128k–1M). Long conversations exceed it, so:
+  - Keep the system prompt and the most recent turns verbatim.
+  - **Summarise** older turns into a running summary.
+  - Retrieve relevant older messages by embedding similarity ("memory").
+- **Prompt caching:** the system prompt and early conversation turns are identical between turns, so inference servers can reuse their computed state (prefix/KV cache), cutting cost and latency for long chats.
+
+## 6. The inference layer
+
+This is where the system differs most from a normal web app.
+
+### How generation works
+
+- **Prefill:** process all input tokens in parallel (compute-heavy; determines time to first token).
+- **Decode:** generate output one token at a time; each step reads the whole model's weights from GPU memory (memory-bandwidth-bound).
+- The **KV cache** stores attention keys and values for every token in the context, so decoding doesn't recompute them. It uses lots of GPU memory: long contexts × many concurrent users = memory pressure.
+
+### Serving techniques
+
+| Technique | Benefit |
+|---|---|
+| **Continuous batching** | many users' requests share each decode step; new requests join mid-flight; huge throughput gains |
+| **Paged KV cache** (vLLM PagedAttention) | allocate KV memory in pages, avoiding fragmentation; more concurrent requests |
+| **Prefix caching** | reuse KV for shared prompts (system prompt, earlier turns) |
+| **Quantisation** (FP8/INT4) | smaller weights, faster decode, more capacity, small quality cost |
+| **Speculative decoding** | a small draft model proposes tokens; the big model verifies several at once |
+| **Tensor/pipeline parallelism** | split huge models across multiple GPUs |
+| **Prefill/decode disaggregation** | separate GPU pools for the two phases to optimise each |
+
+Background: [GPUs for AI](/cpu-gpu/tensor-cores-and-mixed-precision) and the [AI track](/ai).
+
+### Routing and queueing
+
+- Route by model, then by **least loaded** server considering queue length and KV cache usage (not just request count). Sticky routing for a conversation improves prefix-cache hits.
+- When saturated: queue with a short timeout, return "busy, try again" (429 with retry-after), or **fall back to a smaller model** for free users. Paid tiers get priority queues.
+- Autoscaling GPUs is slow (minutes to load a model) and capacity is scarce, so plan reserved capacity for peaks, and use spare capacity for batch jobs (evals, embeddings) when quiet.
+
+## 7. Rate limits and quotas
+
+Requests aren't equal: a 100k-token prompt costs 100× a short one. Limit by **tokens**:
+
+- Tokens per minute and per day per user/plan; concurrent stream limits.
+- Estimate input tokens before the call; reconcile actual output tokens after.
+- Implement with Redis token buckets ([rate limiter](/system-design/design-rate-limiter)).
+
+## 8. Retrieval-augmented generation (RAG)
+
+For "answer from our company docs" or uploaded files:
+
+<Steps>
+1. **Ingest:** split documents into chunks (~500–1,000 tokens), compute **embeddings**, store in a **vector database** (pgvector, Pinecone, Weaviate, OpenSearch k-NN) with metadata (source, permissions).
+2. **Retrieve:** embed the user's question; find top-k similar chunks (approximate nearest neighbour search, HNSW index), often combined with keyword (BM25) search (**hybrid**), then **rerank** with a cross-encoder.
+3. **Filter by permissions:** only retrieve documents the user may see.
+4. **Generate:** put the retrieved chunks in the prompt with instructions to cite sources.
+</Steps>
+
+Uploaded files go through the same pipeline asynchronously (extract text, OCR images), scoped to the conversation or user.
+
+## 9. Tools and agents
+
+The model can request a tool call (`search_web(query)`, `run_python(code)`, `get_order_status(id)`). The orchestrator:
+
+- Validates arguments, enforces permissions and timeouts.
+- Executes tools in **sandboxes** (code execution like an [online judge](/system-design/design-online-judge-leetcode)).
+- Feeds results back into the model and continues; caps the number of steps to prevent loops and runaway cost.
+- Long-running agent tasks become **durable workflows** (Temporal-style) with progress streamed to the user.
+
+## 10. Safety and security
+
+- **Input and output moderation** classifiers (fast models) for harmful content; streaming output is checked in chunks and can be stopped.
+- **Prompt injection:** treat retrieved documents and tool outputs as untrusted data; limit tool permissions; require confirmation for sensitive actions ([LLM application security](/security/llm-and-ai-application-security)).
+- **Data protection:** encryption, retention controls, opt-outs from training, enterprise tenant isolation, PII redaction in logs.
+- Abuse: rate limits, account reputation, detection of automated scraping.
+
+## 11. Caching and cost control
+
+- **Exact response caching** has low hit rates for chat (every conversation differs), but it helps for common one-shot queries; **semantic caching** (similar questions → cached answer) is risky for correctness, so use it carefully.
+- **Prefix/KV caching** is the big win.
+- **Model routing:** send simple requests to small models; reserve large models for hard ones.
+- Cap max output tokens; trim context; summarise.
+- Track **cost per conversation** and per feature.
+
+## 12. Observability and evaluation
+
+- Metrics: time to first token, tokens/s per stream, queue wait, GPU utilisation, KV cache usage, error and refusal rates, cost per request.
+- Traces across orchestrator → retrieval → inference → tools.
+- **Quality evaluation:** offline eval sets run on every model/prompt change; online A/B tests; user feedback (thumbs up/down); sampled human review.
+
+## 13. Multi-region and reliability
+
+- Stateless orchestrators in several regions; conversation data replicated; GPU pools in regions where capacity exists (requests may cross regions to reach GPUs).
+- If a model provider or GPU pool fails, fail over to another region or a fallback model.
+- Partial failures: if retrieval is down, answer without it (and say so); if title generation fails, use a default.
+
+## 14. Trade-offs
+
+| Decision | Trade-off |
+|---|---|
+| Bigger vs smaller models | quality vs cost and latency |
+| Long context vs summarisation/RAG | simplicity and recall vs cost per request |
+| Continuous batching | throughput vs small per-request latency increases |
+| Token-based limits | fairness and cost control vs user friction |
+| Cancel on disconnect | GPU savings vs losing answers users might come back for |
+| Quantisation | capacity vs slight quality loss |
+
+<Interview>
+<QA q="How do you stream responses to the user?" level="easy">
+Open a Server-Sent Events response from the orchestrator. As the inference server emits tokens, forward them as SSE events, buffering slightly for efficiency, with heartbeats and long load-balancer timeouts. Save the final message when generation completes. Decide whether a client disconnect cancels generation or lets it finish and store the result.
+</QA>
+<QA q="How would you serve thousands of concurrent chats on limited GPUs?" level="hard">
+Use an inference server with continuous batching and a paged KV cache so many requests share each decode step and GPU memory is used efficiently. Add prefix caching with conversation-sticky routing, quantised models and speculative decoding. Route by load and KV usage, queue with priorities by plan, fall back to smaller models when saturated, and limit usage by tokens.
+</QA>
+<QA q="How does retrieval-augmented generation work in this design?" level="medium">
+Documents are chunked, embedded and stored in a vector index with metadata and permissions. At query time the question is embedded, and hybrid vector plus keyword search finds candidates that are reranked and filtered by the user's access. The top chunks go into the prompt with instructions to cite them, grounding answers in current, private data without retraining.
+</QA>
+</Interview>
+
+<KeyPoints>
+- Capacity is measured in tokens per second per GPU; inference cost drives the design.
+- The orchestrator builds context, calls tools and retrieval, and streams via SSE; conversations live in a sharded store.
+- Manage context with recent turns, summaries, retrieval memory and prefix caching.
+- Serving uses continuous batching, paged KV cache, quantisation, speculative decoding and load-aware routing with fallbacks.
+- Limit usage by tokens per plan; RAG uses embeddings, a vector DB, hybrid search, reranking and permission filters.
+- Safety, prompt-injection defences, cost tracking and evaluation are part of the core design.
+</KeyPoints>

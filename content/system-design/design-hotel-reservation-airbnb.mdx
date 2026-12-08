@@ -1,0 +1,196 @@
+---
+title: "Case Study: Hotel Reservation System (Airbnb / Booking.com)"
+description: "Design a hotel and home-rental booking platform end to end: requirements and estimates, search by location and dates with availability, the inventory data model (room types and per-date counts versus individual listings), preventing double booking with constraints, conditional updates and holds, overbooking policies, the reservation flow with payment and idempotency, pricing and calendars, search index with availability caching, eventual consistency between search and booking, sharding by hotel, reviews, and trade-offs."
+difficulty: intermediate
+tags: [system design interview, hotel reservation, airbnb, booking, double booking, inventory, case study]
+---
+
+Booking a room combines a **read-heavy search** problem ("rooms in Goa for 12–15 Jan under ₹6,000") with a **write-critical inventory** problem ("never sell the same room-night twice"). This case study designs both. Related: [ticket booking](/system-design/design-ticket-booking).
+
+## 1. Requirements
+
+**Functional**
+
+- Search properties by location, dates, guests, price and amenities.
+- View property details, photos, reviews, prices per night.
+- Book: hold, pay and confirm; cancel per policy.
+- Hosts/hotels manage listings, prices and availability calendars.
+
+**Non-functional**
+
+- **No double booking** (strong consistency for reservations).
+- Search is fast (under 500 ms) and highly available, and can be slightly stale.
+- Peak traffic around holidays and sales.
+
+## 2. Estimates
+
+- 5 M listings/hotels; Booking.com-scale ~1.5 M room-nights booked per day ≈ **~20 bookings/s**, peaks ~100/s.
+- Search: ~1,000× more than bookings → **~20k searches/s**.
+- Inventory rows: 5 M listings × 365 days ≈ **1.8 B date rows** (if stored per date).
+
+The ratio says it all: optimise search for reads and caching; optimise booking for correctness.
+
+## 3. Two inventory models
+
+**Hotels (room types):** a hotel has "Deluxe King × 20 rooms". You don't book room 304; you book one of the 20. Store a **count per room type per date**.
+
+```sql
+CREATE TABLE room_type_inventory (
+  hotel_id     BIGINT,
+  room_type_id BIGINT,
+  date         DATE,
+  total        INT NOT NULL,
+  reserved     INT NOT NULL DEFAULT 0,
+  PRIMARY KEY (hotel_id, room_type_id, date),
+  CHECK (reserved <= total)            -- allow total * 1.1 if overbooking is a policy
+);
+```
+
+**Homes (Airbnb):** each listing is a single unit. Store **booked date ranges** per listing, or a row per listing per date with a status.
+
+```sql
+CREATE TABLE listing_calendar (
+  listing_id BIGINT, date DATE, status TEXT CHECK (status IN ('AVAILABLE','HELD','BOOKED','BLOCKED')),
+  price_minor INT, reservation_id BIGINT NULL,
+  PRIMARY KEY (listing_id, date)
+);
+```
+
+## 4. API
+
+```http
+GET  /v1/search?lat=..&lng=..&checkin=2027-01-12&checkout=2027-01-15&guests=2&max_price=6000
+GET  /v1/properties/{id}?checkin=..&checkout=..         → room types with live price and availability
+POST /v1/reservations     { property_id, room_type_id, checkin, checkout, guests, idempotency_key }
+POST /v1/reservations/{id}/confirm   (after payment)
+POST /v1/reservations/{id}/cancel
+```
+
+## 5. Preventing double booking
+
+The danger: two people click "Book" for the last Deluxe room for 12–15 Jan at the same instant.
+
+### Option A: conditional update (hotels)
+
+Reserve all nights in **one transaction**, each guarded by availability:
+
+```sql
+BEGIN;
+UPDATE room_type_inventory
+SET reserved = reserved + 1
+WHERE hotel_id = 7 AND room_type_id = 3
+  AND date >= '2027-01-12' AND date < '2027-01-15'
+  AND reserved < total;
+-- check rows updated = 3 (number of nights); if not, ROLLBACK → "sold out"
+INSERT INTO reservations (...) VALUES (...);
+COMMIT;
+```
+
+The `WHERE reserved < total` makes each row update **atomic** at the database; the transaction makes the multi-night booking all-or-nothing. With row locks held only for milliseconds, this handles hundreds of bookings per second per database easily.
+
+### Option B: unique constraint (homes)
+
+For single units, insert one row per night into `booked_nights(listing_id, date)` with a **primary key**. A second booking for an overlapping night violates the constraint and fails. PostgreSQL can also enforce non-overlapping ranges directly with an **exclusion constraint**:
+
+```sql
+CREATE TABLE bookings (
+  listing_id BIGINT, stay DATERANGE,
+  EXCLUDE USING gist (listing_id WITH =, stay WITH &&)
+);
+```
+
+### Option C: optimistic locking
+
+Read a version number and update with `WHERE version = ?`. It works well when contention is low (most listings). Retry on conflict.
+
+Avoid: "check availability, then insert" in application code without these guards (a race condition), and distributed locks when the database can do the job ([consensus and locks](/system-design/consensus-leader-election-and-coordination)).
+
+## 6. The booking flow: hold → pay → confirm
+
+<Steps>
+1. **Hold:** reserve the inventory (as above) with status `HELD` and an expiry (e.g. 10 minutes). The user sees "we're holding this room for you".
+2. **Pay:** charge or authorise via the payment provider with an **idempotency key** derived from the reservation ID ([payment system](/system-design/design-payment-system)).
+3. **Confirm:** mark `CONFIRMED` (conditional on still `HELD`), send confirmation email/notification, notify the hotel (channel manager).
+4. **Expire:** a background job releases holds past expiry (decrement `reserved`, mark `EXPIRED`) so abandoned checkouts don't lock rooms forever.
+5. **Cancel:** apply the policy (free until 48 h before, etc.), release inventory, refund.
+</Steps>
+
+Edge case: payment succeeds just after the hold expired and the room was sold to someone else. Handle with a short grace period and, if truly lost, an automatic refund + apology + alternative offer. Reconciliation jobs catch any mismatch.
+
+### Idempotency
+
+The client sends an `idempotency_key`; a unique index on it means a double-click or retry returns the same reservation instead of booking two rooms ([idempotency](/system-design/distributed-transactions-2pc-and-saga)).
+
+### Overbooking
+
+Hotels often deliberately sell ~5–10% more rooms than they have, expecting no-shows. Model it as a policy: `CHECK (reserved <= total * overbook_factor)` per room type, with a process to "walk" guests to partner hotels. Airbnb homes never overbook.
+
+## 7. Search architecture
+
+Search is read-heavy and complex (location, dates, filters, ranking). Querying the inventory database directly for every search would crush it.
+
+<BoxDiagram width={800} height={300} nodes={[
+  {id:"u",label:"Users",x:60,y:150,w:90,h:44,tone:"slate"},
+  {id:"s",label:"Search service",x:230,y:80,w:140,h:50,tone:"blue"},
+  {id:"b",label:"Booking service",x:230,y:230,w:140,h:50,tone:"blue"},
+  {id:"es",label:"Search index",sub:"Elasticsearch: listings, geo, price",x:470,y:60,w:200,h:56,tone:"amber"},
+  {id:"av",label:"Availability cache",sub:"Redis bitmaps per listing",x:470,y:150,w:200,h:50,tone:"rose"},
+  {id:"db",label:"Inventory + reservations",sub:"Postgres, sharded by property",x:470,y:250,w:210,h:56,tone:"green",shape:"db"},
+  {id:"cdc",label:"CDC → Kafka",x:710,y:170,w:110,h:44,tone:"slate"}
+]} edges={[{from:"u",to:"s"},{from:"u",to:"b"},{from:"s",to:"es"},{from:"s",to:"av"},{from:"b",to:"db"},{from:"db",to:"cdc",dashed:true},{from:"cdc",to:"es",dashed:true},{from:"cdc",to:"av",dashed:true}]} />
+
+- **Elasticsearch** holds listings with location (geo point), amenities, base prices, ratings and text.
+- **Availability** changes constantly; storing it per date in the search index causes heavy reindexing. Options:
+  - Keep an **availability bitmap per listing** (365 bits = 46 bytes) in Redis or in the index; a date-range check is a bitwise AND.
+  - Or store **minimum nights and blocked ranges** and filter after retrieving candidates.
+- **Flow:** geo + filters in Elasticsearch → top ~1,000 candidates → availability filter via bitmaps → compute prices for the dates → rank (price, rating, conversion probability, personalisation) → return 20.
+- **Freshness:** search may show a room that was just booked. That's acceptable; the **property page re-checks live availability** from the inventory database, and booking is the final guard. This is a deliberate trade-off between [consistency and availability](/system-design/cap-theorem-and-pacelc-in-practice).
+- Cache popular searches (city + dates) for a minute.
+
+## 8. Pricing
+
+- Per-night prices vary by date (weekends, holidays), length of stay, demand (dynamic pricing) and channel.
+- Stored as rules plus per-date overrides; a **pricing service** computes the total for a stay, including taxes and fees, and returns a **quote** with an expiry used at booking.
+- Currency conversion at display time; charge in a fixed currency.
+
+## 9. Integrations: channel managers
+
+Hotels sell the same rooms on Booking.com, Expedia and their own site. A **channel manager** syncs availability and prices between them. Updates arrive as messages; keep inventory as the single source of truth per hotel and accept some overbooking risk from sync delays, with reconciliation.
+
+## 10. Scaling and data
+
+- **Shard inventory and reservations by `property_id`**: a booking touches one property, so transactions stay on one shard ([sharding](/system-design/sharding-and-partitioning-in-depth)).
+- User-facing "my trips" needs lookup by user: a secondary table keyed by user ID, updated via events.
+- Photos in object storage + CDN; reviews in a separate service/store with aggregated ratings cached.
+- Old calendar dates are archived; keep a rolling window (e.g. 2 years ahead).
+
+## 11. Trade-offs
+
+| Decision | Trade-off |
+|---|---|
+| Strong consistency for booking, eventual for search | correctness where it matters vs speed and availability for browsing |
+| Holds with expiry | better checkout experience vs inventory temporarily locked by abandoned carts |
+| Pessimistic (conditional update) vs optimistic locking | simple under contention vs fewer locks when contention is low |
+| Availability bitmaps vs per-date index docs | cheap updates vs richer queries |
+| Overbooking | higher occupancy vs occasionally relocating guests |
+
+<Interview>
+<QA q="How do you prevent two users from booking the last room for overlapping dates?" level="medium">
+Make the database enforce it. For room-type counts, update all nights in one transaction with a conditional that reserved is less than total, and roll back unless every night updated. For single-unit listings, use a primary key per listing-night or an exclusion constraint on date ranges. Add an idempotency key so retries don't create duplicates.
+</QA>
+<QA q="Search shows a room that's actually just been booked. Is that a bug?" level="medium">
+It's an accepted trade-off. Search runs on an eventually consistent index for speed and availability. The property page re-checks live availability, and the booking transaction is the authoritative guard. The user gets a clear "just sold out" message with alternatives, and CDC keeps the index fresh within seconds.
+</QA>
+<QA q="What happens if payment succeeds after the hold expired?" level="hard">
+Use a grace period before releasing holds, and confirm conditionally on the hold still being valid. If the room was resold, refund automatically, notify the user with alternatives, and log it for reconciliation. Expiry and confirmation must be atomic, conditional state transitions so only one wins.
+</QA>
+</Interview>
+
+<KeyPoints>
+- Hotels store counts per room type per date; homes store per-listing nights or date ranges.
+- Prevent double booking with database guarantees: conditional multi-night updates, primary keys or exclusion constraints.
+- Booking is hold (with expiry) → pay (idempotent) → confirm, with release jobs and reconciliation.
+- Search uses Elasticsearch plus availability bitmaps and dynamic pricing; it's eventually consistent and re-checked on the detail page.
+- Shard by property so bookings stay single-shard transactions.
+- Overbooking, channel managers and dynamic pricing are business policies on top.
+</KeyPoints>

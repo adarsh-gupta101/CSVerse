@@ -1,0 +1,173 @@
+---
+title: "Case Study: Pastebin"
+description: "Design a Pastebin / GitHub Gist service end to end: requirements, traffic and storage estimates, API, generating short unique keys, storing metadata in a database and paste bodies in object storage, read path with caches and CDN, expiration and cleanup, private and unlisted pastes, size limits and abuse prevention, analytics, scaling and trade-offs."
+difficulty: beginner
+tags: [system design interview, pastebin, object storage, caching, key generation, case study]
+---
+
+Pastebin lets people paste text (code, logs, notes), get a short link, and share it. It's a great warm-up design: similar to a [URL shortener](/system-design/design-url-shortener) but with **bigger payloads**, which pushes you to separate **metadata** from **content**.
+
+## 1. Requirements
+
+**Functional**
+
+- Create a paste (text up to 10 MB) and get a unique short URL like `paste.io/aB3dE9x`.
+- Read a paste by URL; optional syntax highlighting.
+- Expiration: 10 minutes, 1 day, 1 month, never.
+- Visibility: public, unlisted (only with the link) or private (owner only).
+- Optional: custom alias, password, "burn after reading", view counts.
+
+**Non-functional**
+
+- Highly available reads; pastes must never be lost before they expire.
+- Low latency: under 100 ms for popular pastes.
+- Read-heavy: about **10 reads per write**.
+- Links must be hard to guess for unlisted pastes.
+
+## 2. Estimates
+
+- 1 million new pastes/day ≈ **12 writes/s** average, ~50/s at peak.
+- 10 million reads/day ≈ **120 reads/s**, ~600/s at peak (popular pastes spike much higher).
+- Average paste 10 KB → 10 GB/day → **~3.6 TB/year**. 5 years ≈ 18 TB of content.
+- Metadata ~500 bytes per paste → 1.8 B pastes over 5 years ≈ **~1 TB** of metadata.
+
+The traffic is modest; storage is the main concern. Content in object storage is cheap ([back-of-the-envelope](/system-design/back-of-the-envelope)).
+
+## 3. API
+
+```http
+POST /api/pastes
+{ "content": "...", "syntax": "python", "expires_in": "1d", "visibility": "unlisted" }
+→ 201 { "key": "aB3dE9x", "url": "https://paste.io/aB3dE9x", "expires_at": "..." }
+
+GET /api/pastes/aB3dE9x          → { metadata + content }   (or 404 / 410 Gone if expired)
+GET /aB3dE9x/raw                  → text/plain body (cacheable)
+DELETE /api/pastes/aB3dE9x        (owner only)
+```
+
+## 4. Data model
+
+**Metadata** (PostgreSQL, or DynamoDB at larger scale):
+
+```sql
+CREATE TABLE pastes (
+  key           VARCHAR(10) PRIMARY KEY,
+  owner_id      BIGINT NULL,
+  storage_key   TEXT NOT NULL,          -- e.g. "pastes/aB/aB3dE9x"
+  size_bytes    INT NOT NULL,
+  syntax        VARCHAR(30),
+  visibility    VARCHAR(10) NOT NULL,   -- public | unlisted | private
+  password_hash TEXT NULL,
+  burn_after_read BOOLEAN DEFAULT false,
+  created_at    TIMESTAMPTZ NOT NULL,
+  expires_at    TIMESTAMPTZ NULL
+);
+CREATE INDEX ON pastes (expires_at) WHERE expires_at IS NOT NULL;
+CREATE INDEX ON pastes (owner_id, created_at DESC);
+```
+
+**Content:** in **object storage** (S3) under `storage_key`. Small pastes (under ~4 KB) could be stored inline in the database to save a hop; that's an optional optimisation.
+
+Why split? Large blobs make the database slow to back up and replicate and expensive to store. Object storage is cheap, durable and works with a CDN ([object storage](/system-design/blob-and-object-storage)).
+
+## 5. Generating keys
+
+7 characters of base62 (a–z, A–Z, 0–9) give 62⁷ ≈ **3.5 trillion** keys, which is plenty. Options:
+
+| Approach | How | Pros / cons |
+|---|---|---|
+| **Random + check** | generate 7 random chars, insert with a unique constraint, retry on conflict | simple; unguessable; collisions are rare until the space fills |
+| **Counter + base62** | a global counter (or ranges per server) encoded in base62 | no collisions; but **guessable** (sequential), which is bad for unlisted pastes unless you shuffle bits |
+| **Key generation service** | pre-generate random unused keys into a table; servers grab batches | fast, no collisions at write time; one more component |
+
+For Pastebin, **random keys from a secure random generator** with a unique constraint is ideal: unlisted pastes must not be guessable. At 12 writes/s, the rare retry costs nothing. See [unique ID generation](/system-design/unique-id-generation).
+
+## 6. High-level design
+
+<BoxDiagram width={780} height={350} nodes={[
+  {id:"u",label:"Users",x:60,y:150,w:90,h:44,tone:"slate"},
+  {id:"cdn",label:"CDN",sub:"public raw pastes",x:200,y:70,w:120,h:50,tone:"violet"},
+  {id:"lb",label:"Load balancer",x:200,y:220,w:130,h:50,tone:"violet"},
+  {id:"api",label:"Paste service",sub:"stateless",x:390,y:220,w:140,h:56,tone:"blue"},
+  {id:"cache",label:"Redis",sub:"hot metadata + small bodies",x:600,y:130,w:170,h:56,tone:"rose"},
+  {id:"db",label:"Metadata DB",sub:"Postgres + replicas",x:600,y:220,w:170,h:56,tone:"green",shape:"db"},
+  {id:"s3",label:"Object storage",sub:"paste bodies",x:600,y:300,w:170,h:44,tone:"amber"},
+  {id:"cl",label:"Cleanup worker",x:390,y:320,w:140,h:40,tone:"slate"}
+]} edges={[{from:"u",to:"cdn"},{from:"u",to:"lb"},{from:"cdn",to:"lb",label:"miss",dashed:true},{from:"lb",to:"api"},{from:"api",to:"cache"},{from:"api",to:"db"},{from:"api",to:"s3"},{from:"cl",to:"db",dashed:true}]} />
+
+### Write path
+
+<Steps>
+1. Client sends content to the paste service (or, for very large pastes, requests a **pre-signed URL** and uploads directly to S3).
+2. Service validates size and content type, runs abuse checks, and generates a key.
+3. Writes the body to S3 at `pastes/<first 2 chars>/<key>`.
+4. Inserts the metadata row. If the insert fails (key collision), retry with a new key; an orphaned S3 object is cleaned up later.
+5. Returns the URL.
+</Steps>
+
+Writing content **before** metadata means a paste is never visible without its body.
+
+### Read path
+
+<Steps>
+1. Request for `/aB3dE9x` hits the CDN. Public raw pastes are cached at the edge with `Cache-Control: max-age` up to the expiry time.
+2. On a miss, the service checks **Redis** for metadata (and body if small).
+3. On a cache miss, read metadata from a **read replica**, check expiry and visibility, then fetch the body from S3.
+4. Populate the cache and return.
+</Steps>
+
+Popular pastes are served almost entirely from the CDN and Redis; the database sees a trickle.
+
+## 7. Expiration and cleanup
+
+- **On read:** if `expires_at` is past, return `410 Gone`, even if cleanup hasn't run yet. Correctness doesn't depend on the cleaner.
+- **Background cleanup:** a worker deletes expired rows in batches using the `expires_at` index (`DELETE ... WHERE expires_at < now() LIMIT 1000`) and deletes S3 objects.
+- **S3 lifecycle rules** can delete objects by prefix or tag for simple TTL classes (e.g. tag `ttl=1d`).
+- **CDN:** set `max-age` no longer than the remaining lifetime; on manual delete, **purge** the CDN URL.
+- **Burn after reading:** mark the row "consumed" with a conditional update (`UPDATE ... SET consumed = true WHERE key = ? AND consumed = false`), so only one reader wins. Never cache these pastes.
+
+## 8. Privacy and security
+
+- **Unlisted:** random 7–10 character keys from a cryptographic RNG; don't list them anywhere; add `noindex` headers.
+- **Private:** requires the owner's auth; never cached publicly (`Cache-Control: private`).
+- **Password-protected:** store a bcrypt/Argon2 hash; check before returning content.
+- **Abuse:** rate-limit creation per IP and account ([rate limiting](/system-design/rate-limiting)), scan for malware links and leaked credentials, a reporting flow, and takedown that also purges the CDN.
+- Serve raw content as `text/plain` with `X-Content-Type-Options: nosniff` from a separate domain, so a malicious paste can't run scripts on your main site.
+
+## 9. Scaling further
+
+| Bottleneck | Fix |
+|---|---|
+| Metadata DB size (TBs) | shard by key hash, or move to DynamoDB/Cassandra (access is purely by key) |
+| Read spikes on viral pastes | CDN + Redis; request coalescing |
+| Storage cost | compress bodies (text compresses 3–10×); lifecycle to infrequent-access tier after 30 days |
+| Analytics (view counts) | don't update the row on each read; send view events to Kafka and aggregate ([batch and stream processing](/system-design/batch-and-stream-processing)) |
+| Global users | multi-region read replicas + CDN; writes to one home region |
+
+## 10. Trade-offs to mention
+
+- **Inline vs object storage** for small pastes: fewer hops versus a uniform design.
+- **Random vs sequential keys:** unguessable versus no collisions.
+- **Eager vs lazy deletion:** check expiry on read for correctness; clean up in the background for space.
+- **SQL vs key-value:** SQL is easy for "my pastes" listings; key-value scales simply for lookups by key.
+
+<Interview>
+<QA q="Why store paste content in object storage rather than the database?" level="easy">
+Bodies can be up to megabytes and add up to terabytes. In the database they would bloat storage, backups and replication and cost more. Object storage is cheap, durable and CDN-friendly, while the database keeps small metadata rows that are fast to query and cache.
+</QA>
+<QA q="How do you make sure expired pastes are never served?" level="medium">
+Check expires_at on every read and return 410 when it has passed, regardless of whether cleanup has run. Cap CDN and cache TTLs at the remaining lifetime and purge on manual deletion. A background job deletes expired metadata and objects in batches to reclaim space.
+</QA>
+<QA q="How would you implement 'burn after reading' safely under concurrency?" level="medium">
+Use an atomic conditional update that marks the paste consumed only if it isn't already, and return content only to the request whose update succeeded. Never cache these pastes at the CDN or in shared caches, and delete the body afterwards.
+</QA>
+</Interview>
+
+<KeyPoints>
+- Separate small metadata (database) from bodies (object storage).
+- Use random, unguessable base62 keys with a unique constraint for unlisted pastes.
+- The read path goes CDN → Redis → read replica + S3; the write path stores content before metadata.
+- Enforce expiry on read; clean up in the background; cap cache TTLs and purge on delete.
+- Protect privacy and prevent abuse with auth, password hashes, rate limits, scanning and a separate raw domain.
+- Scale by sharding or key-value metadata, compression, lifecycle tiers and async analytics.
+</KeyPoints>

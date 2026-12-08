@@ -88,15 +88,19 @@ track("lld", "Low-Level Design", "OOP, SOLID, class relationships, design patter
   ("Review", ["lld-patterns-cheatsheet-and-interview-questions"]),
 ])
 
-track("system-design", "System Design", "Scale from one server to millions of users. Building blocks and case studies.",
-  "How large systems are built: the building blocks (load balancers, caches, queues, databases, CDNs), the trade-offs between them, a framework for interviews, and end-to-end case studies.",
+track("system-design", "System Design (HLD)", "Scale from one server to millions of users: concepts, technologies and 40+ case studies.",
+  "High-level design explained simply but in depth: the fundamentals (scaling, latency, availability, estimates), every building block (load balancers, proxies, caches, CDNs, queues, object storage, real-time connections, search, geo indexes), data at scale (CAP, consistency, replication, sharding, distributed transactions, consensus, batch and stream processing), the technologies you will name in interviews (Redis, Kafka, Cassandra, DynamoDB, Elasticsearch and more) and end-to-end case studies from URL shorteners to stock exchanges and LLM chat apps.",
   "layers", "#ec4899", "Interview Prep", 6, [
-  ("Fundamentals", ["intro-to-system-design", "system-design-interview-framework", "scalability-basics", "latency-and-throughput", "back-of-the-envelope"]),
-  ("Building Blocks", ["load-balancing", "caching", "cdn", "database-scaling", "consistent-hashing", "message-queues", "api-design", "rate-limiting", "choosing-a-database", "unique-id-generation", "search-and-indexing", "geospatial-indexing"]),
-  ("Architecture", ["microservices", "event-driven-architecture-and-cqrs", "observability", "reliability-patterns"]),
-  ("Case Studies", ["design-url-shortener", "design-chat-system", "design-news-feed", "design-video-streaming", "design-distributed-cache"]),
-  ("More Case Studies", ["design-rate-limiter", "design-notification-system", "design-web-crawler", "design-typeahead", "design-key-value-store", "design-job-scheduler", "design-metrics-monitoring", "design-ad-click-aggregator"]),
-  ("Stateful & Transactional Systems", ["design-ride-sharing", "design-file-storage", "design-collaborative-editor", "design-ticket-booking", "design-payment-system"]),
+  ("Fundamentals", ["intro-to-system-design", "system-design-interview-framework", "networking-basics-for-system-design", "scalability-basics", "latency-and-throughput", "availability-reliability-and-slas", "back-of-the-envelope"]),
+  ("Building Blocks", ["load-balancing", "proxies-api-gateway-and-service-discovery", "caching", "cdn", "blob-and-object-storage", "database-scaling", "choosing-a-database", "consistent-hashing", "message-queues", "real-time-communication-polling-websockets-sse", "api-design", "rate-limiting", "unique-id-generation", "search-and-indexing", "geospatial-indexing", "bloom-filters-and-probabilistic-data-structures"]),
+  ("Data at Scale", ["cap-theorem-and-pacelc-in-practice", "consistency-models-in-system-design", "replication-in-system-design", "sharding-and-partitioning-in-depth", "distributed-transactions-2pc-and-saga", "consensus-leader-election-and-coordination", "batch-and-stream-processing"]),
+  ("Architecture", ["microservices", "event-driven-architecture-and-cqrs", "auth-and-security-in-system-design", "observability", "reliability-patterns"]),
+  ("Technologies", ["system-design-technology-cheatsheet", "redis-in-system-design", "kafka-in-system-design", "cassandra-and-dynamodb-in-system-design"]),
+  ("Case Studies: Classics", ["design-url-shortener", "design-pastebin", "design-rate-limiter", "design-key-value-store", "design-distributed-cache", "design-typeahead", "design-web-crawler", "design-notification-system"]),
+  ("Case Studies: Social & Media", ["design-chat-system", "design-news-feed", "design-instagram", "design-video-streaming", "design-live-streaming-and-live-comments", "design-video-conferencing-zoom", "design-collaborative-editor", "design-file-storage"]),
+  ("Case Studies: Location & Marketplaces", ["design-proximity-service-yelp", "design-google-maps", "design-ride-sharing", "design-food-delivery", "design-hotel-reservation-airbnb"]),
+  ("Case Studies: Commerce & Money", ["design-ecommerce-amazon", "design-ticket-booking", "design-payment-system", "design-stock-exchange", "design-leaderboard"]),
+  ("Case Studies: Infrastructure & Data", ["design-distributed-message-queue", "design-object-storage-s3", "design-job-scheduler", "design-metrics-monitoring", "design-ad-click-aggregator", "design-top-k-heavy-hitters", "design-email-service", "design-online-judge-leetcode", "design-llm-chat-application"]),
 ])
 
 track("coa", "Computer Architecture", "Logic gates to multicore CPUs — how hardware executes your code.",
