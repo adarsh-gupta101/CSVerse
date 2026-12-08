@@ -460,15 +460,16 @@ track("infra-internals", "Data Systems Internals", "How Redis, Kafka, Postgres, 
   ("Interview Prep", ["data-systems-internals-interview-questions"]),
 ])
 
-track("architecture", "Software Architecture", "Clean architecture, DDD, microservices, API design, gRPC and GraphQL.",
-  "How to structure larger systems: layered, hexagonal and clean architecture, domain-driven design, monolith versus microservices and their patterns, API design, gRPC and Protocol Buffers, and GraphQL.",
+track("architecture", "Software Architecture", "Architecture styles, DDD, microservices, APIs and evolution, explained simply with many real examples.",
+  "How to structure larger systems, from first principles to practice: what architects actually do, quality attributes and trade-offs, decision records and C4 diagrams, Conway's law and team topologies, every major architecture style (layered, hexagonal, clean, pipeline, microkernel, space-based, modular monolith, microservices, serverless, micro-frontends), strategic and tactical domain-driven design, finding service boundaries, microservice patterns, data ownership, event-driven systems, CQRS, sagas and workflows, API design with REST, gRPC and GraphQL, integration patterns, security architecture, multi-tenancy, cells, data platforms, LLM applications, evolutionary architecture, legacy modernisation, an end-to-end case study and interview questions.",
   "blocks", "#0ea5e9", "Engineering Practice", 23.5, [
-  ("Thinking Like an Architect", ["architecture-characteristics-and-tradeoffs", "architecture-decision-records-and-c4", "cloud-native-and-twelve-factor"]),
-  ("Structure", ["layered-hexagonal-and-clean-architecture", "domain-driven-design", "modular-monolith", "monolith-vs-microservices", "micro-frontends"]),
-  ("Services & Data", ["microservices-patterns", "data-management-in-microservices", "event-driven-architecture-and-event-sourcing", "serverless-architecture"]),
+  ("Thinking Like an Architect", ["what-is-software-architecture", "architecture-characteristics-and-tradeoffs", "architecture-decision-records-and-c4", "conways-law-and-team-topologies", "cloud-native-and-twelve-factor"]),
+  ("Architecture Styles", ["architecture-styles-overview", "layered-hexagonal-and-clean-architecture", "pipeline-microkernel-and-space-based-architecture", "modular-monolith", "monolith-vs-microservices", "serverless-architecture", "micro-frontends"]),
+  ("Domain & Boundaries", ["domain-driven-design", "ddd-tactical-patterns", "service-decomposition-and-boundaries"]),
+  ("Services & Data", ["microservices-patterns", "data-management-in-microservices", "event-driven-architecture-and-event-sourcing", "cqrs-and-read-models", "sagas-and-workflow-orchestration"]),
   ("APIs & Integration", ["api-design-best-practices", "grpc-and-protobuf", "graphql-fundamentals", "realtime-apis-websockets-sse-and-webhooks", "api-gateway-bff-and-service-mesh", "enterprise-integration-patterns"]),
-  ("Scale, Tenancy & Data", ["multi-tenancy-and-saas-architecture", "cell-based-architecture-and-blast-radius", "data-architecture-warehouses-lakehouses-and-data-mesh", "architecting-llm-applications"]),
-  ("Evolution & Interviews", ["evolutionary-architecture-and-fitness-functions", "legacy-modernization-and-strangler-fig", "architecture-interview-questions"]),
+  ("Security, Scale & Data", ["security-architecture-and-zero-trust", "multi-tenancy-and-saas-architecture", "cell-based-architecture-and-blast-radius", "data-architecture-warehouses-lakehouses-and-data-mesh", "architecting-llm-applications"]),
+  ("Evolution & Practice", ["evolutionary-architecture-and-fitness-functions", "legacy-modernization-and-strangler-fig", "architecture-case-study-evolving-an-ecommerce-platform", "architecture-interview-questions"]),
 ])
 
 track("career", "Career & Interview Toolkit", "Interview strategy, behavioural answers, CS fundamentals Q&A, offers and growth.",
