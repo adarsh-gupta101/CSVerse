@@ -190,19 +190,19 @@ track("distributed-systems", "Distributed Systems", "Consistency, consensus, clo
   ("Practice", ["case-study-building-a-distributed-key-value-store", "distributed-technologies-cheatsheet", "distributed-systems-case-studies", "testing-and-verifying-distributed-systems", "replication-and-failure-lab", "distributed-systems-interview-questions"]),
 ])
 
-track("java", "Java", "The complete Java guide — syntax to the JVM, collections, streams, concurrency, tooling and interviews.",
-  "A one-stop guide to Java: the language from variables and control flow through OOP, generics, collections, lambdas and streams; the core APIs for strings, dates, I/O and numbers; modern Java (records, sealed types, pattern matching, modules); how the JVM loads, compiles and garbage-collects code; concurrency from threads to virtual threads; the build, test and logging ecosystem; and focused interview preparation.",
+track("java", "Java", "The complete Java guide — from your first program to the JVM's internals, modern concurrency, performance and an end-to-end project.",
+  "A one-stop, example-driven guide to Java built around a running coffee-shop app, Brewly: the language from a guided first program, types, references and pass-by-value through OOP, static and final, immutability, records, sealed types and pattern matching; the core APIs for exceptions, Optional, dates, numbers, I/O, JSON and HTTP; collections and generics in depth; lambdas and streams; how the JVM loads, compiles and garbage-collects code, with G1, ZGC, memory leaks and profiling; concurrency from threads and locks to virtual threads, structured concurrency and a field guide to concurrency bugs; the build, test and logging ecosystem; an end-to-end case study and interview preparation.",
   "coffee", "#e76f00", "Languages & Runtimes", 12, [
-  ("Getting Started", ["java-introduction", "java-basics", "variables-and-data-types", "operators-and-expressions", "control-flow", "methods", "arrays", "strings-in-depth"]),
-  ("Object-Oriented Java", ["java-oop", "classes-and-objects", "encapsulation-and-access-control", "inheritance-and-polymorphism", "abstract-classes-and-interfaces", "nested-and-anonymous-classes", "enums-in-depth", "records-and-sealed-classes", "object-class-methods"]),
-  ("Core APIs", ["java-exceptions", "exception-handling-in-practice", "java-optional", "date-and-time-api", "java-io-and-nio", "regular-expressions", "math-and-bigdecimal"]),
+  ("Getting Started", ["java-introduction", "java-basics", "variables-and-data-types", "operators-and-expressions", "control-flow", "methods", "references-stack-heap-and-pass-by-value", "arrays", "strings-in-depth"]),
+  ("Object-Oriented Java", ["java-oop", "classes-and-objects", "encapsulation-and-access-control", "static-final-and-initialization-order", "inheritance-and-polymorphism", "abstract-classes-and-interfaces", "nested-and-anonymous-classes", "enums-in-depth", "records-and-sealed-classes", "immutability-and-defensive-copying", "object-class-methods"]),
+  ("Core APIs", ["java-exceptions", "exception-handling-in-practice", "java-optional", "date-and-time-api", "math-and-bigdecimal", "regular-expressions", "java-io-and-nio", "serialization-and-json", "http-client-and-networking"]),
   ("Collections & Generics", ["java-collections", "lists-in-depth", "hashmap-internals", "sets-queues-and-deques", "comparable-and-comparator", "iterators-and-collection-utilities", "java-generics"]),
-  ("Functional Java", ["lambdas-and-functional-interfaces", "java-streams-and-lambdas", "stream-api-in-depth"]),
+  ("Functional Java", ["java-streams-and-lambdas", "lambdas-and-functional-interfaces", "stream-api-in-depth"]),
   ("Modern & Advanced Java", ["modern-java", "pattern-matching", "annotations-and-reflection", "java-modules"]),
-  ("The JVM", ["jvm-architecture", "class-loading", "bytecode-and-class-files", "jvm-memory-and-gc", "jit-compilation", "jvm-tuning-and-troubleshooting", "graalvm-and-native-image"]),
-  ("Concurrency", ["threads-and-thread-lifecycle", "java-concurrency", "synchronization-and-locks", "java-memory-model", "executors-and-thread-pools", "completablefuture", "concurrent-collections-and-atomics", "virtual-threads"]),
+  ("The JVM", ["jvm-architecture", "class-loading", "bytecode-and-class-files", "jit-compilation", "jvm-memory-and-gc", "garbage-collectors-in-depth", "memory-leaks-and-reference-types", "jvm-tuning-and-troubleshooting", "benchmarking-and-profiling", "graalvm-and-native-image"]),
+  ("Concurrency", ["java-concurrency", "threads-and-thread-lifecycle", "synchronization-and-locks", "java-memory-model", "executors-and-thread-pools", "completablefuture", "concurrent-collections-and-atomics", "fork-join-and-parallel-streams", "virtual-threads", "structured-concurrency-and-scoped-values", "concurrency-bugs-and-how-to-fix-them"]),
   ("Tooling & Ecosystem", ["maven-and-gradle", "testing-with-junit-and-mockito", "logging-in-java", "jdbc"]),
-  ("Mastery & Interviews", ["effective-java-practices", "java-for-coding-interviews", "java-interview-questions"]),
+  ("Projects & Interviews", ["effective-java-practices", "case-study-building-brewly", "java-for-coding-interviews", "java-interview-questions"]),
 ])
 
 track("spring", "Spring & Spring Boot", "IoC, DI, Boot auto-configuration, REST APIs, JPA, transactions, security, testing and microservices.",

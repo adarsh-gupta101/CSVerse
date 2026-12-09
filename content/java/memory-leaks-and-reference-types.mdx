@@ -1,0 +1,345 @@
+---
+title: Memory Leaks & Reference Types
+description: "How a garbage-collected language still leaks memory, and how to find and fix it, with analogies and Brewly examples: what a Java memory leak really is (unwanted reachability), the classic leak patterns (unbounded caches and maps, listeners never removed, ThreadLocals in pools, inner classes holding outer instances, static collections, unclosed resources, class loader leaks, mutable keys, substring and sublist retention, off-heap leaks), symptoms in GC logs and metrics, finding leaks with heap histograms, heap dumps and Eclipse MAT (dominator trees, retained size, path to GC roots), JFR's old object sample, the four reference strengths (strong, soft, weak, phantom), WeakHashMap, reference queues, Cleaner instead of finalize, and building caches that can't leak."
+difficulty: advanced
+tags: [java, memory leak, heap dump, eclipse mat, weak reference, soft reference, phantom reference, cleaner, threadlocal, caching, outofmemoryerror]
+---
+
+"Java has a garbage collector, so it can't leak memory." Unfortunately it can, and leaks are one of the most common causes of production incidents in Java services. The GC frees objects that are **unreachable**. A leak is an object that is **still reachable** but that your program will **never use again**. The GC can't read your mind; if something still points at it, it stays.
+
+<Callout type="analogy" title="The lost-property box">
+Brewly keeps a lost-property box behind the counter. Every forgotten umbrella goes in. Nobody ever empties it, because nobody owns that job, and each item is "still being kept safe". After a year the box fills the back room. Nothing was "lost" in the technical sense: everything is right there, reachable. It's just never going to be used again. That's a Java memory leak.
+</Callout>
+
+## What a leak looks like
+
+The signs build up over hours or days:
+
+- **Heap usage after GC keeps rising**: the floor of the sawtooth pattern creeps up.
+- **GCs get more frequent and longer**, because there's less free space and more live data to trace.
+- **CPU rises** as the GC works harder, while throughput drops.
+- Eventually: **`OutOfMemoryError: Java heap space`**, or the container is killed for exceeding its memory limit.
+
+```
+Healthy:                       Leaking:
+heap ▲  /|  /|  /|  /|         heap ▲            /|/|/|/|
+     │ / | / | / | / |              │      /|/|/|
+     │/  |/  |/  |/  |              │ /|/|/|
+     └────────────────► time        └────────────────► time
+       floor stays flat               floor keeps rising
+```
+
+A restart "fixes" it temporarily, which is why leaks often hide behind frequent deployments.
+
+## The classic leak patterns
+
+### 1. Unbounded caches and maps
+
+The most common leak by far:
+
+```java
+public class MenuService {
+    private final Map<String, PersonalisedMenu> cache = new ConcurrentHashMap<>();
+
+    public PersonalisedMenu menuFor(String customerId) {
+        return cache.computeIfAbsent(customerId, this::buildMenu);   // grows forever
+    }
+}
+```
+
+Every customer who ever visits adds an entry that's never removed. A "cache" without a size limit or expiry is a leak with good intentions.
+
+**Fix:** a real cache library with bounds:
+
+```java
+private final Cache<String, PersonalisedMenu> cache = Caffeine.newBuilder()
+    .maximumSize(50_000)
+    .expireAfterWrite(Duration.ofMinutes(10))
+    .recordStats()
+    .build();
+
+public PersonalisedMenu menuFor(String customerId) {
+    return cache.get(customerId, this::buildMenu);
+}
+```
+
+The same applies to any map used as a registry: sessions, idempotency keys, rate-limiter buckets, "seen IDs" sets. Ask of every long-lived collection: **what removes entries?**
+
+### 2. Listeners and callbacks that are never removed
+
+```java
+public class OrderBoard {                       // a screen showing ready orders
+    public OrderBoard(EventBus bus) {
+        bus.subscribe(OrderReady.class, this::show);   // bus now references this board
+    }
+}
+
+// Every time a screen is opened, a new OrderBoard subscribes; closing the screen doesn't unsubscribe.
+```
+
+The event bus is long-lived, so it keeps every board alive, and each board keeps its widgets and data alive. **Fix:** unsubscribe when done (return a subscription handle that's `AutoCloseable`), or have the bus hold listeners weakly.
+
+### 3. ThreadLocals in thread pools
+
+```java
+private static final ThreadLocal<OrderContext> CONTEXT = new ThreadLocal<>();
+
+void handle(Request r) {
+    CONTEXT.set(new OrderContext(r));    // set on a pool thread
+    process();
+    // forgot CONTEXT.remove()
+}
+```
+
+Pool threads live forever, so the last `OrderContext` set on each thread stays reachable (and worse, the next request on that thread may see stale data). In application servers, a `ThreadLocal` value whose class came from a web app also pins that app's whole class loader after redeploy.
+
+**Fix:** always clean up in `finally`:
+
+```java
+CONTEXT.set(ctx);
+try { process(); } finally { CONTEXT.remove(); }
+```
+
+For virtual threads and structured code, prefer [scoped values](/java/structured-concurrency-and-scoped-values), which are automatically unbound at the end of their scope.
+
+### 4. Inner classes and lambdas capturing more than you think
+
+A non-static inner class holds a hidden reference to its outer instance. So does a lambda or anonymous class that uses `this` or any instance field:
+
+```java
+public class ReportPage {
+    private final byte[] chartImage = new byte[20_000_000];   // 20 MB
+
+    public Runnable refresher() {
+        return new Runnable() {                // anonymous class: captures ReportPage.this
+            public void run() { System.out.println("refresh"); }
+        };
+    }
+}
+
+scheduler.scheduleAtFixedRate(page.refresher(), 0, 1, MINUTES);   // keeps the 20 MB page alive forever
+```
+
+**Fix:** use static nested classes, or lambdas that don't touch instance state (a lambda that doesn't use `this` captures nothing), and cancel scheduled tasks when their owner goes away.
+
+### 5. Static collections
+
+```java
+public class Audit {
+    public static final List<AuditEvent> EVENTS = new ArrayList<>();   // lives as long as the class
+}
+```
+
+Anything added to a static collection lives until the class is unloaded, which for application classes means forever.
+
+### 6. Unclosed resources
+
+Streams, connections, `ExecutorService`s and native-backed objects that are never closed hold memory (often off-heap) and OS resources:
+
+```java
+var executor = Executors.newFixedThreadPool(4);    // created per request, never shut down: leaks threads
+```
+
+**Fix:** try-with-resources for anything `AutoCloseable` (including `ExecutorService` since Java 19), and long-lived executors created once.
+
+### 7. Mutable keys in hash collections
+
+If a field used in `hashCode` changes after insertion, the entry ends up in the wrong bucket: `remove` can't find it, and it stays forever. Use [immutable](/java/immutability-and-defensive-copying) keys.
+
+### 8. Keeping a small view of a big object
+
+```java
+List<Order> today = loadAllOrders();          // 2 million orders
+List<Order> top = today.subList(0, 10);       // a VIEW: keeps the whole 2-million-element list alive
+recentTop.put(date, top);
+
+recentTop.put(date, List.copyOf(today.subList(0, 10)));   // copy: the big list can be collected
+```
+
+(`String.substring` used to have this problem; since Java 7u6 it copies.)
+
+### 9. Class loader leaks
+
+Each redeploy of a web app or reload of a plugin loads a new copy of its classes. If anything long-lived still references an object from the old copy (a thread, a ThreadLocal, a JDBC driver registered in `DriverManager`, a shutdown hook, a logging framework cache), the old class loader and all its classes stay in **metaspace**. After enough redeploys: `OutOfMemoryError: Metaspace`. See [class loading](/java/class-loading).
+
+### 10. Off-heap leaks
+
+Not all memory is heap. These grow the process's memory without showing in heap metrics:
+
+- direct `ByteBuffer`s (`ByteBuffer.allocateDirect`) used by Netty and NIO;
+- memory-mapped files;
+- native memory used by JNI libraries (compression, image processing);
+- thread stacks (each platform thread reserves stack memory);
+- metaspace and code cache growth.
+
+Symptom: the container is OOM-killed while the heap looks fine. Use **Native Memory Tracking** (`-XX:NativeMemoryTracking=summary`, then `jcmd <pid> VM.native_memory summary`) to see which area is growing.
+
+## Finding a leak
+
+<Steps>
+1. **Confirm it's a leak**: chart heap usage after GC (from GC logs or metrics like `jvm_memory_used_bytes` after GC). A rising floor under steady load is the signature.
+2. **Get a class histogram** for a quick look at what's taking space: `jcmd <pid> GC.class_histogram`. Take two, some time apart, and compare: the class whose count keeps growing is your suspect.
+3. **Take a heap dump** when memory is high: `jcmd <pid> GC.heap_dump /tmp/brewly.hprof`. In production, also set `-XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath=/dumps` so you get one automatically.
+4. **Analyse it** with Eclipse MAT (Memory Analyzer), VisualVM or IntelliJ's profiler.
+5. **Find the GC root path** of the suspicious objects: what is keeping them alive? That chain points to the code to fix.
+</Steps>
+
+```
+ num     #instances         #bytes  class name
+----------------------------------------------
+   1:       4120533      329642640  dev.brewly.menu.PersonalisedMenu
+   2:      12361599      296678376  java.lang.String
+   3:       4120601       98894424  java.util.concurrent.ConcurrentHashMap$Node
+```
+
+Four million `PersonalisedMenu` objects in a map is the cache leak from pattern 1.
+
+### Reading a heap dump in Eclipse MAT
+
+Key concepts:
+
+- **Shallow size**: the memory of the object itself (header plus fields).
+- **Retained size**: the memory that would be freed if this object were collected, including everything **only** it keeps alive. This is the number that matters.
+- **Dominator tree**: objects arranged so that each one's children are the objects it exclusively keeps alive. The top entries are your biggest memory holders.
+- **Path to GC roots** (excluding weak references): the chain of references from a root to an object. This answers "why is this still alive?"
+- **Leak Suspects report**: MAT's automatic first guess, often right.
+
+A typical finding:
+
+```
+Class Name                                              | Retained Heap
+-----------------------------------------------------------------------
+dev.brewly.menu.MenuService @ 0x7f1a...                 | 1.21 GB
+'- cache java.util.concurrent.ConcurrentHashMap         | 1.21 GB
+   '- table ConcurrentHashMap$Node[524288]              | 1.21 GB
+```
+
+<Callout type="warning" title="Heap dumps are sensitive and heavy">
+A heap dump contains everything in memory: customer data, tokens, passwords. Treat it like a database backup. Taking one pauses the JVM (seconds for large heaps) and writes a file as big as the used heap, so make sure the disk has room, and take dumps from an instance removed from the load balancer if you can.
+</Callout>
+
+### Lighter-weight options
+
+- **JFR's Old Object Sample** event (`jcmd <pid> JFR.start settings=profile`, with `path-to-gc-roots=true` on dump) samples long-lived objects and records their allocation stack traces and root paths, with low overhead, so you can find leaks in production without a full heap dump.
+- **Allocation profiling** with async-profiler or JFR shows **where** the leaking objects are created.
+
+## Reference types: telling the GC "you may take this"
+
+Normally every reference is **strong**: as long as it exists, the object stays. `java.lang.ref` provides weaker kinds of reference that let the GC reclaim the object even though you still have some kind of handle on it.
+
+| Type | Collected when | `get()` returns | Typical use |
+|---|---|---|---|
+| **Strong** (`Order o = ...`) | Never, while reachable | — | Normal code |
+| **Soft** (`SoftReference`) | Only when memory is low (the JVM decides, based on free heap and last access) | The object, or null once cleared | Memory-sensitive caches (with care) |
+| **Weak** (`WeakReference`) | At the next GC that finds no strong or soft path | The object, or null once cleared | Canonicalising maps, listener lists, metadata attached to objects you don't own |
+| **Phantom** (`PhantomReference`) | After the object is finalised and unreachable | Always null | Post-mortem cleanup of native resources (via `Cleaner`) |
+
+```java
+Order order = new Order("latte");
+WeakReference<Order> ref = new WeakReference<>(order);
+
+ref.get();      // the order
+order = null;   // drop the only strong reference
+System.gc();    // (for demonstration only)
+ref.get();      // very likely null now
+```
+
+### WeakHashMap: metadata without ownership
+
+A `WeakHashMap` holds its **keys** weakly: when a key is no longer strongly reachable elsewhere, its entry disappears automatically.
+
+```java
+// Attach extra data to Session objects owned by a web framework, without keeping sessions alive
+private final Map<Session, LoyaltyState> loyalty = Collections.synchronizedMap(new WeakHashMap<>());
+```
+
+Pitfalls:
+
+- Keys are compared with `equals`, but held by identity of the key object. **Don't use `String` literals or boxed small integers as keys**: interned literals and cached boxes are always strongly reachable, so they never go away.
+- **If the value references the key**, the key is strongly reachable through the map itself and never cleared.
+- It's not thread-safe.
+
+### Reference queues
+
+You can ask to be notified when a reference is cleared by registering it with a `ReferenceQueue`. That's how `WeakHashMap` removes stale entries, and how you could clean up a map of weak references:
+
+```java
+ReferenceQueue<Order> queue = new ReferenceQueue<>();
+WeakReference<Order> ref = new WeakReference<>(order, queue);
+// later
+Reference<? extends Order> cleared;
+while ((cleared = queue.poll()) != null) {
+    registry.remove(cleared);          // drop bookkeeping for collected objects
+}
+```
+
+### Cleaner: the replacement for finalize()
+
+`finalize()` (deprecated for removal) was meant to release resources when an object was collected. It runs late or never, slows the GC, runs on an unpredictable thread, and can resurrect objects. Use **try-with-resources** for deterministic cleanup, and a `Cleaner` (built on phantom references) only as a **safety net** for native resources:
+
+```java
+public final class LabelPrinter implements AutoCloseable {
+    private static final Cleaner CLEANER = Cleaner.create();
+
+    // State must NOT reference the LabelPrinter, or it would never become unreachable
+    private record State(long nativeHandle) implements Runnable {
+        public void run() { NativeLib.release(nativeHandle); }
+    }
+
+    private final State state;
+    private final Cleaner.Cleanable cleanable;
+
+    public LabelPrinter() {
+        this.state = new State(NativeLib.open());
+        this.cleanable = CLEANER.register(this, state);   // runs state.run() after this is unreachable
+    }
+
+    @Override public void close() { cleanable.clean(); }  // normal path: deterministic, runs at most once
+}
+
+try (var printer = new LabelPrinter()) { printer.print(order); }
+```
+
+### Are SoftReference caches a good idea?
+
+Rarely. Soft references are cleared based on global memory pressure, all at once and late, which can turn a memory squeeze into a GC storm followed by a cache stampede. A size- or time-bounded cache (Caffeine) is predictable and almost always better. Caffeine does support `softValues()` and `weakKeys()` for special cases.
+
+## Designing so you can't leak
+
+- **Every long-lived collection needs an owner and an eviction rule.** If you can't say what removes entries, you've written a leak.
+- **Prefer bounded caches** (Caffeine) to hand-written maps.
+- **Make registration symmetric**: whatever subscribes, starts or opens must unsubscribe, stop or close, ideally through an `AutoCloseable` handle used with try-with-resources.
+- **Clean up ThreadLocals in `finally`**, or use scoped values.
+- **Prefer static nested classes**, and be careful what long-lived lambdas capture.
+- **Stream big data** rather than materialising it, and copy small views out of big structures.
+- **Monitor heap after GC and native memory** in production, with alerts on a rising floor, and enable heap dumps on OOM.
+- **Load-test long enough** (hours, not minutes) to see slow leaks before production does.
+
+<KeyPoints>
+- A Java memory leak is memory that stays reachable but will never be used; the GC can't reclaim it.
+- The signature is a rising floor of heap-after-GC, more frequent GCs, rising CPU and finally OutOfMemoryError or an OOM-killed container.
+- Common causes: unbounded caches and maps, unremoved listeners, ThreadLocals on pool threads, inner classes and lambdas capturing outer instances, static collections, unclosed resources, mutable keys, small views of big objects, class loader leaks and off-heap growth.
+- Find leaks with heap-after-GC trends, class histograms, heap dumps analysed in Eclipse MAT (retained size, dominator tree, path to GC roots), JFR old object samples and Native Memory Tracking.
+- Soft references are cleared under memory pressure, weak references at the next GC, phantom references enable post-mortem cleanup.
+- WeakHashMap holds keys weakly; don't use interned strings as keys or let values reference keys.
+- Replace finalize with try-with-resources plus a Cleaner safety net.
+- Prevent leaks by design: owners and eviction for every collection, bounded caches, symmetric registration, ThreadLocal cleanup, streaming.
+</KeyPoints>
+
+<Interview>
+<QA q="How can a Java program leak memory if it has a garbage collector?" level="easy">
+The GC reclaims only unreachable objects. If the program keeps references to objects it no longer needs (in a static collection, an unbounded cache, a listener list, a ThreadLocal on a pooled thread), those objects stay reachable and can never be collected, so memory use grows until OutOfMemoryError.
+</QA>
+<QA q="What is the difference between shallow and retained size?" level="medium">
+Shallow size is the memory used by the object itself: its header and fields. Retained size is the total memory that would be freed if the object were garbage collected, meaning the object plus everything reachable only through it. Retained size identifies which objects are really responsible for memory use.
+</QA>
+<QA q="Explain the difference between soft, weak and phantom references." level="hard">
+A softly reachable object is cleared only when the JVM is low on memory, which suits memory-sensitive caches. A weakly reachable object is cleared at the next GC once no strong or soft references remain, which suits canonicalising maps and metadata attached to objects you don't own. A phantom reference's get always returns null; it is enqueued after the object becomes unreachable and is used for post-mortem cleanup, which is how Cleaner works.
+</QA>
+<QA q="Why can ThreadLocal cause memory leaks?" level="medium">
+Values are stored in a map attached to each thread. Pool threads live for the application's lifetime, so a value set and never removed stays reachable through the thread indefinitely, and may leak into later tasks. In app servers it can also pin a whole web application's class loader. Always call remove() in a finally block, or use scoped values.
+</QA>
+<QA q="How would you investigate an OutOfMemoryError in production?" level="hard">
+Check which kind it is (heap space, Metaspace, direct buffer memory, unable to create native thread). For heap, use the automatic heap dump from HeapDumpOnOutOfMemoryError (or take one with jcmd), open it in Eclipse MAT, look at the dominator tree and leak suspects, and follow the path to GC roots of the largest retained objects to the code holding them. Confirm with GC logs that heap-after-GC was trending up, fix the cause, and add monitoring on that trend.
+</QA>
+</Interview>

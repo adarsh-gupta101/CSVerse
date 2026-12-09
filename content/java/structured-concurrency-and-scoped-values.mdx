@@ -1,0 +1,342 @@
+---
+title: Structured Concurrency & Scoped Values
+description: "Treating groups of concurrent tasks as one unit, with analogies and Brewly examples: the problems with unstructured concurrency (leaked tasks, lost errors, cancellation that doesn't propagate), the structured concurrency principle, StructuredTaskScope with open, fork, join and Subtask, joiners for all-must-succeed, first-success and collect-all policies, timeouts, cancellation and interruption, custom joiners, nested scopes and observability; then scoped values: why ThreadLocal is a poor fit for virtual threads, ScopedValue.where with run and call, rebinding, inheritance into forked subtasks, and patterns for request context. Structured concurrency is a preview API (shown as in Java 25); scoped values are final in Java 25."
+difficulty: advanced
+tags: [java, structured concurrency, structuredtaskscope, scoped values, threadlocal, virtual threads, cancellation, project loom, java 25]
+---
+
+[Virtual threads](/java/virtual-threads) make it cheap to run many tasks concurrently. **Structured concurrency** makes it **safe**: it gives concurrent subtasks a clear owner, a clear lifetime, and well-defined behaviour when something fails. **Scoped values** complete the picture by passing context (the current user, a trace ID) to code running in those tasks, without the pitfalls of `ThreadLocal`.
+
+<Callout type="note" title="Status">
+`ScopedValue` is final since Java 25. `StructuredTaskScope` is a **preview** API (it has been refined through several previews; the examples use the Java 25 shape, which needs `--enable-preview`). The ideas are stable even if method names shift.
+</Callout>
+
+<Callout type="analogy" title="A head barista and their helpers">
+When a big catering order comes in, the head barista splits it: one helper makes the coffees, one the teas, one bags the pastries. The order isn't done until **all three** are back, and the head barista doesn't leave until they are. If the tea helper discovers there's no tea, the head barista **calls the others back** immediately rather than letting them keep making drinks for an order that will fail. And nobody wanders off to make drinks after the order has been cancelled. That's structured concurrency: helpers' work is contained within the task that started it.
+</Callout>
+
+## The problem: unstructured concurrency
+
+Here's Brewly's "order summary" page, fetching three things concurrently with an executor:
+
+```java
+OrderSummary summary(String orderId) throws Exception {
+    Future<Order> order = executor.submit(() -> orders.find(orderId));
+    Future<Customer> customer = executor.submit(() -> customers.findByOrder(orderId));
+    Future<Points> points = executor.submit(() -> loyalty.pointsForOrder(orderId));
+    return new OrderSummary(order.get(), customer.get(), points.get());
+}
+```
+
+It looks fine, but think about failures:
+
+- **If `orders.find` fails**, `order.get()` throws immediately. The customer and points tasks **keep running** in the background, wasting resources, and nobody waits for or checks them. They've leaked.
+- **If `loyalty.pointsForOrder` fails quickly** but `customers.findByOrder` takes 10 seconds, we wait the full 10 seconds on `customer.get()` before discovering the failure.
+- **If the thread calling `summary` is interrupted** (the HTTP request was cancelled), the three subtasks don't find out. They run to completion for nothing.
+- **In a thread dump**, the subtasks look unrelated to the request that spawned them.
+
+The executor lets tasks start anywhere and end anywhere. Their lifetimes aren't tied to the code that created them. That's **unstructured concurrency**, the concurrent equivalent of `goto`.
+
+## The structured principle
+
+> If a task splits into concurrent subtasks, they all return to the same place: the task's code block.
+
+Just as a method call returns before the next line runs, a block that forks subtasks doesn't exit until **all** of them have completed or been cancelled. Lifetimes nest, like stack frames:
+
+<BoxDiagram width={680} height={170} nodes={[
+  {id:"p",label:"summary(orderId) — scope opened",x:340,y:30,w:420,h:36,tone:"blue"},
+  {id:"a",label:"fork: find order",x:150,y:95,w:170,h:36,tone:"green"},
+  {id:"b",label:"fork: find customer",x:340,y:95,w:180,h:36,tone:"green"},
+  {id:"c",label:"fork: loyalty points",x:540,y:95,w:180,h:36,tone:"green"},
+  {id:"j",label:"join — all done (or all cancelled) before the scope closes",x:340,y:150,w:520,h:34,tone:"blue"}
+]} edges={[{from:"p",to:"a"},{from:"p",to:"b"},{from:"p",to:"c"},{from:"a",to:"j"},{from:"b",to:"j"},{from:"c",to:"j"}]} />
+
+Benefits:
+
+- **No leaks:** subtasks can't outlive their scope.
+- **Error propagation:** a failure in one subtask can cancel its siblings and surface in the parent.
+- **Cancellation propagation:** cancelling the parent cancels the children.
+- **Observability:** thread dumps show the tree of tasks and their parents.
+
+## StructuredTaskScope basics
+
+```java
+import java.util.concurrent.StructuredTaskScope;
+import java.util.concurrent.StructuredTaskScope.Subtask;
+
+OrderSummary summary(String orderId) throws InterruptedException {
+    try (var scope = StructuredTaskScope.open()) {              // default policy: all must succeed
+        Subtask<Order> order       = scope.fork(() -> orders.find(orderId));
+        Subtask<Customer> customer = scope.fork(() -> customers.findByOrder(orderId));
+        Subtask<Points> points     = scope.fork(() -> loyalty.pointsForOrder(orderId));
+
+        scope.join();          // waits for all; if any fails, cancels the others and throws
+
+        return new OrderSummary(order.get(), customer.get(), points.get());
+    }                          // close(): guarantees no subtask is still running
+}
+```
+
+What happens:
+
+<Steps>
+1. `open()` creates a scope owned by the current thread.
+2. Each `fork` starts the subtask in a **new virtual thread** and returns a `Subtask` handle.
+3. `join()` waits. With the default policy, if any subtask fails, the scope **cancels the remaining subtasks** (by interrupting their threads) and `join()` throws `StructuredTaskScope.FailedException` with the first failure as its cause.
+4. After a successful `join()`, `Subtask.get()` returns each result (calling it before `join` is an error).
+5. The try-with-resources `close()` ensures all subtask threads have finished before the method continues.
+</Steps>
+
+Compared with the executor version: a failure in any call cancels the others **immediately**; interrupting the caller cancels all three; and nothing outlives the method.
+
+Handling the failure:
+
+```java
+try (var scope = StructuredTaskScope.open()) {
+    ...
+    scope.join();
+} catch (StructuredTaskScope.FailedException e) {
+    Throwable cause = e.getCause();             // e.g. the loyalty service's IOException
+    if (cause instanceof LoyaltyUnavailableException) return summaryWithoutPoints(orderId);
+    throw e;
+}
+```
+
+## Joiners: choosing the completion policy
+
+A **joiner** decides when `join()` completes and what it returns. Pass one to `open(...)`:
+
+| Joiner | `join()` completes when | Returns | Use for |
+|---|---|---|---|
+| `awaitAllSuccessfulOrThrow()` (default) | All succeed, or the first fails | `null` (read results from subtasks) | Fan-out where every part is needed |
+| `allSuccessfulOrThrow()` | All succeed, or the first fails | A stream of the subtasks | Many homogeneous tasks |
+| `anySuccessfulResultOrThrow()` | The **first** subtask succeeds (others cancelled) | That result | Racing replicas, hedged requests, fastest of several sources |
+| `awaitAll()` | All complete, success or failure | `null` | Best effort: inspect each subtask's state |
+| `allUntil(predicate)` | All complete, or the predicate says stop | A stream of all subtasks | Custom stopping rules |
+
+### All must succeed, many tasks
+
+```java
+List<Receipt> printAll(List<Order> orders) throws InterruptedException {
+    try (var scope = StructuredTaskScope.open(Joiner.<Receipt>allSuccessfulOrThrow())) {
+        orders.forEach(o -> scope.fork(() -> printer.print(o)));
+        return scope.join().map(Subtask::get).toList();
+    }
+}
+```
+
+### First success wins: hedged requests
+
+Brewly can get exchange rates from two providers; whichever answers first is good enough:
+
+```java
+BigDecimal eurToUsd() throws InterruptedException {
+    try (var scope = StructuredTaskScope.open(Joiner.<BigDecimal>anySuccessfulResultOrThrow())) {
+        scope.fork(() -> providerA.rate("EUR", "USD"));
+        scope.fork(() -> providerB.rate("EUR", "USD"));
+        return scope.join();          // the first successful result; the slower call is cancelled
+    }
+}
+```
+
+### Best effort: collect what you can
+
+The menu page shows recommendations, recent orders and promotions, but should render even if some fail:
+
+```java
+try (var scope = StructuredTaskScope.open(Joiner.awaitAll())) {
+    var recs   = scope.fork(() -> recommendations.forCustomer(id));
+    var recent = scope.fork(() -> orders.recent(id));
+    var promos = scope.fork(() -> promotions.active());
+    scope.join();
+
+    return new MenuPage(
+        recs.state()   == Subtask.State.SUCCESS ? recs.get()   : List.of(),
+        recent.state() == Subtask.State.SUCCESS ? recent.get() : List.of(),
+        promos.state() == Subtask.State.SUCCESS ? promos.get() : List.of());
+}
+```
+
+### Timeouts
+
+The scope can be configured with a deadline. If it expires, all unfinished subtasks are cancelled and `join()` throws `StructuredTaskScope.TimeoutException`:
+
+```java
+try (var scope = StructuredTaskScope.open(
+        Joiner.<Quote>anySuccessfulResultOrThrow(),
+        config -> config.withTimeout(Duration.ofMillis(300)))) {
+    scope.fork(() -> pricingPrimary.quote(items));
+    scope.fork(() -> pricingFallback.quote(items));
+    return scope.join();
+} catch (StructuredTaskScope.TimeoutException e) {
+    return Quote.cachedFor(items);
+}
+```
+
+### Custom joiners
+
+Implement `StructuredTaskScope.Joiner<T, R>` with `onComplete` (return `true` to stop early) and `result()`. For example, "succeed once any two of three inventory replicas agree", or "collect results until one fails, but keep partial results".
+
+## Cancellation is interruption
+
+When a scope cancels subtasks, it **interrupts** their virtual threads. Blocking JDK operations (socket reads, `sleep`, queue takes, locks) respond by throwing `InterruptedException` or closing the operation. So subtasks must handle interruption properly: let `InterruptedException` propagate, or restore the flag and stop ([concurrency bugs](/java/concurrency-bugs-and-how-to-fix-them)). Code that swallows interrupts, or long CPU loops that never check `Thread.interrupted()`, can't be cancelled promptly.
+
+## Rules and guarantees
+
+- Only the thread that opened the scope (the **owner**) can `fork`, `join` and `close` it. Subtasks can open their **own** nested scopes, forming a tree.
+- `fork` after `join` (or after close) throws.
+- Forgetting to `join` before `close` throws `IllegalStateException`, and still cleans up.
+- Thread dumps in JSON format (`jcmd <pid> Thread.dump_to_file -format=json`) show scopes and their threads as a tree, so you can see which request owns which subtasks.
+
+## Scoped values
+
+### Why ThreadLocal isn't ideal
+
+Brewly needs the current request's customer ID and trace ID deep inside its code (in logging, auditing, authorisation), without passing them through every method signature. Traditionally that's a `ThreadLocal`:
+
+```java
+static final ThreadLocal<RequestContext> CONTEXT = new ThreadLocal<>();
+
+void handle(Request r) {
+    CONTEXT.set(new RequestContext(r.customerId(), r.traceId()));
+    try { process(r); } finally { CONTEXT.remove(); }
+}
+```
+
+Problems, especially with virtual threads:
+
+- **Unconstrained mutability:** any code can call `set` at any time, so it's hard to know who changed the value.
+- **Unbounded lifetime:** values live until `remove()` is called. Forgetting it leaks memory and leaks data between requests on pooled threads.
+- **Expensive inheritance:** `InheritableThreadLocal` copies values into every child thread, which is costly with thousands of virtual threads.
+- **Per-thread cost:** with a million virtual threads, a million maps of thread-local values.
+
+### ScopedValue: bound for a scope, then gone
+
+A `ScopedValue` is bound to a value **for the duration of a call**, and readable by anything that call executes:
+
+```java
+public final class RequestContext {
+    public static final ScopedValue<String> CUSTOMER_ID = ScopedValue.newInstance();
+    public static final ScopedValue<String> TRACE_ID = ScopedValue.newInstance();
+}
+
+void handle(Request r) {
+    ScopedValue.where(RequestContext.CUSTOMER_ID, r.customerId())
+               .where(RequestContext.TRACE_ID, r.traceId())
+               .run(() -> process(r));              // bound only while process(r) runs
+}
+
+// Deep in the call stack, no parameters needed
+class AuditLog {
+    void record(String action) {
+        String who = RequestContext.CUSTOMER_ID.get();
+        String trace = RequestContext.TRACE_ID.orElse("none");
+        write(trace + " " + who + " " + action);
+    }
+}
+```
+
+Properties:
+
+- **Immutable within the scope:** there's no `set`. Code can read the value but not change it.
+- **Bounded lifetime:** the binding ends automatically when `run` returns or throws. No `remove`, no leaks.
+- **Cheap reads:** designed to be as fast as reading a local variable once the JIT has done its work.
+- `get()` throws `NoSuchElementException` if unbound; use `isBound()` or `orElse(...)` when it may not be.
+- `call(...)` instead of `run(...)` returns a value: `ScopedValue.where(KEY, v).call(() -> compute())`.
+
+### Rebinding for a nested call
+
+You can't change a binding, but you can **rebind** it for a nested call:
+
+```java
+void runAsSystem(Runnable job) {
+    ScopedValue.where(RequestContext.CUSTOMER_ID, "system").run(job);
+}
+
+// Inside a request for "ana":
+RequestContext.CUSTOMER_ID.get();        // "ana"
+runAsSystem(() -> {
+    RequestContext.CUSTOMER_ID.get();    // "system"
+});
+RequestContext.CUSTOMER_ID.get();        // "ana" again
+```
+
+### Inheritance into structured subtasks
+
+Subtasks forked in a `StructuredTaskScope` **automatically inherit** the parent's scoped value bindings, cheaply (nothing is copied; the bindings are shared, which is safe because they're immutable):
+
+```java
+void handle(Request r) {
+    ScopedValue.where(RequestContext.TRACE_ID, r.traceId()).run(() -> {
+        try (var scope = StructuredTaskScope.open()) {
+            scope.fork(() -> inventory.reserve(r.items()));    // sees TRACE_ID
+            scope.fork(() -> payments.authorise(r.payment())); // sees TRACE_ID
+            scope.join();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    });
+}
+```
+
+Because the scope guarantees subtasks finish before the binding ends, a subtask can never see a binding that has gone away. This is why the two features were designed together.
+
+### When to still use ThreadLocal
+
+`ThreadLocal` remains appropriate for genuinely per-thread state that must be **mutable** for the thread's whole life, such as caches on long-lived platform threads (with care), or integration with libraries that rely on it (many logging MDC implementations still use thread-locals). For request context in new code, prefer scoped values.
+
+## Putting it together: Brewly's checkout
+
+```java
+public Receipt checkout(CheckoutRequest req) throws InterruptedException {
+    return ScopedValue.where(RequestContext.CUSTOMER_ID, req.customerId())
+        .where(RequestContext.TRACE_ID, req.traceId())
+        .call(() -> {
+            try (var scope = StructuredTaskScope.open(
+                    Joiner.awaitAllSuccessfulOrThrow(),
+                    cfg -> cfg.withTimeout(Duration.ofSeconds(2)))) {
+
+                var stock   = scope.fork(() -> inventory.reserve(req.items()));
+                var price   = scope.fork(() -> pricing.quote(req.items(), req.promoCode()));
+                var fraud   = scope.fork(() -> fraudCheck.score(req));
+
+                scope.join();       // any failure or the timeout cancels the rest
+
+                if (fraud.get().isHighRisk()) {
+                    inventory.release(stock.get());
+                    throw new CheckoutRejectedException("risk");
+                }
+                Payment payment = payments.charge(req.payment(), price.get().total());
+                return receipts.issue(stock.get(), price.get(), payment);
+            }
+        });
+}
+```
+
+Plain sequential code, three concurrent calls with a 2-second deadline, failure in any one cancelling the others, context available everywhere, and nothing left running when the method returns.
+
+<KeyPoints>
+- Unstructured concurrency (executors and futures) lets subtasks leak, hides failures and ignores cancellation.
+- Structured concurrency ties subtasks to a code block: they're forked inside a scope and all finish or are cancelled before it closes.
+- StructuredTaskScope.open() forks subtasks on virtual threads; join() waits and applies the joiner's policy; close() guarantees nothing is left running.
+- Joiners: all-must-succeed (default), allSuccessfulOrThrow, anySuccessfulResultOrThrow for racing, awaitAll for best effort, plus timeouts and custom joiners.
+- Cancellation works by interruption, so subtasks must respect InterruptedException.
+- ScopedValue binds an immutable value for the duration of a call with where(...).run or call; bindings end automatically, can be rebound for nested calls, and are inherited cheaply by structured subtasks.
+- Prefer scoped values to ThreadLocal for request context, especially with virtual threads.
+- Structured concurrency is a preview API (Java 25 shape shown); scoped values are final in Java 25.
+</KeyPoints>
+
+<Interview>
+<QA q="What is structured concurrency?" level="medium">
+A principle and API where concurrent subtasks are created within a lexical scope and must all complete or be cancelled before that scope exits, so their lifetimes nest like method calls. It prevents leaked tasks, propagates failures and cancellation between parent and children, and makes the task hierarchy visible in thread dumps. In Java it's provided by StructuredTaskScope.
+</QA>
+<QA q="What happens in a StructuredTaskScope when one subtask fails?" level="medium">
+With the default all-must-succeed joiner, the scope cancels the remaining subtasks by interrupting their threads, and join() throws a FailedException whose cause is the first failure. Other joiners implement different policies, such as returning the first successful result or waiting for all regardless of outcome.
+</QA>
+<QA q="How do scoped values differ from ThreadLocal?" level="medium">
+A ScopedValue is bound to an immutable value for the duration of a specific call and automatically unbound when it returns; it can be rebound for nested calls but not mutated, and structured subtasks inherit bindings without copying. A ThreadLocal is mutable at any time, lives until explicitly removed (risking leaks), and InheritableThreadLocal copies values to child threads, which is costly with many virtual threads.
+</QA>
+<QA q="Why were structured concurrency and scoped values designed together?" level="hard">
+Scoped value bindings must not outlive the scope that created them. Because a StructuredTaskScope guarantees that forked subtasks finish before the scope closes, subtasks can safely share the parent's bindings without copying, and can never observe a binding after it has ended.
+</QA>
+</Interview>
