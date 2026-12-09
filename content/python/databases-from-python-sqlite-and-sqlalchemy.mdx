@@ -1,0 +1,359 @@
+---
+title: "Databases from Python: sqlite3, Drivers, SQLAlchemy and Migrations"
+description: "Storing Leafline's products and orders properly: the DB-API pattern shared by every Python driver, sqlite3 with parameters, Row objects and transactions, why string-formatted SQL is an injection hole, an atomic stock-checking order with a conditional UPDATE, PostgreSQL with psycopg 3, connection pools, SQLAlchemy 2.0 Core and ORM with typed Mapped models, sessions and the unit of work, relationships and fixing N+1 with selectinload, async SQLAlchemy, schema migrations with Alembic, and when to reach for pandas, DuckDB or raw SQL instead of an ORM."
+difficulty: intermediate
+tags: [python, sqlite, postgresql, psycopg, sqlalchemy, orm, alembic, transactions, sql injection, n+1]
+---
+
+The ordering program from [Python basics](/python/python-basics) forgets everything when it exits. Leafline needs its products, stock and orders to survive restarts, to be shared by the website and the warehouse tools, and to never sell the same last plant twice. That's a database's job.
+
+This lesson covers talking to relational databases from Python, from the standard library's `sqlite3` up to SQLAlchemy. For how databases themselves work (indexes, transactions, isolation), see the [databases track](/databases/what-is-a-database).
+
+## The DB-API: one pattern for every driver
+
+Python's database drivers follow a common interface (PEP 249), so the shape of the code is the same whether you're on SQLite, PostgreSQL or MySQL:
+
+1. `connect()` to get a **connection**.
+2. `execute()` SQL with **parameters**.
+3. Fetch rows.
+4. `commit()` or `rollback()` the **transaction**.
+5. Close the connection.
+
+## sqlite3: a database in a file
+
+SQLite ships with Python, needs no server, and stores everything in one file. It's perfect for local tools, tests, prototypes and many small production apps.
+
+```python
+import sqlite3
+
+con = sqlite3.connect("leafline.db")      # or ":memory:" for a throwaway database
+con.row_factory = sqlite3.Row             # rows behave like dicts as well as tuples
+con.execute("PRAGMA foreign_keys = ON")   # SQLite leaves FK checks off unless asked
+
+con.executescript("""
+CREATE TABLE IF NOT EXISTS products (
+    id          TEXT PRIMARY KEY,
+    name        TEXT NOT NULL,
+    price_cents INTEGER NOT NULL CHECK (price_cents > 0),
+    stock       INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS orders (
+    id          INTEGER PRIMARY KEY,
+    customer_id TEXT NOT NULL,
+    created_at  TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS order_lines (
+    order_id    INTEGER NOT NULL REFERENCES orders(id),
+    product_id  TEXT NOT NULL REFERENCES products(id),
+    qty         INTEGER NOT NULL CHECK (qty > 0),
+    unit_cents  INTEGER NOT NULL,
+    PRIMARY KEY (order_id, product_id)
+);
+""")
+
+con.executemany(
+    "INSERT INTO products VALUES (?, ?, ?, ?)",
+    [("P001", "Monstera Deliciosa", 3400, 5), ("P004", "Pothos Golden", 1500, 20)],
+)
+con.commit()
+
+row = con.execute("SELECT * FROM products WHERE id = ?", ("P001",)).fetchone()
+dict(row)       # {'id': 'P001', 'name': 'Monstera Deliciosa', 'price_cents': 3400, 'stock': 5}
+row["name"]     # 'Monstera Deliciosa'
+```
+
+The constraints (`NOT NULL`, `CHECK`, `REFERENCES`) are your last line of defence: even buggy code can't store a negative price or a line for an order that doesn't exist.
+
+## Never build SQL with string formatting
+
+```python
+# DANGEROUS
+name = request.args["q"]
+con.execute(f"SELECT * FROM products WHERE name = '{name}'")
+```
+
+If someone searches for `x' OR '1'='1`, the query returns every product. With `'; DROP TABLE orders; --`, worse things can happen. This is **SQL injection**, and it's still one of the most common security bugs.
+
+Always pass values as **parameters**. The driver sends them separately from the SQL text, so they can never be interpreted as SQL:
+
+```python
+con.execute("SELECT * FROM products WHERE name = ?", (name,))          # sqlite3 uses ?
+cur.execute("SELECT * FROM products WHERE name = %s", (name,))         # psycopg uses %s
+```
+
+Parameters can only stand for **values**, not table or column names. If a column name comes from user input (a "sort by" option), check it against an allow-list. More in [web security](/web/web-security).
+
+## Transactions: all or nothing
+
+Placing an order touches several rows: insert the order, insert each line, decrement each product's stock. If it fails halfway, we want *none* of it to have happened. Using the connection as a context manager wraps the block in a transaction: commit on success, rollback on exception.
+
+```python
+def place_order(con, customer_id: str, lines: list[tuple[str, int]]) -> int:
+    with con:                                            # BEGIN ... COMMIT or ROLLBACK
+        cur = con.execute(
+            "INSERT INTO orders (customer_id, created_at) VALUES (?, datetime('now'))",
+            (customer_id,),
+        )
+        order_id = cur.lastrowid
+        for product_id, qty in lines:
+            updated = con.execute(
+                "UPDATE products SET stock = stock - ? WHERE id = ? AND stock >= ?",
+                (qty, product_id, qty),
+            ).rowcount
+            if updated == 0:
+                raise ValueError(f"not enough stock for {product_id}")
+            price = con.execute(
+                "SELECT price_cents FROM products WHERE id = ?", (product_id,)
+            ).fetchone()[0]
+            con.execute(
+                "INSERT INTO order_lines VALUES (?, ?, ?, ?)",
+                (order_id, product_id, qty, price),
+            )
+    return order_id
+```
+
+```python
+place_order(con, "C00042", [("P001", 2), ("P004", 1)])     # 1
+place_order(con, "C00043", [("P004", 1), ("P001", 9)])     # ValueError: not enough stock for P001
+con.execute("SELECT id, stock FROM products").fetchall()
+# [('P001', 3), ('P004', 19)]  <- the Pothos decrement from the failed order was rolled back
+```
+
+<Callout type="insight" title="Check and update in one statement">
+The `UPDATE ... WHERE stock >= ?` is deliberate. Reading the stock in Python, checking it, then writing it back is a **race**: two customers can both read "1 left" and both buy it. Putting the condition in the UPDATE makes the database do the check and the write atomically, and `rowcount` tells you whether it succeeded. See [concurrency control](/databases/concurrency-control).
+</Callout>
+
+`with con:` doesn't close the connection; it only manages the transaction. Close it with `con.close()` or wrap it in `contextlib.closing`. (3.12 added an `autocommit` parameter to `sqlite3.connect` to opt into strictly PEP 249 transaction behaviour.)
+
+### SQLite in production
+
+SQLite handles more than people expect, but remember: one writer at a time. Turn on write-ahead logging (`PRAGMA journal_mode = WAL`) so readers don't block the writer, set a `busy_timeout`, and keep transactions short. When you need many concurrent writers, several application servers or a managed service, move to PostgreSQL.
+
+## PostgreSQL with psycopg 3
+
+```python
+import psycopg
+from psycopg.rows import dict_row
+
+with psycopg.connect("postgresql://leafline@localhost/leafline", row_factory=dict_row) as conn:
+    with conn.transaction():
+        conn.execute(
+            "UPDATE products SET stock = stock - %s WHERE id = %s AND stock >= %s",
+            (2, "P001", 2),
+        )
+    rows = conn.execute("SELECT id, stock FROM products ORDER BY id").fetchall()
+```
+
+The pattern is identical; only the placeholder style (`%s`) differs. psycopg 3 also has an async API (`psycopg.AsyncConnection`), server-side cursors for streaming huge results, and fast `COPY` for bulk loads.
+
+### Connection pools
+
+Opening a database connection costs a network round trip, authentication and server memory. A web app should **reuse** connections from a pool rather than opening one per request:
+
+```python
+from psycopg_pool import ConnectionPool
+
+pool = ConnectionPool("postgresql://leafline@localhost/leafline", min_size=2, max_size=10)
+
+with pool.connection() as conn:
+    conn.execute("SELECT 1")
+```
+
+Size the pool to what the database can handle, not to your request rate. See [connection pooling, ORMs and the N+1 problem](/databases/connection-pooling-orms-and-the-n-plus-1-problem).
+
+## SQLAlchemy
+
+**SQLAlchemy** is the standard Python database toolkit. It has two layers:
+
+- **Core**: build SQL with Python expressions, run it on any supported database, with pooling and type conversion.
+- **ORM**: map classes to tables, so rows become objects and relationships become attributes.
+
+### Defining models (SQLAlchemy 2.0 style)
+
+```python
+from datetime import datetime
+from sqlalchemy import ForeignKey, String, create_engine, func, select
+from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship, selectinload
+
+class Base(DeclarativeBase):
+    pass
+
+class Product(Base):
+    __tablename__ = "products"
+    id: Mapped[str] = mapped_column(String(8), primary_key=True)
+    name: Mapped[str]
+    price_cents: Mapped[int]
+    stock: Mapped[int] = mapped_column(default=0)
+
+class Order(Base):
+    __tablename__ = "orders"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    customer_id: Mapped[str] = mapped_column(index=True)
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+    lines: Mapped[list["OrderLine"]] = relationship(back_populates="order", cascade="all, delete-orphan")
+
+class OrderLine(Base):
+    __tablename__ = "order_lines"
+    order_id: Mapped[int] = mapped_column(ForeignKey("orders.id"), primary_key=True)
+    product_id: Mapped[str] = mapped_column(ForeignKey("products.id"), primary_key=True)
+    qty: Mapped[int]
+    unit_cents: Mapped[int]
+    order: Mapped[Order] = relationship(back_populates="lines")
+    product: Mapped[Product] = relationship()
+
+engine = create_engine("sqlite:///leafline.db", echo=True)   # echo logs the SQL it runs
+Base.metadata.create_all(engine)                             # fine for demos; use Alembic for real schemas
+```
+
+`Mapped[int]` type hints declare columns, and `Mapped[str | None]` would make a column nullable. Type checkers understand these models, so `order.lines[0].qty` is known to be an `int`.
+
+### Sessions and the unit of work
+
+A **Session** tracks the objects you load and change, then writes all the changes in one transaction when you commit. That's the **unit of work** pattern.
+
+```python
+with Session(engine) as session, session.begin():        # commits at the end, rolls back on error
+    monstera = session.get(Product, "P001")
+    order = Order(customer_id="C00042")
+    order.lines.append(OrderLine(product=monstera, qty=2, unit_cents=monstera.price_cents))
+    monstera.stock -= 2      # read-modify-write: fine for a demo, racy under concurrency
+    session.add(order)
+# INSERT orders, INSERT order_lines, UPDATE products: all in one transaction
+```
+
+For the concurrency-safe version, issue the conditional update as a Core statement inside the same session:
+
+```python
+from sqlalchemy import update
+
+result = session.execute(
+    update(Product)
+    .where(Product.id == "P001", Product.stock >= 2)
+    .values(stock=Product.stock - 2)
+)
+if result.rowcount == 0:
+    raise ValueError("not enough stock")
+```
+
+### Querying
+
+```python
+with Session(engine) as session:
+    stmt = (
+        select(Product.name, func.sum(OrderLine.qty).label("units"))
+        .join(OrderLine)
+        .group_by(Product.name)
+        .order_by(func.sum(OrderLine.qty).desc())
+    )
+    for name, units in session.execute(stmt):
+        print(name, units)
+
+    big_orders = session.scalars(
+        select(Order).where(Order.customer_id == "C00042").order_by(Order.created_at.desc())
+    ).all()
+```
+
+`select()` builds the same statements for SQLite, PostgreSQL or MySQL, with parameters handled for you.
+
+### The N+1 problem
+
+```python
+orders = session.scalars(select(Order).limit(100)).all()     # 1 query
+for o in orders:
+    print(len(o.lines))                                      # +1 query PER order: 101 in total
+```
+
+Relationships load **lazily** by default: touching `o.lines` fires a query. In a loop, that's one query per row. With `echo=True` you'll see the flood. Fix it by loading relationships eagerly in the original query:
+
+```python
+orders = session.scalars(
+    select(Order).options(selectinload(Order.lines)).limit(100)
+).all()                                                      # 2 queries in total
+```
+
+`selectinload` runs one extra `SELECT ... WHERE order_id IN (...)`; `joinedload` uses a JOIN instead (good for many-to-one). Setting `lazy="raise"` on a relationship turns accidental lazy loads into errors, which catches N+1 in tests.
+
+### Async SQLAlchemy
+
+For asyncio web apps (FastAPI), use the async engine with an async driver such as `asyncpg` or `aiosqlite`:
+
+```python
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+engine = create_async_engine("postgresql+asyncpg://leafline@localhost/leafline")
+SessionLocal = async_sessionmaker(engine, expire_on_commit=False)
+
+async def get_order(order_id: int) -> Order | None:
+    async with SessionLocal() as session:
+        return await session.scalar(
+            select(Order).where(Order.id == order_id).options(selectinload(Order.lines))
+        )
+```
+
+Lazy loading can't happen implicitly in async code (it would need a hidden `await`), so eager loading isn't optional here, which is arguably a feature.
+
+## Schema migrations with Alembic
+
+Your schema will change: a new `discount_pct` column, an index on `customer_id`. `create_all` only creates missing tables; it never alters existing ones. **Alembic** manages versioned migration scripts:
+
+```bash
+uv add alembic
+uv run alembic init migrations
+# point migrations/env.py at Base.metadata, then:
+uv run alembic revision --autogenerate -m "add discount to order lines"
+uv run alembic upgrade head
+```
+
+```python
+# migrations/versions/3f2c_add_discount.py (generated, then reviewed by you)
+def upgrade() -> None:
+    op.add_column("order_lines", sa.Column("discount_pct", sa.Integer(), nullable=False, server_default="0"))
+
+def downgrade() -> None:
+    op.drop_column("order_lines", "discount_pct")
+```
+
+Always **read** autogenerated migrations: they can't detect renames (they see a drop and an add, which loses data). For big tables in production, plan migrations that don't lock the table for long; see [backups, recovery and schema migrations](/databases/backups-recovery-and-schema-migrations).
+
+## ORM, Core, raw SQL, or something else?
+
+| Need | Good choice |
+|---|---|
+| Web app with a domain model and CRUD | SQLAlchemy ORM (or Django's ORM in Django) |
+| Complex reporting queries | SQLAlchemy Core, or raw SQL in a `.sql` file with parameters |
+| Bulk loading millions of rows | Driver `COPY` or `executemany`, not the ORM one object at a time |
+| Analysis of query results | `pandas.read_sql(stmt, engine)` into a DataFrame |
+| Analytics over files (CSV, Parquet) | DuckDB, which runs SQL directly on files ([Polars and DuckDB](/python/polars-and-duckdb)) |
+| Validated API models | Pydantic models separate from ORM models ([FastAPI](/python/python-web-apis-fastapi-and-django)) |
+
+An ORM is a productivity tool, not a way to avoid learning SQL. Turn on `echo=True` while developing, read the queries it generates, and check the slow ones with `EXPLAIN` ([query optimization](/databases/query-optimization-and-explain)).
+
+## Testing database code
+
+- Use a real database engine in tests, ideally the same as production. SQLite in tests and PostgreSQL in production will eventually disagree about something.
+- Run PostgreSQL in Docker (testcontainers-python makes this a fixture), create the schema once per test session, and wrap each test in a transaction that's rolled back at the end so tests stay isolated and fast.
+- Test the concurrency rules too: two threads buying the last item should produce exactly one order.
+
+<Interview>
+<QA q="How do you prevent SQL injection in Python?" level="easy">
+Pass values as query parameters (? or %s placeholders, or SQLAlchemy expressions), never by formatting them into the SQL string. Parameters are sent separately and can't change the query's structure. Identifiers like column names can't be parameters, so validate them against an allow-list.
+</QA>
+<QA q="What is the N+1 query problem and how do you fix it in SQLAlchemy?" level="medium">
+Loading N parent rows with one query and then lazily loading each parent's children triggers N more queries. Fix it with eager loading options such as selectinload (one extra IN query) or joinedload (a JOIN), and catch regressions with lazy='raise' or by counting queries in tests.
+</QA>
+<QA q="Why use a conditional UPDATE instead of reading stock and writing it back?" level="medium">
+Read-check-write in application code is a race: two transactions can read the same stock and both decrement it. UPDATE ... SET stock = stock - n WHERE id = ? AND stock >= n makes the database check and write atomically; rowcount tells you whether it succeeded. Alternatives are SELECT ... FOR UPDATE or serializable isolation.
+</QA>
+</Interview>
+
+<KeyPoints>
+- Every Python driver follows the DB-API: connect, execute with parameters, fetch, commit or rollback.
+- sqlite3 is built in; enable foreign keys, use Row objects and WAL mode.
+- Always use parameters; formatted SQL is an injection hole. Allow-list identifiers.
+- Wrap multi-step writes in a transaction; do check-and-update in one conditional statement.
+- Use psycopg 3 for PostgreSQL and a connection pool in servers.
+- SQLAlchemy 2.0 gives typed models, sessions as a unit of work and portable queries.
+- Fix N+1 with selectinload or joinedload; async SQLAlchemy requires eager loading.
+- Manage schema changes with reviewed Alembic migrations.
+- Use the ORM for domain CRUD, SQL or Core for reports, COPY for bulk loads and DuckDB for file analytics.
+</KeyPoints>

@@ -256,14 +256,21 @@ track("csharp", "C# and .NET", "Modern C# and the .NET runtime: types, records, 
   ("Interview Prep", ["csharp-interview-questions"]),
 ])
 
-track("python", "Python", "Pythonic code and CPython internals — data model, GIL, generators, async.",
-  "Python from idioms to internals: the data model and dunder methods, how CPython compiles to bytecode, reference counting and the GIL, iterators and generators, decorators, context managers, asyncio and typing.",
+track("python", "Python", "Python from first program to internals, plus data science, machine learning and AI engineering in Python.",
+  "Python from a guided first program to CPython internals, then the three things Python is most used for. The language: names and mutability, data structures, functions, classes and the data model, generators, typing, modern Python, the GIL and free-threading, asyncio. Production: packaging, testing, databases, HTTP clients, web APIs and performance. Data science: NumPy, pandas, cleaning, groupby and reshaping, time series, visualisation, EDA, statistics and A/B tests, Polars, DuckDB and big data. Machine learning: scikit-learn pipelines, an end-to-end churn model, tuning, gradient boosting, clustering, forecasting, PyTorch and NLP. AI engineering: LLM APIs, prompting, structured output and tool use, embeddings, RAG, agents and MCP, evals, local models and production. All around one running example, the Leafline plant shop.",
   "feather", "#3776ab", "Languages & Runtimes", 15, [
-  ("The Language", ["python-basics", "python-data-structures", "python-strings-and-text-processing", "python-functions-and-decorators", "python-exceptions-and-error-handling", "python-oop-and-data-model", "iterators-and-generators", "context-managers-and-resource-management"]),
-  ("Standard Library & Modelling", ["python-modules-imports-and-project-layout", "collections-itertools-and-functools", "python-files-io-and-serialization", "dataclasses-attrs-and-pydantic", "python-typing"]),
-  ("Internals & Advanced", ["cpython-internals", "python-memory-and-gil", "descriptors-and-metaclasses", "python-concurrency-and-asyncio", "threads-processes-and-concurrent-futures"]),
-  ("Production Python", ["python-packaging", "python-testing-pytest-and-quality", "python-web-apis-fastapi-and-django", "python-performance-profiling-and-optimization", "numpy-and-pandas-essentials"]),
-  ("Projects & Interview Prep", ["project-build-a-url-shortener-with-fastapi", "python-interview-questions"]),
+  ("Getting Started", ["python-basics", "python-setup-uv-venvs-and-the-repl", "names-objects-and-mutability"]),
+  ("The Language", ["python-data-structures", "python-strings-and-text-processing", "comprehensions-unpacking-and-pattern-matching", "python-functions-and-decorators", "python-exceptions-and-error-handling", "python-oop-and-data-model", "iterators-and-generators", "context-managers-and-resource-management"]),
+  ("Standard Library & Modelling", ["python-modules-imports-and-project-layout", "collections-itertools-and-functools", "python-files-io-and-serialization", "dates-times-and-time-zones", "dataclasses-attrs-and-pydantic", "python-typing", "cli-apps-logging-and-configuration"]),
+  ("Modern Python & Internals", ["modern-python-3-8-to-3-14", "cpython-internals", "python-memory-and-gil", "free-threaded-python-and-the-jit", "descriptors-and-metaclasses"]),
+  ("Concurrency", ["python-concurrency-and-asyncio", "asyncio-in-practice-taskgroups-cancellation-and-timeouts", "threads-processes-and-concurrent-futures"]),
+  ("Production Python", ["python-packaging", "python-testing-pytest-and-quality", "databases-from-python-sqlite-and-sqlalchemy", "http-clients-and-resilient-api-calls", "python-web-apis-fastapi-and-django", "python-performance-profiling-and-optimization"]),
+  ("Data Science Foundations", ["data-science-with-python-and-jupyter", "numpy-and-pandas-essentials", "numpy-in-depth", "pandas-in-depth-indexing-selection-and-dtypes", "data-cleaning-with-pandas", "groupby-merge-and-reshaping-in-pandas", "time-series-with-pandas", "data-visualization-with-matplotlib-seaborn-and-plotly", "exploratory-data-analysis-in-practice"]),
+  ("Statistics & Experiments", ["statistics-for-data-science-in-python", "hypothesis-testing-and-ab-tests", "regression-analysis-with-statsmodels"]),
+  ("Data at Scale", ["polars-and-duckdb", "big-data-with-arrow-parquet-dask-and-spark", "data-pipelines-and-data-quality"]),
+  ("Machine Learning with Python", ["scikit-learn-fundamentals-and-pipelines", "building-a-churn-model-end-to-end", "model-evaluation-and-tuning-in-practice", "gradient-boosting-with-xgboost-and-lightgbm", "clustering-and-customer-segmentation", "time-series-forecasting-in-python", "deep-learning-with-pytorch-in-practice", "nlp-with-python-from-tf-idf-to-transformers"]),
+  ("AI Engineering with Python", ["ai-engineering-with-python-overview", "calling-llm-apis-from-python", "prompt-engineering-for-developers", "structured-outputs-and-tool-use", "embeddings-and-vector-search-in-python", "building-a-rag-pipeline-in-python", "building-ai-agents-and-mcp-servers-in-python", "evaluating-llm-applications", "running-open-models-locally", "llm-apps-in-production"]),
+  ("Projects & Interview Prep", ["project-build-a-url-shortener-with-fastapi", "case-study-leafline-sales-analysis-and-churn", "project-plant-care-assistant-with-rag", "python-interview-questions", "data-science-interview-questions", "ai-engineering-interview-questions"]),
 ])
 
 track("rust", "Rust", "Ownership, borrowing, lifetimes, traits — memory safety without GC.",

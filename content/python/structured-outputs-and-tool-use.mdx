@@ -1,0 +1,290 @@
+---
+title: Structured Outputs and Tool Use
+description: "Turning model output into data your code can trust, and letting the model call your code, with Leafline's ticket triage and order lookups: why parsing free text fails, structured outputs with Pydantic and messages.parse, designing schemas (Literal enums, nullable fields, descriptions, a reasoning field), validating business rules afterwards, raw JSON schemas, tool use from first principles (definitions, tool_use and tool_result blocks), strict tool schemas, the SDK tool runner with @beta_tool, writing the loop yourself, parallel tool calls, reporting tool errors, steering tool choice, and designing tools that are safe and easy for a model to use."
+difficulty: intermediate
+tags: [python, llm, structured outputs, json schema, pydantic, tool use, function calling, anthropic, tool runner]
+---
+
+An LLM produces text. Your code needs data: a label from a fixed list, an order id, a boolean. And sometimes the model needs data from *you*: the status of order O004211, today's stock level. This lesson covers both directions.
+
+## Why "return JSON" isn't enough
+
+```python
+prompt = 'Classify the ticket and return JSON like {"label": ..., "order_id": ...}'
+data = json.loads(response_text)     # works... most of the time
+```
+
+Things that eventually happen at volume: a sentence before the JSON, a trailing comma, a label that isn't in your list, `"order_id": "unknown"` instead of `null`, a truncated response when `max_tokens` runs out. Each needs special-case code, and you'll still miss some.
+
+**Structured outputs** fix this at the source: the API constrains generation so the response is valid JSON matching your schema.
+
+## Structured outputs with Pydantic
+
+Define the shape you want as a Pydantic model (see [dataclasses, attrs and Pydantic](/python/dataclasses-attrs-and-pydantic)) and let the SDK do the rest:
+
+```python
+from typing import Literal
+from pydantic import BaseModel, Field
+import anthropic
+
+client = anthropic.Anthropic()
+
+class Triage(BaseModel):
+    reasoning: str = Field(description="One or two sentences explaining the label choice.")
+    label: Literal["delivery", "damaged", "plant_care", "billing", "returns"]
+    order_id: str | None = Field(description="Order id like O004211 if mentioned, else null.")
+    product: str | None = Field(description="Product name if mentioned, else null.")
+    urgent: bool = Field(description="True if a living plant is at risk or the customer was charged twice.")
+
+response = client.messages.parse(
+    model="claude-opus-5-5",
+    max_tokens=1024,
+    system=TRIAGE_SYSTEM,                     # label definitions from the prompt engineering lesson
+    messages=[{"role": "user", "content": f"<ticket>\n{ticket}\n</ticket>"}],
+    output_format=Triage,
+)
+
+triage = response.parsed_output              # a validated Triage instance
+triage.label, triage.order_id
+# ('damaged', 'O004211')
+```
+
+`messages.parse` converts the model class to a JSON schema, sends it as the required output format, and validates the response back into a `Triage` object. No string handling at all.
+
+### Designing the schema
+
+The schema is part of the prompt. The model reads field names and descriptions, so design them as carefully as instructions:
+
+| Technique | Why |
+|---|---|
+| `Literal[...]` enums for categories | The model can only choose valid labels |
+| `X \| None` with a description saying when to use null | No more `"unknown"`, `"N/A"` or empty strings |
+| Field descriptions | Act as per-field instructions |
+| A short `reasoning` field **first** | The model writes its justification before committing to a label, and you get an audit trail for reviewing mistakes |
+| Flat, small schemas | Deeply nested, many-field schemas are harder to fill correctly |
+| Names that say what they mean | `is_damaged_in_transit` beats `flag2` |
+
+### Validate business rules afterwards
+
+A schema guarantees *shape*, not *truth*. The model can still return a well-formed order id that doesn't exist. Check facts against your systems:
+
+```python
+import re
+
+ORDER_ID = re.compile(r"O\d{6}")
+
+def check(triage: Triage, ticket: str) -> Triage:
+    if triage.order_id and (not ORDER_ID.fullmatch(triage.order_id) or triage.order_id not in ticket):
+        triage.order_id = None           # never trust an id the customer didn't write
+    return triage
+```
+
+### Raw JSON schema
+
+Without Pydantic, pass a schema yourself:
+
+```python
+import json
+
+response = client.messages.create(
+    model="claude-opus-5-5",
+    max_tokens=1024,
+    messages=[{"role": "user", "content": f"<ticket>\n{ticket}\n</ticket>"}],
+    output_config={
+        "format": {
+            "type": "json_schema",
+            "schema": {
+                "type": "object",
+                "properties": {
+                    "label": {"type": "string", "enum": ["delivery", "damaged", "plant_care", "billing", "returns"]},
+                    "order_id": {"type": ["string", "null"]},
+                },
+                "required": ["label", "order_id"],
+                "additionalProperties": False,
+            },
+        }
+    },
+)
+data = json.loads(next(b.text for b in response.content if b.type == "text"))
+```
+
+Always check `stop_reason` first: a `max_tokens` cut-off can't produce complete JSON, and a `refusal` has no JSON at all.
+
+## Tool use: letting the model call your functions
+
+A customer asks: *"Where's order O004211, and do you still have the large terracotta pot?"* The model doesn't know either answer; your database does. **Tool use** (also called function calling) lets the model ask your code for information or actions:
+
+<Sequence actors={["your code","model","your functions"]} messages={[
+  {from:0,to:1,label:"question + tool definitions"},
+  {from:1,to:0,label:"tool_use: get_order_status(O004211)",dashed:true},
+  {from:0,to:2,label:"call get_order_status"},
+  {from:2,to:0,label:"shipped, arriving Thu",dashed:true},
+  {from:0,to:1,label:"tool_result"},
+  {from:1,to:0,label:"final answer for the customer",dashed:true}
+]} />
+
+The model never runs anything itself. It returns a request to call a tool with certain arguments; your code decides whether and how to run it, and sends back the result.
+
+### Defining tools
+
+A tool is a name, a description and a JSON schema for its input:
+
+```python
+TOOLS = [
+    {
+        "name": "get_order_status",
+        "description": "Look up the shipping status and estimated delivery date of a Leafline order. "
+                       "Use when the customer asks where an order is.",
+        "input_schema": {
+            "type": "object",
+            "properties": {"order_id": {"type": "string", "description": "Order id, e.g. O004211"}},
+            "required": ["order_id"],
+            "additionalProperties": False,
+        },
+        "strict": True,      # guarantee the input matches the schema exactly
+    },
+    {
+        "name": "check_stock",
+        "description": "Return how many units of a product are in stock. Use for availability questions.",
+        "input_schema": {
+            "type": "object",
+            "properties": {"product_name": {"type": "string"}},
+            "required": ["product_name"],
+            "additionalProperties": False,
+        },
+        "strict": True,
+    },
+]
+```
+
+The **description is the most important part**: it's how the model decides when to use the tool. Say what it does, when to use it, and what it returns.
+
+### The SDK tool runner
+
+The simplest way to run the loop is the SDK's tool runner: decorate plain Python functions and it generates the schemas from type hints and docstrings, calls your functions, sends results back, and repeats until the model is done.
+
+```python
+from anthropic import beta_tool
+
+@beta_tool
+def get_order_status(order_id: str) -> str:
+    """Look up the shipping status and estimated delivery date of a Leafline order.
+
+    Args:
+        order_id: Order id, e.g. O004211.
+    """
+    order = orders_db.get(order_id)
+    if order is None:
+        return f"No order {order_id} found."
+    return f"{order_id}: {order.status}, estimated delivery {order.eta:%A %d %B}."
+
+@beta_tool
+def check_stock(product_name: str) -> str:
+    """Return how many units of a product are in stock.
+
+    Args:
+        product_name: The product name, e.g. Terracotta Pot L.
+    """
+    return f"{product_name}: {stock_db.units(product_name)} in stock."
+
+runner = client.beta.messages.tool_runner(
+    model="claude-opus-5-5",
+    max_tokens=4096,
+    system=SUPPORT_SYSTEM,
+    tools=[get_order_status, check_stock],
+    messages=[{"role": "user", "content": "Where's O004211, and do you have the large terracotta pot?"}],
+)
+final = runner.until_done()
+print(next(b.text for b in final.content if b.type == "text"))
+```
+
+### Writing the loop yourself
+
+When you need full control (a human approval step, custom logging, conditional execution), write the loop. It's short:
+
+```python
+HANDLERS = {"get_order_status": lookup_order, "check_stock": stock_level}   # name -> function(**input)
+
+def answer(question: str, max_steps: int = 8) -> str:
+    messages = [{"role": "user", "content": question}]
+    for _ in range(max_steps):
+        response = client.messages.create(
+            model="claude-opus-5-5", max_tokens=4096, system=SUPPORT_SYSTEM,
+            tools=TOOLS, messages=messages,
+        )
+        messages.append({"role": "assistant", "content": response.content})
+
+        if response.stop_reason != "tool_use":
+            return "".join(b.text for b in response.content if b.type == "text")
+
+        results = []
+        for block in response.content:
+            if block.type != "tool_use":
+                continue
+            try:
+                output = HANDLERS[block.name](**block.input)
+                results.append({"type": "tool_result", "tool_use_id": block.id, "content": output})
+            except Exception as e:
+                results.append({"type": "tool_result", "tool_use_id": block.id,
+                                "content": f"Error: {e}", "is_error": True})
+        messages.append({"role": "user", "content": results})     # ALL results in ONE message
+    raise RuntimeError("too many tool steps")
+```
+
+Details that matter:
+
+- Append the assistant's **full** `content` (including `tool_use` blocks), not just its text.
+- Each `tool_result` must reference the `tool_use_id` it answers.
+- The model may request **several tools at once** (parallel tool use). Run them (concurrently if they're slow) and return **all** results in a **single** user message.
+- When a tool fails, send the error back with `is_error: True` and a helpful message. The model can often recover: retry with a corrected id, or tell the customer.
+- Cap the number of steps so a confused model can't loop forever.
+- Parse tool inputs as the dict the SDK gives you; never string-match on the raw JSON.
+
+### Steering tool choice
+
+By default the model decides whether to call a tool (`tool_choice` is `auto`). Current models don't support *forcing* a specific tool; instead, name the tool in your instructions ("Use get_order_status to check before answering") and keep `strict: true` so any call it makes is well-formed. If you only wanted a tool in order to get JSON back, use structured outputs instead; that's what they're for.
+
+## Designing good tools
+
+Tools are an interface for a model, so design them like an API for a smart colleague who can't see your code:
+
+| Do | Avoid |
+|---|---|
+| A few clear tools for distinct jobs | Dozens of overlapping tools |
+| Names and descriptions that say when to use them | `tool1`, or descriptions that only restate the name |
+| Return concise, relevant text (or small JSON) | Dumping a 5,000-line database row set |
+| Helpful error messages ("No order O00421; ids have 6 digits") | Raw stack traces |
+| Read-only tools by default | Giving write access "just in case" |
+| Confirmation before irreversible or costly actions | Letting the model issue refunds directly |
+| Idempotent actions with ids | Tools that double-charge if called twice |
+
+For risky actions, split "propose" from "execute":
+
+```python
+@beta_tool
+def propose_return(order_id: str, product_name: str, reason: str) -> str:
+    """Create a DRAFT return for a customer to confirm. Does not refund anything.
+
+    Args:
+        order_id: The order containing the item.
+        product_name: The item to return.
+        reason: The customer's reason in their own words.
+    """
+    draft = returns.create_draft(order_id, product_name, reason)
+    return f"Draft return {draft.id} created; the customer must confirm it in their account."
+```
+
+The model can start the process; a human (the customer, or a support agent) completes it. That one design choice defuses most prompt-injection risks for this tool.
+
+Tools are the foundation of agents, covered next in [building AI agents and MCP servers](/python/building-ai-agents-and-mcp-servers-in-python), where we also expose these tools through the Model Context Protocol so any compatible client can use them.
+
+<KeyPoints>
+- Use structured outputs instead of parsing free text; messages.parse with a Pydantic model returns a validated object.
+- The schema is part of the prompt: Literal enums, nullable fields with descriptions, a reasoning field first, flat shapes.
+- Schemas guarantee shape, not truth: validate ids and facts against your systems, and check stop_reason.
+- Tool use: the model requests a call, your code runs it and returns a tool_result with the matching id.
+- The SDK tool runner handles the loop; write it yourself for approvals and custom control, with a step cap.
+- Return all parallel tool results in one message, and report failures with is_error.
+- Steer tools through instructions and strict schemas; use structured outputs when you just need JSON.
+- Design few, clear, read-first tools with helpful errors; keep irreversible actions behind human confirmation.
+</KeyPoints>

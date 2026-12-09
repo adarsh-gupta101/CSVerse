@@ -1,0 +1,194 @@
+---
+title: Free-Threaded Python, Multiple Interpreters and the JIT
+description: "Python's three new routes to performance, measured on a real CPU-bound Leafline job: why the GIL serialises threads, the free-threaded build (PEP 703) and how it stays safe without a global lock (biased reference counting, immortal objects, per-object locks, mimalloc), installing and detecting it, what extension modules must do, the races that were always there and now bite harder, concurrent.interpreters and InterpreterPoolExecutor in 3.14, the experimental copy-and-patch JIT and the tier-2 optimiser, and a decision guide for threads vs interpreters vs processes vs native code."
+difficulty: advanced
+tags: [python, gil, free-threading, nogil, pep 703, subinterpreters, jit, performance, parallelism, concurrency]
+---
+
+For thirty years, the answer to "can Python threads use all my CPU cores?" was "no, because of the GIL; use processes". That's changing. Python 3.13 shipped an experimental build without the Global Interpreter Lock, 3.14 made it officially supported, 3.14 also added a standard-library API for running several interpreters in one process, and a JIT compiler is maturing in the background.
+
+This lesson explains each one, measures them on a real job and tells you when to use which. It builds on [memory and the GIL](/python/python-memory-and-gil); read that first if the GIL is new to you.
+
+## The job: CPU-bound work in parallel
+
+Leafline's nightly job recalculates recommendations for each warehouse. To keep things measurable, we'll use a stand-in: a deliberately CPU-heavy function, run four times.
+
+```python
+import time
+from concurrent.futures import ThreadPoolExecutor, InterpreterPoolExecutor, ProcessPoolExecutor
+
+def count_primes(limit: int) -> int:
+    count = 0
+    for n in range(2, limit):
+        if all(n % d for d in range(2, int(n ** 0.5) + 1)):
+            count += 1
+    return count
+
+def run(executor_cls, jobs=4, limit=150_000):
+    start = time.perf_counter()
+    with executor_cls(max_workers=jobs) as ex:
+        list(ex.map(count_primes, [limit] * jobs))
+    return time.perf_counter() - start
+
+if __name__ == "__main__":
+    for cls in (ThreadPoolExecutor, InterpreterPoolExecutor, ProcessPoolExecutor):
+        print(f"{cls.__name__:<24}{run(cls):.2f}s")
+```
+
+Measured on a 16-core Windows machine with the standard (GIL) build of Python 3.14:
+
+| Approach | Time | Why |
+|---|---|---|
+| Sequential (4 calls in a loop) | 2.05 s | Baseline |
+| `ThreadPoolExecutor` | 2.12 s | The GIL lets only one thread run Python bytecode at a time |
+| `InterpreterPoolExecutor` | 0.72 s | Four interpreters, each with its own GIL, run in parallel |
+| `ProcessPoolExecutor` | 0.95 s | Four processes run in parallel; startup costs more |
+
+Threads gave **no speedup at all** for pure-Python CPU work; they were slightly slower because of lock handoffs. That's the GIL. Threads do still help for I/O-bound work (network calls, disk), because the GIL is released while waiting; see [threads, processes and concurrent.futures](/python/threads-processes-and-concurrent-futures).
+
+## Why the GIL existed
+
+CPython manages memory with **reference counting**: every object has a counter of how many references point to it, updated constantly (see [memory and the GIL](/python/python-memory-and-gil)). If two threads updated the same counter at the same time without coordination, counts would be corrupted and objects freed while still in use. Dicts, lists and the interpreter's internal state have the same problem.
+
+One big lock was the simplest fix: only the thread holding the GIL may touch Python objects. It made single-threaded code fast and C extensions easy to write, at the cost of parallelism.
+
+## The free-threaded build
+
+PEP 703 removes the GIL from a **separate build** of CPython. The standard build still has a GIL; you choose the free-threaded one explicitly. Its executable is usually named with a `t` suffix: `python3.14t`.
+
+```bash
+uv python install 3.14t
+uv run --python 3.14t python par.py
+```
+
+On the free-threaded build, the `ThreadPoolExecutor` row drops to roughly the same parallel time as the interpreter pool, because the four threads really run at once.
+
+Check which build you're on:
+
+```python
+import sys, sysconfig
+
+sysconfig.get_config_var("Py_GIL_DISABLED")   # 1 on a free-threaded build, 0 otherwise
+sys._is_gil_enabled()                         # False if the GIL is actually off right now
+```
+
+### How it stays safe without a global lock
+
+<BoxDiagram width={700} height={240} nodes={[
+  {id:"brc",label:"Biased reference counting\nowner thread: fast non-atomic\nothers: atomic",x:130,y:60,w:230,h:66,tone:"blue"},
+  {id:"imm",label:"Immortal objects\nNone, True, small ints:\ncounts never change",x:370,y:60,w:220,h:66,tone:"violet"},
+  {id:"lock",label:"Per-object locks\nlist, dict, set use\nlightweight critical sections",x:600,y:60,w:200,h:66,tone:"amber"},
+  {id:"mi",label:"mimalloc allocator\nthread-safe, lets readers\nskip locks",x:250,y:180,w:240,h:62,tone:"green"},
+  {id:"defer",label:"Deferred refcounting\nfor functions, modules,\ncode objects",x:510,y:180,w:230,h:62,tone:"slate"}
+]} edges={[]} />
+
+- **Biased reference counting.** Most objects are only ever used by the thread that created them. That owner thread updates the count with cheap non-atomic operations; other threads use a separate, atomic counter.
+- **Immortal objects.** `None`, `True`, small integers and interned strings have reference counts that never change, so threads sharing them never contend.
+- **Per-object locks.** Built-in containers protect themselves with lightweight locks, so concurrent `append`s can't corrupt a list.
+- **mimalloc**, a thread-safe allocator, plus a memory-reclamation scheme that lets readers access dicts and lists without locking.
+
+The price is single-threaded speed. In 3.13 the free-threaded build was 30 to 40 percent slower on single-threaded code because the specialising interpreter was disabled; in 3.14 it's re-enabled and the overhead is about 5 to 10 percent.
+
+### Extension modules
+
+C extensions written for the GIL may assume it protects their state. So a module must **declare** that it supports free-threading. If you import one that doesn't, the interpreter turns the GIL back on for the whole process and prints a warning. You can force the choice with `PYTHON_GIL=0` or `-X gil=0`, but only do that if you know the extension is safe.
+
+Free-threaded wheels carry a `cp314t` tag. NumPy, Cython, pybind11 and a growing list of major packages publish them; check the community compatibility tracker at py-free-threading.github.io before committing to the build for a project.
+
+### Races that were always there
+
+The GIL never made **your** code thread-safe. It made individual bytecode instructions atomic, which hid many races by making them unlikely. This is still a race on any build:
+
+```python
+stock = {"P001": 10}
+
+def sell(sku):
+    if stock[sku] > 0:          # check
+        stock[sku] -= 1         # then act: another thread may have sold the last one in between
+```
+
+Without the GIL, threads interleave far more often, so latent races show up quickly. The fix is the same as always: protect compound operations with a `threading.Lock`, or avoid shared mutable state by passing messages through a `queue.Queue`.
+
+```python
+import threading
+
+stock_lock = threading.Lock()
+
+def sell(sku):
+    with stock_lock:
+        if stock[sku] > 0:
+            stock[sku] -= 1
+            return True
+        return False
+```
+
+Built-in containers won't be corrupted, but there's no guarantee that a sequence of operations on them is atomic. Iterating a list while another thread modifies it can still give surprising results.
+
+## Multiple interpreters in one process
+
+A different route to parallelism keeps the GIL but runs **several isolated interpreters** in one process, each with its own GIL (PEP 684, 3.12), exposed in the standard library by `concurrent.interpreters` (PEP 734, 3.14).
+
+```python
+from concurrent.futures import InterpreterPoolExecutor
+
+with InterpreterPoolExecutor(max_workers=4) as ex:
+    results = list(ex.map(count_primes, [150_000] * 4))
+```
+
+Interpreters don't share Python objects. Arguments and results are copied between them (much like processes, but cheaper), and each interpreter imports its own modules. So:
+
+- **Pros**: true parallelism on the standard build, lighter than processes, works with existing GIL-assuming code because each interpreter has its own GIL.
+- **Cons**: data crosses by copying or through special channels and queues, and some C extensions don't yet support being loaded into multiple interpreters.
+
+In our benchmark, interpreters beat processes because starting an interpreter is cheaper than starting a process and the work items are small.
+
+## The JIT compiler
+
+Since 3.11 CPython has had a **specialising interpreter** (tier 1): bytecodes adapt to the types they see. 3.13 added a **tier 2** optimiser that records hot code paths as traces of small "micro-ops" and optimises them, and an experimental **copy-and-patch JIT** (PEP 744) that turns those traces into machine code by stitching together pre-compiled templates.
+
+- It's off by default. In 3.14 the official Windows and macOS installers include it; enable it with the environment variable `PYTHON_JIT=1`.
+- Current speedups are modest and workload-dependent: from slightly slower to slightly faster. The value today is the infrastructure; the optimisations it enables are what future releases are building on.
+- You don't change your code for it. Like the specialising interpreter, it works on ordinary Python.
+
+If you need big speedups for numeric loops today, a JIT library like **Numba**, or moving the hot loop to NumPy, Cython or Rust, still wins by a wide margin. See [Python performance](/python/python-performance-profiling-and-optimization).
+
+## Which should you use?
+
+| Workload | Best choice today |
+|---|---|
+| I/O-bound (HTTP calls, database queries) | `asyncio` or threads, on any build |
+| CPU-bound, NumPy, pandas or other C libraries that release the GIL | Threads already work; vectorise first |
+| CPU-bound pure Python, independent tasks | `ProcessPoolExecutor`, or `InterpreterPoolExecutor` on 3.14 |
+| CPU-bound pure Python, threads sharing lots of state | Free-threaded build, with careful locking |
+| Tight numeric loops | NumPy, Numba, Cython or Rust; parallelise afterwards |
+| Ordinary application code | The default build; enjoy the free speedups each release |
+
+<Steps>
+1. **Profile first.** Most "Python is slow" problems are an algorithm, a missing index, or an N+1 query, not the GIL.
+2. **Vectorise or use native libraries** for numeric work; they're often 10 to 100 times faster, and many release the GIL.
+3. **Parallelise independent work** with processes or interpreters on the standard build.
+4. **Try the free-threaded build** when you need threads with shared state, after checking your dependencies support it and stress-testing for races.
+</Steps>
+
+<Interview>
+<QA q="What does the free-threaded build change, and what doesn't it change?" level="hard">
+It removes the GIL so multiple threads can execute Python bytecode in parallel, using biased reference counting, immortal objects, per-object locks and mimalloc to keep the interpreter's own state safe. It doesn't make application code thread-safe: compound operations like check-then-act on a shared dict are still races and need locks. It costs about 5 to 10 percent single-threaded speed in 3.14 and needs extensions built for it.
+</QA>
+<QA q="How do subinterpreters differ from threads and processes?" level="medium">
+Each interpreter has its own modules, objects and GIL but lives in the same process. Like processes they share no Python objects, so data is copied between them, giving isolation and parallelism; unlike processes they're cheaper to start and communicate. Threads share everything, which is convenient but requires locking.
+</QA>
+<QA q="Why didn't threads speed up the CPU-bound benchmark on the standard build?" level="easy">
+The GIL lets only one thread execute Python bytecode at a time, so four CPU-bound threads take turns rather than running in parallel; lock handoffs even add a little overhead. Threads help for I/O-bound work because blocking calls release the GIL.
+</QA>
+</Interview>
+
+<KeyPoints>
+- On the standard build, threads don't speed up pure-Python CPU work; processes and, in 3.14, interpreters do.
+- The free-threaded build (python3.14t) removes the GIL using biased refcounting, immortal objects, per-object locks and mimalloc.
+- In 3.14 free-threading is officially supported, with about 5 to 10 percent single-threaded overhead.
+- Extensions must declare free-threading support or the GIL is re-enabled at import.
+- The GIL never made your code thread-safe; free-threading just exposes existing races sooner.
+- concurrent.interpreters and InterpreterPoolExecutor give parallelism with isolation inside one process.
+- The copy-and-patch JIT is experimental (PYTHON_JIT=1) with modest gains so far.
+- Profile, vectorise and use native libraries before reaching for parallelism.
+</KeyPoints>

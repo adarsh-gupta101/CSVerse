@@ -1,0 +1,350 @@
+---
+title: Calling LLM APIs from Python
+description: "Everything about the request-response layer of an LLM app, using the Anthropic Python SDK and Leafline's support tickets: installing and authenticating, the Messages API and its roles, reading the response (content blocks, stop_reason, usage), system prompts and multi-turn conversations, streaming tokens to a user, the async client and bounded concurrency for many requests, typed errors, built-in retries and timeouts, tokens and how to estimate cost, choosing a model and an effort level, prompt caching for repeated context, the Batches API for half-price bulk work, and how the same ideas carry over to other providers."
+difficulty: intermediate
+tags: [python, llm, api, anthropic, claude, streaming, async, tokens, cost, prompt caching, batches]
+---
+
+Every LLM feature, however elaborate, comes down to this: send some text (and maybe images or documents) to a model, get text back. This lesson covers that layer properly, so the features in the rest of the section rest on solid ground.
+
+We'll use **Claude** through the official `anthropic` Python SDK. Other providers' SDKs have the same shape (a client, a create call with a list of messages, a response with usage), so almost everything here transfers.
+
+Our running task: Leafline's support inbox gets around 1,500 tickets in our sample data, like *"My Snake Plant arrived with broken leaves and a cracked pot."* We want a short summary and a category for each.
+
+## Setup
+
+```bash
+uv add anthropic
+```
+
+Authenticate in one of two ways:
+
+- **Browser sign-in** with the Anthropic CLI: `ant auth login` (uses a Claude Console account; no key to copy around). The SDK picks the credential up automatically.
+- **An API key** from the Claude Console, exported as `ANTHROPIC_API_KEY`.
+
+Either way, never put credentials in source code; see [configuration and secrets](/python/cli-apps-logging-and-configuration).
+
+## Your first request
+
+```python
+import anthropic
+
+client = anthropic.Anthropic()          # reads credentials from the environment
+
+response = client.messages.create(
+    model="claude-opus-5-5",
+    max_tokens=1024,
+    messages=[
+        {"role": "user", "content": "Summarise in one sentence: My Snake Plant arrived "
+                                    "with broken leaves and a cracked pot."},
+    ],
+)
+
+for block in response.content:
+    if block.type == "text":
+        print(block.text)
+# The customer's Snake Plant was delivered damaged, with broken leaves and a cracked pot.
+```
+
+The parameters that every request needs:
+
+| Parameter | Meaning |
+|---|---|
+| `model` | Which model to use |
+| `max_tokens` | The most tokens the model may generate before it's cut off |
+| `messages` | The conversation so far: a list of `user` and `assistant` turns, starting with `user` |
+
+Create **one client** and reuse it: it holds a connection pool, just like an `httpx.Client` (see [HTTP clients](/python/http-clients-and-resilient-api-calls)).
+
+## Reading the response
+
+```python
+response.stop_reason       # 'end_turn'
+response.usage.input_tokens, response.usage.output_tokens    # (31, 24), for example
+response.model             # 'claude-opus-5-5'
+response._request_id       # quote this if you contact support about a failure
+```
+
+- **`content`** is a list of **blocks**, not a string. A response can contain text, `thinking` blocks (the model's reasoning, which on current models is summarised or omitted), or `tool_use` blocks when the model wants to call a function. Always check `block.type` before reading `.text`.
+- **`stop_reason`** tells you *why* generation stopped. Check it:
+
+| `stop_reason` | Meaning | What to do |
+|---|---|---|
+| `end_turn` | Finished naturally | Use the answer |
+| `max_tokens` | Hit your limit mid-answer | Raise `max_tokens` or stream; don't use truncated JSON |
+| `tool_use` | Wants to call a tool | Run it and send the result back ([tool use](/python/structured-outputs-and-tool-use)) |
+| `refusal` | Declined for safety reasons | Show a fallback; `stop_details` has the category |
+
+- **`usage`** counts tokens in and out, which is what you're billed for.
+
+## System prompts and conversations
+
+The **system prompt** sets the role, rules and context for the whole conversation. It's where your instructions live; the `messages` hold the actual exchange.
+
+```python
+SYSTEM = """You are Leafline's support assistant. Leafline is an online plant shop
+based in Dublin that ships to Ireland, the UK, Germany, France and the Netherlands.
+Be warm and concise. Never promise refunds; say a colleague will confirm."""
+
+response = client.messages.create(
+    model="claude-opus-5-5",
+    max_tokens=1024,
+    system=SYSTEM,
+    messages=[{"role": "user", "content": "My pothos has brown tips. Is it too much sun?"}],
+)
+```
+
+The API is **stateless**: it remembers nothing between calls. A conversation is something *you* keep and resend each time:
+
+```python
+history: list[dict] = []
+
+def chat(user_text: str) -> str:
+    history.append({"role": "user", "content": user_text})
+    response = client.messages.create(
+        model="claude-opus-5-5", max_tokens=1024, system=SYSTEM, messages=history,
+    )
+    history.append({"role": "assistant", "content": response.content})   # keep the full blocks
+    return "".join(b.text for b in response.content if b.type == "text")
+
+chat("My order O000123 hasn't arrived.")
+chat("It was the monstera, by the way.")     # the model sees the whole history
+```
+
+Since you resend the history every turn, long conversations get more expensive with each message. Prompt caching (below) and trimming or summarising old turns keep that in check.
+
+## Streaming
+
+A long answer can take several seconds. **Streaming** sends tokens as they're generated, so a user sees text appear immediately instead of waiting for the whole response:
+
+```python
+with client.messages.stream(
+    model="claude-opus-5-5",
+    max_tokens=4096,
+    system=SYSTEM,
+    messages=[{"role": "user", "content": "How do I repot a monstera? Step by step."}],
+) as stream:
+    for text in stream.text_stream:
+        print(text, end="", flush=True)
+    final = stream.get_final_message()       # the complete message, with usage
+
+print("\n", final.usage.output_tokens, "tokens")
+```
+
+Use streaming for anything user-facing, and for any request with a large `max_tokens` (it avoids HTTP timeouts on long generations). How to pass a stream through a FastAPI endpoint to a browser is in [LLM apps in production](/python/llm-apps-in-production).
+
+## Many requests: the async client
+
+Summarising 1,500 tickets one at a time would take a long time. They're independent, so send them concurrently, with a cap so you stay inside your rate limits:
+
+```python
+import asyncio
+import anthropic
+import pandas as pd
+
+aclient = anthropic.AsyncAnthropic()
+
+async def summarise(ticket: str, sem: asyncio.Semaphore) -> str:
+    async with sem:
+        response = await aclient.messages.create(
+            model="claude-opus-5-5",
+            max_tokens=200,
+            output_config={"effort": "low"},       # simple task: think less, answer faster
+            messages=[{"role": "user", "content": f"Summarise in 12 words or fewer:\n\n{ticket}"}],
+        )
+        return "".join(b.text for b in response.content if b.type == "text")
+
+async def summarise_all(tickets: list[str], limit: int = 8) -> list[str]:
+    sem = asyncio.Semaphore(limit)
+    async with asyncio.TaskGroup() as tg:
+        tasks = [tg.create_task(summarise(t, sem)) for t in tickets]
+    return [t.result() for t in tasks]
+
+tickets = pd.read_csv("data/tickets.csv")["message"].head(50).tolist()
+summaries = asyncio.run(summarise_all(tickets))
+```
+
+This is the [asyncio pattern](/python/asyncio-in-practice-taskgroups-cancellation-and-timeouts) from earlier: one shared client, a semaphore for bounded concurrency, a TaskGroup for structure. For work that doesn't need an answer right now, batches (below) are cheaper still.
+
+## Errors, retries and timeouts
+
+The SDK **already retries** connection errors, timeouts, rate limits (429), overload and server errors, twice by default with exponential backoff, honouring the server's `retry-after`. Don't wrap it in your own retry loop; adjust the setting instead:
+
+```python
+client = anthropic.Anthropic(max_retries=4, timeout=60.0)          # client-wide
+client.with_options(timeout=10.0).messages.create(...)              # one call
+```
+
+What's left after retries is a real failure. Catch specific types, most specific first:
+
+```python
+try:
+    response = client.messages.create(...)
+except anthropic.BadRequestError as e:          # 400: our request is wrong; don't retry
+    log.error("bad request: %s", e.message)
+except anthropic.AuthenticationError:            # 401: credentials
+    raise
+except anthropic.RateLimitError:                 # 429 even after retries
+    queue_for_later(ticket)
+except anthropic.APIStatusError as e:            # other HTTP errors
+    log.error("API error %s: %s", e.status_code, e.message)
+except anthropic.APIConnectionError:             # network trouble after retries
+    queue_for_later(ticket)
+```
+
+Then decide what the *feature* does when the model is unavailable: queue the ticket for later, show a "try again" message, or fall back to rules. That's a product decision.
+
+## Tokens and cost
+
+Models read and write **tokens**: chunks of text, roughly 3 to 4 characters of English each, so 1,000 tokens is about 750 words. You pay per token, with output tokens costing several times more than input tokens.
+
+Count before you send (useful for budgeting and for checking a document fits the context window):
+
+```python
+count = client.messages.count_tokens(
+    model="claude-opus-5-5",
+    system=SYSTEM,
+    messages=[{"role": "user", "content": ticket}],
+)
+count.input_tokens
+```
+
+And estimate a job's cost from a sample:
+
+```python
+def cost_usd(usage, input_per_m: float, output_per_m: float) -> float:
+    return usage.input_tokens / 1e6 * input_per_m + usage.output_tokens / 1e6 * output_per_m
+```
+
+Typical list prices at the time of writing (per million tokens, input / output):
+
+| Model | ID | Price | Good for |
+|---|---|---|---|
+| Claude Opus 5.5 | `claude-opus-5-5` | $4 / $20 | Default: hard reasoning, agents, coding, writing |
+| Claude Sonnet 5.5 | `claude-sonnet-5-5` | $2 / $10 | High-volume production work |
+| Claude Haiku 5.5 | `claude-haiku-5-5` | $0.10 / $0.50 | Simple, fast, very high-volume tasks |
+
+Prices change; check the provider's pricing page and the Models API (`client.models.list()`) for current models and context windows.
+
+### Effort: how hard the model thinks
+
+Current Claude models reason before answering. The `effort` setting trades thoroughness against tokens and latency:
+
+```python
+client.messages.create(
+    model="claude-opus-5-5",
+    max_tokens=1024,
+    output_config={"effort": "low"},     # low | medium | high | xhigh | max
+    messages=[...],
+)
+```
+
+Use `low` for simple classification and extraction, `high` or above for difficult reasoning, coding and agents. Measure on your own task: lower effort on a stronger model often beats a weaker model.
+
+<Callout type="note" title="No temperature knob">
+Older tutorials tune `temperature` to make outputs more or less random. Current Claude models don't accept sampling parameters; you steer behaviour with instructions, examples, structured outputs and effort instead. For repeatability, rely on clear instructions and schemas rather than on randomness settings.
+</Callout>
+
+## Prompt caching
+
+If many requests share a long prefix (a big system prompt, a care-guide document, a list of tools), the provider can **cache** it. Cached input tokens cost about a tenth of the normal price and are faster to process.
+
+```python
+response = client.messages.create(
+    model="claude-opus-5-5",
+    max_tokens=1024,
+    system=[{
+        "type": "text",
+        "text": LEAFLINE_POLICIES_AND_CARE_GUIDES,      # thousands of tokens, identical every call
+        "cache_control": {"type": "ephemeral"},        # cache everything up to here (5-minute TTL)
+    }],
+    messages=[{"role": "user", "content": question}],
+)
+response.usage.cache_read_input_tokens       # > 0 on later calls means the cache was used
+```
+
+Caching is a **prefix match**: put stable content first and anything that varies (the user's question, today's date, a request id) after it. A timestamp at the top of your system prompt silently disables caching for everything.
+
+## Batches: half price for work that can wait
+
+Triage of yesterday's tickets doesn't need an answer in two seconds. The **Message Batches API** takes up to 100,000 requests at once, processes them asynchronously (usually within an hour, at most 24), and charges **50% less**:
+
+```python
+from anthropic.types.message_create_params import MessageCreateParamsNonStreaming
+from anthropic.types.messages.batch_create_params import Request
+
+batch = client.messages.batches.create(requests=[
+    Request(
+        custom_id=row.ticket_id,
+        params=MessageCreateParamsNonStreaming(
+            model="claude-opus-5-5",
+            max_tokens=200,
+            messages=[{"role": "user", "content": f"Summarise in 12 words or fewer:\n\n{row.message}"}],
+        ),
+    )
+    for row in tickets_df.itertuples()
+])
+
+# later (poll every minute or so)
+batch = client.messages.batches.retrieve(batch.id)
+if batch.processing_status == "ended":
+    for result in client.messages.batches.results(batch.id):
+        if result.result.type == "succeeded":
+            text = next(b.text for b in result.result.message.content if b.type == "text")
+            save_summary(result.custom_id, text)        # results come back in ANY order
+```
+
+Key results by `custom_id`, never by position.
+
+## A small, reusable wrapper
+
+In a real codebase, wrap the SDK in one module so model choice, defaults, logging and cost tracking live in one place:
+
+```python
+# leafline/llm.py
+import logging
+import time
+import anthropic
+
+log = logging.getLogger(__name__)
+_client = anthropic.Anthropic()
+DEFAULT_MODEL = "claude-opus-5-5"
+
+def complete(prompt: str, *, system: str | None = None, max_tokens: int = 1024,
+             effort: str = "medium", model: str = DEFAULT_MODEL) -> str:
+    start = time.perf_counter()
+    kwargs = {"system": system} if system else {}
+    response = _client.messages.create(
+        model=model,
+        max_tokens=max_tokens,
+        output_config={"effort": effort},
+        messages=[{"role": "user", "content": prompt}],
+        **kwargs,
+    )
+    log.info(
+        "llm call model=%s in=%d out=%d stop=%s ms=%.0f",
+        model, response.usage.input_tokens, response.usage.output_tokens,
+        response.stop_reason, (time.perf_counter() - start) * 1000,
+    )
+    if response.stop_reason == "max_tokens":
+        raise RuntimeError("response truncated; raise max_tokens")
+    return "".join(b.text for b in response.content if b.type == "text")
+```
+
+Notice what's logged: model, token counts, stop reason and latency. Not the prompt text, which may contain customer data.
+
+## Other providers
+
+OpenAI, Google, Mistral and others have SDKs with the same building blocks under different names (`chat.completions` vs `messages`, `system` as a message vs a parameter). Keep provider calls behind a small interface like `complete()` above, and keep your prompts, schemas and evals provider-independent, so comparing or switching models is a configuration change plus an eval run.
+
+<KeyPoints>
+- Create one client and reuse it; credentials come from the environment, never source code.
+- A request is model, max_tokens and messages; a system prompt carries instructions.
+- Responses are lists of typed blocks; always check stop_reason and read usage.
+- The API is stateless: you keep and resend the conversation.
+- Stream anything user-facing or long; use the async client with a semaphore for many requests.
+- The SDK retries transient errors for you; catch typed exceptions and decide the feature's fallback.
+- You pay per token; count tokens, choose the model and effort per task, and measure.
+- Cache long, stable prefixes; use the Batches API for bulk work at half price.
+- Wrap the SDK in one module that logs tokens, latency and stop reasons, without logging customer text.
+</KeyPoints>

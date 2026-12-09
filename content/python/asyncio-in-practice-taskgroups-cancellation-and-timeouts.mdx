@@ -1,0 +1,297 @@
+---
+title: "asyncio in Practice: TaskGroups, Cancellation, Timeouts and Backpressure"
+description: "Writing asyncio code that survives production, using Leafline's supplier stock sync: structured concurrency with TaskGroup and what happens when one task fails, except* for exception groups, gather and when it's still useful, cancellation semantics and why you must re-raise CancelledError, timeouts with asyncio.timeout, limiting concurrency with Semaphore, producer-consumer pipelines with bounded Queues and Queue.shutdown, as_completed, calling blocking code with to_thread, fire-and-forget tasks that vanish, the classic bugs (forgotten await, blocking the loop), testing async code, and debugging live tasks with python -m asyncio ps."
+difficulty: advanced
+tags: [python, asyncio, taskgroup, cancellation, timeout, semaphore, queue, structured concurrency, backpressure]
+---
+
+[Concurrency and asyncio](/python/python-concurrency-and-asyncio) explains how the event loop and coroutines work. This lesson is about using them well: starting many operations at once without losing errors, stopping work cleanly, putting a deadline on everything and not overwhelming the services you call.
+
+The running example: every hour, Leafline syncs stock levels from its suppliers' APIs. There are dozens of suppliers, some slow, some flaky. We want the sync to be fast (run requests concurrently), bounded (don't hammer anyone), and safe (a broken supplier shouldn't hang or crash the whole job silently).
+
+We'll fake the HTTP calls with `asyncio.sleep` so every example here runs as-is; swap in `httpx.AsyncClient` for the real thing (see [HTTP clients and resilient API calls](/python/http-clients-and-resilient-api-calls)).
+
+```python
+import asyncio
+
+class SupplierError(Exception):
+    pass
+
+async def fetch_stock(supplier: str, delay: float, fail: bool = False) -> dict:
+    await asyncio.sleep(delay)          # stands in for a network call
+    if fail:
+        raise SupplierError(f"{supplier} is down")
+    return {"supplier": supplier, "items": 10}
+```
+
+## Structured concurrency with TaskGroup
+
+`asyncio.TaskGroup` (3.11+) runs tasks concurrently and guarantees that **when the `async with` block exits, every task started in it has finished**.
+
+```python
+async def sync_two():
+    async with asyncio.TaskGroup() as tg:
+        a = tg.create_task(fetch_stock("GreenGrow", 0.3))
+        b = tg.create_task(fetch_stock("PotWorld", 0.2))
+    # both are done here
+    print(a.result()["supplier"], b.result()["supplier"])   # GreenGrow PotWorld, after 0.3 s, not 0.5 s
+```
+
+This is called **structured concurrency**: tasks have a clear owner and lifetime, like local variables in a block. You can't accidentally leave a task running in the background after the function that started it has returned.
+
+### When a task fails
+
+If any task raises, the group **cancels all the other tasks**, waits for them to finish, then raises an `ExceptionGroup` containing every failure:
+
+```python
+async def sync_with_failure():
+    try:
+        async with asyncio.TaskGroup() as tg:
+            tg.create_task(fetch_stock("GreenGrow", 1.0))            # cancelled early
+            tg.create_task(fetch_stock("PotWorld", 0.1, fail=True))
+    except* SupplierError as eg:
+        print("failed:", [str(e) for e in eg.exceptions])          # failed: ['PotWorld is down']
+```
+
+`except*` (3.11+) matches exception types *inside* the group. Several `except*` clauses can each handle their own type from the same group.
+
+<Callout type="insight" title="Fail-fast is a choice">
+TaskGroup's behaviour, "one failure cancels the rest", is right when the tasks are parts of one operation (charge the card *and* reserve stock). For independent jobs like syncing separate suppliers, you don't want one broken supplier to cancel the others. Catch errors **inside** each task instead, so the group only sees successes.
+</Callout>
+
+```python
+async def safe_fetch(supplier: str, delay: float, fail: bool = False) -> dict | None:
+    try:
+        return await fetch_stock(supplier, delay, fail)
+    except SupplierError as e:
+        log.warning("skipping %s: %s", supplier, e)
+        return None
+```
+
+## gather: still useful, with care
+
+`asyncio.gather` predates TaskGroup. Its default behaviour is risky: if one awaitable fails, `gather` raises the first exception immediately but **does not cancel the others**, which keep running unobserved. With `return_exceptions=True`, it collects results and exceptions in order instead, which is handy for "try all of these, then look at what happened":
+
+```python
+results = await asyncio.gather(
+    fetch_stock("A", 0.1),
+    fetch_stock("B", 0.1, fail=True),
+    return_exceptions=True,
+)
+[type(r).__name__ for r in results]       # ['dict', 'SupplierError']
+```
+
+Prefer TaskGroup for new code; reach for `gather(..., return_exceptions=True)` when you want every outcome in input order.
+
+## Cancellation
+
+Cancelling a task throws `asyncio.CancelledError` into it at its current `await`. The task can clean up, but it must let the exception continue:
+
+```python
+async def worker():
+    try:
+        await asyncio.sleep(10)
+    except asyncio.CancelledError:
+        print("worker cleaning up")      # close connections, release locks...
+        raise                            # ALWAYS re-raise
+
+task = asyncio.create_task(worker())
+await asyncio.sleep(0.05)
+task.cancel()
+try:
+    await task
+except asyncio.CancelledError:
+    print("cancelled:", task.cancelled())     # cancelled: True
+```
+
+- `CancelledError` inherits from `BaseException`, not `Exception`, so a broad `except Exception:` won't accidentally swallow it. A bare `except:` or `except BaseException:` *will*, and then TaskGroups and timeouts stop working properly.
+- Prefer `try/finally` or `async with` for cleanup; they run on cancellation without you touching `CancelledError` at all.
+- `asyncio.shield(coro)` protects an inner operation from cancellation of the outer task. Use it rarely, for things that must finish once started (like committing a payment record).
+
+## Timeouts on everything
+
+Every network call needs a deadline. Without one, a supplier that accepts the connection and never answers hangs your job forever.
+
+```python
+async def fetch_with_deadline():
+    try:
+        async with asyncio.timeout(0.2):
+            return await fetch_stock("SlowSoil", 1.0)
+    except TimeoutError:
+        print("timed out")
+        return None
+```
+
+`asyncio.timeout()` (3.11+) cancels the work inside the block when the deadline passes and converts that cancellation into a `TimeoutError` at the block's edge. It can wrap several awaits, which gives you a **budget for a whole operation**, not just one call. `asyncio.timeout_at(loop.time() + n)` and `timeout.reschedule()` let you share one deadline across steps.
+
+Set timeouts at two levels: per request (in the HTTP client) and per job (around the whole sync), so even a slow trickle of retries ends eventually.
+
+## Limiting concurrency with a semaphore
+
+Starting 500 requests at once is easy in asyncio, and it's a great way to get rate-limited, run out of sockets or overload a small supplier. A `Semaphore` caps how many run at the same time:
+
+```python
+sem = asyncio.Semaphore(3)
+
+async def limited_fetch(supplier: str) -> dict | None:
+    async with sem:                      # at most 3 inside at once
+        return await safe_fetch(supplier, 0.05)
+
+async with asyncio.TaskGroup() as tg:
+    for s in suppliers:                  # 10 suppliers
+        tg.create_task(limited_fetch(s))
+# measured peak concurrency: 3
+```
+
+Creating a task per item is fine for hundreds of items. For tens of thousands, creating them all up front costs memory; use a fixed pool of workers pulling from a queue instead.
+
+## Pipelines with bounded queues
+
+A **producer-consumer** pipeline separates "find work" from "do work". A bounded queue gives you **backpressure**: when consumers fall behind, `await q.put()` waits, so the producer slows down instead of piling everything into memory.
+
+```python
+async def pipeline(skus: list[str], workers: int = 4):
+    q: asyncio.Queue[str] = asyncio.Queue(maxsize=50)
+
+    async def producer():
+        for sku in skus:
+            await q.put(sku)         # waits when the queue is full
+        q.shutdown()                 # 3.13+: tell consumers no more items are coming
+
+    async def consumer():
+        while True:
+            try:
+                sku = await q.get()
+            except asyncio.QueueShutDown:
+                return               # queue drained and shut down
+            await update_price(sku)
+            q.task_done()
+
+    async with asyncio.TaskGroup() as tg:
+        tg.create_task(producer())
+        for _ in range(workers):
+            tg.create_task(consumer())
+```
+
+<BoxDiagram width={700} height={160} nodes={[
+  {id:"p",label:"producer\nreads SKUs",x:100,y:80,w:140,h:50,tone:"blue"},
+  {id:"q",label:"Queue(maxsize=50)\nput waits when full",x:330,y:80,w:200,h:56,tone:"amber"},
+  {id:"c1",label:"consumer 1",x:580,y:30,w:130,h:36,tone:"green"},
+  {id:"c2",label:"consumer 2",x:580,y:80,w:130,h:36,tone:"green"},
+  {id:"c3",label:"consumer 3, 4",x:580,y:130,w:130,h:36,tone:"green"}
+]} edges={[{from:"p",to:"q"},{from:"q",to:"c1"},{from:"q",to:"c2"},{from:"q",to:"c3"}]} />
+
+Before 3.13 the usual way to stop consumers was a sentinel value (put one `None` per consumer) or cancelling them after `await q.join()`. `Queue.shutdown()` makes it explicit.
+
+## Processing results as they arrive
+
+`asyncio.as_completed` yields awaitables in the order they finish, so you can act on fast results without waiting for slow ones:
+
+```python
+for next_done in asyncio.as_completed([fetch_stock("slow", 0.3), fetch_stock("fast", 0.1)]):
+    result = await next_done
+    print(result["supplier"])        # fast, then slow
+```
+
+## Calling blocking code
+
+Anything that blocks (a synchronous HTTP library, `time.sleep`, reading a big file, a CPU-heavy pandas step) **freezes the whole event loop**: no other task runs until it returns. Move it to a thread:
+
+```python
+def parse_price_file(path: str) -> list[dict]:    # ordinary blocking function
+    ...
+
+rows = await asyncio.to_thread(parse_price_file, "prices.csv")
+```
+
+For CPU-heavy work, threads won't run in parallel on the standard build; use `loop.run_in_executor` with a `ProcessPoolExecutor` (or see [free-threaded Python](/python/free-threaded-python-and-the-jit)).
+
+## The classic bugs
+
+| Bug | Symptom | Fix |
+|---|---|---|
+| Forgot `await` | `RuntimeWarning: coroutine ... was never awaited`; the work never happens | Await it, or create a task |
+| Blocking call in a coroutine | Everything stalls; latency spikes | `asyncio.to_thread`, or an async library |
+| Fire-and-forget `create_task` | The task disappears mid-run, errors are never seen | Keep a reference, or better, use a TaskGroup |
+| Swallowing `CancelledError` | Timeouts and shutdowns hang | Re-raise it; use `finally` for cleanup |
+| No timeouts | Jobs hang forever on one bad server | `asyncio.timeout` plus client timeouts |
+| Unbounded concurrency | Rate limits, socket exhaustion, overloaded dependencies | Semaphore or a worker pool |
+| Sharing one client per request | Slow, no connection reuse | One `httpx.AsyncClient` for the app's lifetime |
+
+The fire-and-forget bug deserves a note: the event loop only keeps a **weak** reference to tasks. If you write `asyncio.create_task(send_email(order))` and don't store the result, the task can be garbage-collected before it finishes. If you truly need background tasks outside a TaskGroup, keep them in a set:
+
+```python
+background: set[asyncio.Task] = set()
+
+def spawn(coro):
+    task = asyncio.create_task(coro)
+    background.add(task)
+    task.add_done_callback(background.discard)
+```
+
+## Testing async code
+
+With pytest, the `pytest-asyncio` or `anyio` plugins let tests be coroutines:
+
+```python
+import pytest
+
+@pytest.mark.asyncio
+async def test_timeout_returns_none():
+    assert await fetch_with_deadline() is None
+```
+
+Make time-based tests fast by injecting small delays, and test the failure paths explicitly: a supplier that errors, one that's slow, one that's cancelled mid-request.
+
+## Debugging live code
+
+- `asyncio.run(main(), debug=True)` (or `PYTHONASYNCIODEBUG=1`) logs slow callbacks that block the loop for more than 100 ms and warns about never-awaited coroutines.
+- In 3.14, `python -m asyncio ps PID` and `python -m asyncio pstree PID` print the tasks of a running process and what each one is awaiting: invaluable for "why is it stuck?".
+- Name your tasks (`tg.create_task(coro, name="sync:GreenGrow")`) so those listings and error messages are readable.
+
+## Putting it together
+
+```python
+async def hourly_sync(suppliers: list[str]) -> dict[str, dict]:
+    sem = asyncio.Semaphore(10)
+    results: dict[str, dict] = {}
+
+    async def one(supplier: str):
+        async with sem:
+            try:
+                async with asyncio.timeout(5):
+                    results[supplier] = await fetch_stock(supplier, 0.1)
+            except (TimeoutError, SupplierError) as e:
+                log.warning("sync failed for %s: %s", supplier, e)
+
+    async with asyncio.timeout(120):                 # budget for the whole job
+        async with asyncio.TaskGroup() as tg:
+            for s in suppliers:
+                tg.create_task(one(s), name=f"sync:{s}")
+    return results
+```
+
+Bounded concurrency, a per-supplier deadline, a whole-job deadline, failures logged but isolated, and no task can outlive the function.
+
+<Interview>
+<QA q="What's the difference between asyncio.gather and TaskGroup?" level="medium">
+TaskGroup gives structured concurrency: when one task fails it cancels the rest, waits for them, and raises an ExceptionGroup with all failures; no task outlives the block. gather by default propagates the first exception without cancelling the other awaitables, which keep running; with return_exceptions=True it returns results and exceptions in order. Prefer TaskGroup; use gather when you want every outcome.
+</QA>
+<QA q="Why must you re-raise CancelledError?" level="medium">
+Cancellation is how TaskGroups, timeouts and shutdown stop tasks. If a task catches CancelledError and carries on, the canceller waits forever or the timeout never fires. Catch it only to clean up, then re-raise; better still, use finally or async with for cleanup.
+</QA>
+<QA q="How do you stop an asyncio program from overwhelming a downstream API?" level="medium">
+Bound concurrency with a Semaphore or a fixed pool of workers reading from a bounded Queue, add timeouts and retries with backoff, and respect rate-limit responses such as 429 with Retry-After. A bounded queue also gives backpressure to producers.
+</QA>
+</Interview>
+
+<KeyPoints>
+- TaskGroup gives structured concurrency: all tasks finish before the block exits, and a failure cancels siblings and raises an ExceptionGroup.
+- Catch errors inside tasks when jobs are independent; handle groups with except*.
+- gather(return_exceptions=True) collects every outcome; plain gather leaves failing siblings running.
+- Cancellation raises CancelledError at an await; clean up and always re-raise.
+- Put deadlines on every call and every job with asyncio.timeout.
+- Limit concurrency with a Semaphore; use bounded Queues for backpressure and Queue.shutdown to finish.
+- Never block the loop: move blocking calls to asyncio.to_thread and CPU work to processes.
+- Keep references to background tasks, name tasks, and use debug mode and python -m asyncio ps to diagnose.
+</KeyPoints>

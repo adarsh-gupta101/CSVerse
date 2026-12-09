@@ -431,10 +431,14 @@ export function BoxDiagram({
           ) : (
             <rect x={n.x - n.w / 2} y={n.y - n.h / 2} width={n.w} height={n.h} rx={n.shape === "pill" ? n.h / 2 : 10} className="d-box" />
           )}
-          <text x={n.x} y={n.y + (n.sub ? -7 : 1) + (n.shape === "db" ? 4 : 0)} textAnchor="middle" dominantBaseline="middle" className="d-text d-bold">
-            {n.label}
-          </text>
-          {n.sub && (
+          {n.label.includes("\n") ? (
+            <MultiLineLabel n={n} />
+          ) : (
+            <text x={n.x} y={n.y + (n.sub ? -7 : 1) + (n.shape === "db" ? 4 : 0)} textAnchor="middle" dominantBaseline="middle" className="d-text d-bold">
+              {n.label}
+            </text>
+          )}
+          {n.sub && !n.label.includes("\n") && (
             <text x={n.x} y={n.y + 11 + (n.shape === "db" ? 4 : 0)} textAnchor="middle" dominantBaseline="middle" className="d-small d-muted">
               {n.sub}
             </text>
@@ -442,6 +446,29 @@ export function BoxDiagram({
         </g>
       ))}
     </Svg>
+  );
+}
+
+/** A node label written with "\n": first line bold, later lines (and any sub) smaller, stacked and centred. */
+function MultiLineLabel({ n }: { n: BNode & { w: number; h: number } }) {
+  const rows = [
+    ...n.label.split("\n").map((t, i) => ({ t, cls: i === 0 ? "d-text d-bold" : "d-small", h: i === 0 ? 17 : 15 })),
+    ...(n.sub ? [{ t: n.sub, cls: "d-small d-muted", h: 15 }] : []),
+  ];
+  const total = rows.reduce((s, r) => s + r.h, 0);
+  let y = n.y - total / 2 + 1 + (n.shape === "db" ? 4 : 0);
+  return (
+    <>
+      {rows.map((r, i) => {
+        const cy = y + r.h / 2;
+        y += r.h;
+        return (
+          <text key={i} x={n.x} y={cy} textAnchor="middle" dominantBaseline="middle" className={r.cls}>
+            {r.t}
+          </text>
+        );
+      })}
+    </>
   );
 }
 
