@@ -202,6 +202,11 @@ export function getPaths(): LearningPath[] {
   return JSON.parse(fs.readFileSync(file, "utf8"));
 }
 
+/** Every lesson a path covers, in order. */
+export function pathLessons(steps: { items: string[] }[]): LessonMeta[] {
+  return steps.flatMap((s) => s.items.map(resolveRef).filter((l): l is LessonMeta => l !== undefined));
+}
+
 /** Plain-text body for the search index. */
 export function plainText(body: string) {
   return body

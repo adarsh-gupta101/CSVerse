@@ -32,8 +32,8 @@ export default function Home() {
         <div className="h2-intro">
           <h1>Learn computer science, from scratch.</h1>
           <p>
-            {siteConfig.name} is free and has {stats.lessons} visual lessons, from data structures to system design,
-            with code in Java, Python and TypeScript.
+            {siteConfig.name} is free: {stats.lessons.toLocaleString()} visual lessons across {stats.tracks} tracks, from
+            data structures to system design, with code in Java, Python and TypeScript.
           </p>
           <div className="h2-search">
             <SearchButton wide />
@@ -44,12 +44,6 @@ export default function Home() {
             <ContinueLearning />
           </div>
         </div>
-        <dl className="h2-stats">
-          <div><dt>Lessons</dt><dd>{stats.lessons.toLocaleString()}</dd></div>
-          <div><dt>Tracks</dt><dd>{stats.tracks}</dd></div>
-          <div><dt>Modules</dt><dd>{stats.modules}</dd></div>
-          <div><dt>Hours</dt><dd>{stats.hours}</dd></div>
-        </dl>
       </section>
 
       <HomeGrid tracks={data} categories={cats} />
