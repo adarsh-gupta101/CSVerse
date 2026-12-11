@@ -1,25 +1,34 @@
 "use client";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import MiniSearch from "minisearch";
 import { CornerDownLeft, FileText, Hash, Search as SearchIcon } from "lucide-react";
-import type { SearchDoc } from "@/app/search-index.json/route";
 
-let indexPromise: Promise<MiniSearch<SearchDoc>> | null = null;
-function loadIndex() {
-  if (!indexPromise)
-    indexPromise = fetch("/search-index.json")
-      .then((r) => r.json())
-      .then((docs: SearchDoc[]) => {
-        const ms = new MiniSearch<SearchDoc>({
-          fields: ["t", "p", "k", "d", "h"],
-          storeFields: ["t", "p", "k", "c", "d"],
-          searchOptions: { boost: { t: 5, p: 2, k: 1.5, d: 1.5 }, prefix: true, fuzzy: 0.15, combineWith: "AND" },
-        });
-        ms.addAll(docs);
-        return ms;
-      });
-  return indexPromise;
+type Hit = { id: string; t: string; p?: string; k: string; c: string; d: string };
+type WorkerMsg = { type: "ready" } | { type: "results"; id: number; hits: Hit[] } | { type: "error"; message: string };
+
+/**
+ * One shared search worker for the whole session (client-side navigations keep it alive).
+ * The index is built inside the worker, so the page never freezes while it loads.
+ */
+let worker: Worker | null = null;
+let workerReady = false;
+const listeners = new Set<(m: WorkerMsg) => void>();
+
+function getWorker() {
+  if (!worker && typeof window !== "undefined") {
+    worker = new Worker(new URL("./search.worker.ts", import.meta.url), { type: "module" });
+    worker.onmessage = (e: MessageEvent<WorkerMsg>) => {
+      if (e.data.type === "ready") workerReady = true;
+      listeners.forEach((l) => l(e.data));
+    };
+    worker.postMessage({ type: "load" });
+  }
+  return worker;
+}
+
+/** Start loading the index in the background so it is usually ready before search is opened. */
+export function preloadSearch() {
+  getWorker();
 }
 
 export function openSearch() {
@@ -30,7 +39,7 @@ export function SearchButton({ wide }: { wide?: boolean }) {
   const [mac, setMac] = useState(true);
   useEffect(() => setMac(/Mac|iPhone|iPad/.test(navigator.platform)), []);
   return (
-    <button type="button" onClick={openSearch} className={wide ? "search-btn search-btn-wide" : "search-btn"} aria-label="Search">
+    <button type="button" onClick={openSearch} onPointerEnter={preloadSearch} onFocus={preloadSearch} className={wide ? "search-btn search-btn-wide" : "search-btn"} aria-label="Search">
       <SearchIcon size={16} />
       <span className="search-btn-text">{wide ? "Search any concept — “TCP handshake”, “sliding window”, “JVM GC”…" : "Search…"}</span>
       <kbd>{mac ? "⌘" : "Ctrl"} K</kbd>
@@ -38,14 +47,13 @@ export function SearchButton({ wide }: { wide?: boolean }) {
   );
 }
 
-type Hit = { id: string; t: string; p?: string; k: string; c: string; d: string };
-
 export function SearchDialog() {
   const [open, setOpen] = useState(false);
   const [q, setQ] = useState("");
   const [hits, setHits] = useState<Hit[]>([]);
   const [sel, setSel] = useState(0);
   const [ready, setReady] = useState(false);
+  const [loadError, setLoadError] = useState(false);
   const input = useRef<HTMLInputElement>(null);
   const list = useRef<HTMLDivElement>(null);
   const router = useRouter();
@@ -69,33 +77,58 @@ export function SearchDialog() {
     };
   }, []);
 
+  // Warm the index in the background once the page is idle (skipped when the user asked to save data).
+  useEffect(() => {
+    const conn = (navigator as Navigator & { connection?: { saveData?: boolean } }).connection;
+    if (conn?.saveData) return;
+    const w = window as Window & { requestIdleCallback?: (cb: () => void, o?: { timeout: number }) => number; cancelIdleCallback?: (h: number) => void };
+    if (w.requestIdleCallback) {
+      const h = w.requestIdleCallback(preloadSearch, { timeout: 4000 });
+      return () => w.cancelIdleCallback?.(h);
+    }
+    const t = setTimeout(preloadSearch, 2000);
+    return () => clearTimeout(t);
+  }, []);
+
+  // Receive results from the worker; ignore answers to queries the user has already typed past.
+  const latest = useRef(0);
+  useEffect(() => {
+    const onMsg = (m: WorkerMsg) => {
+      if (m.type === "ready") setReady(true);
+      else if (m.type === "error") setLoadError(true);
+      else if (m.type === "results" && m.id === latest.current) {
+        setHits(m.hits);
+        setSel(0);
+      }
+    };
+    listeners.add(onMsg);
+    if (workerReady) setReady(true);
+    return () => {
+      listeners.delete(onMsg);
+    };
+  }, []);
+
   useEffect(() => {
     if (!open) return;
     document.body.style.overflow = "hidden";
     setTimeout(() => input.current?.focus(), 10);
-    loadIndex().then(() => setReady(true));
+    setLoadError(false);
+    getWorker()?.postMessage({ type: "load" });
     return () => {
       document.body.style.overflow = "";
     };
   }, [open]);
 
   useEffect(() => {
-    let alive = true;
+    const id = ++latest.current;
     if (!q.trim()) {
       setHits([]);
       return;
     }
-    loadIndex().then((ms) => {
-      if (!alive) return;
-      let res = ms.search(q);
-      if (!res.length) res = ms.search(q, { combineWith: "OR" });
-      setHits(res.slice(0, 40) as unknown as Hit[]);
-      setSel(0);
-    });
-    return () => {
-      alive = false;
-    };
-  }, [q, ready]);
+    // A short debounce: fast typists don't queue a search per keystroke.
+    const t = setTimeout(() => getWorker()?.postMessage({ type: "search", id, q }), 60);
+    return () => clearTimeout(t);
+  }, [q]);
 
   const go = useCallback(
     (h: Hit) => {
@@ -137,7 +170,7 @@ export function SearchDialog() {
               <p>Try: <button onClick={() => setQ("binary search")}>binary search</button> <button onClick={() => setQ("deadlock")}>deadlock</button> <button onClick={() => setQ("garbage collection")}>garbage collection</button> <button onClick={() => setQ("consistent hashing")}>consistent hashing</button> <button onClick={() => setQ("event loop")}>event loop</button></p>
             </div>
           )}
-          {q && !grouped.length && <div className="search-empty">{ready ? `No results for “${q}”.` : "Loading index…"}</div>}
+          {q && !grouped.length && <div className="search-empty">{loadError ? "Search index failed to load. Check your connection and try again." : ready ? `No results for “${q}”.` : "Loading search index…"}</div>}
           {grouped.map((h, i) => (
             <button key={h.id} data-i={i} className="search-hit" data-active={i === sel} onMouseEnter={() => setSel(i)} onClick={() => go(h)}>
               <span className="search-hit-icon" style={{ color: h.c }}>
