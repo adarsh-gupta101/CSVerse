@@ -1,11 +1,16 @@
 import type { Metadata } from "next";
+import { pageMeta } from "@/lib/seo";
 import Link from "next/link";
 import { Briefcase } from "lucide-react";
 import { getAllLessons, getTracks } from "@/lib/content";
 import { Icon } from "@/components/icons";
 import { DoneDot } from "@/components/progress";
 
-export const metadata: Metadata = { title: "Interview prep" };
+export const metadata: Metadata = pageMeta({
+  title: "Interview prep",
+  description: "Interview questions with model answers from every CSverse track: algorithms, system design, operating systems, networks, databases, languages and more.",
+  path: "/interview",
+});
 
 export default function InterviewPage() {
   const lessons = getAllLessons().filter((l) => l.interview);

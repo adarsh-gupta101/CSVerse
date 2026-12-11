@@ -1,11 +1,13 @@
 import type { Metadata } from "next";
+import { pageMeta } from "@/lib/seo";
 import { getPaths, pathLessons } from "@/lib/content";
 import { TrackTile, type HomeTrack } from "@/components/home-grid";
 
-export const metadata: Metadata = {
+export const metadata: Metadata = pageMeta({
   title: "Learning paths",
   description: "Ordered routes through CSverse for a goal: interview prep, backend, frontend and more.",
-};
+  path: "/paths",
+});
 
 export default function PathsPage() {
   const tiles: HomeTrack[] = getPaths().map((p) => {

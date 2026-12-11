@@ -1,3 +1,4 @@
+import type { Metadata } from "next";
 import Link from "next/link";
 import { ArrowRight } from "lucide-react";
 import { siteConfig } from "@/site.config";
@@ -5,6 +6,14 @@ import { CATEGORY_ORDER, getStats, getTrackLessons, getTracks } from "@/lib/cont
 import { SearchButton } from "@/components/search";
 import { ContinueLearning } from "@/components/continue";
 import { HomeGrid, type HomeTrack } from "@/components/home-grid";
+import { pageMeta } from "@/lib/seo";
+
+export const metadata: Metadata = pageMeta({
+  title: `${siteConfig.name} — ${siteConfig.tagline}`,
+  description: siteConfig.description,
+  path: "/",
+  absoluteTitle: true,
+});
 
 export default function Home() {
   const stats = getStats();

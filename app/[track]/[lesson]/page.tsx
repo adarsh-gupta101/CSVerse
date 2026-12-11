@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import { pageMeta } from "@/lib/seo";
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { ArrowLeft, ArrowRight, Briefcase, Clock, Signal } from "lucide-react";
@@ -23,7 +24,7 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
   const l = getLesson(track, lesson);
   const t = getTrack(track);
   if (!l || !t) return {};
-  return { title: `${l.title} — ${t.title}`, description: l.description };
+  return pageMeta({ title: `${l.title} — ${t.title}`, description: l.description, path: l.href, type: "article" });
 }
 
 const DIFF = { beginner: "Beginner", intermediate: "Intermediate", advanced: "Advanced" };

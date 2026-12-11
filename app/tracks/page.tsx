@@ -1,8 +1,13 @@
 import type { Metadata } from "next";
+import { pageMeta } from "@/lib/seo";
 import { CATEGORY_ORDER, getStats, getTracks } from "@/lib/content";
 import { TrackCard } from "@/components/track-card";
 
-export const metadata: Metadata = { title: "All tracks" };
+export const metadata: Metadata = pageMeta({
+  title: "All tracks",
+  description: "Every CSverse track in one place: data structures, algorithms, systems, languages, web and cloud, AI, security, robotics and more, each explained from scratch.",
+  path: "/tracks",
+});
 
 export default function TracksPage() {
   const tracks = getTracks();

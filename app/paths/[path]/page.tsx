@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import { pageMeta } from "@/lib/seo";
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { ArrowLeft } from "lucide-react";
@@ -16,7 +17,7 @@ const find = (slug: string) => getPaths().find((p) => p.slug === slug);
 
 export async function generateMetadata({ params }: Props): Promise<Metadata> {
   const p = find((await params).path);
-  return p ? { title: p.title, description: p.description } : {};
+  return p ? pageMeta({ title: p.title, description: p.description, path: `/paths/${p.slug}` }) : {};
 }
 
 export default async function PathPage({ params }: Props) {

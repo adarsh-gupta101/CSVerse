@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import { pageMeta } from "@/lib/seo";
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { ArrowRight, BookOpen, Clock, Layers } from "lucide-react";
@@ -15,7 +16,7 @@ type Props = { params: Promise<{ track: string }> };
 
 export async function generateMetadata({ params }: Props): Promise<Metadata> {
   const t = getTrack((await params).track);
-  return t ? { title: t.title, description: t.description } : {};
+  return t ? pageMeta({ title: t.title, description: t.description, path: `/${t.slug}` }) : {};
 }
 
 export default async function TrackPage({ params }: Props) {
