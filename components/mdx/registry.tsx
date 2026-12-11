@@ -7,6 +7,7 @@ import { SortingVisualizer } from "@/components/viz/sorting";
 import { BinarySearchViz, TwoPointersViz, SlidingWindowViz, MonotonicStackViz, LinkedListReverseViz } from "@/components/viz/arrays";
 import { GraphTraversalViz, BSTPlayground } from "@/components/viz/graphs";
 import { PipelineViz, CacheSimulator, TcpHandshakeViz, PageReplacementViz, EventLoopViz } from "@/components/viz/systems";
+import { PidViz, ArmViz, DiffDriveViz, KalmanViz, ParticleFilterViz, GridPlannerViz, PurePursuitViz } from "@/components/viz/robotics";
 
 function A({ href = "", ...rest }: ComponentProps<"a">) {
   if (href.startsWith("/") || href.startsWith("#")) return <Link href={href} {...rest} />;
@@ -33,4 +34,5 @@ export const mdxComponents = {
   // interactive
   SortingVisualizer, BinarySearchViz, TwoPointersViz, SlidingWindowViz, MonotonicStackViz, LinkedListReverseViz,
   GraphTraversalViz, BSTPlayground, PipelineViz, CacheSimulator, TcpHandshakeViz, PageReplacementViz, EventLoopViz,
+  PidViz, ArmViz, DiffDriveViz, KalmanViz, ParticleFilterViz, GridPlannerViz, PurePursuitViz,
 };
