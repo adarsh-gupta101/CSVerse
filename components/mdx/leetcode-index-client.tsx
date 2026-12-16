@@ -10,14 +10,14 @@ export type IndexRow = {
   difficulty: "easy" | "medium" | "hard";
   paid: boolean;
   url: string;
-  lessons: { slug: string; title: string }[];
+  lessons: { slug: string; title: string; href: string }[];
 };
 
 type Pattern = { slug: string; title: string; count: number };
 type Sort = "difficulty" | "number" | "patterns";
 const RANK = { easy: 0, medium: 1, hard: 2 } as const;
 
-export function ProblemIndexClient({ rows, patterns }: { rows: IndexRow[]; patterns: Pattern[] }) {
+export function ProblemIndexClient({ rows, patterns, noun = "pattern" }: { rows: IndexRow[]; patterns: Pattern[]; noun?: string }) {
   const [q, setQ] = useState("");
   const [level, setLevel] = useState<"all" | IndexRow["difficulty"]>("all");
   const [pattern, setPattern] = useState("");
@@ -50,8 +50,8 @@ export function ProblemIndexClient({ rows, patterns }: { rows: IndexRow[]; patte
           <Search size={15} />
           <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Problem number or title" aria-label="Search problems" />
         </label>
-        <select value={pattern} onChange={(e) => setPattern(e.target.value)} aria-label="Pattern">
-          <option value="">All patterns</option>
+        <select value={pattern} onChange={(e) => setPattern(e.target.value)} aria-label={noun}>
+          <option value="">All {noun}s</option>
           {patterns.map((p) => (
             <option key={p.slug} value={p.slug}>
               {p.title} ({p.count})
@@ -61,7 +61,7 @@ export function ProblemIndexClient({ rows, patterns }: { rows: IndexRow[]; patte
         <select value={sort} onChange={(e) => setSort(e.target.value as Sort)} aria-label="Sort">
           <option value="difficulty">Sort: easy → hard</option>
           <option value="number">Sort: problem number</option>
-          <option value="patterns">Sort: most patterns</option>
+          <option value="patterns">Sort: most {noun}s</option>
         </select>
       </div>
       <div className="lc-index-controls">
@@ -89,7 +89,7 @@ export function ProblemIndexClient({ rows, patterns }: { rows: IndexRow[]; patte
               </a>
               <span className="lc-meta">
                 {r.lessons.map((l) => (
-                  <Link key={l.slug} href={`/patterns/${l.slug}`} className="lc-group lc-link">
+                  <Link key={l.slug} href={l.href} className="lc-group lc-link">
                     {l.title}
                   </Link>
                 ))}

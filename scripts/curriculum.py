@@ -17,15 +17,15 @@ track("foundations", "CS Foundations", "How computers really work — bits, enco
 ])
 
 track("dsa", "Data Structures", "Arrays to tries — how data is laid out, and what each structure is fast at.",
-  "Every data structure you need, from arrays to segment trees: how it is laid out in memory, what each operation costs, when to use it, and implementations in Java, Python and TypeScript.",
+  "Every data structure you need, from arrays to segment trees: how it is laid out in memory, what each operation costs, when to use it, and implementations in Java, Python and TypeScript. Each lesson links every related LeetCode problem, grouped by difficulty.",
   "boxes", "#6366f1", "Core CS", 2, [
-  ("Linear Structures", ["arrays", "strings", "linked-lists", "stacks", "queues-and-deques"]),
+  ("Linear Structures", ["arrays", "strings", "matrices-and-grids", "linked-lists", "stacks", "queues-and-deques", "monotonic-stacks-and-queues"]),
   ("Hashing", ["hash-tables", "hash-table-variants-and-collision-strategies"]),
   ("Trees", ["trees", "binary-search-trees", "balanced-trees", "heaps", "tries"]),
   ("Graphs & Sets", ["graphs", "union-find"]),
-  ("Advanced", ["segment-and-fenwick-trees", "probabilistic-structures", "skip-lists", "lru-cache", "lfu-cache-and-eviction-policies"]),
+  ("Advanced", ["segment-and-fenwick-trees", "sparse-tables-and-sqrt-decomposition", "bitsets-and-bit-arrays", "probabilistic-structures", "skip-lists", "lru-cache", "lfu-cache-and-eviction-policies"]),
   ("Specialised Structures", ["advanced-heaps-and-priority-queues", "interval-trees-and-range-structures", "suffix-arrays-and-suffix-structures", "spatial-indexes-kd-trees-quadtrees-rtrees", "persistent-and-immutable-data-structures", "text-editor-structures-ropes-gap-buffers-piece-tables"]),
-  ("Putting It Together", ["choosing-the-right-data-structure", "data-structures-interview-questions"]),
+  ("Putting It Together", ["choosing-the-right-data-structure", "data-structure-design-problems", "data-structures-interview-questions", "data-structures-leetcode-problem-index"]),
   ("Last-Minute Cheat Sheets", ["dsa-cheatsheet-complexity-and-constraints", "dsa-cheatsheet-pattern-recognition", "dsa-cheatsheet-code-templates", "dsa-cheatsheet-trees-graphs-and-dp", "dsa-last-minute-interview-guide"]),
 ])
 
