@@ -12,6 +12,7 @@ type LessonList = { title: string; track: string; problems: [number, string, str
 const TRACKS: Record<string, { noun: string; index: string }> = {
   patterns: { noun: "pattern", index: "leetcode-problem-index" },
   dsa: { noun: "data structure", index: "data-structures-leetcode-problem-index" },
+  algorithms: { noun: "topic", index: "algorithms-leetcode-problem-index" },
 };
 const trackOf = (t: string) => TRACKS[t] ?? TRACKS.patterns;
 /** Lesson keys are "slug" in the patterns track and "track/slug" elsewhere. */

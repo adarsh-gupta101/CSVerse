@@ -30,17 +30,18 @@ track("dsa", "Data Structures", "Arrays to tries — how data is laid out, and w
 ])
 
 track("algorithms", "Algorithms", "Complexity, sorting, searching, greedy, DP, graphs, strings and math.",
-  "How to reason about efficiency and the core algorithmic techniques — divide & conquer, greedy, dynamic programming, backtracking — plus the classic graph, string and number-theory algorithms.",
+  "How to reason about efficiency and the core algorithmic techniques — divide & conquer, greedy, dynamic programming, backtracking — plus the classic graph, string, number-theory and geometry algorithms. Every lesson links its LeetCode problems, grouped by difficulty.",
   "workflow", "#8b5cf6", "Core CS", 3, [
   ("Analysis", ["complexity-analysis", "recursion"]),
-  ("Sorting & Searching", ["sorting", "linear-time-sorting", "searching"]),
-  ("Techniques", ["divide-and-conquer", "greedy", "dynamic-programming", "dp-classics", "backtracking"]),
+  ("Sorting & Searching", ["sorting", "linear-time-sorting", "searching", "sweep-line-and-interval-algorithms"]),
+  ("Techniques", ["divide-and-conquer", "greedy", "dynamic-programming", "dp-classics", "backtracking", "randomized-algorithms"]),
   ("Graph Algorithms", ["graph-traversal", "shortest-paths", "minimum-spanning-trees", "topological-sort-and-scc", "network-flow"]),
-  ("Strings, Bits & Math", ["string-algorithms", "bit-manipulation", "number-theory"]),
+  ("Strings, Bits & Math", ["string-algorithms", "bit-manipulation", "number-theory", "computational-geometry", "game-theory-and-minimax"]),
   ("Dynamic Programming Handbook", ["dp-handbook-foundations-and-javascript-mechanics", "dp-handbook-linear-and-kadane-patterns", "dp-handbook-knapsack-patterns", "dp-handbook-lis-patterns", "dp-handbook-grid-patterns", "dp-handbook-string-and-palindrome-patterns", "dp-handbook-interval-and-state-machine-patterns", "dp-handbook-tree-bitmask-and-digit-patterns", "dp-handbook-probability-counting-and-graph-patterns", "dp-handbook-optimization-techniques", "dp-handbook-recognition-debugging-and-interview-playbook"]),
   ("Greedy Handbook", ["greedy-handbook-theory-and-toolkit", "greedy-handbook-sort-pair-and-interval-patterns", "greedy-handbook-heap-and-regret-patterns", "greedy-handbook-scan-stack-and-counting-patterns", "greedy-handbook-strings-bits-games-and-construction", "greedy-handbook-comparators-and-tree-greedy", "greedy-handbook-graph-greedy-and-classical-canon", "greedy-handbook-hybrids-and-failure-gallery", "greedy-handbook-interview-playbook-and-drills"]),
   ("Trees & Graphs Handbook", ["tree-patterns-handbook", "graph-traversal-patterns-handbook", "weighted-graph-and-connectivity-patterns-handbook"]),
   ("Core Pattern Handbooks", ["arrays-hashing-and-prefix-sum-handbook", "two-pointers-handbook", "sliding-window-handbook", "binary-search-handbook", "stack-and-monotonic-stack-handbook", "linked-lists-handbook", "heaps-and-top-k-handbook", "backtracking-handbook", "trie-and-string-matching-handbook", "bit-manipulation-and-math-handbook", "range-query-structures-handbook"]),
+  ("Practice", ["algorithms-leetcode-problem-index"]),
 ])
 
 track("patterns", "Coding Patterns", "The 60+ patterns behind nearly every coding-interview question, with 1,250 linked LeetCode problems.",

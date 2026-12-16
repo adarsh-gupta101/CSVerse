@@ -86,6 +86,9 @@ def main():
                 includes.setdefault(lesson, True)
                 continue
             parts = [p.strip() for p in line.split("|")]
+            if len(parts) > 5:
+                errors.append(f"{where}: too many '|' fields (a note may not contain '|'): {line}")
+                continue
             if len(parts) < 3 or not parts[0].isdigit():
                 errors.append(f"{where}: cannot parse: {line}")
                 continue
