@@ -43,18 +43,18 @@ track("algorithms", "Algorithms", "Complexity, sorting, searching, greedy, DP, g
   ("Core Pattern Handbooks", ["arrays-hashing-and-prefix-sum-handbook", "two-pointers-handbook", "sliding-window-handbook", "binary-search-handbook", "stack-and-monotonic-stack-handbook", "linked-lists-handbook", "heaps-and-top-k-handbook", "backtracking-handbook", "trie-and-string-matching-handbook", "bit-manipulation-and-math-handbook", "range-query-structures-handbook"]),
 ])
 
-track("patterns", "Coding Patterns", "The 20+ patterns behind nearly every coding-interview question.",
-  "Most coding-interview questions are variations of a small set of patterns. Learn to recognise each one, a reusable template in Java, Python and TypeScript, worked examples, and a curated practice list.",
+track("patterns", "Coding Patterns", "The 60+ patterns behind nearly every coding-interview question, with 1,250 linked LeetCode problems.",
+  "Most coding-interview questions are variations of a small set of patterns. Learn to recognise each one, a reusable template in Java, Python and TypeScript, worked examples, and a complete list of LeetCode problems for every pattern, grouped into easy, medium and hard, plus a searchable index of all of them.",
   "puzzle", "#f97316", "Interview Prep", 4, [
-  ("Start Here", ["how-to-recognize-patterns", "pattern-cheat-sheet"]),
-  ("Array & String Patterns", ["two-pointers", "fast-and-slow-pointers", "sliding-window", "prefix-sum", "merge-intervals", "cyclic-sort", "monotonic-stack", "monotonic-deque", "modified-binary-search", "binary-search-on-answer", "line-sweep", "matrix-traversal", "string-and-palindrome-patterns", "math-and-geometry-patterns"]),
-  ("Array Technique Variations", ["hashing-and-frequency-patterns", "sorting-and-partition-patterns", "sliding-window-advanced-variants", "array-invariants-kadane-and-voting-patterns", "stack-parsing-and-expression-patterns", "simulation-and-implementation-patterns"]),
+  ("Start Here", ["how-to-recognize-patterns", "pattern-cheat-sheet", "leetcode-problem-index"]),
+  ("Array & String Patterns", ["two-pointers", "fast-and-slow-pointers", "sliding-window", "prefix-sum", "merge-intervals", "cyclic-sort", "monotonic-stack", "monotonic-deque", "modified-binary-search", "binary-search-on-answer", "binary-search-for-kth-smallest", "line-sweep", "matrix-traversal", "string-and-palindrome-patterns", "math-and-geometry-patterns"]),
+  ("Array Technique Variations", ["hashing-and-frequency-patterns", "sorting-and-partition-patterns", "sliding-window-advanced-variants", "array-invariants-kadane-and-voting-patterns", "contribution-technique-and-subarray-counting", "stack-parsing-and-expression-patterns", "simulation-and-implementation-patterns"]),
   ("Linked List Patterns", ["in-place-linked-list-reversal", "linked-list-patterns-beyond-reversal"]),
   ("Tree & Graph Patterns", ["tree-bfs", "tree-dfs", "graph-patterns", "topological-sort", "union-find-pattern", "trie-pattern", "shortest-path-pattern", "tree-construction-and-bst-patterns"]),
   ("Advanced Tree & Graph Variations", ["graph-search-variations", "graph-cycles-bipartite-and-connectivity", "advanced-shortest-path-and-mst-variants", "tree-lca-diameter-and-path-patterns", "union-find-advanced-variants"]),
   ("Heap Patterns", ["two-heaps", "top-k-elements", "k-way-merge", "heap-scheduling-and-greedy-heap-patterns"]),
   ("Search Space Patterns", ["subsets-and-backtracking", "backtracking-permutations-and-constraints", "bitwise-xor", "greedy-pattern", "greedy-variations-and-exchange-arguments", "bit-manipulation-patterns", "divide-and-conquer-patterns", "game-theory-and-minimax-patterns"]),
-  ("Math, Ranges & Strings", ["number-theory-and-combinatorics-patterns", "range-query-and-offline-patterns", "string-matching-kmp-z-and-automata-patterns"]),
+  ("Math, Ranges & Strings", ["number-theory-and-combinatorics-patterns", "range-query-and-offline-patterns", "ordered-set-and-sorted-container-patterns", "string-matching-kmp-z-and-automata-patterns"]),
   ("Design & Randomisation", ["design-data-structure-patterns", "sampling-and-randomization", "concurrency-interview-problems"]),
   ("Dynamic Programming Patterns", ["knapsack-dp", "dp-on-sequences", "dp-on-grids-and-intervals", "bitmask-dp", "dp-on-trees-and-state-machines", "dp-subsequence-partition-and-decision-patterns", "dp-string-matching-and-edit-patterns", "dp-optimization-techniques"]),
 ])

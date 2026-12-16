@@ -2,6 +2,7 @@ import Link from "next/link";
 import type { ComponentProps } from "react";
 import { Pre, CodeTabs, Tabs } from "./code";
 import { Callout, QA, Interview, KeyPoints, BigO, Steps, Cards, Card, Compare, Figure, Problems, Definition, WhenToUse } from "./blocks";
+import { LeetCodeProblems, LeetCodeIndex, LeetCodeStats } from "./leetcode";
 import * as D from "@/components/diagrams";
 import { SortingVisualizer } from "@/components/viz/sorting";
 import { BinarySearchViz, TwoPointersViz, SlidingWindowViz, MonotonicStackViz, LinkedListReverseViz } from "@/components/viz/arrays";
@@ -28,6 +29,7 @@ export const mdxComponents = {
   table: Table,
   // blocks
   Callout, QA, Interview, KeyPoints, BigO, Steps, Cards, Card, Compare, Figure, Problems, Definition, WhenToUse,
+  LeetCodeProblems, LeetCodeIndex, LeetCodeStats,
   CodeTabs, Tabs,
   // diagrams
   ...D,
