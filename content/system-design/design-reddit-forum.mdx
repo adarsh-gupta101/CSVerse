@@ -1,0 +1,448 @@
+---
+title: "Case Study: Reddit-Style Forum"
+description: "Design a Reddit-like community forum: requirements and estimates, subreddits, posts and nested comments, storing comment trees with adjacency lists, materialised paths and closure tables, vote storage and counting with sharded counters, hot, best (Wilson score), top and controversial ranking, precomputed subreddit and home feeds, heavy caching of listings and comment trees, moderation tools, spam and vote-manipulation detection, failure handling and trade-offs."
+difficulty: advanced
+tags: [system design interview, reddit, forum, nested comments, voting, ranking, hot algorithm, caching, moderation, case study]
+---
+
+A forum like Reddit is a collection of communities (**subreddits**) where users submit posts, discuss them in **deeply nested comment threads**, and **vote** to decide what rises. The read-to-write ratio is extreme, a single viral thread can collect hundreds of thousands of comments, and ranking must balance popularity against freshness. Spam and vote manipulation are constant.
+
+This case study is about the storage of trees and votes, ranking formulas, feed generation and caching. For the general timeline problem see the [news feed case study](/system-design/design-news-feed).
+
+## 1. Requirements
+
+**Functional**
+
+- Users create and join subreddits; each has moderators, rules and settings.
+- Submit posts (text, link, image, video) to a subreddit.
+- Comment on posts and reply to comments, nested to arbitrary depth.
+- Upvote and downvote posts and comments; one vote per user per item; change or remove a vote.
+- Listings: a subreddit sorted by **hot**, **new**, **top** (hour, day, week, all time), **rising** and **controversial**; comments sorted by **best**, top, new, controversial.
+- Home feed combining a user's subscribed subreddits; a popular feed across all of them.
+- Karma per user; moderation (remove, lock, ban, automod rules); reporting.
+
+**Non-functional**
+
+- Read latency under ~200 ms for listings and first page of comments.
+- **Vote counts eventually consistent** within seconds; a user's own vote must show immediately.
+- Highly available for reads; it is acceptable to temporarily disable voting or posting under extreme load.
+- Handle viral spikes: a front-page post can get millions of views per hour.
+
+## 2. Back-of-the-envelope estimates
+
+| Quantity | Assumption | Result |
+|---|---|---|
+| Daily active users | 100 M | |
+| Page views | 20 per user/day | **2 B/day** ≈ 23k/s average, ~70k/s peak |
+| New posts | ~1.5 M/day | ~17/s |
+| New comments | ~10 M/day | ~115/s average, bursts much higher |
+| Votes | ~100 M/day | ~1.2k/s average, ~10k/s peak |
+| Subreddits | ~3 M total, ~100k active | |
+| Storage: comments | 10 M/day × 1 KB | ~10 GB/day, ~3.6 TB/year |
+| Storage: votes | 100 M/day × ~30 bytes | ~3 GB/day; billions of rows over years |
+
+Writes are modest. **Reads dominate**, roughly 100:1, and they concentrate on a small set of hot listings and threads. That makes caching the main design lever, and it means expensive ranking work should happen on write or in the background, not on every read.
+
+## 3. API design
+
+```http
+GET  /r/{sub}/hot?after=t3_abc&limit=25
+GET  /r/{sub}/top?t=week&after=...
+GET  /r/{sub}/new
+GET  /                                   -> home feed for the logged-in user
+GET  /comments/{postId}?sort=best&limit=200&depth=8
+GET  /morechildren?postId=...&children=t1_x,t1_y     -> load collapsed branches
+
+POST /api/submit        { sub, title, kind, url|text, idempotencyKey }
+POST /api/comment       { parentId, text }            -> parent is a post or comment
+POST /api/vote          { id, dir: 1 | 0 | -1 }
+POST /api/report        { id, reason }
+POST /api/mod/remove    { id, reason }
+```
+
+- Listing pagination uses an **opaque cursor** (`after` = last item id in the precomputed list) instead of offsets, so lists can change between pages without duplicates.
+- Vote has three states: up, none, down. It is **idempotent**: sending `dir=1` twice leaves one upvote.
+- Comments load as a **truncated tree**: the top-ranked comments to a limited depth and breadth, with "load more" stubs for the rest.
+
+## 4. Data model
+
+| Table | Key | Important fields |
+|---|---|---|
+| `subreddits` | subId | name, rules, settings, subscriberCount, nsfw |
+| `subscriptions` | userId, subId | joinedAt (plus reverse table `subId → userId` for counts) |
+| `posts` | postId | subId, authorId, title, body/url, createdAt, score, ups, downs, commentCount, removed, locked |
+| `comments` | commentId | postId, parentId, authorId, body, createdAt, depth, path, score, ups, downs, removed |
+| `votes` | (userId, itemId) | dir, updatedAt |
+| `users` | userId | name, karma, createdAt, flags |
+| `mod_actions` | subId, ts | modId, action, target, reason |
+
+Reddit historically stored most objects in PostgreSQL using a generic "thing" and "data" schema (entity table plus key-value attributes), with heavy caching in memcached and precomputed listings, and later moved parts to Cassandra. The design below uses clearer tables but keeps the same principles: **simple primary-key access to objects, precomputed listings, caches everywhere**.
+
+IDs are 64-bit and time-ordered (Snowflake-style, see [unique ID generation](/system-design/unique-id-generation)), rendered in base-36 with a type prefix (`t3_` for posts, `t1_` for comments). Time ordering makes "new" sorting trivial.
+
+## 5. High-level architecture
+
+<BoxDiagram width={900} height={420} nodes={[
+  {id:"u",label:"Clients",x:80,y:200,w:110,tone:"slate"},
+  {id:"cdn",label:"CDN",sub:"logged-out pages, media",x:230,y:80,w:150,tone:"cyan"},
+  {id:"api",label:"API / web tier",x:230,y:200,w:150,tone:"blue"},
+  {id:"cache",label:"Cache cluster",sub:"listings, trees, objects",x:440,y:80,w:180,tone:"cyan"},
+  {id:"svc",label:"Services",sub:"posts, comments, votes",x:440,y:200,w:180,tone:"blue"},
+  {id:"db",label:"Postgres shards",sub:"posts, comments",x:440,y:320,w:180,tone:"green",shape:"db"},
+  {id:"vdb",label:"Votes store",sub:"Cassandra",x:660,y:320,w:150,tone:"green",shape:"db"},
+  {id:"q",label:"Event queue",sub:"Kafka",x:660,y:200,w:150,tone:"amber"},
+  {id:"w",label:"Workers",sub:"rank, listings, counts",x:840,y:200,w:120,tone:"violet"},
+  {id:"spam",label:"Anti-spam / automod",x:840,y:80,w:120,tone:"rose"},
+  {id:"search",label:"Search",x:840,y:320,w:120,tone:"blue"}
+]} edges={[
+  {from:"u",to:"cdn"},{from:"u",to:"api"},{from:"api",to:"cache"},{from:"api",to:"svc"},{from:"svc",to:"db"},{from:"svc",to:"vdb"},
+  {from:"svc",to:"q"},{from:"q",to:"w"},{from:"w",to:"cache",label:"update listings"},{from:"q",to:"spam",dashed:true},{from:"q",to:"search",dashed:true}
+]} />
+
+- Logged-out traffic (a large share) is served largely from the **CDN** with short TTLs, since every logged-out user sees the same page.
+- Logged-in reads go to the API tier, which assembles pages from **cached listings** (lists of ids) and **cached objects**, plus the user's own votes.
+- Writes go to services that persist to the database and emit events; **workers** consume events to update scores, listings, counters, search and spam models.
+
+## 6. Storing nested comments
+
+A thread is a tree: the post is the root, each comment has a parent. The main queries are "load the whole thread for a post, sorted" and "load the subtree under comment X".
+
+| Approach | Storage | Read a subtree | Insert | Notes |
+|---|---|---|---|---|
+| **Adjacency list** | `parentId` column | Recursive query (`WITH RECURSIVE`) or load all by `postId` and build in memory | O(1) | Simplest; works well when you load whole threads by postId |
+| **Materialised path** | `path = '0001.0007.0003'` | `WHERE path LIKE '0001.0007.%'` with an index | O(1), compute from parent path | Fast subtree reads, depth from path length; moving subtrees is costly (rare here) |
+| **Closure table** | separate table of all (ancestor, descendant, depth) pairs | Join on ancestor | O(depth) rows per insert | Flexible queries; storage grows with depth |
+| **Nested sets** | left/right numbers | Range query | O(n) renumbering | Bad for write-heavy trees |
+
+A practical design combines two of these:
+
+- Store `postId`, `parentId` and a **materialised path** on each comment.
+- To render a thread, load all comment ids for the post (`WHERE postId = ?`) with their parent ids and scores, which for most threads is a few hundred rows, build the tree in memory, sort siblings, and truncate.
+- For giant threads (100k comments), do not load everything. Keep a **precomputed, sorted tree structure** per post in the cache (Reddit called this the comment tree: a mapping of parent id to sorted child ids, per sort order), updated incrementally by workers when comments arrive or scores change. The API reads the structure, picks the top N branches to the requested depth, then fetches only those comment bodies.
+
+Comment bodies are fetched by id from cache with a database fallback. The tree structure is small (ids and scores), so even a 100k-comment thread's tree fits in a few MB.
+
+## 7. Voting
+
+Voting is the highest-volume write and the most abused feature.
+
+**Write path.**
+
+<Steps>
+
+1. `POST /api/vote {id, dir}`: check rate limits, account age and that the item is not archived or locked.
+2. Upsert into `votes` keyed by `(userId, itemId)` and read the **previous direction**. The delta to the score is `dir − previousDir` (changing a downvote to an upvote is +2).
+3. Return immediately; the client shows the new vote and an optimistically adjusted score.
+4. Publish a `vote` event `{itemId, delta, userId, ts}` to the queue, partitioned by `itemId`.
+5. A worker aggregates deltas per item over short windows (for example one second) and applies them to the item's `ups`/`downs`, recomputes its ranking scores and updates affected listings.
+
+</Steps>
+
+**Why queue votes?** A viral post can receive thousands of votes per second. Updating one row thousands of times per second creates lock contention on that row. Batching deltas per item turns 1,000 updates into one. Partitioning by `itemId` means a single worker owns an item's counter, so there is no write contention.
+
+**Showing your own votes.** Listing pages need to show which items the current user voted on. The client asks for votes for the 25 visible ids: a batched lookup on `votes` by `(userId, itemId)` in a store that handles key lookups well, such as Cassandra. Logged-out pages skip this entirely.
+
+**Vote fuzzing.** Reddit shows slightly fuzzed counts to make it harder for spammers to tell whether their votes are being counted. The true score is used for ranking.
+
+## 8. Ranking algorithms
+
+Different sorts answer different questions. All of them should be computed on write (when votes or comments change), not on read.
+
+### Hot (posts)
+
+Hot balances score against age. The classic Reddit formula (from its open-source code) is:
+
+```text
+s     = ups − downs
+order = log10( max(|s|, 1) )
+sign  = 1 if s > 0, −1 if s < 0, 0 otherwise
+seconds = createdAt − 1134028003          (seconds since a fixed epoch in Dec 2005)
+hot   = round( sign × order + seconds / 45000, 7 )
+```
+
+- The **log** means the first 10 votes count as much as the next 90: early votes matter a lot, later ones less.
+- **Time** adds a constant amount: every 45,000 seconds (12.5 hours) of newer age is worth 10× the votes. A new post with 10 votes ties with a 12.5-hour-old post with 100 votes.
+- Because time is added rather than decaying, the hot score of a post **never changes unless its votes change**. That is the key engineering property: scores are stable and can be stored and indexed, and listings only need updating when votes arrive.
+
+### Best (comments): Wilson score lower bound
+
+Sorting comments by raw score favours early comments; sorting by ratio favours a comment with 1 upvote and 0 downvotes (100%) over one with 950 up and 50 down (95%). **Best** uses the lower bound of the Wilson score confidence interval for the true upvote fraction:
+
+```text
+n = ups + downs,  p = ups / n,  z = 1.281551565545 (80% confidence)
+
+best = ( p + z²/(2n) − z × sqrt( (p(1−p) + z²/(4n)) / n ) ) / (1 + z²/n)
+```
+
+With few votes the lower bound is low (we are not confident), and it rises as evidence accumulates. 950/50 beats 1/0.
+
+### Top, controversial, rising
+
+- **Top (time window):** score within a window. Maintain a sorted set per subreddit per window (hour, day, week, month, year, all), add items when created and update scores on votes, and expire items from short windows as they age.
+- **Controversial:** many votes with a balanced split. One formulation: `magnitude = ups + downs`, `balance = min(ups, downs) / max(ups, downs)`, `controversy = magnitude ^ balance`.
+- **Rising:** recent posts whose vote velocity is high relative to their age, computed by workers over a sliding window.
+
+<CodeTabs>
+
+```javascript title="Node.js"
+const EPOCH = 1134028003; // seconds, December 2005
+
+function hot(ups, downs, createdAtSec) {
+  const s = ups - downs;
+  const order = Math.log10(Math.max(Math.abs(s), 1));
+  const sign = s > 0 ? 1 : s < 0 ? -1 : 0;
+  const seconds = createdAtSec - EPOCH;
+  return Number((sign * order + seconds / 45000).toFixed(7));
+}
+
+function wilsonBest(ups, downs, z = 1.281551565545) {
+  const n = ups + downs;
+  if (n === 0) return 0;
+  const p = ups / n;
+  const left = p + (z * z) / (2 * n);
+  const right = z * Math.sqrt((p * (1 - p) + (z * z) / (4 * n)) / n);
+  return (left - right) / (1 + (z * z) / n);
+}
+
+function controversy(ups, downs) {
+  if (ups <= 0 || downs <= 0) return 0;
+  const magnitude = ups + downs;
+  const balance = ups > downs ? downs / ups : ups / downs;
+  return magnitude ** balance;
+}
+
+module.exports = { hot, wilsonBest, controversy };
+```
+
+```java title="Spring Boot"
+@Component
+public class Ranking {
+  private static final long EPOCH = 1134028003L;
+  private static final double Z = 1.281551565545;
+
+  public double hot(long ups, long downs, long createdAtSec) {
+    long s = ups - downs;
+    double order = Math.log10(Math.max(Math.abs(s), 1));
+    int sign = Long.signum(s);
+    double seconds = createdAtSec - EPOCH;
+    return Math.round((sign * order + seconds / 45000.0) * 1e7) / 1e7;
+  }
+
+  public double wilsonBest(long ups, long downs) {
+    long n = ups + downs;
+    if (n == 0) return 0;
+    double p = (double) ups / n;
+    double left = p + Z * Z / (2.0 * n);
+    double right = Z * Math.sqrt((p * (1 - p) + Z * Z / (4.0 * n)) / n);
+    return (left - right) / (1 + Z * Z / n);
+  }
+
+  public double controversy(long ups, long downs) {
+    if (ups <= 0 || downs <= 0) return 0;
+    double magnitude = ups + downs;
+    double balance = ups > downs ? (double) downs / ups : (double) ups / downs;
+    return Math.pow(magnitude, balance);
+  }
+}
+```
+
+```go title="Go"
+package ranking
+
+import "math"
+
+const epoch = 1134028003
+const z = 1.281551565545
+
+func Hot(ups, downs, createdAtSec int64) float64 {
+	s := ups - downs
+	order := math.Log10(math.Max(math.Abs(float64(s)), 1))
+	sign := 0.0
+	if s > 0 {
+		sign = 1
+	} else if s < 0 {
+		sign = -1
+	}
+	seconds := float64(createdAtSec - epoch)
+	return math.Round((sign*order+seconds/45000)*1e7) / 1e7
+}
+
+func WilsonBest(ups, downs int64) float64 {
+	n := float64(ups + downs)
+	if n == 0 {
+		return 0
+	}
+	p := float64(ups) / n
+	left := p + z*z/(2*n)
+	right := z * math.Sqrt((p*(1-p)+z*z/(4*n))/n)
+	return (left - right) / (1 + z*z/n)
+}
+
+func Controversy(ups, downs int64) float64 {
+	if ups <= 0 || downs <= 0 {
+		return 0
+	}
+	magnitude := float64(ups + downs)
+	balance := float64(downs) / float64(ups)
+	if downs > ups {
+		balance = float64(ups) / float64(downs)
+	}
+	return math.Pow(magnitude, balance)
+}
+```
+
+```python title="Python"
+import math
+
+EPOCH = 1134028003
+Z = 1.281551565545
+
+def hot(ups: int, downs: int, created_at_sec: int) -> float:
+    s = ups - downs
+    order = math.log10(max(abs(s), 1))
+    sign = 1 if s > 0 else -1 if s < 0 else 0
+    seconds = created_at_sec - EPOCH
+    return round(sign * order + seconds / 45000, 7)
+
+def wilson_best(ups: int, downs: int) -> float:
+    n = ups + downs
+    if n == 0:
+        return 0.0
+    p = ups / n
+    left = p + Z * Z / (2 * n)
+    right = Z * math.sqrt((p * (1 - p) + Z * Z / (4 * n)) / n)
+    return (left - right) / (1 + Z * Z / n)
+
+def controversy(ups: int, downs: int) -> float:
+    if ups <= 0 or downs <= 0:
+        return 0.0
+    magnitude = ups + downs
+    balance = downs / ups if ups > downs else ups / downs
+    return magnitude ** balance
+```
+
+</CodeTabs>
+
+## 9. Subreddit listings
+
+A listing is an ordered list of post ids for `(subreddit, sort, timeWindow)`.
+
+- Stored as a **sorted set** in Redis (score = hot value, member = postId), or as a precomputed list in a cache, truncated to the top ~1,000 items. Nobody pages past 1,000.
+- On new post: add to `new`, `hot`, and the `top` windows.
+- On vote batch for a post: recompute hot, top and controversial scores and update the post's entry in each sorted set (`ZADD` with the new score). The set re-sorts itself.
+- Removed or spam posts are removed from listings immediately by moderation events.
+- If a listing is missing from cache (cold subreddit), rebuild it from the database with a query like `SELECT id FROM posts WHERE subId = ? AND createdAt > now() − 7 days ORDER BY hot DESC LIMIT 1000`, which needs an index on `(subId, hot)`. Old posts can be ignored for hot because they cannot catch up.
+
+Reading a listing page is then: `ZREVRANGE` for 25 ids after the cursor → multi-get post objects from cache → multi-get the user's votes for those ids → render.
+
+## 10. Home feed
+
+The home feed merges a user's subscribed subreddits (often 50–200).
+
+| Strategy | How | Fit |
+|---|---|---|
+| **Fan-out on write** | Push each new post id into every subscriber's feed | Bad: big subreddits have tens of millions of subscribers, and hot rankings change continuously |
+| **Fan-out on read (merge)** | At read time, fetch the top ~100 ids from each subscribed subreddit's hot listing and k-way merge by hot score | Good: listings are already cached and sorted; cost is proportional to subscriptions |
+| **Hybrid** | Merge on read, cache the merged result per user for a minute | Good for heavy users |
+
+Reddit uses **merge on read** over per-subreddit listings. Because hot scores are comparable across subreddits (same formula), merging is a simple k-way merge by score. To avoid big subreddits drowning small ones, the merge can normalise by subreddit size or cap items per subreddit. Users with hundreds of subscriptions sample a subset per request. The popular feed is just one more global listing, filtered by region and content settings. See the [news feed case study](/system-design/design-news-feed) for deeper discussion of fan-out models.
+
+## 11. Caching strategy
+
+Caching makes the system work at all.
+
+| Layer | What | Invalidation |
+|---|---|---|
+| CDN | Full pages and JSON for logged-out users | Short TTL (30–60 s) |
+| Listings cache | Sorted id lists per subreddit and sort | Updated in place by workers on votes and posts |
+| Object cache | Post and comment objects by id | Write-through on edit; vote counts updated by workers |
+| Comment tree cache | Sorted parent→children id structures per post and sort | Updated incrementally on new comment and score change |
+| User data | Subscriptions, votes on recent items, karma | Write-through |
+
+Viral threads cause **hot keys**: one post object read 100k times per second. Mitigations:
+
+- Replicate hot keys across several cache nodes and read from a random replica, or keep a small **in-process cache** with a TTL of a few seconds on every API server.
+- **Request coalescing**: when a hot key expires, only one request rebuilds it while others wait or serve stale.
+- Serve logged-out views from the CDN, which absorbs most traffic to viral threads.
+
+See [caching](/system-design/caching) for patterns such as stale-while-revalidate.
+
+## 12. Moderation
+
+Moderation is mostly community-run, with platform-level enforcement on top.
+
+- **Moderator actions** (remove, approve, lock, sticky, ban user from subreddit) write to the item's state and a `mod_actions` log, emit an event, and remove items from listings and the tree cache immediately.
+- **AutoModerator**: per-subreddit rules (YAML in Reddit's case) evaluated on every new post and comment: regex on title and body, account age, karma thresholds, domain blocklists. Implemented as a worker consuming submission events; matched items are removed or queued for review before they appear widely.
+- **Mod queue**: reported and filtered items per subreddit, sorted by report count, backed by a simple table and cache.
+- **Removal semantics**: removed comments remain in the tree as "[removed]" to preserve thread structure; bodies are hidden from everyone except mods and the author.
+- **Platform safety**: site-wide classifiers for illegal content, hash matching for known abusive images, and trust-and-safety tooling with audit logs.
+
+## 13. Spam and vote manipulation
+
+Voting systems invite manipulation: vote rings, purchased accounts, bots and brigading (one community mass-voting in another).
+
+- **Account signals**: account age, verified email, karma, past removals. New accounts' votes may count less or not at all until trust builds.
+- **Behaviour signals**: many accounts from one IP or device fingerprint voting on the same items; votes arriving in tight bursts; accounts that only vote on one user's content.
+- **Graph analysis**: offline jobs build user–item vote graphs and find dense clusters that vote together; their votes are discounted retroactively and scores recomputed.
+- **Rate limits**: per account and per IP on posting, commenting and voting (see [rate limiting](/system-design/rate-limiting)).
+- **Shadow actions**: spammers' content may be hidden from others while still visible to them, and their votes silently ignored, which slows down adaptation.
+- **Link spam**: domain reputation, URL shortener expansion, and limits on how often a domain can be posted by new accounts.
+
+Because votes go through a queue, the vote worker can drop or down-weight suspicious votes before they affect rankings, and a later batch job can recompute scores from the raw `votes` table if a manipulation campaign is discovered.
+
+## 14. Scaling and failure handling
+
+- **Database scaling**: posts and comments sharded by `postId` (comments co-located with their post so a thread is on one shard); votes in Cassandra partitioned by `userId` for "my votes" lookups, with item totals kept on the item rows.
+- **Queue backlog**: if vote workers fall behind, scores lag but nothing is lost; the user still sees their own vote immediately because the client keeps it.
+- **Cache failure**: losing a cache node causes a miss storm on the database. Use consistent hashing so only a fraction of keys move, warm replacements gradually, and protect the database with request coalescing and load shedding.
+- **Read-only mode**: under extreme load or during database maintenance, disable voting and posting while serving cached reads.
+- **Archiving**: posts older than six months are archived (no new votes or comments), which caps the set of items whose scores can change and lets their pages be cached for a long time.
+
+## 15. Trade-offs
+
+| Decision | Choice | Benefit | Cost |
+|---|---|---|---|
+| Vote counting | Queue and batch per item | No row contention on viral posts | Scores lag by seconds |
+| Hot formula | Additive time term, log votes | Scores are stable and indexable | Tuning constants is subjective |
+| Comment sort | Wilson lower bound for best | Fair to newer comments with few votes | Harder for users to understand |
+| Comment storage | Adjacency + materialised path + cached tree | Simple writes, fast reads | Tree cache must be kept in sync |
+| Home feed | Merge on read | No fan-out to millions of subscribers | Read cost grows with subscriptions |
+| Listings | Truncated to ~1,000 ids | Small, cache-friendly | Deep pagination not supported |
+| Logged-out traffic | CDN with short TTL | Absorbs viral spikes | Slightly stale for anonymous users |
+
+## 16. What interviewers look for
+
+- Recognising the **read-heavy, skewed** workload and making caching central.
+- A sensible way to **store and render nested comments**, including giant threads.
+- Correct **vote semantics** (one per user, delta on change) and a way to avoid hot-row contention.
+- Knowledge of **hot** and **Wilson score** ranking and why scores are computed on write.
+- Choosing **merge on read** for the home feed and explaining why fan-out on write fails here.
+- Credible plans for **moderation, spam and manipulation**.
+
+<KeyPoints>
+- Reads outnumber writes about 100 to 1; precomputed listings, object caches and a CDN carry the load.
+- Comments use parent ids plus materialised paths; giant threads are rendered from a cached, sorted id tree and truncated with load-more stubs.
+- Votes are stored per (user, item); the score delta is the new direction minus the old one.
+- Vote deltas go through a queue partitioned by item and are batched, avoiding hot-row contention.
+- Hot adds a time term to log10 of the score, so scores only change on votes and can be indexed; best uses the Wilson lower bound.
+- Subreddit listings are sorted sets truncated to about 1,000 ids; the home feed merges subscribed listings on read.
+- AutoModerator, mod queues, trust signals and vote-graph analysis fight spam and manipulation.
+</KeyPoints>
+
+<Interview>
+<QA q="How would you store and render a thread with 100,000 comments?" level="hard">
+Store each comment with postId, parentId and a materialised path, sharded by postId so the thread lives on one shard. Maintain a cached comment tree for the post per sort order: for each parent, a sorted list of child ids with scores, updated incrementally by workers on new comments and vote batches. To render, walk the cached tree from the root, take the top N children per level to a limited depth, fetch only those comment bodies by id from cache, and return load-more stubs for the remaining branches, which the client expands on demand.
+</QA>
+<QA q="Why does Reddit's hot formula add time instead of decaying old scores?" level="medium">
+If older posts decayed, every post's score would change every second and listings would have to be re-sorted constantly. Adding a term proportional to creation time gives newer posts a permanent head start, which has the same relative effect, but a post's score only changes when its votes change. Scores can therefore be stored, indexed and updated incrementally in sorted sets.
+</QA>
+<QA q="How do you handle thousands of votes per second on one post?" level="medium">
+Record each vote in the votes table keyed by user and item, compute the delta from the previous direction, and publish the delta to a queue partitioned by item id. A single worker owns each item, aggregates deltas over a short window and applies one update to the counters and listings. The voter sees their own vote immediately from the client, and the public score converges within seconds.
+</QA>
+<QA q="Why use the Wilson score lower bound for comment sorting?" level="easy">
+Raw score favours early comments and raw ratio overrates comments with very few votes. The Wilson lower bound estimates the true upvote fraction conservatively given the number of votes, so a comment needs both a good ratio and enough votes to rank highly, and newer good comments can still rise above old ones.
+</QA>
+<QA q="How would you build the home feed for a user subscribed to 200 subreddits?" level="medium">
+Merge on read: each subreddit already has a cached hot listing as a sorted set. Fetch the top items from each (or from a sampled subset of subscriptions for very heavy users), k-way merge by hot score with per-subreddit caps so large subreddits do not dominate, filter out hidden and already-seen items, and cache the merged page for the user for a short time. Fan-out on write is avoided because popular subreddits have tens of millions of subscribers and hot order changes continuously.
+</QA>
+</Interview>

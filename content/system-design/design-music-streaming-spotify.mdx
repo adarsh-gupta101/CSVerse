@@ -1,0 +1,484 @@
+---
+title: "Case Study: Music Streaming (Spotify)"
+description: "Design a Spotify-style music streaming service: requirements and estimates, catalog and metadata model, audio ingestion and multi-bitrate encoding, object storage and CDN delivery, low-latency playback with prefetching and adaptive quality, offline downloads with licence checks, playlists and collaborative edits, search, recommendation hooks, play-event pipeline for royalty counting, DRM, failure handling and trade-offs."
+difficulty: advanced
+tags: [system design interview, music streaming, spotify, cdn, audio encoding, drm, royalties, playlists, case study]
+---
+
+A music streaming service lets hundreds of millions of people play any of 100 million tracks instantly, on phones, laptops, cars and speakers, online or offline. The interesting parts are not the audio files themselves (they are small compared with video) but **starting playback in under a few hundred milliseconds**, **licensing and DRM**, **counting every play correctly for royalties**, and **personalisation**.
+
+This case study builds on the [video streaming case study](/system-design/design-video-streaming) for encoding and CDN ideas and on [blob and object storage](/system-design/blob-and-object-storage) for file storage.
+
+## 1. Requirements
+
+**Functional**
+
+- Browse and search a catalog of artists, albums, tracks and podcasts.
+- Play a track with seeking, skipping, shuffle, repeat and gapless playback.
+- Create, edit, follow and share playlists, including collaborative playlists.
+- Download tracks for offline playback (premium users).
+- Personalised home page, radio and generated playlists (Discover Weekly style).
+- Cross-device control: start on a phone, continue on a speaker ("Connect").
+- Artists and labels receive play counts and royalty reports.
+
+**Non-functional**
+
+- **Playback start latency** under ~300 ms for popular tracks; skips feel instant.
+- **Availability** 99.99% for playback; browsing can degrade gracefully.
+- Respect **licensing**: per-country availability, release dates, takedowns.
+- **Accurate play counting**: plays drive payouts of billions of dollars a year, so events must not be lost or double counted.
+- Work on poor mobile networks and fully offline.
+
+Out of scope: the podcast hosting backend, ads serving and the artist upload portal UI.
+
+## 2. Back-of-the-envelope estimates
+
+| Quantity | Assumption | Result |
+|---|---|---|
+| Monthly active users | 600 M | |
+| Daily active users | ~250 M | |
+| Peak concurrent streams | ~10% of DAU | **~25 M concurrent** |
+| Catalog | 100 M tracks, average 3.5 minutes | |
+| Encoded file size | 4 quality levels: 24, 96, 160, 320 kbps (Ogg Vorbis / AAC) | 3.5 min at 320 kbps ≈ 8.4 MB; all variants ≈ **15 MB per track** |
+| Catalog storage | 100 M × 15 MB | **~1.5 PB**, ×3 replication ≈ 4.5 PB (plus lossless masters) |
+| Egress bandwidth | 25 M streams × 160 kbps average | **~4 Tbps** at peak |
+| Play events | 250 M DAU × 50 plays | **~12.5 B events/day** ≈ 145k/s average, ~500k/s peak |
+| Playlists | 4 B+ playlists, average ~50 tracks | ~200 B playlist entries |
+
+Two things stand out. Storage is modest by modern standards, but **bandwidth is enormous** and has to come from CDNs and edge caches, not origin. And the **play-event stream** is a high-volume, correctness-critical pipeline.
+
+Popularity is extremely skewed: the top 1% of tracks account for the vast majority of streams. That makes caching very effective for the head and means the long tail has to be served cheaply from origin or regional caches.
+
+## 3. API design
+
+```http
+GET  /v1/search?q=bohemian&type=track,artist,album&market=DE&limit=20
+GET  /v1/tracks/{trackId}?market=DE
+GET  /v1/albums/{albumId}
+GET  /v1/me/home                                  -> personalised shelves
+
+POST /v1/playback/{trackId}/start                -> { manifestUrls, licenseToken, fileIds }
+POST /v1/events/play     (batched)               -> 202 Accepted
+     [{ eventId, trackId, deviceId, startedAt, msPlayed, reasonEnd, offline }]
+
+GET  /v1/playlists/{id}?fields=...&since=rev
+POST /v1/playlists/{id}/ops                      -> { newRevision }
+     { baseRevision: 41, ops: [{ op: "insert", at: 3, trackIds: ["t1"] }] }
+
+PUT  /v1/me/downloads/{trackId}                  -> { offlineLicense, files }
+PUT  /v1/me/player                               -> transfer playback to deviceId
+```
+
+Points worth calling out:
+
+- **Playback start** returns signed CDN URLs and a short-lived licence token rather than streaming through the API servers.
+- **Play events are batched** and carry a client-generated `eventId` so retries are idempotent.
+- **Playlist edits are operations against a revision**, not a full replace, which enables collaborative editing and offline edits that sync later.
+
+## 4. Data model
+
+| Entity | Key fields | Store |
+|---|---|---|
+| Artist | artistId, name, images, genres, verified | Catalog DB (relational or document) |
+| Album | albumId, artistIds, releaseDate, label, upc, tracks[] | Catalog DB |
+| Track | trackId, isrc, albumId, durationMs, explicit, audioFeatures | Catalog DB |
+| Availability | trackId, market, startDate, endDate, rightsHolderId | Catalog DB; precomputed into per-market views |
+| AudioFile | fileId, trackId, codec, bitrate, sizeBytes, encryptionKeyId, objectKey | Metadata in DB, bytes in object storage |
+| Playlist | playlistId, ownerId, name, revision, collaborative, followers | Wide-column store (Cassandra) |
+| PlaylistEntry | playlistId, position or sortKey, trackId, addedBy, addedAt | Cassandra, partitioned by playlistId |
+| Library | userId, savedTrackIds, followedArtists, savedAlbums | Cassandra partitioned by userId |
+| PlayEvent | eventId, userId, trackId, msPlayed, startedAt, market, offline | Kafka → data lake (Parquet) |
+
+The **catalog** changes slowly (tens of thousands of new tracks per day) but is read constantly. It is stored in a relational or document database as the source of truth and fanned out into read-optimised copies: a search index, CDN-cached JSON responses and per-market availability tables.
+
+**ISRC** (International Standard Recording Code) identifies a recording across labels and services; the same song may appear on several albums (original, compilation, remaster) with different trackIds but one ISRC. Royalties are paid per recording, so the ISRC matters downstream.
+
+## 5. High-level architecture
+
+<BoxDiagram width={900} height={440} nodes={[
+  {id:"app",label:"Client apps",sub:"mobile, desktop, web, car",x:90,y:220,w:160,tone:"slate"},
+  {id:"gw",label:"API gateway",sub:"auth, routing",x:270,y:220,w:140,tone:"blue"},
+  {id:"cat",label:"Catalog service",x:450,y:60,w:150,tone:"blue"},
+  {id:"search",label:"Search service",sub:"Elasticsearch",x:450,y:140,w:150,tone:"blue"},
+  {id:"play",label:"Playback service",sub:"licence, URLs",x:450,y:220,w:150,tone:"rose"},
+  {id:"pl",label:"Playlist service",x:450,y:300,w:150,tone:"blue"},
+  {id:"ev",label:"Event ingest",x:450,y:380,w:150,tone:"amber"},
+  {id:"cdn",label:"CDN / edge caches",sub:"audio bytes",x:90,y:60,w:160,tone:"cyan"},
+  {id:"obj",label:"Object storage",sub:"encoded audio",x:680,y:60,w:160,tone:"green",shape:"db"},
+  {id:"keys",label:"Key / DRM service",x:680,y:220,w:160,tone:"violet"},
+  {id:"cass",label:"Cassandra",sub:"playlists, library",x:680,y:300,w:160,tone:"green",shape:"db"},
+  {id:"kafka",label:"Kafka",sub:"play events",x:680,y:380,w:160,tone:"amber"},
+  {id:"lake",label:"Data lake + jobs",sub:"royalties, recs",x:850,y:300,w:120,tone:"violet"}
+]} edges={[
+  {from:"app",to:"gw"},{from:"gw",to:"cat"},{from:"gw",to:"search"},{from:"gw",to:"play"},{from:"gw",to:"pl"},{from:"gw",to:"ev"},
+  {from:"app",to:"cdn",label:"audio"},{from:"cdn",to:"obj",dashed:true},{from:"play",to:"keys"},{from:"pl",to:"cass"},{from:"ev",to:"kafka"},{from:"kafka",to:"lake"}
+]} />
+
+The control plane (catalog, search, playlists, playback authorisation) runs as microservices behind a gateway. The data plane (audio bytes) goes from object storage through CDNs straight to clients and never passes through application servers.
+
+## 6. Audio ingestion and encoding
+
+Labels and distributors deliver releases as packages: lossless masters (WAV or FLAC), cover art, and metadata in the DDEX standard (titles, ISRCs, contributors, territories, release dates).
+
+<Steps>
+
+1. **Ingest** the package into a staging bucket; validate metadata and audio (duration, silence, clipping, duplicates by audio fingerprint).
+2. **Normalise loudness** metadata (measure integrated loudness, for example to about −14 LUFS) so tracks play at a consistent volume; store the gain value rather than altering the master.
+3. **Transcode** into each codec and bitrate: low (24 kbps), normal (96 kbps), high (160 kbps), very high (320 kbps), and lossless (FLAC) where offered. Work is parallelised across a pool of encoding workers pulling from a queue.
+4. **Encrypt** each file with a per-file content key (AES), store the key in the key service, and upload ciphertext to object storage under a content-addressed key.
+5. **Extract features** for recommendations and search: tempo, key, loudness, audio embeddings, plus lyrics if licensed.
+6. **Publish** metadata to the catalog with availability windows; at release time (often midnight local time on Fridays) the tracks become visible per market.
+
+</Steps>
+
+Encoding happens once per track and the output is immutable, so the pipeline is a classic batch workload: idempotent jobs keyed by `(trackId, codec, bitrate)`, retried on failure. A new release from a major artist should be pre-warmed into CDN caches before its release time.
+
+## 7. Playback: getting audio to the speaker fast
+
+The perceived quality of a music app is dominated by **time to first sound** and by skips not stalling.
+
+<Steps>
+
+1. User taps a track. The client calls `POST /playback/{trackId}/start` (often already done speculatively when the track appears on screen or is next in the queue).
+2. The playback service checks entitlement (subscription tier, market availability, explicit filter), picks file ids for the device's codec support, and returns **signed CDN URLs** plus a licence token.
+3. The client fetches the first chunk (a few hundred KB) with an HTTP range request from the nearest CDN edge.
+4. The client fetches the decryption key from the key service using the licence token (or uses a cached key for recently played files), decrypts and starts decoding.
+5. Playback begins after a small buffer (around 1–2 seconds of audio); the rest streams in ranged chunks.
+
+</Steps>
+
+Techniques that make this fast:
+
+- **Prefetch the next track** in the queue while the current one is playing (first 10–30 seconds), and keep a small cache of recently played and likely-next tracks on device. Skips then play from local storage.
+- **Start at lower quality** and switch up once bandwidth is measured, similar to adaptive bitrate streaming. Because audio files are small, many clients simply download the whole file progressively at the chosen quality.
+- **Keep connections warm**: HTTP/2 or HTTP/3 to CDN and API endpoints, so the first request does not pay for DNS, TCP and TLS handshakes.
+- **Multi-CDN** with client-side fallback: if one CDN is slow or failing for a user, retry on another.
+- **Gapless playback**: decode the start of the next track before the current one ends and remove encoder padding.
+
+Historically Spotify used a hybrid of servers and peer-to-peer delivery between desktop clients to save bandwidth; it was retired around 2014 once CDN costs fell and mobile became dominant. CDNs with high cache-hit ratios on the popular head are now the standard answer.
+
+### CDN strategy
+
+| Content | Where it is served from |
+|---|---|
+| Top ~1% of tracks (most streams) | Edge caches close to users; hit ratio above 95% |
+| Mid-tail | Regional mid-tier caches |
+| Long tail | Origin object storage through an origin shield |
+| Catalog JSON, images | CDN with short TTLs; images are immutable and cached long |
+
+Signed URLs with short expiry prevent hotlinking and let the CDN serve without calling back to the auth service. See [CDN](/system-design/cdn) for cache hierarchy details.
+
+## 8. Offline downloads
+
+Premium users can download playlists and albums to play without a connection. This is a licensing problem as much as a storage one.
+
+- Downloaded files are the **same encrypted files** as streaming, stored in app-private storage.
+- The client receives an **offline licence** bound to the device and account, containing the content keys encrypted for that device and an expiry.
+- Labels typically require the app to **check in online at least every 30 days**; otherwise offline content becomes unplayable until it reconnects and the licence is renewed.
+- Limits per account (for example 10,000 tracks on up to 5 devices) are enforced by a downloads service that tracks which device holds which licence.
+- When a track is removed from the catalog or a market, the next sync revokes the licence and deletes the file.
+- **Offline plays are recorded locally** with timestamps and uploaded when the device reconnects, so they still count for royalties.
+
+## 9. Playlists
+
+Playlists are the most write-heavy user data. They are also shared and sometimes edited by several people at once.
+
+**Storage.** Cassandra, partitioned by `playlistId`, with entries clustered by a sort key. A playlist with 10,000 tracks fits comfortably in one partition. Very large playlists (some have hundreds of thousands of entries) are split into chunks.
+
+**Ordering.** Storing integer positions means inserting at position 3 rewrites every later row. Better options:
+
+- **Fractional or lexicographic sort keys** (`"a"`, `"am"`, `"b"`): insert between two neighbours by generating a key that sorts between them; rebalance rarely.
+- Store the playlist as a **list of operations** with a revision number, and materialise the current order.
+
+**Concurrency.** Each playlist has a `revision`. A client sends ops against `baseRevision`. If the server is at a newer revision, it **transforms** or rebases the ops (an insert at position 3 shifts if someone else inserted at position 1), applies them, and returns the new revision. Conflicts that cannot be rebased (deleting a track that someone else just moved) are resolved by simple rules such as last-writer-wins for the moved item. This is a lightweight form of the techniques in the [collaborative editor case study](/system-design/design-collaborative-editor).
+
+**Reads.** Clients cache playlists with their revision and request `?since=rev` to receive only the diff. Popular editorial playlists (tens of millions of followers) are served from cache and CDN, not from Cassandra on every open.
+
+**Fan-out.** When a followed playlist changes, followers do not need instant notification; they see the new revision next time they open it.
+
+## 10. Search
+
+Search covers tracks, artists, albums, playlists, podcasts and users, in many languages with heavy typo tolerance.
+
+- An **Elasticsearch or similar cluster** indexes catalog documents with fields such as name, artist names, aliases and transliterations ("Beyonce" for "Beyoncé", Latin spellings of non-Latin names).
+- Index updates come from catalog change events via Kafka.
+- **Ranking** mixes text match with popularity (recent streams), the user's own affinity (artists they play), and market availability; unavailable tracks are filtered.
+- **Prefix search** powers instant results as the user types; see the [typeahead case study](/system-design/design-typeahead).
+- Per-market filtering happens at query time with a filter on availability, or by keeping market-specific indexes for the largest markets.
+
+## 11. Recommendations hook
+
+Recommendations drive a large share of listening (home shelves, radio, autoplay, weekly generated playlists). The streaming system's job is to **feed the recommender good data and serve its output fast**. The models are covered in the [recommendation engine case study](/system-design/design-recommendation-engine).
+
+- **Inputs:** play events (with `msPlayed` and skip reason), saves, playlist adds, follows, searches, and audio and text features of tracks.
+- **Offline:** daily or weekly batch jobs compute user and track embeddings (collaborative filtering on the user–track matrix plus content features) and generate personalised playlists for every user, written to a key-value store keyed by userId.
+- **Online:** the home service calls a ranking service that combines precomputed candidates with real-time context (time of day, device, what was just played), then filters for availability and explicit settings.
+- A skip within the first 30 seconds is a strong negative signal; a save or repeat is a strong positive.
+
+## 12. Play events and royalty counting
+
+Every play generates an event. Labels and publishers are paid from a pool according to each rights holder's share of qualifying streams, so these counts are financial data.
+
+### What counts as a stream
+
+A common industry rule: a play counts as a royalty-bearing stream when **at least 30 seconds** have been played. The client reports `msPlayed` and why playback ended (completed, skipped, paused, error).
+
+### Pipeline
+
+<BoxDiagram width={900} height={220} nodes={[
+  {id:"c",label:"Client",sub:"local buffer, eventId",x:90,y:110,w:140,tone:"slate"},
+  {id:"i",label:"Ingest API",sub:"validate, auth",x:260,y:110,w:140,tone:"blue"},
+  {id:"k",label:"Kafka",sub:"partition by userId",x:430,y:110,w:140,tone:"amber"},
+  {id:"s",label:"Stream jobs",sub:"dedup, fraud, live counts",x:610,y:60,w:170,tone:"violet"},
+  {id:"l",label:"Data lake",sub:"Parquet, partitioned by day",x:610,y:170,w:170,tone:"green",shape:"db"},
+  {id:"r",label:"Royalty batch",sub:"monthly reports",x:810,y:170,w:140,tone:"rose"}
+]} edges={[
+  {from:"c",to:"i",label:"batched"},{from:"i",to:"k"},{from:"k",to:"s"},{from:"k",to:"l"},{from:"l",to:"r"}
+]} />
+
+Correctness rules:
+
+- **No loss:** the client persists events locally until the server acknowledges them; the ingest API acknowledges only after Kafka confirms the write (`acks=all`).
+- **No double counting:** each event has a client-generated `eventId`; deduplication happens in the stream job (a keyed state store with a retention window) and again in the batch job, which is the source of truth for payouts.
+- **Late events:** offline plays can arrive weeks later. Royalty periods close after a grace window; later events are attributed to the next period with their original timestamps.
+- **Fraud:** bot farms stream tracks repeatedly to inflate counts. Detection looks at accounts with inhuman listening patterns, many accounts from one device or IP range, or tracks whose streams come from a tiny set of users. Fraudulent streams are excluded before payouts.
+- **Attribution:** each stream is joined with the catalog snapshot valid at play time (which label owned the track in that market) to produce per-rights-holder totals.
+
+A minimal ingest handler that validates, deduplicates and writes to Kafka:
+
+<CodeTabs>
+
+```javascript title="Node.js"
+// npm i express kafkajs ioredis
+const express = require("express");
+const { Kafka } = require("kafkajs");
+const Redis = require("ioredis");
+
+const redis = new Redis();
+const producer = new Kafka({ brokers: ["kafka:9092"] }).producer({ idempotent: true });
+const app = express();
+app.use(express.json({ limit: "256kb" }));
+
+const ROYALTY_THRESHOLD_MS = 30_000;
+
+app.post("/v1/events/play", async (req, res) => {
+  const userId = req.user.id;                       // set by auth middleware
+  const accepted = [];
+  for (const e of req.body.events ?? []) {
+    if (!e.eventId || !e.trackId || e.msPlayed < 0) continue;
+    // Fast-path dedup; the batch job dedups again and is authoritative.
+    const fresh = await redis.set(`ev:${e.eventId}`, 1, "EX", 7 * 86400, "NX");
+    if (!fresh) continue;
+    accepted.push({
+      key: userId,
+      value: JSON.stringify({ ...e, userId, royaltyEligible: e.msPlayed >= ROYALTY_THRESHOLD_MS,
+                              receivedAt: Date.now() }),
+    });
+  }
+  if (accepted.length) await producer.send({ topic: "play-events", acks: -1, messages: accepted });
+  res.status(202).json({ accepted: accepted.length }); // client deletes its local copy after 202
+});
+
+producer.connect().then(() => app.listen(8080));
+```
+
+```java title="Spring Boot"
+@RestController
+@RequestMapping("/v1/events")
+public class PlayEventController {
+  private static final long ROYALTY_THRESHOLD_MS = 30_000;
+  private final KafkaTemplate<String, PlayEvent> kafka;   // acks=all, enable.idempotence=true
+  private final StringRedisTemplate redis;
+
+  public PlayEventController(KafkaTemplate<String, PlayEvent> kafka, StringRedisTemplate redis) {
+    this.kafka = kafka; this.redis = redis;
+  }
+
+  @PostMapping("/play")
+  public ResponseEntity<Map<String, Integer>> ingest(@AuthenticationPrincipal User user,
+                                                     @RequestBody PlayBatch batch) throws Exception {
+    List<CompletableFuture<?>> sends = new ArrayList<>();
+    for (PlayEvent e : batch.events()) {
+      if (e.eventId() == null || e.msPlayed() < 0) continue;
+      Boolean fresh = redis.opsForValue().setIfAbsent("ev:" + e.eventId(), "1", Duration.ofDays(7));
+      if (!Boolean.TRUE.equals(fresh)) continue;
+      PlayEvent enriched = e.withUser(user.id())
+          .withRoyaltyEligible(e.msPlayed() >= ROYALTY_THRESHOLD_MS);
+      sends.add(kafka.send("play-events", user.id(), enriched));
+    }
+    CompletableFuture.allOf(sends.toArray(new CompletableFuture[0])).get(); // wait for broker acks
+    return ResponseEntity.accepted().body(Map.of("accepted", sends.size()));
+  }
+}
+```
+
+```go title="Go"
+package ingest
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"time"
+
+	"github.com/redis/go-redis/v9"
+	"github.com/twmb/franz-go/pkg/kgo"
+)
+
+const royaltyThresholdMs = 30_000
+
+type PlayEvent struct {
+	EventID         string `json:"eventId"`
+	TrackID         string `json:"trackId"`
+	MsPlayed        int64  `json:"msPlayed"`
+	StartedAt       int64  `json:"startedAt"`
+	Offline         bool   `json:"offline"`
+	UserID          string `json:"userId"`
+	RoyaltyEligible bool   `json:"royaltyEligible"`
+}
+
+type Handler struct {
+	Kafka *kgo.Client // configured with RequiredAcks(AllISRAcks)
+	Redis *redis.Client
+}
+
+func (h *Handler) Play(w http.ResponseWriter, r *http.Request) {
+	userID := r.Context().Value("userId").(string)
+	var body struct{ Events []PlayEvent `json:"events"` }
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	var recs []*kgo.Record
+	for _, e := range body.Events {
+		if e.EventID == "" || e.MsPlayed < 0 {
+			continue
+		}
+		ok, _ := h.Redis.SetNX(r.Context(), "ev:"+e.EventID, 1, 7*24*time.Hour).Result()
+		if !ok {
+			continue
+		}
+		e.UserID, e.RoyaltyEligible = userID, e.MsPlayed >= royaltyThresholdMs
+		v, _ := json.Marshal(e)
+		recs = append(recs, &kgo.Record{Topic: "play-events", Key: []byte(userID), Value: v})
+	}
+	if err := h.Kafka.ProduceSync(context.Background(), recs...).FirstErr(); err != nil {
+		http.Error(w, "retry", http.StatusServiceUnavailable) // client keeps events and retries
+		return
+	}
+	w.WriteHeader(http.StatusAccepted)
+	json.NewEncoder(w).Encode(map[string]int{"accepted": len(recs)})
+}
+```
+
+```python title="Python"
+# pip install fastapi confluent-kafka redis
+import json
+from fastapi import FastAPI, Depends, Response
+from confluent_kafka import Producer
+import redis
+
+ROYALTY_THRESHOLD_MS = 30_000
+app = FastAPI()
+r = redis.Redis()
+producer = Producer({"bootstrap.servers": "kafka:9092", "acks": "all", "enable.idempotence": True})
+
+@app.post("/v1/events/play", status_code=202)
+def ingest(batch: dict, response: Response, user=Depends(current_user)):
+    accepted, errors = 0, []
+    def on_delivery(err, _msg):
+        if err:
+            errors.append(err)
+    for e in batch.get("events", []):
+        if not e.get("eventId") or e.get("msPlayed", -1) < 0:
+            continue
+        if not r.set(f"ev:{e['eventId']}", 1, ex=7 * 86400, nx=True):
+            continue  # duplicate retry
+        e |= {"userId": user.id, "royaltyEligible": e["msPlayed"] >= ROYALTY_THRESHOLD_MS}
+        producer.produce("play-events", key=user.id, value=json.dumps(e), on_delivery=on_delivery)
+        accepted += 1
+    producer.flush(10)
+    if errors:
+        response.status_code = 503  # client keeps its local copy and retries
+        return {"accepted": 0}
+    return {"accepted": accepted}
+```
+
+</CodeTabs>
+
+<Callout type="warning" title="Dedup in Redis is an optimisation, not the guarantee">
+If the ingest node writes the Redis key but crashes before Kafka acknowledges, the client retry is wrongly dropped. That is why the authoritative dedup happens downstream, on `eventId`, in the batch job that produces royalty reports. A safer variant sets the Redis key only after the Kafka write succeeds, accepting occasional duplicates in Kafka that the batch job removes.
+</Callout>
+
+## 13. DRM and content protection
+
+Labels require that audio cannot be trivially copied.
+
+- Every audio file is **encrypted at rest** with its own content key; the CDN only ever holds ciphertext.
+- Content keys are released only to authenticated, entitled clients via a **licence/key service**, wrapped for the device. Key requests are rate-limited and logged.
+- Web players use the browser's **Encrypted Media Extensions** with a platform CDM (Widevine on Chrome and Android, FairPlay on Safari and iOS, PlayReady on Windows).
+- Native apps use obfuscated decryption code and secure key storage where the platform provides it.
+- Offline licences have expiry and are bound to device identity.
+
+No DRM is unbreakable; the goal is to make casual copying impractical and to satisfy licensing contracts.
+
+## 14. Cross-device playback (Connect)
+
+Each logged-in device holds a persistent connection (WebSocket) to a **device presence service**. The current playback state (track, position, queue, active device) is stored per user. "Play on speaker" is a command sent through the presence service to the target device, which then fetches audio itself from the CDN. Position updates are sent every few seconds so a transfer resumes from the right place. This is the same connection-gateway pattern as the [chat system](/system-design/design-chat-system).
+
+## 15. Scaling and failure handling
+
+- **CDN outage:** clients fall back to another CDN; prefetch and local caches cover short blips.
+- **Key service outage:** cached keys for recently played tracks keep playback working; the key service is replicated across regions and is read-mostly.
+- **Catalog service slow:** catalog responses are cached at the edge and in clients; playback can proceed from cached metadata.
+- **Release-time spikes:** a major album release brings millions of plays in minutes. Pre-warm CDN caches with the files, pre-generate catalog pages, and scale playback and event ingest ahead of time.
+- **Event ingest backlog:** Kafka absorbs bursts; clients buffer locally and retry with backoff, so a slow ingest tier delays counts but does not lose them.
+- **Regional failure:** stateless services run in several regions; Cassandra replicates across data centres; users are routed to a healthy region by global DNS or anycast.
+
+## 16. Trade-offs
+
+| Decision | Choice | Alternative | Reasoning |
+|---|---|---|---|
+| Delivery | Multi-CDN, client fallback | Own edge network or P2P | CDNs are cheap and good at the skewed head; P2P adds complexity and fails on mobile |
+| Streaming format | Progressive download at a chosen quality | Full segmented ABR like video | Audio files are small; simpler client and caching |
+| Playlist storage | Cassandra with sort keys and revisions | Relational with integer positions | Huge write volume, simple access by playlistId, cheap inserts |
+| Play counting | Client eventId + downstream batch dedup | Exactly-once end to end | Batch is the source of truth for money; stream gives fast approximate counts |
+| Recommendations | Offline batch + online rerank | Fully real-time | Most value comes from slowly changing tastes; real-time context adds the rest |
+| DRM | Per-file encryption, licence service | Plain files on signed URLs | Required by label contracts |
+
+## 17. What interviewers look for
+
+- Separation of the **control plane** (APIs) from the **data plane** (CDN audio bytes).
+- Concrete numbers showing **bandwidth**, not storage, is the dominant cost.
+- How playback starts fast: **prefetch, warm connections, small first chunk, local cache**.
+- A correct, **idempotent play-event pipeline** with a clear definition of a stream and a plan for late offline events and fraud.
+- Licensing awareness: per-market availability, DRM, offline licence expiry.
+- Playlist ordering and concurrent edits handled without rewriting whole lists.
+
+<KeyPoints>
+- Audio bytes go from object storage through multiple CDNs directly to clients; API servers only authorise and sign URLs.
+- Encode each track once into several bitrates, encrypt per file, and keep outputs immutable.
+- Time to first sound depends on prefetching the next track, warm connections, small initial range requests and on-device caches.
+- Offline downloads reuse encrypted files with device-bound licences that expire unless the device checks in.
+- Playlists use sort keys and revision-based operations so inserts and collaborative edits are cheap.
+- Play events carry client ids, are buffered on device, written to Kafka with acks=all, and deduplicated authoritatively in batch.
+- Royalty counting depends on a clear stream definition, late-event handling, fraud filtering and catalog snapshots for attribution.
+</KeyPoints>
+
+<Interview>
+<QA q="How do you make a skip to the next track feel instant?" level="medium">
+Prefetch the beginning of the next tracks in the queue while the current one plays and keep them in an on-device cache, request playback authorisation speculatively, keep HTTP/2 or HTTP/3 connections to the CDN warm, and cache decryption keys for likely tracks. When the user skips, playback starts from local storage while the rest of the file streams from the nearest edge.
+</QA>
+<QA q="How do you count plays for royalties without losing or double counting events?" level="hard">
+Define a qualifying stream (for example 30 seconds played). The client assigns each play a unique eventId, stores it locally and retries until the server acknowledges. The ingest API acknowledges only after Kafka confirms the write with acks=all. Stream jobs deduplicate on eventId for live dashboards, while the monthly batch job over the data lake deduplicates again and is the authoritative source for payouts. Late offline events are attributed by original timestamp within a grace window, and fraud detection removes artificial streams before reports are produced.
+</QA>
+<QA q="Why not stream audio through your own API servers?" level="easy">
+Peak egress is several terabits per second. Serving that from application servers would be expensive and add latency. CDNs cache popular tracks at the edge with very high hit ratios, sit close to users, and absorb spikes. API servers only check entitlement and return signed, short-lived URLs, so they handle small requests at much lower cost.
+</QA>
+<QA q="How do offline downloads stay compliant with licensing?" level="medium">
+Downloads are the same encrypted files used for streaming. The client gets an offline licence bound to the device and account with an expiry, typically requiring an online check-in every 30 days. A downloads service enforces device and track limits, and catalog takedowns revoke licences on the next sync. Offline plays are logged locally and uploaded later so they still count.
+</QA>
+<QA q="How would you store a playlist that many users edit at once?" level="medium">
+Partition by playlistId in a wide-column store, order entries by fractional sort keys so inserts do not renumber rows, and keep a revision number. Clients send operations against a base revision; the server rebases them on newer revisions, applies them atomically per playlist and returns the new revision. Readers fetch diffs since their cached revision.
+</QA>
+</Interview>

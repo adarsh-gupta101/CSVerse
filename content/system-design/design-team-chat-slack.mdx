@@ -1,0 +1,470 @@
+---
+title: "Case Study: Team Chat (Slack)"
+description: "Design a Slack-style team chat platform: workspaces, channels, threads and DMs, requirements and estimates, a WebSocket gateway tier with channel subscriptions, message send path with persist-then-fan-out, per-channel ordering with sequence numbers, sharding by workspace, presence at scale, unread state and sync on reconnect, search with per-workspace indexes and permissions, notifications with mention rules, enterprise retention, legal hold and eDiscovery, failure handling and trade-offs."
+difficulty: advanced
+tags: [system design interview, slack, team chat, websocket, fan-out, presence, search, retention, multi-tenancy, case study]
+---
+
+Team chat looks like consumer messaging, but the shape is different. Users belong to **workspaces** (tenants); conversations happen mostly in **channels** with tens to tens of thousands of members; history is **searchable forever**, and enterprises demand **retention policies, legal hold and audit**. Clients are often desktop apps that stay connected all day and expect every message, edit and reaction to appear in real time across every device.
+
+The [chat system case study](/system-design/design-chat-system) covers one-to-one and small-group messaging. This case study focuses on what is different about a Slack-like product: multi-tenancy, channel fan-out, threads, unread state, search and compliance.
+
+## 1. Requirements
+
+**Functional**
+
+- Workspaces (organisations) with users, public and private channels, DMs and group DMs.
+- Send, edit and delete messages; threads (replies to a message); reactions; file attachments; mentions (`@user`, `@channel`, `@here`).
+- Real-time delivery of messages, edits, reactions and typing indicators to every connected client.
+- Unread counts and badges per channel; "jump to last read".
+- Presence (active, away) and custom status.
+- Full-text search across messages and files the user can access.
+- Push and email notifications according to user preferences.
+- Enterprise: retention policies, legal hold, export, audit logs, SSO, data residency; shared channels between organisations.
+
+**Non-functional**
+
+- Message delivery to online members in under ~500 ms (p99).
+- **No message loss** once acknowledged; consistent order within a channel on every client.
+- Strong tenant isolation: no workspace can see another's data.
+- 99.99% availability for messaging.
+- Fast startup: a client reconnecting after hours should sync in a few seconds.
+
+## 2. Back-of-the-envelope estimates
+
+| Quantity | Assumption | Result |
+|---|---|---|
+| Daily active users | 40 M | |
+| Peak concurrent connections | ~60% of DAU in working hours, several devices each | **~30 M WebSocket connections** |
+| Messages | 40 M × 50 messages/day | **2 B/day** ≈ 23k/s average, ~100k/s peak |
+| Average channel members online when a message is sent | ~30 | ~**3 M fan-out deliveries/s** at peak |
+| Events beyond messages | reactions, edits, typing, presence, read markers | 5–10× message volume on the socket tier |
+| Message size | ~300 bytes text + metadata | 2 B × 300 B ≈ **600 GB/day**, ~220 TB/year before replication and indexes |
+| Workspaces | ~1 M, very skewed: most under 50 users, a few over 100k | |
+
+The dominant costs are the **connection tier** (tens of millions of sockets) and **fan-out** (every message is delivered to every online member's devices). Storage is moderate but kept for years and must be searchable.
+
+## 3. API design
+
+Clients use HTTPS for commands and history, and a WebSocket for real-time events.
+
+```http
+POST /api/chat.postMessage
+     { channelId, text, threadTs?, clientMsgId }        -> { ts, channelId }
+POST /api/chat.update        { channelId, ts, text }
+POST /api/chat.delete        { channelId, ts }
+POST /api/reactions.add      { channelId, ts, name }
+GET  /api/conversations.history?channel=C1&latest=ts&limit=100
+GET  /api/conversations.replies?channel=C1&ts=parentTs
+POST /api/conversations.mark { channelId, ts }           -> sets last-read
+GET  /api/search.messages?query=deploy+in:#ops+from:@ana
+GET  /api/client.boot                                     -> channels, unread counts, user prefs
+
+WSS  /ws?token=...   server → client events:
+     { type: "message", channel, ts, seq, user, text, threadTs }
+     { type: "message_changed" | "reaction_added" | "user_typing" | "presence_change" | ... }
+```
+
+- `ts` is a per-channel unique, sortable message id (Slack literally uses a timestamp string such as `"1712345678.000200"`). It doubles as the cursor for pagination.
+- `clientMsgId` makes sends idempotent: a retry after a timeout does not create a second message.
+- Sending goes over HTTPS rather than the socket, so it gets normal request semantics (auth, rate limits, retries) and the socket can stay a simple push channel.
+
+## 4. Data model
+
+| Table | Key | Fields |
+|---|---|---|
+| `workspaces` | workspaceId | name, plan, region, retentionPolicy, shardId |
+| `users` | workspaceId, userId | profile, role, timezone, notification prefs |
+| `channels` | workspaceId, channelId | name, type (public, private, dm, mpim), topic, createdBy, archived |
+| `channel_members` | channelId, userId | joinedAt, role, notifyLevel, muted |
+| `user_channels` | userId, channelId | lastReadTs, mentionCount (reverse index for "my channels") |
+| `messages` | channelId, ts | userId, text, threadTs, replyCount, edited, deleted, files[], clientMsgId |
+| `reactions` | channelId, ts, name | userIds[] |
+| `files` | fileId | workspaceId, objectKey, mime, size, scanStatus |
+
+**Where it lives.** Slack famously runs on sharded MySQL (with Vitess), with workspaces mapped to shards. That works well because almost every query is scoped to a single workspace: all data for a workspace lives together, joins and transactions within a workspace are possible, and tenants are isolated by construction.
+
+The catch is **huge workspaces**. An enterprise with 300,000 users does not fit comfortably on one shard. Large tenants are split further, for example by channel id, so that `messages` for different channels live on different shards while workspace-level metadata stays together. Shared channels between two organisations are stored once, on one side's shard, with membership referencing users from both.
+
+An alternative is a wide-column store (Cassandra or ScyllaDB) for messages, partitioned by `(channelId, time bucket)` and clustered by `ts`, with relational storage for metadata. Discord took this route for messages. Either way, the key idea is **partition messages by channel, ordered by ts**, because almost every read is "the latest N messages in channel C" or "messages before ts in channel C".
+
+## 5. High-level architecture
+
+<BoxDiagram width={900} height={440} nodes={[
+  {id:"cl",label:"Clients",sub:"desktop, mobile, web",x:80,y:220,w:140,tone:"slate"},
+  {id:"lb",label:"Edge / LB",x:220,y:220,w:110,tone:"slate"},
+  {id:"gw",label:"Gateway servers",sub:"WebSockets, subscriptions",x:390,y:110,w:180,tone:"violet"},
+  {id:"api",label:"API servers",sub:"postMessage, history",x:390,y:330,w:180,tone:"blue"},
+  {id:"cs",label:"Channel servers",sub:"per-channel fan-out",x:600,y:110,w:170,tone:"rose"},
+  {id:"db",label:"Sharded MySQL / Vitess",sub:"by workspace",x:600,y:330,w:190,tone:"green",shape:"db"},
+  {id:"q",label:"Job queue / Kafka",sub:"async work",x:810,y:330,w:150,tone:"amber"},
+  {id:"pres",label:"Presence service",x:810,y:110,w:150,tone:"cyan"},
+  {id:"search",label:"Search index",x:810,y:220,w:150,tone:"blue"},
+  {id:"push",label:"Notifications",sub:"push, email",x:810,y:410,w:150,tone:"amber"}
+]} edges={[
+  {from:"cl",to:"lb"},{from:"lb",to:"gw",label:"wss"},{from:"lb",to:"api",label:"https"},
+  {from:"api",to:"db",label:"1. persist"},{from:"api",to:"cs",label:"2. publish"},{from:"cs",to:"gw",label:"3. fan-out"},
+  {from:"api",to:"q",dashed:true},{from:"q",to:"search",dashed:true},{from:"q",to:"push",dashed:true},{from:"gw",to:"pres",dashed:true}
+]} />
+
+Components:
+
+- **Gateway servers** terminate WebSockets. They know which users and channels each connection cares about and hold no durable state.
+- **Channel servers** own channels by consistent hashing on `channelId`. For each channel they track which gateways have subscribers and push events to them.
+- **API servers** handle writes and reads, enforce permissions and rate limits.
+- **Async workers** consume from a job queue or Kafka for search indexing, notifications, link unfurling, webhooks to integrations, and compliance exports.
+
+## 6. Connection tier
+
+Each client opens one WebSocket after calling `client.boot` (which returns the channel list, unread state and a gateway URL).
+
+- A gateway handles on the order of 100k–500k connections with an event-loop server (Go, Java with Netty, Erlang/Elixir). With ~30 M connections, that is a few hundred gateways.
+- On connect, the gateway authenticates the token, looks up the user's channel memberships, and **subscribes** to each channel on the owning channel server: "gateway G7 now has subscribers for channels C1, C2, ...".
+- Heartbeats every ~30 seconds detect dead connections. Reconnects use jittered exponential backoff to avoid a thundering herd after a gateway restart.
+- Gateways are deployed by draining: stop accepting new connections, ask clients to reconnect gradually over minutes.
+
+Large workspaces make subscription expensive: a user in 2,000 channels would subscribe to 2,000 channels on connect. Slack's approach (described in their engineering posts) is to subscribe lazily. The client receives full events only for channels it is viewing or that are active, and lightweight "something changed" signals elsewhere, plus a flannel-style **edge cache** that serves workspace metadata (users, channels) on demand instead of shipping the whole workspace on boot.
+
+## 7. Sending a message
+
+<Steps>
+
+1. Client sends `chat.postMessage` with `clientMsgId` over HTTPS and shows the message as pending.
+2. API server authenticates, checks the user is a member of the channel and that posting is allowed, and applies per-user and per-workspace rate limits.
+3. API server assigns `ts` and a per-channel sequence number, then **writes the message to the database**. A unique index on `(channelId, clientMsgId)` makes retries return the existing message.
+4. API server responds to the sender with `ts` (the message is now durable).
+5. API server publishes the event to the **channel server** that owns the channel.
+6. The channel server looks up which gateways have subscribers for the channel and sends one copy to each gateway.
+7. Each gateway delivers to every local connection whose user is a member (and whose client is subscribed), filtering by permissions.
+8. Asynchronously, a job enqueues search indexing, mention notifications, unread counter updates and integrations (bots, webhooks).
+
+</Steps>
+
+**Persist first, then fan out.** If fan-out fails, clients still get the message when they next fetch history. If persistence fails, nothing is delivered and the sender sees an error and retries. The reverse order risks showing messages that never got stored.
+
+**Fan-out cost.** The channel server sends one message per gateway, not per user, so a 10,000-member channel whose online members are spread over 300 gateways costs 300 network sends, and each gateway does the per-connection work locally. This two-level fan-out is what makes large channels affordable.
+
+## 8. Ordering and consistency
+
+Every client must see messages in a channel in the same order.
+
+- The **database write assigns the order**: a per-channel monotonically increasing `seq` (or `ts` generated under a per-channel lock or on the channel's single owner). Concurrent sends to the same channel are serialised there.
+- Gateways may deliver events slightly out of order (different network paths). Clients **sort by ts** and use `seq` to detect gaps: if they receive seq 105 after 103, they fetch 104 via `conversations.history`.
+- Edits, deletes and reactions reference the original `ts`, so they apply regardless of arrival order; each carries its own event sequence for last-writer-wins.
+- Across channels no global order is needed, which is why the system can shard freely by channel or workspace.
+
+<Callout type="insight" title="Why per-channel order is enough">
+Users reason about order within a conversation, not across conversations. Restricting the guarantee to one channel means each channel has a single serialisation point (its shard or owner), and different channels scale independently. Global ordering would require a single sequencer for the whole system.
+</Callout>
+
+## 9. Threads
+
+A thread reply is a message with `threadTs` pointing to the parent message.
+
+- Stored in the same `messages` table and channel partition, so the thread lives on the same shard as its parent.
+- The parent row keeps `replyCount`, `latestReplyTs` and a short list of reply users, updated atomically with each reply insert, so the channel view can show "12 replies, last reply 5 min ago" without querying replies.
+- `conversations.replies` reads by `(channelId, threadTs)` with a secondary index.
+- Replies are fanned out to users currently viewing the thread and to thread **subscribers** (the parent author, repliers and anyone who followed the thread), not to every channel member; channel members get only the updated reply count.
+- "Also send to channel" posts a copy into the main channel timeline.
+
+## 10. Unread state and sync
+
+Each user has, per channel, a `lastReadTs`. Unread count is the number of messages after it.
+
+- Counting messages on every boot is expensive in channels with thousands of unread messages. Keep **counters** (`unreadCount`, `mentionCount`) in `user_channels`, incremented asynchronously by the fan-out job and reset by `conversations.mark`. Badge counts are capped at display values ("99+").
+- For huge channels, do not increment counters for every member. Store only `channel.latestTs` and compute "has unread" as `latestTs > lastReadTs`; exact counts are fetched lazily when the user opens the channel.
+- **Read markers sync across devices:** marking read on desktop publishes a `channel_marked` event to the user's other connections.
+
+**Reconnect sync.** After a disconnect, the client sends the last event id or timestamp it saw. The server returns changed channels and the client fetches recent history for those. If the gap is too large (a laptop asleep overnight), the client does a fresh `client.boot` and refetches visible channels only. History for other channels is lazily loaded when opened.
+
+## 11. Presence
+
+Presence at Slack scale is expensive because of fan-out: if a user in a 100k-member workspace goes active, naive broadcasting would send 100k events.
+
+- Gateways report connection state to a **presence service** (in-memory, sharded by userId, with TTL-based expiry driven by heartbeats).
+- Presence is **subscription-based**: clients subscribe only to users currently visible on screen (the open DM list, the member list being viewed, message authors in view). Changes are pushed only to subscribers.
+- Updates are **batched and debounced**: a flapping connection does not generate an event every second; "away" is computed after inactivity.
+- For very large workspaces, presence is fetched on demand when a user's profile is opened.
+
+## 12. Search
+
+Users search their own workspace with filters like `in:#channel`, `from:@user`, `has:link`, `before:2025-01-01`.
+
+**Indexing.** Async workers consume message create, update and delete events and write to a search cluster (Elasticsearch or Solr). Index documents include text, author, channel, workspace, timestamps, file names and extracted file contents.
+
+**Partitioning.** Indexes are partitioned by workspace (large workspaces get dedicated shards; small ones share shards with routing by workspaceId). Every query is filtered by workspace, which bounds the search to one tenant.
+
+**Permissions.** A user must only see results from channels they can access. Options:
+
+| Approach | How | Trade-off |
+|---|---|---|
+| Filter at query time | Fetch the user's channel ids (can be thousands) and pass as a terms filter | Always correct; large filters are slower |
+| Index ACLs on documents | Store allowed channel ids or groups on each doc | Membership changes require reindexing |
+| Post-filter results | Search broadly, drop inaccessible hits | Risk of empty pages and leaking counts |
+
+The usual choice is **query-time filtering on channel ids**, with public channels handled by a "public in workspace" flag so the filter list contains only private channels and DMs the user belongs to.
+
+**Ranking** mixes text relevance with recency and the user's affinity to the channel and author (people search for recent messages from people they work with). See [search and indexing](/system-design/search-and-indexing).
+
+## 13. Notifications
+
+Notifications decide **who** gets alerted and **how**, and must avoid spam.
+
+Rules evaluated per recipient:
+
+- DMs and mentions (`@user`) notify by default; `@channel` and `@here` notify members according to channel settings, and large channels may restrict who can use them.
+- Per-channel notify level (all, mentions, nothing), muted channels, keywords, do-not-disturb schedules and time zones.
+- **Desktop vs mobile:** if the user is active on desktop, suppress mobile push. If not active, wait a short delay (about a minute) and push only if the message is still unread, to avoid buzzing a phone for something already read on a laptop.
+- Email digests for messages unread after hours.
+
+The notification job reads the message event, expands recipients from membership and mentions, evaluates preferences, then enqueues pushes to APNs/FCM through the [notification system](/system-design/design-notification-system). An `@channel` in a 50,000-member channel is expanded in batches by background workers.
+
+## 14. Enterprise retention, legal hold and eDiscovery
+
+Enterprise customers have legal obligations around chat data.
+
+- **Retention policies** per workspace or channel: keep forever, keep for N days, or delete edits and deletes immediately. A background **retention job** scans by `(channelId, ts)` ranges and deletes or tombstones messages older than the policy, and removes them from the search index and file storage.
+- **Legal hold**: when an employee is under litigation, their messages must be preserved even if retention says delete, and even if they edit or delete them. Implement holds as a set of `(userId or channelId, from, to)` rules checked by the retention job and by delete paths; held content is copied to a separate preservation store with original and edited versions.
+- **eDiscovery and export**: admins export messages for a user or channel and date range, including edit history. Exports run as async jobs writing to object storage.
+- **Audit logs**: logins, permission changes, exports and admin actions are written to an append-only audit store, available via API.
+- **Data residency**: workspaces pinned to a region (EU, US, Japan) have their database shards, search indexes and files stored only in that region. The workspace-to-shard map includes region.
+- **Encryption key management** (customer-managed keys): message content is encrypted with keys the customer controls in a KMS; revoking the key makes content unreadable.
+
+<Callout type="warning" title="Deletes are harder than inserts">
+A deleted message lives in the primary DB, replicas, backups, the search index, caches, client devices and exports. A retention design must list every copy and how it is purged, and accept that backups expire on their own schedule rather than being edited.
+</Callout>
+
+## 15. A fan-out sketch
+
+The channel server holds, for each channel it owns, the set of gateways that currently have subscribers. Delivery sends one message per gateway.
+
+<CodeTabs>
+
+```javascript title="Node.js"
+// Channel server: owns channels by consistent hash; fans out to gateways.
+class ChannelServer {
+  constructor(gatewayClient) {
+    this.subs = new Map();            // channelId -> Map(gatewayId -> refCount)
+    this.gateways = gatewayClient;    // RPC client to gateway servers
+  }
+
+  subscribe(channelId, gatewayId) {
+    const m = this.subs.get(channelId) ?? new Map();
+    m.set(gatewayId, (m.get(gatewayId) ?? 0) + 1);
+    this.subs.set(channelId, m);
+  }
+
+  unsubscribe(channelId, gatewayId) {
+    const m = this.subs.get(channelId);
+    if (!m) return;
+    const n = (m.get(gatewayId) ?? 1) - 1;
+    n <= 0 ? m.delete(gatewayId) : m.set(gatewayId, n);
+    if (m.size === 0) this.subs.delete(channelId);
+  }
+
+  // Called by the API server after the message is persisted.
+  async publish(event) {
+    const gws = [...(this.subs.get(event.channelId)?.keys() ?? [])];
+    const results = await Promise.allSettled(
+      gws.map((gw) => this.gateways.deliver(gw, event, { timeoutMs: 200 }))
+    );
+    // A failed gateway is not fatal: its clients detect the seq gap and refetch history.
+    results.forEach((r, i) => r.status === "rejected" && this.unsubscribeGateway(gws[i]));
+  }
+
+  unsubscribeGateway(gatewayId) {
+    for (const [ch] of this.subs) this.unsubscribe(ch, gatewayId);
+  }
+}
+module.exports = { ChannelServer };
+```
+
+```java title="Spring Boot"
+@Service
+public class ChannelServer {
+  private final ConcurrentHashMap<String, ConcurrentHashMap<String, AtomicInteger>> subs = new ConcurrentHashMap<>();
+  private final GatewayClient gateways;
+
+  public ChannelServer(GatewayClient gateways) { this.gateways = gateways; }
+
+  public void subscribe(String channelId, String gatewayId) {
+    subs.computeIfAbsent(channelId, c -> new ConcurrentHashMap<>())
+        .computeIfAbsent(gatewayId, g -> new AtomicInteger()).incrementAndGet();
+  }
+
+  public void unsubscribe(String channelId, String gatewayId) {
+    subs.computeIfPresent(channelId, (c, m) -> {
+      m.computeIfPresent(gatewayId, (g, n) -> n.decrementAndGet() <= 0 ? null : n);
+      return m.isEmpty() ? null : m;
+    });
+  }
+
+  /** Called after the message is durably stored. One send per gateway, not per user. */
+  public void publish(ChannelEvent event) {
+    var targets = subs.getOrDefault(event.channelId(), new ConcurrentHashMap<>()).keySet();
+    for (String gw : targets) {
+      gateways.deliverAsync(gw, event, Duration.ofMillis(200))
+          .exceptionally(err -> { dropGateway(gw); return null; }); // clients repair via seq gap
+    }
+  }
+
+  private void dropGateway(String gw) {
+    subs.forEach((ch, m) -> unsubscribe(ch, gw));
+  }
+}
+```
+
+```go title="Go"
+package channel
+
+import (
+	"context"
+	"sync"
+	"time"
+)
+
+type Event struct {
+	ChannelID string
+	Seq       int64
+	Payload   []byte
+}
+
+type GatewayClient interface {
+	Deliver(ctx context.Context, gatewayID string, ev Event) error
+}
+
+type Server struct {
+	mu   sync.RWMutex
+	subs map[string]map[string]int // channelID -> gatewayID -> refcount
+	gw   GatewayClient
+}
+
+func New(gw GatewayClient) *Server { return &Server{subs: map[string]map[string]int{}, gw: gw} }
+
+func (s *Server) Subscribe(ch, gw string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.subs[ch] == nil {
+		s.subs[ch] = map[string]int{}
+	}
+	s.subs[ch][gw]++
+}
+
+// Publish sends one copy per gateway; gateways fan out to local connections.
+func (s *Server) Publish(ev Event) {
+	s.mu.RLock()
+	targets := make([]string, 0, len(s.subs[ev.ChannelID]))
+	for gw := range s.subs[ev.ChannelID] {
+		targets = append(targets, gw)
+	}
+	s.mu.RUnlock()
+
+	var wg sync.WaitGroup
+	for _, gw := range targets {
+		wg.Add(1)
+		go func(gw string) {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			defer cancel()
+			_ = s.gw.Deliver(ctx, gw, ev) // on failure clients detect a seq gap and refetch
+		}(gw)
+	}
+	wg.Wait()
+}
+```
+
+```python title="Python"
+import asyncio
+from collections import defaultdict
+
+class ChannelServer:
+    """Owns a subset of channels; fans events out once per gateway."""
+
+    def __init__(self, gateway_client):
+        self.subs: dict[str, dict[str, int]] = defaultdict(dict)
+        self.gw = gateway_client
+
+    def subscribe(self, channel_id: str, gateway_id: str) -> None:
+        m = self.subs[channel_id]
+        m[gateway_id] = m.get(gateway_id, 0) + 1
+
+    def unsubscribe(self, channel_id: str, gateway_id: str) -> None:
+        m = self.subs.get(channel_id, {})
+        if gateway_id in m:
+            m[gateway_id] -= 1
+            if m[gateway_id] <= 0:
+                del m[gateway_id]
+        if not m:
+            self.subs.pop(channel_id, None)
+
+    async def publish(self, event: dict) -> None:
+        targets = list(self.subs.get(event["channel_id"], {}))
+        async def send(gw):
+            try:
+                await asyncio.wait_for(self.gw.deliver(gw, event), timeout=0.2)
+            except Exception:
+                pass  # clients repair missed events using the per-channel seq
+        await asyncio.gather(*(send(gw) for gw in targets))
+```
+
+</CodeTabs>
+
+## 16. Scaling and failure handling
+
+- **Gateway crash:** its clients reconnect to other gateways and resync from their last seen event; no data is lost because gateways hold none.
+- **Channel server crash:** ownership moves to another node via consistent hashing; gateways resubscribe. Events published during the gap are recovered by clients through sequence-gap detection.
+- **Database shard failure:** each shard has a primary and replicas with automated failover (Vitess with semi-synchronous replication). During failover, writes to that shard's workspaces fail briefly; clients retry with the same `clientMsgId`.
+- **Hot channels:** a company-wide announcement channel with 200k members. Restrict posting, rely on two-level fan-out, skip per-member unread counters, and degrade typing indicators and presence.
+- **Thundering herd** at 9 a.m. Monday, or after an outage: jittered reconnects, boot responses served from edge caches, and lazy loading of channel history.
+- **Noisy tenants:** per-workspace rate limits on API calls and integrations; large tenants isolated on their own shards.
+- **Regional outage:** workspaces are homed to a region; failover to a standby region with asynchronously replicated data, accepting a small window of possible loss (RPO of seconds), unless data residency forbids cross-region replicas.
+
+## 17. Trade-offs
+
+| Decision | Choice | Reasoning | Cost |
+|---|---|---|---|
+| Sharding key | Workspace (split large ones by channel) | Most queries are workspace-scoped; isolation | Huge tenants and shared channels need special handling |
+| Send path | HTTPS for writes, WebSocket for push | Simple retries, auth, rate limiting | Two protocols to maintain |
+| Fan-out | Channel server → gateway → connections | Cost scales with gateways, not members | Extra hop and subscription state |
+| Ordering | Per channel only | Independent scaling | No cross-channel order |
+| Unread counts | Counters for small channels, flags for huge ones | Cheap badges | Approximate counts in big channels |
+| Search ACLs | Query-time channel filter | Always correct after membership changes | Large filters for users in many private channels |
+| Retention | Background jobs + legal hold rules | Meets compliance | Deleting every copy is complex |
+
+## 18. What interviewers look for
+
+- Recognising **multi-tenancy** and choosing a workspace-based shard key, plus a plan for giant tenants.
+- A clear send path: **persist, ack, then fan out**, with idempotent client ids.
+- **Two-level fan-out** through channel servers and gateways, and why it scales for big channels.
+- Per-channel ordering with sequence numbers and client-side gap repair.
+- Thoughtful handling of **presence and unread counts** in very large workspaces.
+- Search with **permission filtering** and compliance features (retention, legal hold).
+
+<KeyPoints>
+- Shard by workspace so almost every query hits one shard; split very large workspaces by channel.
+- Gateways hold WebSockets and subscriptions but no durable state; channel servers fan out once per gateway.
+- Persist the message with a per-channel sequence before acknowledging and fanning out; clients repair gaps from history.
+- Threads live with their parent in the same channel partition and fan out to thread subscribers only.
+- Keep unread counters for normal channels and cheap "has unread" flags for huge ones.
+- Presence is subscription-based and debounced so it does not broadcast to whole workspaces.
+- Search is partitioned per workspace and filtered by the user's channel access at query time.
+- Retention, legal hold, export and audit are first-class background systems for enterprise customers.
+</KeyPoints>
+
+<Interview>
+<QA q="How do you deliver a message to a channel with 50,000 members efficiently?" level="hard">
+Persist it once, then publish to the channel server that owns the channel. That server knows which gateways currently have subscribers for the channel and sends one copy to each gateway, typically a few hundred, not 50,000. Each gateway delivers to its local connections. Notifications, unread counters and search indexing run asynchronously in batches. For such large channels, posting rights are often restricted, per-member unread counts are replaced by a simple latest-timestamp comparison, and typing and presence events are suppressed.
+</QA>
+<QA q="Why shard by workspace instead of by user or channel?" level="medium">
+Nearly every read and write is scoped to one workspace: listing channels, loading members, history, search. Putting a workspace's data on one shard keeps those queries local, allows transactions and gives natural tenant isolation for security and data residency. The downside is uneven shard sizes; giant workspaces are split further by channel id while keeping workspace metadata together.
+</QA>
+<QA q="How does a client that was offline overnight catch up?" level="medium">
+On reconnect it calls a boot endpoint that returns current channel list, unread markers and latest timestamps, often served from an edge cache. It compares each channel's latest timestamp with its local state and fetches recent history only for channels that are visible or have mentions; other channels are loaded lazily when opened. If the gap is small, it can instead request events since its last seen event id.
+</QA>
+<QA q="How do you make sure search results respect private channel permissions?" level="medium">
+Every search query is filtered by workspace and by the set of channels the user can read. Public channels are covered by a workspace-public flag, and the query adds a terms filter of the private channels and DMs the user belongs to, fetched from the membership table at query time. Because the filter is computed at query time, membership changes take effect immediately without reindexing.
+</QA>
+<QA q="How would you implement legal hold when users can delete messages?" level="hard">
+Store hold rules (custodian user or channel and a date range). Every delete or edit path, and the retention job, checks the rules. If a message is under hold, the user-facing delete still hides it, but the original and all edit versions are copied to an immutable preservation store before the primary row is tombstoned. eDiscovery exports read from both the live store and the preservation store, and holds are released explicitly by admins.
+</QA>
+</Interview>

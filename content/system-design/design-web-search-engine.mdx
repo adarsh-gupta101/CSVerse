@@ -1,0 +1,511 @@
+---
+title: "Case Study: Web Search Engine"
+description: "Design a Google-like web search engine end to end: requirements and scale estimates, crawling and URL frontier, near-duplicate detection with SimHash, building an inverted index with MapReduce-style batch jobs plus a real-time tier, document versus term partitioning, tiered indexes, ranking with BM25, PageRank, freshness and learning to rank, scatter-gather query serving, result and posting-list caching, spelling correction, autocomplete, failure handling and trade-offs."
+difficulty: advanced
+tags: [system design interview, search engine, inverted index, bm25, pagerank, learning to rank, sharding, crawler, case study]
+---
+
+A web search engine answers a few words typed by a user with the ten most useful pages out of hundreds of billions, in a few hundred milliseconds. It combines three large systems that run at very different speeds: a **crawler** that fetches the web continuously, an **indexing pipeline** that turns pages into searchable data structures, and a **serving system** that answers queries with tight latency budgets.
+
+This case study focuses on indexing, ranking and serving. Crawling is covered in depth in the [web crawler case study](/system-design/design-web-crawler), autocomplete in the [typeahead case study](/system-design/design-typeahead), and the basics of inverted indexes in [search and indexing](/system-design/search-and-indexing).
+
+## 1. Requirements
+
+**Functional**
+
+- Users type a free-text query and get a ranked list of web pages with title, URL and a snippet that highlights matched words.
+- Support phrase queries (`"distributed systems"`), exclusion (`-java`), and simple operators such as `site:`.
+- Spelling correction ("did you mean") and query autocomplete.
+- Fresh results: news and changed pages should appear within minutes to hours, not weeks.
+- Pagination (page 2, 3, ...), safe search filtering and per-language and per-region results.
+
+**Non-functional**
+
+- **Latency:** p50 under 200 ms and p99 under 500 ms at the server.
+- **Availability:** 99.99%; search is the front door of the product. Degraded results are better than errors.
+- **Scale:** tens of billions of indexed pages, tens of thousands of queries per second.
+- **Relevance** is the real product. The architecture must make it cheap to add ranking signals and run experiments.
+- Index freshness measured in minutes for hot content, days for the long tail.
+
+Out of scope: ads auction, image and video search verticals, and personalisation beyond language and location.
+
+## 2. Back-of-the-envelope estimates
+
+| Quantity | Assumption | Result |
+|---|---|---|
+| Indexed pages | 50 billion documents | |
+| Average page after extracting text | ~10 KB of text | 50 B × 10 KB = **500 TB** of raw text |
+| Compressed raw page store | ~5:1 with HTML compressed | ~1–2 PB including HTML |
+| Inverted index size | ~20–30% of the text with compressed postings | **~100–150 TB** |
+| Distinct terms | words, numbers, names in many languages | hundreds of millions to billions |
+| Queries | 8 billion per day | 8 B / 86,400 ≈ **~100k QPS** average, ~200k peak |
+| Crawl rate | refresh 50 B pages, most weekly or slower, hot pages hourly | ~1–5 B fetches per day ≈ **20k–60k pages/s** |
+
+A single machine might hold 256 GB of RAM and a few TB of SSD. To keep the hot part of a 150 TB index in memory or on fast SSD and serve 200k QPS, we need **thousands of index servers**, organised as many shards and many replicas of each shard. Each query touches many shards, so per-shard latency has to be in the tens of milliseconds.
+
+## 3. API design
+
+The public API is small. Most complexity is behind it.
+
+```http
+GET /search?q=consistent+hashing&lang=en&region=US&page=1&safe=moderate
+200 OK
+{
+  "query": "consistent hashing",
+  "corrected": null,
+  "totalEstimate": 4820000,
+  "results": [
+    { "url": "https://example.org/ch", "title": "Consistent hashing explained",
+      "snippet": "... <b>consistent hashing</b> maps keys and servers onto a ring ...",
+      "docId": "d_9f31a" }
+  ],
+  "nextPage": "cursor-or-page-2",
+  "tookMs": 143
+}
+
+GET /suggest?prefix=consis&lang=en      -> ["consistent hashing", "consistency models", ...]
+```
+
+Internal APIs between tiers are RPCs (gRPC or similar):
+
+- `IndexShard.Search(queryTree, k, deadline) → top-k (docId, score, features)`
+- `DocServer.GetSnippets(docIds, queryTerms) → titles, URLs, snippets`
+- `Indexer.Ingest(docBatch)` for the real-time tier.
+
+Every internal call carries a **deadline**, so a slow shard returns partial results instead of holding the whole query.
+
+## 4. Data model
+
+| Store | Contents | Shape |
+|---|---|---|
+| **URL frontier / crawl DB** | URL, host, last fetch time, change rate, priority, robots rules | Billions of rows; key-value store keyed by URL hash (Bigtable or Cassandra style) |
+| **Raw page store** | Fetched HTML, headers, fetch time, content hash | Object storage or a wide-column store keyed by `docId`, versioned |
+| **Document table** | `docId`, canonical URL, title, language, quality scores, PageRank, spam score, SimHash | Wide-column store, also the input to indexing |
+| **Link graph** | `fromDoc → [toDoc, anchorText]` | Large adjacency lists stored as files for batch jobs |
+| **Inverted index** | `term → posting list of (docId, termFreq, positions, field flags)` | Immutable, compressed segment files on index servers |
+| **Forward index / doc store** | `docId → text, title, URL` for snippets and features | Sharded key-value store, mostly on SSD |
+| **Lexicon** | `term → termId, document frequency, offset of posting list` | In memory on each index shard |
+
+The **inverted index** is the core structure. For each term it stores a sorted list of document ids, plus what ranking needs: term frequency, positions for phrase matching and proximity, and which field the term appeared in (title, URL, body, anchor text from other pages).
+
+```text
+"hashing"    -> df=2.1M  | (doc 17, tf 3, pos [4,51,90], title) (doc 88, tf 1, pos [12]) ...
+"consistent" -> df=9.4M  | (doc 17, tf 2, pos [3,50]) (doc 23, tf 5, ...) ...
+```
+
+Posting lists are sorted by docId and **delta-encoded** (store gaps between ids, not ids), then compressed with variable-byte or block codecs such as PForDelta. Gaps are small numbers, so a posting typically costs 1–2 bytes before positions. Many engines also assign docIds in order of static quality, so the best documents have the smallest ids and appear first in every list. That makes early termination possible: stop scanning once enough good candidates are found.
+
+## 5. High-level architecture
+
+<BoxDiagram width={900} height={430} nodes={[
+  {id:"web",label:"The web",x:80,y:70,w:120,tone:"slate"},
+  {id:"crawl",label:"Crawlers",sub:"frontier, politeness",x:250,y:70,w:150,tone:"blue"},
+  {id:"raw",label:"Raw page store",sub:"HTML, versions",x:430,y:70,w:150,tone:"green",shape:"db"},
+  {id:"proc",label:"Doc processing",sub:"parse, dedup, lang, spam",x:620,y:70,w:180,tone:"violet"},
+  {id:"batch",label:"Batch indexer",sub:"MapReduce, PageRank",x:620,y:180,w:180,tone:"violet"},
+  {id:"rt",label:"Real-time indexer",sub:"fresh docs, minutes",x:820,y:180,w:150,tone:"amber"},
+  {id:"shards",label:"Index shards x N",sub:"replicated, tiered",x:620,y:300,w:180,tone:"green"},
+  {id:"docs",label:"Doc servers",sub:"snippets",x:820,y:300,w:150,tone:"green"},
+  {id:"fe",label:"Query frontend",sub:"spell, rewrite, cache",x:250,y:300,w:170,tone:"blue"},
+  {id:"root",label:"Root / aggregator",sub:"scatter-gather, rerank",x:430,y:300,w:170,tone:"rose"},
+  {id:"user",label:"User",x:80,y:300,w:100,tone:"slate"},
+  {id:"cache",label:"Result cache",x:250,y:395,w:150,tone:"cyan"}
+]} edges={[
+  {from:"web",to:"crawl"},{from:"crawl",to:"raw"},{from:"raw",to:"proc"},{from:"proc",to:"batch"},{from:"proc",to:"rt",dashed:true},
+  {from:"batch",to:"shards",label:"segments"},{from:"rt",to:"shards",dashed:true},{from:"user",to:"fe"},{from:"fe",to:"root"},
+  {from:"root",to:"shards"},{from:"root",to:"docs"},{from:"fe",to:"cache",dashed:true},{from:"proc",to:"crawl",label:"new links",dashed:true}
+]} />
+
+Two paths:
+
+- **Write path (offline and near-line):** crawl → store raw page → parse and clean → dedup → compute signals → build index segments → ship to index servers.
+- **Read path (online):** frontend → spell and rewrite → result cache → root aggregator → fan out to all index shards → merge top results → fetch snippets → return.
+
+The paths share nothing at query time except the index files, which are immutable once built. That separation is what lets the index be rebuilt and swapped without touching serving code.
+
+## 6. Crawling and the URL frontier
+
+The crawler is a distributed system of its own (see the [web crawler case study](/system-design/design-web-crawler)); the parts that matter for search quality are:
+
+- **Prioritisation.** The frontier orders URLs by importance (PageRank, traffic) and expected change rate. A news home page is refetched every few minutes; a 2009 forum thread every few months.
+- **Politeness.** One queue per host, respecting `robots.txt` and crawl-delay, so no single site is overloaded.
+- **Change detection.** Conditional requests (`If-Modified-Since`, ETags) and content hashes avoid reprocessing unchanged pages. Sitemaps and push protocols such as IndexNow let sites announce changes.
+- **Rendering.** Many pages need JavaScript to show content, so a subset goes through a headless-browser rendering farm. It is expensive, so it is reserved for important pages.
+
+## 7. Document processing and deduplication
+
+Each fetched page goes through a pipeline before it can be indexed:
+
+<Steps>
+
+1. **Parse** HTML into title, headings, body text, links and anchor text; strip boilerplate (navigation, footers).
+2. **Detect language** and character encoding; normalise Unicode.
+3. **Canonicalise URL**: follow `rel=canonical`, strip tracking parameters, pick one URL for `http`/`https` and `www` variants.
+4. **Exact dedup** with a content hash (for example SHA-256 of the normalised text). Mirrors and syndicated copies collapse into one document.
+5. **Near-duplicate detection** with **SimHash**: compute a 64-bit fingerprint where similar documents differ in few bits. Pages within a Hamming distance of about 3 are treated as duplicates and only the canonical one is indexed.
+6. **Spam and quality classification**: link farms, keyword stuffing, cloaking, thin content. Low-quality pages are dropped or demoted.
+7. **Tokenise**: split into terms, lowercase, handle stemming or lemmatisation per language, segment languages without spaces (Chinese, Japanese).
+
+</Steps>
+
+Roughly 30% of the crawled web is duplicate or near-duplicate content. Removing it shrinks the index and stops the same article appearing ten times in results.
+
+<Callout type="insight" title="Why SimHash works">
+SimHash hashes every feature (word or shingle) to 64 bits, adds +weight for each 1 bit and −weight for each 0 bit into a 64-slot vector, then keeps the sign of each slot. Small edits change only a few features, so only a few slots flip sign. Finding near-duplicates becomes "find fingerprints within Hamming distance k", which can be done with a few permuted sorted tables instead of comparing every pair.
+</Callout>
+
+## 8. Building the inverted index
+
+### Batch build
+
+The bulk of the index is rebuilt by large batch jobs (originally MapReduce, now Spark, Flume or similar):
+
+- **Map:** for each document emit `(term, docId, tf, positions, field)`.
+- **Shuffle:** group by term (for term partitioning) or by document shard (for document partitioning).
+- **Reduce:** sort postings by docId, delta-encode, compress, write immutable **segment files** plus a lexicon.
+
+Separate batch jobs compute link-based signals over the whole graph: PageRank, anchor text aggregation (the words other pages use to link to a document are some of the best descriptions of it), and site-level quality scores. These feed into the document table and are baked into the index as **static scores**.
+
+### Real-time tier
+
+A full rebuild takes hours to days, which is too slow for news. A **real-time indexer** consumes newly processed documents from a stream (for example Kafka) and builds small in-memory segments that are searchable within seconds to minutes. Periodically these small segments are merged into larger ones, the same idea as an LSM tree or Lucene segment merging.
+
+| Tier | Contents | Update cadence | Size |
+|---|---|---|---|
+| Real-time | Pages changed in the last hours | seconds to minutes | small, in memory |
+| Daily | Recently crawled and important pages | hours | medium |
+| Base | The full long tail | days to weeks | very large, mostly SSD |
+
+Deletions (pages that return 404, legal removals) are handled with a **tombstone bitmap** per segment: the document is marked deleted immediately and physically removed at the next merge.
+
+## 9. Sharding: document versus term partitioning
+
+An index of 150 TB must be split across many machines. There are two classic choices.
+
+| | **Document partitioning** (local index) | **Term partitioning** (global index) |
+|---|---|---|
+| How | Each shard holds a complete inverted index for a subset of documents | Each shard holds complete posting lists for a subset of terms |
+| Query fan-out | Every query goes to **every** shard | A query goes only to shards owning its terms |
+| Per-query work | Each shard scores its own docs in parallel | Long posting lists must be shipped between shards to intersect |
+| Load balance | Even, since docs are hashed randomly | Skewed: popular terms ("the", "weather") create hot shards |
+| Adding documents | Write to one shard | Update many term shards per document |
+| Failure impact | Lose a shard → lose a fraction of docs, results degrade slightly | Lose a shard → some queries fail entirely |
+| Used by | Google, Bing, Elasticsearch, Solr | Rare at web scale; research systems |
+
+Web search engines use **document partitioning**. The fan-out cost is real, but every shard works in parallel on a small slice, load is balanced, and losing a shard only slightly degrades results. The query is sent to every shard; each returns its local top-k; the aggregator merges.
+
+The layout is a two-dimensional grid:
+
+- **Columns = shards.** Pick a shard count so each shard's index fits on one machine with room for caching, for example 50 B docs / 5,000 shards = 10 M docs per shard.
+- **Rows = replicas.** Each shard has enough replicas to handle the QPS: if one replica handles 500 QPS and peak is 200k QPS, every shard needs about 400 replicas spread over several data centres.
+
+Some engines add **tiering by quality**: the top few billion documents live in a first tier that is always queried; the long tail is only queried if the first tier does not return enough good results. Most queries never touch the long tail, which saves most of the compute.
+
+## 10. Query processing
+
+<Steps>
+
+1. **Parse and normalise** the query: tokenise exactly like documents, lowercase, apply the same stemming.
+2. **Spell-correct and rewrite**: fix typos, expand synonyms (`nyc` → `new york city`), detect intent (navigational, informational, local, news).
+3. **Check the result cache** keyed by normalised query, language, region and safe-search setting.
+4. **Scatter** the query tree to one replica of every shard in the first tier, with a deadline (say 80 ms).
+5. On each shard, **retrieve candidates**: walk posting lists, intersect for AND queries (skip pointers make intersection fast), and check positions for phrases.
+6. **Score candidates cheaply** (BM25 plus static score) and keep a local top few hundred.
+7. **Gather**: the root merges shard results into a global top ~1,000.
+8. **Rerank** the top few hundred with an expensive learned model that uses many more features.
+9. **Fetch snippets** for the final 10 from doc servers, generating query-dependent snippets that highlight matches.
+10. Return results and write them to the result cache.
+
+</Steps>
+
+This is a **ranking funnel**: each stage looks at fewer documents with a more expensive model.
+
+| Stage | Documents considered | Cost per doc |
+|---|---|---|
+| Posting-list retrieval | millions | nanoseconds |
+| BM25 + static score | hundreds of thousands | ~1 µs |
+| Learned first-pass ranker | thousands | ~10 µs |
+| Deep model reranker (transformer) | ~100 | ~1 ms on accelerators |
+
+### Fast top-k retrieval
+
+Scoring every document containing a common word is too slow. Engines use **dynamic pruning** algorithms such as **WAND** and **Block-Max WAND**: each posting list stores the maximum possible score contribution of the term (overall and per block), so the engine can skip whole blocks of documents that cannot beat the current k-th best score. Combined with docIds ordered by static quality, this lets a shard return a good top-k after scanning a small fraction of postings.
+
+## 11. Ranking signals
+
+Relevance comes from many signals combined. They fall into three groups:
+
+| Group | Examples |
+|---|---|
+| **Query-dependent text match** | BM25 on body, title, URL and anchor text; proximity of query terms; exact phrase match |
+| **Query-independent (static) quality** | PageRank, site authority, spam score, page speed, mobile-friendliness, HTTPS |
+| **Context and behaviour** | freshness, user language and location, aggregated click-through and dwell time for this query |
+
+### BM25
+
+BM25 is the standard lexical relevance formula. For a query Q with terms q and document D:
+
+```text
+score(D, Q) = Σ over q in Q of  IDF(q) × ( tf(q,D) × (k1 + 1) ) / ( tf(q,D) + k1 × (1 − b + b × |D| / avgdl) )
+
+IDF(q) = ln( 1 + (N − df(q) + 0.5) / (df(q) + 0.5) )
+```
+
+- **tf** rewards documents mentioning the term often, but **saturates** (k1 ≈ 1.2): the tenth mention adds little.
+- **IDF** rewards rare terms: matching "kubernetes" means more than matching "the".
+- **Length normalisation** (b ≈ 0.75) stops long documents winning simply by containing more words.
+
+In practice BM25 is computed per field and combined with field weights (a match in the title is worth more than in the body), often called BM25F.
+
+### PageRank
+
+PageRank treats a link as a vote and votes from important pages as worth more. It models a random surfer who follows a random link with probability d (about 0.85) and jumps to a random page otherwise:
+
+```text
+PR(p) = (1 − d) / N + d × Σ over pages q linking to p of  PR(q) / outlinks(q)
+```
+
+It is computed by power iteration over the whole link graph in a batch job (a few dozen iterations until it converges) and stored as a static per-document score. Today it is one signal among hundreds, but link-based authority is still important for resisting spam.
+
+### Freshness
+
+For queries with news intent ("earthquake today", "election results"), recent documents should win. Freshness is applied as a boost that decays with age, only when a **query-freshness classifier** decides the query needs it, for example when query volume spikes suddenly. For evergreen queries ("how to boil an egg"), age barely matters.
+
+### Learning to rank
+
+Hand-tuning hundreds of weights does not scale. **Learning to rank (LTR)** trains a model on labelled data:
+
+- **Labels** come from human raters (graded relevance 0–4 following written guidelines) and from click logs corrected for position bias (users click the first result more because it is first).
+- **Features** are the signals above: BM25 per field, PageRank, freshness, click rates, URL depth, and so on.
+- **Models**: gradient-boosted trees with a listwise objective such as LambdaMART were the industry standard for years. Modern stacks add transformer models (BERT-style cross-encoders) that read the query and document together for the final rerank, and dense **embedding retrieval** that finds semantically similar documents even without shared words.
+- **Evaluation**: offline with NDCG on rated queries, then online with interleaving experiments and A/B tests measuring clicks, reformulations and abandonment.
+
+### A combined scoring function
+
+The cheap first-pass score that runs on every candidate inside a shard looks like this:
+
+<CodeTabs>
+
+```javascript title="Node.js"
+// First-pass score on an index shard: BM25F + static quality + freshness.
+const K1 = 1.2, B = 0.75;
+const FIELD_WEIGHT = { title: 3.0, anchor: 2.0, url: 1.5, body: 1.0 };
+
+function idf(df, N) {
+  return Math.log(1 + (N - df + 0.5) / (df + 0.5));
+}
+
+function bm25f(doc, terms, stats) {
+  let score = 0;
+  for (const t of terms) {
+    let tfWeighted = 0;
+    for (const [field, w] of Object.entries(FIELD_WEIGHT)) {
+      const tf = doc.tf[field]?.[t] ?? 0;
+      const lenNorm = 1 - B + B * (doc.len[field] / stats.avgLen[field]);
+      tfWeighted += (w * tf) / lenNorm;
+    }
+    score += idf(stats.df[t] ?? 1, stats.N) * (tfWeighted * (K1 + 1)) / (tfWeighted + K1);
+  }
+  return score;
+}
+
+function firstPassScore(doc, terms, stats, freshIntent, nowSec) {
+  const text = bm25f(doc, terms, stats);
+  const authority = Math.log1p(doc.pageRank * 1e6);    // compress the heavy tail
+  const ageDays = (nowSec - doc.publishedSec) / 86400;
+  const freshness = freshIntent ? Math.exp(-ageDays / 2) : 0; // half-life about 1.4 days
+  return 1.0 * text + 0.4 * authority + 2.0 * freshness - 3.0 * doc.spamScore;
+}
+
+module.exports = { firstPassScore };
+```
+
+```java title="Spring Boot"
+// First-pass score on an index shard: BM25F + static quality + freshness.
+@Component
+public class FirstPassScorer {
+  private static final double K1 = 1.2, B = 0.75;
+  private static final Map<String, Double> FIELD_WEIGHT =
+      Map.of("title", 3.0, "anchor", 2.0, "url", 1.5, "body", 1.0);
+
+  static double idf(long df, long n) {
+    return Math.log(1 + (n - df + 0.5) / (df + 0.5));
+  }
+
+  double bm25f(Doc doc, List<String> terms, CorpusStats stats) {
+    double score = 0;
+    for (String t : terms) {
+      double tfWeighted = 0;
+      for (var e : FIELD_WEIGHT.entrySet()) {
+        int tf = doc.tf(e.getKey(), t);
+        double lenNorm = 1 - B + B * (doc.len(e.getKey()) / stats.avgLen(e.getKey()));
+        tfWeighted += e.getValue() * tf / lenNorm;
+      }
+      score += idf(stats.df(t), stats.n()) * (tfWeighted * (K1 + 1)) / (tfWeighted + K1);
+    }
+    return score;
+  }
+
+  public double score(Doc doc, List<String> terms, CorpusStats stats, boolean freshIntent, long nowSec) {
+    double text = bm25f(doc, terms, stats);
+    double authority = Math.log1p(doc.pageRank() * 1e6);
+    double ageDays = (nowSec - doc.publishedSec()) / 86400.0;
+    double freshness = freshIntent ? Math.exp(-ageDays / 2) : 0;
+    return 1.0 * text + 0.4 * authority + 2.0 * freshness - 3.0 * doc.spamScore();
+  }
+}
+```
+
+```go title="Go"
+package rank
+
+import "math"
+
+const k1, b = 1.2, 0.75
+
+var fieldWeight = map[string]float64{"title": 3.0, "anchor": 2.0, "url": 1.5, "body": 1.0}
+
+func idf(df, n float64) float64 { return math.Log(1 + (n-df+0.5)/(df+0.5)) }
+
+func BM25F(d *Doc, terms []string, s *Stats) float64 {
+	score := 0.0
+	for _, t := range terms {
+		tfw := 0.0
+		for field, w := range fieldWeight {
+			tf := float64(d.TF[field][t])
+			lenNorm := 1 - b + b*(float64(d.Len[field])/s.AvgLen[field])
+			tfw += w * tf / lenNorm
+		}
+		score += idf(float64(s.DF[t]), float64(s.N)) * (tfw * (k1 + 1)) / (tfw + k1)
+	}
+	return score
+}
+
+// FirstPassScore combines text match, static authority, freshness and spam.
+func FirstPassScore(d *Doc, terms []string, s *Stats, freshIntent bool, nowSec int64) float64 {
+	text := BM25F(d, terms, s)
+	authority := math.Log1p(d.PageRank * 1e6)
+	freshness := 0.0
+	if freshIntent {
+		ageDays := float64(nowSec-d.PublishedSec) / 86400
+		freshness = math.Exp(-ageDays / 2)
+	}
+	return 1.0*text + 0.4*authority + 2.0*freshness - 3.0*d.SpamScore
+}
+```
+
+```python title="Python"
+import math
+
+K1, B = 1.2, 0.75
+FIELD_WEIGHT = {"title": 3.0, "anchor": 2.0, "url": 1.5, "body": 1.0}
+
+def idf(df: int, n: int) -> float:
+    return math.log(1 + (n - df + 0.5) / (df + 0.5))
+
+def bm25f(doc, terms, stats) -> float:
+    score = 0.0
+    for t in terms:
+        tf_weighted = 0.0
+        for field, w in FIELD_WEIGHT.items():
+            tf = doc.tf.get(field, {}).get(t, 0)
+            len_norm = 1 - B + B * (doc.length[field] / stats.avg_len[field])
+            tf_weighted += w * tf / len_norm
+        score += idf(stats.df.get(t, 1), stats.n) * (tf_weighted * (K1 + 1)) / (tf_weighted + K1)
+    return score
+
+def first_pass_score(doc, terms, stats, fresh_intent: bool, now_sec: int) -> float:
+    text = bm25f(doc, terms, stats)
+    authority = math.log1p(doc.page_rank * 1e6)
+    freshness = math.exp(-((now_sec - doc.published_sec) / 86400) / 2) if fresh_intent else 0.0
+    return 1.0 * text + 0.4 * authority + 2.0 * freshness - 3.0 * doc.spam_score
+```
+
+</CodeTabs>
+
+The weights here are placeholders; in production they come from a trained model and are versioned so that experiments can compare ranking functions side by side.
+
+<Callout type="warning" title="IDF must be global">
+With document partitioning, each shard only sees its own document frequencies. If shards compute IDF locally, the same document gets different scores depending on which shard it lives in. Engines distribute global term statistics (computed at index build time) to every shard so scores are comparable when merged.
+</Callout>
+
+## 12. Caching
+
+Query traffic is highly skewed: a small set of popular queries accounts for a large share of volume. Several cache layers exploit this:
+
+| Cache | Key | Hit rate | Notes |
+|---|---|---|---|
+| **Result cache** | normalised query + language + region + safe search + page | 30–50% | Stores the final ranked list; short TTL (minutes) so fresh results appear |
+| **Posting-list cache** | term on a shard | high for frequent terms | Keeps hot posting lists decompressed in RAM |
+| **Intersection cache** | pair of frequent terms | moderate | Cached results of `new AND york` |
+| **Doc / snippet cache** | docId | high | Popular pages appear for many queries |
+
+Invalidation is mostly by **TTL** rather than explicit purge, because the index changes constantly. For news-intent queries the TTL is very short or the cache is bypassed. See [caching](/system-design/caching) for the general patterns.
+
+## 13. Spelling correction and autocomplete
+
+**Spelling correction** uses the query log as its dictionary. For a query term that is rare or unseen, generate candidates within a small edit distance (insert, delete, substitute, transpose), then score each with a noisy channel model: `P(correction) × P(typo | correction)`, where the first term comes from how often people search for the correction and the second from typical keyboard errors. Context matters: "aple pie" corrects to "apple pie", but "aple" alone might be a brand. If confidence is high, the engine searches for the correction directly ("showing results for"); otherwise it suggests it ("did you mean").
+
+**Autocomplete** is a separate service with a separate data structure: a prefix trie or sorted list of popular queries, built from the query log with frequency and recency weighting, filtered for offensive content and served from memory with a latency target under 50 ms. The full design is in the [typeahead case study](/system-design/design-typeahead).
+
+## 14. Scaling and failure handling
+
+- **Tail latency.** With 5,000 shards per query, even a 0.1% chance of a slow shard means most queries hit at least one slow shard. Mitigations: deadlines with **partial results** (return what arrived; missing a shard removes 0.02% of documents), **hedged requests** (send to a second replica if the first has not answered within the p95 latency), and keeping shards small.
+- **Replica failure.** The root tracks replica health and routes around failures. Losing an entire data centre shifts traffic to others via global load balancing; each data centre holds a full copy of the index.
+- **Bad index push.** New index segments are rolled out gradually: a canary set of replicas, compare quality metrics and error rates, then roll forward. Old segments are kept so a rollback is a pointer switch.
+- **Load shedding.** Under overload, skip the expensive reranker, query only the first tier, or serve from cache with a longer TTL. Degraded relevance beats timeouts.
+- **Hot queries.** A sudden news event creates a spike for one query. The result cache absorbs repeats; request coalescing ensures only one in-flight computation per cache key.
+- **Crawler traps and spam.** Infinite calendars and generated URLs are capped per host; spam detection runs before indexing, and manual actions can remove sites quickly.
+
+## 15. Trade-offs
+
+| Decision | Choice | Why | Cost |
+|---|---|---|---|
+| Partitioning | By document | Balanced load, graceful degradation, parallel scoring | Every query fans out to every shard |
+| Index updates | Batch base + real-time tier | Cheap bulk builds, fresh news | Two code paths; merge complexity |
+| Ranking | Funnel of cheap to expensive | Fits latency budget | Good documents dropped early are never reranked |
+| Caching | TTL-based result cache | Large savings on head queries | Slightly stale results for a few minutes |
+| Index storage | Immutable compressed segments | Fast reads, safe rollouts, simple replication | Deletes need tombstones and merges |
+| Relevance | Learned models | Scales to hundreds of signals | Harder to debug; needs labelled data and experimentation infrastructure |
+
+## 16. What interviewers look for
+
+- A clear split between **offline indexing** and **online serving**, with immutable index files between them.
+- The **inverted index** explained concretely: posting lists, sorting by docId, compression, positions for phrases.
+- A reasoned choice of **document partitioning** over term partitioning, with replicas for throughput.
+- **Scatter-gather** with deadlines, partial results and hedging for tail latency.
+- A **ranking funnel**: BM25 and static scores first, learned models on a small candidate set.
+- Numbers: index size, QPS, shard and replica counts derived from them.
+- How freshness works without rebuilding the whole index.
+
+<KeyPoints>
+- Crawl, process, index and serve are separate systems connected by immutable index segments.
+- Deduplicate exact copies with content hashes and near-duplicates with SimHash before indexing.
+- Inverted indexes store sorted, delta-encoded, compressed posting lists with positions and field flags.
+- Web engines partition by document: every query fans out to every shard, each returns a local top-k, and a root merges.
+- Replicas per shard provide throughput; tiers by quality keep most queries off the long tail.
+- Ranking is a funnel: WAND-pruned BM25 plus static scores, then learning-to-rank and deep rerankers on a few hundred candidates.
+- Freshness comes from a real-time index tier and query-dependent freshness boosts.
+- Result and posting-list caches, deadlines, partial results and hedged requests keep p99 latency low.
+</KeyPoints>
+
+<Interview>
+<QA q="Why do web search engines partition the index by document rather than by term?" level="medium">
+Document partitioning gives each shard a full inverted index over a random subset of documents, so load is balanced and every shard scores its own documents in parallel. Term partitioning sends each query to fewer shards but creates hot shards for popular terms, requires shipping long posting lists between machines to intersect them, and makes a lost shard fail whole queries. Document partitioning costs a full fan-out per query, which is handled with many small shards, replicas and deadlines.
+</QA>
+<QA q="How do you return results in under 200 ms when a query touches thousands of shards?" level="hard">
+Each shard keeps its index in memory or on SSD, uses compressed posting lists with skip pointers, and applies dynamic pruning such as Block-Max WAND so it scans a small fraction of postings. The root sends the query to all shards in parallel with a deadline and returns partial results if a few shards are late. Hedged requests to a second replica cut tail latency, a result cache answers popular queries without touching shards, and only a few hundred candidates go through the expensive reranker.
+</QA>
+<QA q="How do you make breaking news searchable within minutes?" level="medium">
+Prioritise news sites and frequently changing pages in the crawl frontier, accept push notifications such as sitemaps or IndexNow, and send newly processed documents through a stream into a real-time indexer that builds small in-memory segments searchable within seconds. Queries fan out to the real-time tier as well as the base index. A freshness classifier detects news intent and applies a recency boost; result cache TTLs are short or bypassed for those queries.
+</QA>
+<QA q="Explain BM25 and why it beats raw term frequency." level="easy">
+BM25 sums, over the query terms, an IDF weight times a saturating function of term frequency normalised by document length. IDF makes rare terms count more than common ones, saturation stops a page that repeats a word fifty times from dominating, and length normalisation stops long pages winning just by containing more words. Raw term frequency has none of these protections and is easy to game with keyword stuffing.
+</QA>
+<QA q="How would you detect and remove near-duplicate pages at web scale?" level="hard">
+Compute a SimHash fingerprint for each document from weighted shingles. Similar documents produce fingerprints that differ in only a few bits. To find matches without comparing every pair, store fingerprints in several tables, each sorted by a different permutation of bit blocks, so any pair within a Hamming distance of 3 shares an exact block in at least one table. Cluster matches, choose a canonical URL per cluster using signals such as PageRank and rel=canonical, and index only that one.
+</QA>
+<QA q="What happens if a shard replica dies mid-query?" level="easy">
+The root notices the RPC failure or missed deadline, retries or hedges to another replica of the same shard, and if no replica answers in time it returns results without that shard. Because documents are randomly distributed, losing one shard out of thousands removes a tiny fraction of candidates and users rarely notice. Health checks then remove the dead replica from rotation until it recovers.
+</QA>
+</Interview>

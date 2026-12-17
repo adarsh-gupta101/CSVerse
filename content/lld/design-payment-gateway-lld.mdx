@@ -1,0 +1,3126 @@
+---
+title: "Design a Payment Gateway Integration Layer"
+description: "Machine-coding walkthrough of a payment gateway layer like the core of Stripe, Razorpay or Adyen: requirements, entities (Merchant, Payment, PaymentMethod, Transaction, Refund, LedgerEntry), the payment lifecycle state machine, a Strategy-based provider router for cards, UPI and wallets, idempotency keys, retries with backoff and unknown outcomes, signed provider webhooks with deduplication, partial refunds with reservation, double-entry ledger postings, per-payment locking, reconciliation, extensibility, and complete code in Java, Node.js, Go and Python with tests."
+difficulty: advanced
+tags: [lld, payment gateway, state machine, strategy pattern, idempotency, webhooks, refunds, ledger, concurrency, machine coding, low level design]
+---
+
+A payment gateway sits between merchants and the networks that actually move money: card processors, UPI switches, wallet providers. A merchant calls one API ("charge this customer ₹499 with this card"); the gateway picks a provider, calls it, tracks the payment through its lifecycle, handles asynchronous confirmations, refunds part or all of it on request, records every movement in a ledger and tells the merchant what happened.
+
+This problem is different from [Design a Digital Wallet](/lld/design-digital-wallet). A wallet **holds** money and moves it between its own accounts, so its hard part is atomic balance updates. A gateway **does not hold balances of its own**: money moves at external providers that can be slow, fail halfway, time out without telling you the outcome, or report results later by webhook. The hard parts are the **state machine**, **idempotency** against retries from both sides, and **never losing track of money when a call's outcome is unknown**. For the distributed architecture around this component (queues, databases, settlement, reconciliation at scale), see [Design a Payment System](/system-design/design-payment-system).
+
+## Requirements
+
+Clarify scope first, as you would in the interview.
+
+**Functional**
+
+- A merchant creates a payment for an amount and currency with a payment method: **card**, **UPI** or **wallet**.
+- Two capture modes: **automatic** (authorize and capture in one step, a "sale") and **manual** (authorize now, capture later, for example when an order ships). Capture may be for less than the authorized amount.
+- Cards may require customer action (3-D Secure); UPI is asynchronous: the customer approves in their UPI app and the result arrives by webhook.
+- Merchants can cancel an uncaptured payment (void the authorization).
+- Merchants can refund a captured payment, fully or in several **partial refunds**, never exceeding the captured amount.
+- Every mutating API accepts an **idempotency key**; retrying a request with the same key returns the original result and never charges twice.
+- The gateway receives **signed webhooks** from providers and applies them exactly once, even if delivered twice or out of order.
+- The gateway notifies merchants of state changes (merchant webhooks through an outbox).
+- Every capture and refund is recorded as a balanced **double-entry ledger** posting, including the gateway's fee.
+
+**Non-functional**
+
+- Correct under concurrency: two refunds racing must not over-refund; a webhook racing a synchronous response must not apply twice.
+- Provider calls fail: retry transient errors with backoff, and when the outcome is unknown, do not guess; reconcile later.
+- Extensible: adding a provider or a payment method should not change the core service.
+
+**Out of scope**: card data storage and PCI scope (we receive tokens), currency conversion, settlement payouts to merchant bank accounts, disputes and chargebacks (discussed as follow-ups), fraud scoring.
+
+## Entities
+
+| Entity | Responsibility |
+|---|---|
+| `Money` | Amount in minor units (paise, cents) plus currency; immutable, never negative |
+| `Merchant` | Id, enabled methods, fee in basis points, webhook URL and secret |
+| `PaymentMethod` | Sealed type: `Card` (token, last4, network), `Upi` (VPA), `Wallet` (provider, wallet id) |
+| `Payment` | The merchant-facing object: amount, method, capture mode, status, captured and refunded totals, provider reference |
+| `Transaction` | One operation sent to a provider (authorize, sale, capture, void, refund) with its own status, attempts and provider reference |
+| `Refund` | A merchant refund request: amount, reason, status, provider reference |
+| `LedgerEntry` | One immutable debit or credit line; entries of a posting sum to zero |
+| `PaymentProvider` | Strategy interface implemented per provider (card processor, UPI switch, wallet) |
+| `ProviderRouter` | Chooses a provider for a method; supports disabling a provider |
+| `IdempotencyStore` | Maps (merchant, key) to the stored result and the request fingerprint |
+| `RetryPolicy` | Exponential backoff with jitter for retryable provider errors |
+| `Ledger` | Validates and appends balanced postings |
+| `PaymentService` | Orchestrates create, capture, cancel, refund, webhooks and reconciliation |
+
+```text
+Merchant 1 ── * Payment 1 ── * Transaction
+                    │  1
+                    └── * Refund
+Payment ──> PaymentMethod (Card | Upi | Wallet)
+PaymentService ──> ProviderRouter ──> PaymentProvider (CardProvider, UpiProvider, WalletProvider)
+PaymentService ──> IdempotencyStore, RetryPolicy, Ledger, EventOutbox
+Ledger 1 ── * LedgerEntry
+```
+
+Separating `Payment` from `Transaction` is the key modelling decision. A payment is what the merchant sees and has one status. Under it, there may be several provider operations: an authorization, a capture, two partial refunds, a retried void. Each needs its own idempotency key toward the provider, its own outcome, and its own audit trail.
+
+## The payment lifecycle
+
+<BoxDiagram width={900} height={420} nodes={[
+  {id:"created",label:"CREATED",x:90,y:60,w:130,tone:"slate"},
+  {id:"proc",label:"PROCESSING",sub:"provider call or awaiting webhook",x:330,y:60,w:220,tone:"blue"},
+  {id:"action",label:"REQUIRES_ACTION",sub:"3-D Secure",x:330,y:180,w:200,tone:"amber"},
+  {id:"auth",label:"AUTHORIZED",sub:"manual capture",x:600,y:60,w:170,tone:"violet"},
+  {id:"capt",label:"CAPTURED",x:600,y:180,w:150,tone:"green"},
+  {id:"part",label:"PARTIALLY_REFUNDED",x:600,y:300,w:210,tone:"cyan"},
+  {id:"ref",label:"REFUNDED",x:830,y:300,w:130,tone:"slate"},
+  {id:"failed",label:"FAILED",x:90,y:300,w:120,tone:"rose"},
+  {id:"cancel",label:"CANCELLED",x:830,y:60,w:130,tone:"rose"}
+]} edges={[
+  {from:"created",to:"proc"},{from:"proc",to:"action"},{from:"proc",to:"auth"},{from:"proc",to:"capt",label:"sale"},
+  {from:"action",to:"capt"},{from:"proc",to:"failed"},{from:"action",to:"failed",dashed:true},
+  {from:"auth",to:"capt",label:"capture"},{from:"auth",to:"cancel",label:"void"},
+  {from:"capt",to:"part"},{from:"capt",to:"ref"},{from:"part",to:"ref"}
+]} />
+
+| From | Allowed next states |
+|---|---|
+| `CREATED` | `PROCESSING`, `CANCELLED` |
+| `PROCESSING` | `REQUIRES_ACTION`, `AUTHORIZED`, `CAPTURED`, `FAILED` |
+| `REQUIRES_ACTION` | `PROCESSING`, `AUTHORIZED`, `CAPTURED`, `FAILED`, `CANCELLED` |
+| `AUTHORIZED` | `CAPTURED`, `CANCELLED` |
+| `CAPTURED` | `PARTIALLY_REFUNDED`, `REFUNDED` |
+| `PARTIALLY_REFUNDED` | `PARTIALLY_REFUNDED`, `REFUNDED` |
+| `REFUNDED`, `FAILED`, `CANCELLED` | none (terminal) |
+
+Encode this table in one place and route every status change through it. Then an out-of-order webhook that tries to move a `CAPTURED` payment to `FAILED` is rejected by construction rather than by an `if` someone remembered to write.
+
+<Callout type="warning" title="PROCESSING is not FAILED">
+If a provider call times out, the charge may or may not have happened. Marking the payment `FAILED` invites the customer to pay again and risks a double charge; marking it `CAPTURED` risks shipping goods for money never received. The correct state is "still `PROCESSING`, outcome unknown", followed by reconciliation: ask the provider, or replay the same request with the same idempotency key so the provider returns the original outcome.
+</Callout>
+
+## Design decisions
+
+1. **Strategy pattern for providers.** `PaymentProvider` is an interface with `authorize`, `capture`, `voidAuthorization`, `refund` and `parseWebhook`. Each provider (card processor, UPI switch, wallet) is a class. `ProviderRouter` picks one by method type and health. Adding a provider is a new class plus a registration line (Open/Closed principle).
+2. **Two layers of idempotency.** Merchant to gateway: the merchant's `Idempotency-Key` header, scoped per merchant, stored with a fingerprint of the request body so reusing a key for a different request is rejected. Gateway to provider: each `Transaction` id is sent as the provider's idempotency key, so retrying a timed-out call can never create a second charge.
+3. **Retries only for retryable errors, with the same key.** Timeouts, connection resets and 5xx responses are retried with exponential backoff and full jitter. Declines (insufficient funds, invalid card) are final results, not errors, and are never retried.
+4. **Unknown outcome leaves the transaction `UNKNOWN`.** A reconciliation job replays the call with the same key later.
+5. **Webhooks are verified, deduplicated and applied through the state machine.** HMAC signature checked in constant time; event ids remembered; transitions that are no longer valid (stale or duplicate) are ignored.
+6. **Refunds reserve before calling out.** Under the payment's lock, check the refundable amount and reserve it (`refundsInFlight`); call the provider without the lock; settle under the lock. Concurrent refunds can never exceed the captured amount, and the lock is not held during network I/O.
+7. **Ledger postings on money movement only.** Capture: debit the provider clearing account, credit the merchant payable (amount minus fee) and fee revenue. Refund: debit merchant payable, credit provider clearing. Every posting must balance.
+8. **Outbox for merchant notifications.** State changes append events to an outbox in the same unit of work; a separate dispatcher delivers them with retries and signatures. A crash between "update payment" and "send webhook" cannot lose the notification.
+
+## Code
+
+The code is split into five parts: the domain model, providers, idempotency and retries, the service, and webhooks with reconciliation. Each part is shown in Java, Node.js, Go and Python; the four versions share the same structure and names. Imports and package declarations are trimmed where they add nothing.
+
+### Part 1: domain model and state machine
+
+<CodeTabs>
+
+```java title="Java"
+// imports: java.util.*, java.util.concurrent.*, java.util.concurrent.locks.*, java.time.*
+record Money(long minor, String currency) {
+    Money {
+        if (minor < 0) throw new IllegalArgumentException("amount cannot be negative");
+        Objects.requireNonNull(currency);
+    }
+    Money plus(Money o)  { same(o); return new Money(minor + o.minor, currency); }
+    Money minus(Money o) { same(o); return new Money(minor - o.minor, currency); }
+    boolean greaterThan(Money o) { same(o); return minor > o.minor; }
+    boolean isZero() { return minor == 0; }
+    static Money zero(String currency) { return new Money(0, currency); }
+    private void same(Money o) {
+        if (!currency.equals(o.currency)) throw new IllegalArgumentException("currency mismatch");
+    }
+}
+
+enum MethodType { CARD, UPI, WALLET }
+
+sealed interface PaymentMethod permits Card, Upi, Wallet { MethodType type(); }
+record Card(String token, String last4, String network) implements PaymentMethod {
+    public MethodType type() { return MethodType.CARD; }
+}
+record Upi(String vpa) implements PaymentMethod { public MethodType type() { return MethodType.UPI; } }
+record Wallet(String walletProvider, String walletId) implements PaymentMethod {
+    public MethodType type() { return MethodType.WALLET; }
+}
+
+record Merchant(String id, String name, Set<MethodType> enabledMethods,
+                int feeBasisPoints, String webhookUrl, String webhookSecret) {}
+
+enum CaptureMode { AUTOMATIC, MANUAL }
+
+enum PaymentStatus {
+    CREATED, PROCESSING, REQUIRES_ACTION, AUTHORIZED, CAPTURED,
+    PARTIALLY_REFUNDED, REFUNDED, FAILED, CANCELLED;
+
+    private static final Map<PaymentStatus, Set<PaymentStatus>> NEXT = new EnumMap<>(PaymentStatus.class);
+    static {
+        NEXT.put(CREATED, EnumSet.of(PROCESSING, CANCELLED));
+        NEXT.put(PROCESSING, EnumSet.of(REQUIRES_ACTION, AUTHORIZED, CAPTURED, FAILED));
+        NEXT.put(REQUIRES_ACTION, EnumSet.of(PROCESSING, AUTHORIZED, CAPTURED, FAILED, CANCELLED));
+        NEXT.put(AUTHORIZED, EnumSet.of(CAPTURED, CANCELLED));
+        NEXT.put(CAPTURED, EnumSet.of(PARTIALLY_REFUNDED, REFUNDED));
+        NEXT.put(PARTIALLY_REFUNDED, EnumSet.of(PARTIALLY_REFUNDED, REFUNDED));
+        NEXT.put(REFUNDED, EnumSet.noneOf(PaymentStatus.class));
+        NEXT.put(FAILED, EnumSet.noneOf(PaymentStatus.class));
+        NEXT.put(CANCELLED, EnumSet.noneOf(PaymentStatus.class));
+    }
+    boolean canMoveTo(PaymentStatus next) { return NEXT.get(this).contains(next); }
+    boolean isTerminal() { return NEXT.get(this).isEmpty(); }
+}
+
+enum TxnType { AUTHORIZE, SALE, CAPTURE, VOID, REFUND }
+enum TxnStatus { PENDING, SUCCEEDED, FAILED, UNKNOWN }
+
+class Transaction {                       // one operation sent to a provider
+    final String id = "txn_" + UUID.randomUUID();   // also the provider idempotency key
+    final String paymentId; final TxnType type; final Money amount;
+    final Instant createdAt = Instant.now();
+    TxnStatus status = TxnStatus.PENDING;
+    String providerRef, errorCode;
+    int attempts;
+    Transaction(String paymentId, TxnType type, Money amount) {
+        this.paymentId = paymentId; this.type = type; this.amount = amount;
+    }
+}
+
+enum RefundStatus { PENDING, SUCCEEDED, FAILED }
+
+class Refund {
+    final String id = "rf_" + UUID.randomUUID();
+    final String paymentId; final Money amount; final String reason; final Transaction txn;
+    RefundStatus status = RefundStatus.PENDING;
+    String providerRef;
+    Refund(String paymentId, Money amount, String reason, Transaction txn) {
+        this.paymentId = paymentId; this.amount = amount; this.reason = reason; this.txn = txn;
+    }
+}
+
+class Payment {
+    final String id = "pay_" + UUID.randomUUID();
+    final String merchantId; final Money amount; final PaymentMethod method; final CaptureMode captureMode;
+    final Instant createdAt = Instant.now();
+    final ReentrantLock lock = new ReentrantLock();
+    final List<Transaction> transactions = new ArrayList<>();
+    final List<Refund> refunds = new ArrayList<>();
+    private PaymentStatus status = PaymentStatus.CREATED;
+    String provider, providerRef, actionUrl, failureCode;
+    Money captured, refunded, refundsInFlight;
+
+    Payment(String merchantId, Money amount, PaymentMethod method, CaptureMode captureMode) {
+        this.merchantId = merchantId; this.amount = amount; this.method = method; this.captureMode = captureMode;
+        captured = refunded = refundsInFlight = Money.zero(amount.currency());
+    }
+    PaymentStatus status() { return status; }
+    void moveTo(PaymentStatus next) {
+        if (!status.canMoveTo(next))
+            throw new IllegalStateException(id + ": " + status + " -> " + next + " is not allowed");
+        status = next;
+    }
+    Money refundable() { return captured.minus(refunded).minus(refundsInFlight); }
+    Transaction latestAuthorization() {
+        for (int i = transactions.size() - 1; i >= 0; i--) {
+            var t = transactions.get(i);
+            if (t.type == TxnType.SALE || t.type == TxnType.AUTHORIZE) return t;
+        }
+        return null;
+    }
+}
+
+record LedgerEntry(String transactionId, String account, long debit, long credit, String currency, Instant at) {}
+```
+
+```javascript title="Node.js"
+// payments.js — modern JS with JSDoc types; works as-is in Node 20+.
+const crypto = require("node:crypto");
+
+class Money {
+  /** @param {number} minor integer minor units  @param {string} currency */
+  constructor(minor, currency) {
+    if (!Number.isSafeInteger(minor) || minor < 0) throw new Error("amount must be a non-negative integer");
+    this.minor = minor; this.currency = currency; Object.freeze(this);
+  }
+  static zero(c) { return new Money(0, c); }
+  #same(o) { if (o.currency !== this.currency) throw new Error("currency mismatch"); }
+  plus(o) { this.#same(o); return new Money(this.minor + o.minor, this.currency); }
+  minus(o) { this.#same(o); return new Money(this.minor - o.minor, this.currency); }
+  greaterThan(o) { this.#same(o); return this.minor > o.minor; }
+  equals(o) { return o.currency === this.currency && o.minor === this.minor; }
+  isZero() { return this.minor === 0; }
+}
+
+const MethodType = Object.freeze({ CARD: "CARD", UPI: "UPI", WALLET: "WALLET" });
+const CaptureMode = Object.freeze({ AUTOMATIC: "AUTOMATIC", MANUAL: "MANUAL" });
+const S = Object.freeze({
+  CREATED: "CREATED", PROCESSING: "PROCESSING", REQUIRES_ACTION: "REQUIRES_ACTION",
+  AUTHORIZED: "AUTHORIZED", CAPTURED: "CAPTURED", PARTIALLY_REFUNDED: "PARTIALLY_REFUNDED",
+  REFUNDED: "REFUNDED", FAILED: "FAILED", CANCELLED: "CANCELLED",
+});
+const NEXT = {
+  CREATED: [S.PROCESSING, S.CANCELLED],
+  PROCESSING: [S.REQUIRES_ACTION, S.AUTHORIZED, S.CAPTURED, S.FAILED],
+  REQUIRES_ACTION: [S.PROCESSING, S.AUTHORIZED, S.CAPTURED, S.FAILED, S.CANCELLED],
+  AUTHORIZED: [S.CAPTURED, S.CANCELLED],
+  CAPTURED: [S.PARTIALLY_REFUNDED, S.REFUNDED],
+  PARTIALLY_REFUNDED: [S.PARTIALLY_REFUNDED, S.REFUNDED],
+  REFUNDED: [], FAILED: [], CANCELLED: [],
+};
+const TxnType = Object.freeze({ AUTHORIZE: "AUTHORIZE", SALE: "SALE", CAPTURE: "CAPTURE", VOID: "VOID", REFUND: "REFUND" });
+const TxnStatus = Object.freeze({ PENDING: "PENDING", SUCCEEDED: "SUCCEEDED", FAILED: "FAILED", UNKNOWN: "UNKNOWN" });
+
+/** Promise-based mutex: async code interleaves at every await, so payments still need locking. */
+class Mutex {
+  #tail = Promise.resolve();
+  async run(fn) {
+    const prev = this.#tail;
+    let release;
+    this.#tail = new Promise((r) => (release = r));
+    await prev;
+    try { return await fn(); } finally { release(); }
+  }
+}
+
+class Transaction {
+  constructor(paymentId, type, amount) {
+    this.id = `txn_${crypto.randomUUID()}`;   // also the provider idempotency key
+    Object.assign(this, { paymentId, type, amount, status: TxnStatus.PENDING,
+      providerRef: null, errorCode: null, attempts: 0, createdAt: new Date() });
+  }
+}
+
+class Refund {
+  constructor(paymentId, amount, reason, txn) {
+    this.id = `rf_${crypto.randomUUID()}`;
+    Object.assign(this, { paymentId, amount, reason, txn, status: "PENDING", providerRef: null });
+  }
+}
+
+class Payment {
+  /** @param {{type:string}} method */
+  constructor(merchantId, amount, method, captureMode) {
+    this.id = `pay_${crypto.randomUUID()}`;
+    Object.assign(this, { merchantId, amount, method, captureMode, createdAt: new Date() });
+    this.status = S.CREATED;
+    this.lock = new Mutex();
+    this.transactions = []; this.refunds = [];
+    this.provider = null; this.providerRef = null; this.actionUrl = null; this.failureCode = null;
+    this.captured = this.refunded = this.refundsInFlight = Money.zero(amount.currency);
+  }
+  moveTo(next) {
+    if (!NEXT[this.status].includes(next)) throw new Error(`${this.id}: ${this.status} -> ${next} is not allowed`);
+    this.status = next;
+  }
+  refundable() { return this.captured.minus(this.refunded).minus(this.refundsInFlight); }
+  latestAuthorization() {
+    return [...this.transactions].reverse().find((t) => t.type === TxnType.SALE || t.type === TxnType.AUTHORIZE);
+  }
+}
+```
+
+```go title="Go"
+package payments
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"sync"
+	"time"
+)
+
+type Money struct {
+	Minor    int64
+	Currency string
+}
+
+func (m Money) mustSame(o Money) {
+	if m.Currency != o.Currency {
+		panic("currency mismatch")
+	}
+}
+func (m Money) Plus(o Money) Money  { m.mustSame(o); return Money{m.Minor + o.Minor, m.Currency} }
+func (m Money) Minus(o Money) Money { m.mustSame(o); return Money{m.Minor - o.Minor, m.Currency} }
+func (m Money) GreaterThan(o Money) bool { m.mustSame(o); return m.Minor > o.Minor }
+
+type MethodType string
+
+const (
+	Card   MethodType = "CARD"
+	UPI    MethodType = "UPI"
+	Wallet MethodType = "WALLET"
+)
+
+// PaymentMethod is a closed set: Type plus method-specific fields.
+type PaymentMethod struct {
+	Type     MethodType
+	Token    string // card token, e.g. "tok_visa"
+	VPA      string // UPI id, e.g. "alice@bank"
+	WalletID string
+}
+
+type Merchant struct {
+	ID             string
+	EnabledMethods map[MethodType]bool
+	FeeBasisPoints int64
+	WebhookURL     string
+	WebhookSecret  string
+}
+
+type CaptureMode string
+
+const (
+	Automatic CaptureMode = "AUTOMATIC"
+	Manual    CaptureMode = "MANUAL"
+)
+
+type Status string
+
+const (
+	Created           Status = "CREATED"
+	Processing        Status = "PROCESSING"
+	RequiresAction    Status = "REQUIRES_ACTION"
+	Authorized        Status = "AUTHORIZED"
+	Captured          Status = "CAPTURED"
+	PartiallyRefunded Status = "PARTIALLY_REFUNDED"
+	Refunded          Status = "REFUNDED"
+	Failed            Status = "FAILED"
+	Cancelled         Status = "CANCELLED"
+)
+
+var next = map[Status][]Status{
+	Created:           {Processing, Cancelled},
+	Processing:        {RequiresAction, Authorized, Captured, Failed},
+	RequiresAction:    {Processing, Authorized, Captured, Failed, Cancelled},
+	Authorized:        {Captured, Cancelled},
+	Captured:          {PartiallyRefunded, Refunded},
+	PartiallyRefunded: {PartiallyRefunded, Refunded},
+}
+
+func (s Status) CanMoveTo(n Status) bool {
+	for _, x := range next[s] {
+		if x == n {
+			return true
+		}
+	}
+	return false
+}
+
+type TxnType string
+type TxnStatus string
+
+const (
+	TxnAuthorize TxnType = "AUTHORIZE"
+	TxnSale      TxnType = "SALE"
+	TxnCapture   TxnType = "CAPTURE"
+	TxnVoid      TxnType = "VOID"
+	TxnRefund    TxnType = "REFUND"
+
+	TxnPending   TxnStatus = "PENDING"
+	TxnSucceeded TxnStatus = "SUCCEEDED"
+	TxnFailed    TxnStatus = "FAILED"
+	TxnUnknown   TxnStatus = "UNKNOWN"
+)
+
+func newID(prefix string) string {
+	b := make([]byte, 12)
+	_, _ = rand.Read(b)
+	return prefix + hex.EncodeToString(b)
+}
+
+type Transaction struct {
+	ID          string // also the provider idempotency key
+	PaymentID   string
+	Type        TxnType
+	Amount      Money
+	Status      TxnStatus
+	ProviderRef string
+	ErrorCode   string
+	Attempts    int
+	CreatedAt   time.Time
+}
+
+func newTxn(paymentID string, t TxnType, amt Money) *Transaction {
+	return &Transaction{ID: newID("txn_"), PaymentID: paymentID, Type: t, Amount: amt, Status: TxnPending, CreatedAt: time.Now()}
+}
+
+type RefundStatus string
+
+type Refund struct {
+	ID, PaymentID, Reason, ProviderRef string
+	Amount                             Money
+	Status                             RefundStatus // PENDING, SUCCEEDED, FAILED
+	Txn                                *Transaction
+}
+
+type Payment struct {
+	mu           sync.Mutex
+	ID           string
+	MerchantID   string
+	Amount       Money
+	Method       PaymentMethod
+	CaptureMode  CaptureMode
+	status       Status
+	Provider     string
+	ProviderRef  string
+	ActionURL    string
+	FailureCode  string
+	Captured     Money
+	RefundedAmt  Money
+	InFlight     Money // refunds reserved but not yet settled
+	Transactions []*Transaction
+	Refunds      []*Refund
+}
+
+func newPayment(merchantID string, amt Money, m PaymentMethod, mode CaptureMode) *Payment {
+	zero := Money{0, amt.Currency}
+	return &Payment{ID: newID("pay_"), MerchantID: merchantID, Amount: amt, Method: m, CaptureMode: mode,
+		status: Created, Captured: zero, RefundedAmt: zero, InFlight: zero}
+}
+
+var ErrInvalidTransition = errors.New("invalid state transition")
+
+func (p *Payment) Status() Status { return p.status }
+
+func (p *Payment) moveTo(n Status) error {
+	if !p.status.CanMoveTo(n) {
+		return fmt.Errorf("%w: %s %s -> %s", ErrInvalidTransition, p.ID, p.status, n)
+	}
+	p.status = n
+	return nil
+}
+
+func (p *Payment) refundable() Money { return p.Captured.Minus(p.RefundedAmt).Minus(p.InFlight) }
+
+func (p *Payment) latestAuthorization() *Transaction {
+	for i := len(p.Transactions) - 1; i >= 0; i-- {
+		if t := p.Transactions[i]; t.Type == TxnSale || t.Type == TxnAuthorize {
+			return t
+		}
+	}
+	return nil
+}
+
+type LedgerEntry struct {
+	TransactionID, Account, Currency string
+	Debit, Credit                    int64
+	At                               time.Time
+}
+```
+
+```python title="Python"
+from __future__ import annotations
+import threading, uuid
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from enum import Enum
+
+@dataclass(frozen=True)
+class Money:
+    minor: int
+    currency: str
+    def __post_init__(self):
+        if self.minor < 0:
+            raise ValueError("amount cannot be negative")
+    def _same(self, o: Money):
+        if o.currency != self.currency:
+            raise ValueError("currency mismatch")
+    def __add__(self, o: Money) -> Money: self._same(o); return Money(self.minor + o.minor, self.currency)
+    def __sub__(self, o: Money) -> Money: self._same(o); return Money(self.minor - o.minor, self.currency)
+    def __gt__(self, o: Money) -> bool: self._same(o); return self.minor > o.minor
+    @staticmethod
+    def zero(currency: str) -> Money: return Money(0, currency)
+
+class MethodType(str, Enum):
+    CARD = "CARD"; UPI = "UPI"; WALLET = "WALLET"
+
+@dataclass(frozen=True)
+class Card:
+    token: str; last4: str; network: str
+    type = MethodType.CARD
+
+@dataclass(frozen=True)
+class Upi:
+    vpa: str
+    type = MethodType.UPI
+
+@dataclass(frozen=True)
+class Wallet:
+    wallet_provider: str; wallet_id: str
+    type = MethodType.WALLET
+
+PaymentMethod = Card | Upi | Wallet
+
+@dataclass(frozen=True)
+class Merchant:
+    id: str
+    enabled_methods: frozenset[MethodType]
+    fee_basis_points: int
+    webhook_url: str
+    webhook_secret: str
+
+class CaptureMode(str, Enum):
+    AUTOMATIC = "AUTOMATIC"; MANUAL = "MANUAL"
+
+class Status(str, Enum):
+    CREATED = "CREATED"; PROCESSING = "PROCESSING"; REQUIRES_ACTION = "REQUIRES_ACTION"
+    AUTHORIZED = "AUTHORIZED"; CAPTURED = "CAPTURED"; PARTIALLY_REFUNDED = "PARTIALLY_REFUNDED"
+    REFUNDED = "REFUNDED"; FAILED = "FAILED"; CANCELLED = "CANCELLED"
+
+NEXT: dict[Status, set[Status]] = {
+    Status.CREATED: {Status.PROCESSING, Status.CANCELLED},
+    Status.PROCESSING: {Status.REQUIRES_ACTION, Status.AUTHORIZED, Status.CAPTURED, Status.FAILED},
+    Status.REQUIRES_ACTION: {Status.PROCESSING, Status.AUTHORIZED, Status.CAPTURED, Status.FAILED, Status.CANCELLED},
+    Status.AUTHORIZED: {Status.CAPTURED, Status.CANCELLED},
+    Status.CAPTURED: {Status.PARTIALLY_REFUNDED, Status.REFUNDED},
+    Status.PARTIALLY_REFUNDED: {Status.PARTIALLY_REFUNDED, Status.REFUNDED},
+    Status.REFUNDED: set(), Status.FAILED: set(), Status.CANCELLED: set(),
+}
+
+class TxnType(str, Enum):
+    AUTHORIZE = "AUTHORIZE"; SALE = "SALE"; CAPTURE = "CAPTURE"; VOID = "VOID"; REFUND = "REFUND"
+
+class TxnStatus(str, Enum):
+    PENDING = "PENDING"; SUCCEEDED = "SUCCEEDED"; FAILED = "FAILED"; UNKNOWN = "UNKNOWN"
+
+def _id(prefix: str) -> str:
+    return f"{prefix}{uuid.uuid4().hex}"
+
+@dataclass
+class Transaction:
+    payment_id: str
+    type: TxnType
+    amount: Money
+    id: str = field(default_factory=lambda: _id("txn_"))   # also the provider idempotency key
+    status: TxnStatus = TxnStatus.PENDING
+    provider_ref: str | None = None
+    error_code: str | None = None
+    attempts: int = 0
+    created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+
+@dataclass
+class Refund:
+    payment_id: str
+    amount: Money
+    reason: str
+    txn: Transaction
+    id: str = field(default_factory=lambda: _id("rf_"))
+    status: str = "PENDING"            # PENDING, SUCCEEDED, FAILED
+    provider_ref: str | None = None
+
+class InvalidTransition(Exception):
+    pass
+
+class Payment:
+    def __init__(self, merchant_id: str, amount: Money, method: PaymentMethod, capture_mode: CaptureMode):
+        self.id = _id("pay_")
+        self.merchant_id, self.amount, self.method, self.capture_mode = merchant_id, amount, method, capture_mode
+        self.status = Status.CREATED
+        self.lock = threading.RLock()
+        self.transactions: list[Transaction] = []
+        self.refunds: list[Refund] = []
+        self.provider = self.provider_ref = self.action_url = self.failure_code = None
+        self.captured = self.refunded = self.refunds_in_flight = Money.zero(amount.currency)
+
+    def move_to(self, nxt: Status) -> None:
+        if nxt not in NEXT[self.status]:
+            raise InvalidTransition(f"{self.id}: {self.status.value} -> {nxt.value} is not allowed")
+        self.status = nxt
+
+    def refundable(self) -> Money:
+        return self.captured - self.refunded - self.refunds_in_flight
+
+    def latest_authorization(self) -> Transaction | None:
+        return next((t for t in reversed(self.transactions) if t.type in (TxnType.SALE, TxnType.AUTHORIZE)), None)
+
+@dataclass(frozen=True)
+class LedgerEntry:
+    transaction_id: str
+    account: str
+    debit: int
+    credit: int
+    currency: str
+```
+
+</CodeTabs>
+
+`Money` uses integer minor units: ₹499.00 is `49900`. Floating-point amounts are never acceptable for money. `refundable()` subtracts refunds that are reserved but not yet confirmed, which is what makes concurrent refunds safe in Part 4.
+
+### Part 2: providers (Strategy) and the router
+
+A provider returns a `ProviderResult` for **business outcomes** (succeeded, declined, pending, requires action) and throws `ProviderUnavailable` for **transport problems** where the outcome is unknown (timeout, connection reset, 5xx). Keeping these two apart is what lets the retry policy and the service do the right thing.
+
+The simulated providers below behave like real ones in the ways that matter: they are idempotent on the key they receive (replaying a key returns the stored result), cards can decline or require 3-D Secure based on test tokens, and UPI returns `PENDING` and confirms later by webhook. Webhook bodies use a simple `eventId|type|providerRef|errorCode` format instead of JSON to keep the code short; signatures are real HMAC-SHA256.
+
+<CodeTabs>
+
+```java title="Java"
+// imports: javax.crypto.Mac, javax.crypto.spec.SecretKeySpec, java.security.*, java.nio.charset.StandardCharsets
+enum ResultStatus { SUCCEEDED, FAILED, PENDING, REQUIRES_ACTION }
+
+record ProviderResult(ResultStatus status, String providerRef, String errorCode, String actionUrl) {
+    static ProviderResult ok(String ref)            { return new ProviderResult(ResultStatus.SUCCEEDED, ref, null, null); }
+    static ProviderResult declined(String code)     { return new ProviderResult(ResultStatus.FAILED, null, code, null); }
+    static ProviderResult pending(String ref)       { return new ProviderResult(ResultStatus.PENDING, ref, null, null); }
+    static ProviderResult action(String ref, String url) { return new ProviderResult(ResultStatus.REQUIRES_ACTION, ref, null, url); }
+}
+
+/** Transport failure: the outcome is unknown and the call may be retried with the same key. */
+class ProviderUnavailableException extends Exception {
+    ProviderUnavailableException(String msg) { super(msg); }
+}
+class InvalidSignatureException extends RuntimeException {}
+
+enum WebhookType { PAYMENT_SUCCEEDED, PAYMENT_FAILED, REFUND_SUCCEEDED, REFUND_FAILED }
+record WebhookEvent(String eventId, WebhookType type, String providerRef, String errorCode) {
+    static WebhookEvent decode(String body) {                 // "evt_1|PAYMENT_SUCCEEDED|upi_txn_..|"
+        String[] f = body.split("\\|", -1);
+        return new WebhookEvent(f[0], WebhookType.valueOf(f[1]), f[2], f[3].isEmpty() ? null : f[3]);
+    }
+}
+
+final class Signatures {
+    static String hmacHex(String secret, String body) {
+        try {
+            Mac mac = Mac.getInstance("HmacSHA256");
+            mac.init(new SecretKeySpec(secret.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+            return HexFormat.of().formatHex(mac.doFinal(body.getBytes(StandardCharsets.UTF_8)));
+        } catch (GeneralSecurityException e) { throw new IllegalStateException(e); }
+    }
+    static boolean matches(String secret, String body, String signature) {
+        byte[] expected = hmacHex(secret, body).getBytes(StandardCharsets.UTF_8);
+        byte[] given = (signature == null ? "" : signature).getBytes(StandardCharsets.UTF_8);
+        return MessageDigest.isEqual(expected, given);        // constant-time comparison
+    }
+}
+
+interface PaymentProvider {
+    String name();
+    Set<MethodType> supportedMethods();
+    ProviderResult authorize(String idempotencyKey, Payment p, boolean capture) throws ProviderUnavailableException;
+    ProviderResult capture(String idempotencyKey, Payment p, Money amount) throws ProviderUnavailableException;
+    ProviderResult voidAuthorization(String idempotencyKey, Payment p) throws ProviderUnavailableException;
+    ProviderResult refund(String idempotencyKey, Payment p, Money amount) throws ProviderUnavailableException;
+    WebhookEvent parseWebhook(String body, Map<String, String> headers);
+}
+
+/** Shared plumbing: provider-side idempotency and HMAC webhook verification. */
+abstract class SimulatedProvider implements PaymentProvider {
+    private final String webhookSecret;
+    private final Map<String, ProviderResult> results = new ConcurrentHashMap<>();
+    protected SimulatedProvider(String webhookSecret) { this.webhookSecret = webhookSecret; }
+
+    protected ProviderResult once(String key, java.util.function.Supplier<ProviderResult> op) {
+        return results.computeIfAbsent(key, k -> op.get());   // replaying a key returns the original result
+    }
+    public WebhookEvent parseWebhook(String body, Map<String, String> headers) {
+        if (!Signatures.matches(webhookSecret, body, headers.get("x-signature"))) throw new InvalidSignatureException();
+        return WebhookEvent.decode(body);
+    }
+}
+
+class CardProvider extends SimulatedProvider {
+    CardProvider(String secret) { super(secret); }
+    public String name() { return "cardco"; }
+    public Set<MethodType> supportedMethods() { return EnumSet.of(MethodType.CARD); }
+    public ProviderResult authorize(String key, Payment p, boolean capture) throws ProviderUnavailableException {
+        return once(key, () -> switch (((Card) p.method).token()) {
+            case "tok_decline" -> ProviderResult.declined("card_declined");
+            case "tok_3ds"     -> ProviderResult.action("ch_" + key, "https://3ds.cardco.test/" + key);
+            default            -> ProviderResult.ok("ch_" + key);
+        });
+    }
+    public ProviderResult capture(String key, Payment p, Money amount) throws ProviderUnavailableException {
+        return once(key, () -> ProviderResult.ok(p.providerRef));
+    }
+    public ProviderResult voidAuthorization(String key, Payment p) throws ProviderUnavailableException {
+        return once(key, () -> ProviderResult.ok(p.providerRef));
+    }
+    public ProviderResult refund(String key, Payment p, Money amount) throws ProviderUnavailableException {
+        return once(key, () -> ProviderResult.ok("re_" + key));
+    }
+}
+
+class UpiProvider extends SimulatedProvider {
+    UpiProvider(String secret) { super(secret); }
+    public String name() { return "upipay"; }
+    public Set<MethodType> supportedMethods() { return EnumSet.of(MethodType.UPI); }
+    // UPI collect: the customer approves in their app; the result arrives by webhook.
+    public ProviderResult authorize(String key, Payment p, boolean capture) { return once(key, () -> ProviderResult.pending("upi_" + key)); }
+    public ProviderResult capture(String key, Payment p, Money a) { return ProviderResult.declined("capture_not_supported"); }
+    public ProviderResult voidAuthorization(String key, Payment p) { return ProviderResult.declined("void_not_supported"); }
+    public ProviderResult refund(String key, Payment p, Money a) { return once(key, () -> ProviderResult.pending("uref_" + key)); }
+}
+
+class WalletProvider extends SimulatedProvider {
+    WalletProvider(String secret) { super(secret); }
+    public String name() { return "walletco"; }
+    public Set<MethodType> supportedMethods() { return EnumSet.of(MethodType.WALLET); }
+    public ProviderResult authorize(String key, Payment p, boolean c) { return once(key, () -> ProviderResult.ok("w_" + key)); }
+    public ProviderResult capture(String key, Payment p, Money a) { return once(key, () -> ProviderResult.ok(p.providerRef)); }
+    public ProviderResult voidAuthorization(String key, Payment p) { return once(key, () -> ProviderResult.ok(p.providerRef)); }
+    public ProviderResult refund(String key, Payment p, Money a) { return once(key, () -> ProviderResult.ok("wr_" + key)); }
+}
+
+class ProviderRouter {
+    private final List<PaymentProvider> providers;            // in priority order
+    private final Set<String> disabled = ConcurrentHashMap.newKeySet();
+    ProviderRouter(List<PaymentProvider> providers) { this.providers = List.copyOf(providers); }
+
+    PaymentProvider route(PaymentMethod method) {
+        return providers.stream()
+            .filter(p -> !disabled.contains(p.name()) && p.supportedMethods().contains(method.type()))
+            .findFirst()
+            .orElseThrow(() -> new IllegalArgumentException("no provider available for " + method.type()));
+    }
+    PaymentProvider byName(String name) {                     // later operations go to the original provider
+        return providers.stream().filter(p -> p.name().equals(name)).findFirst()
+            .orElseThrow(() -> new IllegalArgumentException("unknown provider " + name));
+    }
+    void disable(String name) { disabled.add(name); }
+    void enable(String name)  { disabled.remove(name); }
+}
+```
+
+```javascript title="Node.js"
+const ResultStatus = Object.freeze({ SUCCEEDED: "SUCCEEDED", FAILED: "FAILED", PENDING: "PENDING", REQUIRES_ACTION: "REQUIRES_ACTION" });
+const R = {
+  ok: (ref) => ({ status: ResultStatus.SUCCEEDED, providerRef: ref }),
+  declined: (code) => ({ status: ResultStatus.FAILED, errorCode: code }),
+  pending: (ref) => ({ status: ResultStatus.PENDING, providerRef: ref }),
+  action: (ref, url) => ({ status: ResultStatus.REQUIRES_ACTION, providerRef: ref, actionUrl: url }),
+};
+
+/** Transport failure: outcome unknown, retry with the same key. */
+class ProviderUnavailableError extends Error {}
+class InvalidSignatureError extends Error {}
+
+const hmacHex = (secret, body) => crypto.createHmac("sha256", secret).update(body).digest("hex");
+function signatureMatches(secret, body, sig) {
+  const a = Buffer.from(hmacHex(secret, body)), b = Buffer.from(sig ?? "");
+  return a.length === b.length && crypto.timingSafeEqual(a, b);   // constant time
+}
+function decodeWebhook(body) {                         // "evt_1|PAYMENT_SUCCEEDED|upi_txn_..|"
+  const [eventId, type, providerRef, errorCode] = body.split("|");
+  return { eventId, type, providerRef, errorCode: errorCode || null };
+}
+
+/**
+ * @typedef {Object} PaymentProvider
+ * @property {string} name
+ * @property {string[]} supportedMethods
+ * @property {(key:string, p:Payment, capture:boolean) => Promise<object>} authorize
+ * @property {(key:string, p:Payment, amount:Money) => Promise<object>} capture
+ * @property {(key:string, p:Payment) => Promise<object>} voidAuthorization
+ * @property {(key:string, p:Payment, amount:Money) => Promise<object>} refund
+ * @property {(body:string, headers:Record<string,string>) => object} parseWebhook
+ */
+class SimulatedProvider {
+  #secret; #results = new Map();
+  constructor(name, supportedMethods, secret) { this.name = name; this.supportedMethods = supportedMethods; this.#secret = secret; }
+  async once(key, op) {                                 // provider-side idempotency
+    if (!this.#results.has(key)) this.#results.set(key, op());
+    return this.#results.get(key);
+  }
+  parseWebhook(body, headers) {
+    if (!signatureMatches(this.#secret, body, headers["x-signature"])) throw new InvalidSignatureError();
+    return decodeWebhook(body);
+  }
+}
+
+class CardProvider extends SimulatedProvider {
+  constructor(secret) { super("cardco", [MethodType.CARD], secret); }
+  authorize(key, p) {
+    return this.once(key, () =>
+      p.method.token === "tok_decline" ? R.declined("card_declined")
+      : p.method.token === "tok_3ds" ? R.action(`ch_${key}`, `https://3ds.cardco.test/${key}`)
+      : R.ok(`ch_${key}`));
+  }
+  capture(key, p) { return this.once(key, () => R.ok(p.providerRef)); }
+  voidAuthorization(key, p) { return this.once(key, () => R.ok(p.providerRef)); }
+  refund(key) { return this.once(key, () => R.ok(`re_${key}`)); }
+}
+
+class UpiProvider extends SimulatedProvider {
+  constructor(secret) { super("upipay", [MethodType.UPI], secret); }
+  authorize(key) { return this.once(key, () => R.pending(`upi_${key}`)); }   // confirmed by webhook
+  async capture() { return R.declined("capture_not_supported"); }
+  async voidAuthorization() { return R.declined("void_not_supported"); }
+  refund(key) { return this.once(key, () => R.pending(`uref_${key}`)); }
+}
+
+class WalletProvider extends SimulatedProvider {
+  constructor(secret) { super("walletco", [MethodType.WALLET], secret); }
+  authorize(key) { return this.once(key, () => R.ok(`w_${key}`)); }
+  capture(key, p) { return this.once(key, () => R.ok(p.providerRef)); }
+  voidAuthorization(key, p) { return this.once(key, () => R.ok(p.providerRef)); }
+  refund(key) { return this.once(key, () => R.ok(`wr_${key}`)); }
+}
+
+class ProviderRouter {
+  #disabled = new Set();
+  /** @param {PaymentProvider[]} providers in priority order */
+  constructor(providers) { this.providers = providers; }
+  route(method) {
+    const p = this.providers.find((x) => !this.#disabled.has(x.name) && x.supportedMethods.includes(method.type));
+    if (!p) throw new Error(`no provider available for ${method.type}`);
+    return p;
+  }
+  byName(name) {
+    const p = this.providers.find((x) => x.name === name);
+    if (!p) throw new Error(`unknown provider ${name}`);
+    return p;
+  }
+  disable(name) { this.#disabled.add(name); }
+  enable(name) { this.#disabled.delete(name); }
+}
+```
+
+```go title="Go"
+// imports: crypto/hmac, crypto/sha256, encoding/hex, strings, sync, errors, fmt
+
+type ResultStatus string
+
+const (
+	ResSucceeded      ResultStatus = "SUCCEEDED"
+	ResFailed         ResultStatus = "FAILED"
+	ResPending        ResultStatus = "PENDING"
+	ResRequiresAction ResultStatus = "REQUIRES_ACTION"
+)
+
+type ProviderResult struct {
+	Status      ResultStatus
+	ProviderRef string
+	ErrorCode   string
+	ActionURL   string
+}
+
+// ErrProviderUnavailable marks transport failures: outcome unknown, retry with the same key.
+var ErrProviderUnavailable = errors.New("provider unavailable")
+var ErrInvalidSignature = errors.New("invalid webhook signature")
+
+type WebhookType string
+
+const (
+	PaymentSucceeded WebhookType = "PAYMENT_SUCCEEDED"
+	PaymentFailed    WebhookType = "PAYMENT_FAILED"
+	RefundSucceeded  WebhookType = "REFUND_SUCCEEDED"
+	RefundFailed     WebhookType = "REFUND_FAILED"
+)
+
+type WebhookEvent struct {
+	EventID, ProviderRef, ErrorCode string
+	Type                            WebhookType
+}
+
+func HMACHex(secret, body string) string {
+	m := hmac.New(sha256.New, []byte(secret))
+	m.Write([]byte(body))
+	return hex.EncodeToString(m.Sum(nil))
+}
+
+type Provider interface {
+	Name() string
+	Supports(MethodType) bool
+	Authorize(key string, p *Payment, capture bool) (ProviderResult, error)
+	Capture(key string, p *Payment, amt Money) (ProviderResult, error)
+	Void(key string, p *Payment) (ProviderResult, error)
+	Refund(key string, p *Payment, amt Money) (ProviderResult, error)
+	ParseWebhook(body string, headers map[string]string) (WebhookEvent, error)
+}
+
+// simulated holds provider-side idempotency and webhook verification.
+type simulated struct {
+	name    string
+	methods map[MethodType]bool
+	secret  string
+	mu      sync.Mutex
+	results map[string]ProviderResult
+}
+
+func newSimulated(name, secret string, methods ...MethodType) *simulated {
+	s := &simulated{name: name, secret: secret, methods: map[MethodType]bool{}, results: map[string]ProviderResult{}}
+	for _, m := range methods {
+		s.methods[m] = true
+	}
+	return s
+}
+func (s *simulated) Name() string               { return s.name }
+func (s *simulated) Supports(m MethodType) bool { return s.methods[m] }
+func (s *simulated) once(key string, op func() ProviderResult) (ProviderResult, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if r, ok := s.results[key]; ok {
+		return r, nil
+	}
+	r := op()
+	s.results[key] = r
+	return r, nil
+}
+func (s *simulated) ParseWebhook(body string, h map[string]string) (WebhookEvent, error) {
+	if !hmac.Equal([]byte(HMACHex(s.secret, body)), []byte(h["x-signature"])) { // constant time
+		return WebhookEvent{}, ErrInvalidSignature
+	}
+	f := strings.SplitN(body, "|", 4)
+	if len(f) != 4 {
+		return WebhookEvent{}, fmt.Errorf("malformed webhook")
+	}
+	return WebhookEvent{EventID: f[0], Type: WebhookType(f[1]), ProviderRef: f[2], ErrorCode: f[3]}, nil
+}
+
+type CardProvider struct{ *simulated }
+
+func NewCardProvider(secret string) *CardProvider { return &CardProvider{newSimulated("cardco", secret, Card)} }
+func (c *CardProvider) Authorize(key string, p *Payment, _ bool) (ProviderResult, error) {
+	return c.once(key, func() ProviderResult {
+		switch p.Method.Token {
+		case "tok_decline":
+			return ProviderResult{Status: ResFailed, ErrorCode: "card_declined"}
+		case "tok_3ds":
+			return ProviderResult{Status: ResRequiresAction, ProviderRef: "ch_" + key, ActionURL: "https://3ds.cardco.test/" + key}
+		}
+		return ProviderResult{Status: ResSucceeded, ProviderRef: "ch_" + key}
+	})
+}
+func (c *CardProvider) Capture(key string, p *Payment, _ Money) (ProviderResult, error) {
+	return c.once(key, func() ProviderResult { return ProviderResult{Status: ResSucceeded, ProviderRef: p.ProviderRef} })
+}
+func (c *CardProvider) Void(key string, p *Payment) (ProviderResult, error) {
+	return c.once(key, func() ProviderResult { return ProviderResult{Status: ResSucceeded, ProviderRef: p.ProviderRef} })
+}
+func (c *CardProvider) Refund(key string, _ *Payment, _ Money) (ProviderResult, error) {
+	return c.once(key, func() ProviderResult { return ProviderResult{Status: ResSucceeded, ProviderRef: "re_" + key} })
+}
+
+type UpiProvider struct{ *simulated }
+
+func NewUpiProvider(secret string) *UpiProvider { return &UpiProvider{newSimulated("upipay", secret, UPI)} }
+func (u *UpiProvider) Authorize(key string, _ *Payment, _ bool) (ProviderResult, error) {
+	return u.once(key, func() ProviderResult { return ProviderResult{Status: ResPending, ProviderRef: "upi_" + key} })
+}
+func (u *UpiProvider) Capture(string, *Payment, Money) (ProviderResult, error) {
+	return ProviderResult{Status: ResFailed, ErrorCode: "capture_not_supported"}, nil
+}
+func (u *UpiProvider) Void(string, *Payment) (ProviderResult, error) {
+	return ProviderResult{Status: ResFailed, ErrorCode: "void_not_supported"}, nil
+}
+func (u *UpiProvider) Refund(key string, _ *Payment, _ Money) (ProviderResult, error) {
+	return u.once(key, func() ProviderResult { return ProviderResult{Status: ResPending, ProviderRef: "uref_" + key} })
+}
+
+type Router struct {
+	mu        sync.RWMutex
+	providers []Provider // priority order
+	disabled  map[string]bool
+}
+
+func NewRouter(ps ...Provider) *Router { return &Router{providers: ps, disabled: map[string]bool{}} }
+
+func (r *Router) Route(m PaymentMethod) (Provider, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for _, p := range r.providers {
+		if !r.disabled[p.Name()] && p.Supports(m.Type) {
+			return p, nil
+		}
+	}
+	return nil, fmt.Errorf("no provider available for %s", m.Type)
+}
+
+func (r *Router) ByName(name string) (Provider, error) {
+	for _, p := range r.providers {
+		if p.Name() == name {
+			return p, nil
+		}
+	}
+	return nil, fmt.Errorf("unknown provider %s", name)
+}
+
+func (r *Router) Disable(name string) { r.mu.Lock(); r.disabled[name] = true; r.mu.Unlock() }
+```
+
+```python title="Python"
+import hashlib, hmac
+from abc import ABC, abstractmethod
+
+class ResultStatus(str, Enum):
+    SUCCEEDED = "SUCCEEDED"; FAILED = "FAILED"; PENDING = "PENDING"; REQUIRES_ACTION = "REQUIRES_ACTION"
+
+@dataclass(frozen=True)
+class ProviderResult:
+    status: ResultStatus
+    provider_ref: str | None = None
+    error_code: str | None = None
+    action_url: str | None = None
+
+def ok(ref): return ProviderResult(ResultStatus.SUCCEEDED, ref)
+def declined(code): return ProviderResult(ResultStatus.FAILED, error_code=code)
+def pending(ref): return ProviderResult(ResultStatus.PENDING, ref)
+def action(ref, url): return ProviderResult(ResultStatus.REQUIRES_ACTION, ref, action_url=url)
+
+class ProviderUnavailable(Exception):
+    """Transport failure: outcome unknown, retry with the same key."""
+
+class InvalidSignature(Exception):
+    pass
+
+class WebhookType(str, Enum):
+    PAYMENT_SUCCEEDED = "PAYMENT_SUCCEEDED"; PAYMENT_FAILED = "PAYMENT_FAILED"
+    REFUND_SUCCEEDED = "REFUND_SUCCEEDED"; REFUND_FAILED = "REFUND_FAILED"
+
+@dataclass(frozen=True)
+class WebhookEvent:
+    event_id: str
+    type: WebhookType
+    provider_ref: str
+    error_code: str | None
+
+def hmac_hex(secret: str, body: str) -> str:
+    return hmac.new(secret.encode(), body.encode(), hashlib.sha256).hexdigest()
+
+class PaymentProvider(ABC):
+    name: str
+    supported_methods: frozenset[MethodType]
+
+    def __init__(self, webhook_secret: str):
+        self._secret = webhook_secret
+        self._results: dict[str, ProviderResult] = {}
+        self._lock = threading.Lock()
+
+    def _once(self, key: str, op) -> ProviderResult:      # provider-side idempotency
+        with self._lock:
+            if key not in self._results:
+                self._results[key] = op()
+            return self._results[key]
+
+    def parse_webhook(self, body: str, headers: dict[str, str]) -> WebhookEvent:
+        if not hmac.compare_digest(hmac_hex(self._secret, body), headers.get("x-signature", "")):
+            raise InvalidSignature()
+        event_id, typ, ref, err = body.split("|", 3)
+        return WebhookEvent(event_id, WebhookType(typ), ref, err or None)
+
+    @abstractmethod
+    def authorize(self, key: str, p: Payment, capture: bool) -> ProviderResult: ...
+    @abstractmethod
+    def capture(self, key: str, p: Payment, amount: Money) -> ProviderResult: ...
+    @abstractmethod
+    def void(self, key: str, p: Payment) -> ProviderResult: ...
+    @abstractmethod
+    def refund(self, key: str, p: Payment, amount: Money) -> ProviderResult: ...
+
+class CardProvider(PaymentProvider):
+    name, supported_methods = "cardco", frozenset({MethodType.CARD})
+    def authorize(self, key, p, capture):
+        def op():
+            if p.method.token == "tok_decline": return declined("card_declined")
+            if p.method.token == "tok_3ds": return action(f"ch_{key}", f"https://3ds.cardco.test/{key}")
+            return ok(f"ch_{key}")
+        return self._once(key, op)
+    def capture(self, key, p, amount): return self._once(key, lambda: ok(p.provider_ref))
+    def void(self, key, p): return self._once(key, lambda: ok(p.provider_ref))
+    def refund(self, key, p, amount): return self._once(key, lambda: ok(f"re_{key}"))
+
+class UpiProvider(PaymentProvider):
+    name, supported_methods = "upipay", frozenset({MethodType.UPI})
+    def authorize(self, key, p, capture): return self._once(key, lambda: pending(f"upi_{key}"))
+    def capture(self, key, p, amount): return declined("capture_not_supported")
+    def void(self, key, p): return declined("void_not_supported")
+    def refund(self, key, p, amount): return self._once(key, lambda: pending(f"uref_{key}"))
+
+class WalletProvider(PaymentProvider):
+    name, supported_methods = "walletco", frozenset({MethodType.WALLET})
+    def authorize(self, key, p, capture): return self._once(key, lambda: ok(f"w_{key}"))
+    def capture(self, key, p, amount): return self._once(key, lambda: ok(p.provider_ref))
+    def void(self, key, p): return self._once(key, lambda: ok(p.provider_ref))
+    def refund(self, key, p, amount): return self._once(key, lambda: ok(f"wr_{key}"))
+
+class ProviderRouter:
+    def __init__(self, providers: list[PaymentProvider]):   # priority order
+        self._providers = list(providers)
+        self._disabled: set[str] = set()
+    def route(self, method: PaymentMethod) -> PaymentProvider:
+        for p in self._providers:
+            if p.name not in self._disabled and method.type in p.supported_methods:
+                return p
+        raise ValueError(f"no provider available for {method.type.value}")
+    def by_name(self, name: str) -> PaymentProvider:
+        return next(p for p in self._providers if p.name == name)
+    def disable(self, name: str): self._disabled.add(name)
+    def enable(self, name: str): self._disabled.discard(name)
+```
+
+</CodeTabs>
+
+<Callout type="insight" title="Why later operations ignore the router">
+Routing applies only when a payment is created. Capture, void and refund must go to the provider that holds the authorization, so the service looks it up with `byName(payment.provider)`. Failover to a second provider is only safe for a new authorization, and only when the first provider definitely did not charge: a decline or a connection refused before the request was sent, never a timeout.
+</Callout>
+
+### Part 3: idempotency and retries
+
+The idempotency store guarantees that each `(merchant, key)` runs its action at most once. A second request with the same key and the same fingerprint gets the stored result, waiting if the first is still running. A second request with the same key but a different body is a client bug and is rejected. Exceptions (validation errors, lock timeouts) are not stored, so the client can fix the request or retry; business outcomes such as a declined card are normal results and are stored.
+
+In production this is a database table with a unique constraint on `(merchant_id, key)`, columns for the fingerprint, status (`IN_PROGRESS`, `DONE`), the serialized response and an expiry (24 hours is common), or Redis with `SET NX` plus a TTL.
+
+The retry policy retries only `ProviderUnavailable` errors, with capped exponential backoff and full jitter (a random delay between 0 and the backoff), and records the attempt count on the transaction. The same transaction id is sent on every attempt, which is what makes retrying a payment call safe.
+
+<CodeTabs>
+
+```java title="Java"
+class IdempotencyConflictException extends RuntimeException {
+    IdempotencyConflictException(String key) { super("idempotency key reused with a different request: " + key); }
+}
+
+class IdempotencyStore {
+    private record Entry(String fingerprint, CompletableFuture<Object> result) {}
+    private final ConcurrentHashMap<String, Entry> entries = new ConcurrentHashMap<>();
+
+    @SuppressWarnings("unchecked")
+    <T> T execute(String merchantId, String key, String fingerprint, java.util.function.Supplier<T> action) {
+        String scoped = merchantId + ":" + key;
+        Entry mine = new Entry(fingerprint, new CompletableFuture<>());
+        Entry existing = entries.putIfAbsent(scoped, mine);
+        if (existing != null) {
+            if (!existing.fingerprint().equals(fingerprint)) throw new IdempotencyConflictException(key);
+            try { return (T) existing.result().join(); }      // waits if the first request is still running
+            catch (CompletionException e) { throw (RuntimeException) e.getCause(); }
+        }
+        try {
+            T value = action.get();
+            mine.result().complete(value);
+            return value;
+        } catch (RuntimeException e) {
+            entries.remove(scoped, mine);                     // errors are not cached: allow a retry
+            mine.result().completeExceptionally(e);
+            throw e;
+        }
+    }
+}
+
+class RetryPolicy {
+    interface Sleeper { void sleep(long millis) throws InterruptedException; }
+    interface ProviderCall<T> { T call() throws ProviderUnavailableException; }
+
+    private final int maxAttempts; private final long baseMillis, capMillis; private final Sleeper sleeper;
+    RetryPolicy(int maxAttempts, long baseMillis, long capMillis, Sleeper sleeper) {
+        this.maxAttempts = maxAttempts; this.baseMillis = baseMillis; this.capMillis = capMillis; this.sleeper = sleeper;
+    }
+
+    <T> T execute(Transaction txn, ProviderCall<T> call) throws ProviderUnavailableException {
+        ProviderUnavailableException last = null;
+        for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+            txn.attempts = attempt;
+            try {
+                return call.call();                           // same txn.id as provider idempotency key every time
+            } catch (ProviderUnavailableException e) {
+                last = e;
+                if (attempt == maxAttempts) break;
+                long backoff = Math.min(capMillis, baseMillis << (attempt - 1));
+                try { sleeper.sleep(ThreadLocalRandom.current().nextLong(backoff + 1)); }   // full jitter
+                catch (InterruptedException ie) { Thread.currentThread().interrupt(); break; }
+            }
+        }
+        throw last;
+    }
+}
+```
+
+```javascript title="Node.js"
+class IdempotencyConflictError extends Error {}
+
+class IdempotencyStore {
+  #entries = new Map();   // scopedKey -> { fingerprint, promise }
+  async execute(merchantId, key, fingerprint, action) {
+    const scoped = `${merchantId}:${key}`;
+    const existing = this.#entries.get(scoped);
+    if (existing) {
+      if (existing.fingerprint !== fingerprint) throw new IdempotencyConflictError(`key reused with a different request: ${key}`);
+      return existing.promise;                        // in-flight or finished: same result
+    }
+    const promise = Promise.resolve().then(action);
+    this.#entries.set(scoped, { fingerprint, promise });
+    try {
+      return await promise;
+    } catch (e) {
+      this.#entries.delete(scoped);                   // errors are not cached
+      throw e;
+    }
+  }
+}
+
+class RetryPolicy {
+  constructor({ maxAttempts = 3, baseMs = 100, capMs = 2000, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) } = {}) {
+    Object.assign(this, { maxAttempts, baseMs, capMs, sleep });
+  }
+  async execute(txn, call) {
+    let last;
+    for (let attempt = 1; attempt <= this.maxAttempts; attempt++) {
+      txn.attempts = attempt;
+      try {
+        return await call();                          // same txn.id each time
+      } catch (e) {
+        if (!(e instanceof ProviderUnavailableError)) throw e;
+        last = e;
+        if (attempt === this.maxAttempts) break;
+        const backoff = Math.min(this.capMs, this.baseMs * 2 ** (attempt - 1));
+        await this.sleep(Math.random() * backoff);    // full jitter
+      }
+    }
+    throw last;
+  }
+}
+```
+
+```go title="Go"
+// imports: context, math/rand/v2, time
+
+var ErrIdempotencyConflict = errors.New("idempotency key reused with a different request")
+
+type idemEntry struct {
+	fingerprint string
+	done        chan struct{}
+	value       any
+	err         error
+}
+
+type IdempotencyStore struct {
+	mu      sync.Mutex
+	entries map[string]*idemEntry
+}
+
+func NewIdempotencyStore() *IdempotencyStore { return &IdempotencyStore{entries: map[string]*idemEntry{}} }
+
+func (s *IdempotencyStore) Execute(merchantID, key, fingerprint string, action func() (any, error)) (any, error) {
+	scoped := merchantID + ":" + key
+	s.mu.Lock()
+	if e, ok := s.entries[scoped]; ok {
+		s.mu.Unlock()
+		if e.fingerprint != fingerprint {
+			return nil, ErrIdempotencyConflict
+		}
+		<-e.done // wait for the first request to finish
+		return e.value, e.err
+	}
+	e := &idemEntry{fingerprint: fingerprint, done: make(chan struct{})}
+	s.entries[scoped] = e
+	s.mu.Unlock()
+
+	e.value, e.err = action()
+	if e.err != nil { // errors are not cached: allow a retry
+		s.mu.Lock()
+		delete(s.entries, scoped)
+		s.mu.Unlock()
+	}
+	close(e.done)
+	return e.value, e.err
+}
+
+type RetryPolicy struct {
+	MaxAttempts int
+	Base, Cap   time.Duration
+	Sleep       func(time.Duration) // injectable for tests
+}
+
+func (r RetryPolicy) Do(txn *Transaction, call func() (ProviderResult, error)) (ProviderResult, error) {
+	var last error
+	for attempt := 1; attempt <= r.MaxAttempts; attempt++ {
+		txn.Attempts = attempt
+		res, err := call() // same txn.ID each time
+		if err == nil || !errors.Is(err, ErrProviderUnavailable) {
+			return res, err
+		}
+		last = err
+		if attempt < r.MaxAttempts {
+			backoff := min(r.Cap, r.Base<<(attempt-1))
+			r.Sleep(time.Duration(rand.Int64N(int64(backoff) + 1))) // full jitter
+		}
+	}
+	return ProviderResult{}, last
+}
+```
+
+```python title="Python"
+import random, time
+from concurrent.futures import Future
+
+class IdempotencyConflict(Exception):
+    pass
+
+class IdempotencyStore:
+    def __init__(self):
+        self._entries: dict[str, tuple[str, Future]] = {}
+        self._lock = threading.Lock()
+
+    def execute(self, merchant_id: str, key: str, fingerprint: str, action):
+        scoped = f"{merchant_id}:{key}"
+        with self._lock:
+            existing = self._entries.get(scoped)
+            if existing is None:
+                mine: Future = Future()
+                self._entries[scoped] = (fingerprint, mine)
+        if existing is not None:
+            fp, fut = existing
+            if fp != fingerprint:
+                raise IdempotencyConflict(f"key reused with a different request: {key}")
+            return fut.result()                      # waits for the first request; re-raises its error
+        try:
+            value = action()
+            mine.set_result(value)
+            return value
+        except Exception as e:
+            with self._lock:
+                self._entries.pop(scoped, None)      # errors are not cached
+            mine.set_exception(e)
+            raise
+
+class RetryPolicy:
+    def __init__(self, max_attempts=3, base=0.1, cap=2.0, sleep=time.sleep):
+        self.max_attempts, self.base, self.cap, self.sleep = max_attempts, base, cap, sleep
+
+    def execute(self, txn: Transaction, call):
+        last = None
+        for attempt in range(1, self.max_attempts + 1):
+            txn.attempts = attempt
+            try:
+                return call()                         # same txn.id each time
+            except ProviderUnavailable as e:
+                last = e
+                if attempt < self.max_attempts:
+                    self.sleep(random.uniform(0, min(self.cap, self.base * 2 ** (attempt - 1))))  # full jitter
+        raise last
+```
+
+</CodeTabs>
+
+### Part 4: the payment service and ledger
+
+The service is where the pieces meet. Read `create`, `capture`, `cancel` and `refund` with the state table next to you: every status change goes through `moveTo`, every money movement through `ledger.post`, every provider call through the retry policy with the transaction id as its key.
+
+Two locking strategies appear on purpose:
+
+- **Capture and cancel hold the payment lock across the provider call.** They happen at most once per payment, contention is negligible, and holding the lock is the simplest way to prevent a capture and a void racing each other.
+- **Refunds reserve, release, then settle.** Several refunds on one payment can be in flight together; holding the lock during network I/O would serialize them and block webhooks. The reservation in `refundsInFlight` keeps the invariant `refunded + inFlight ≤ captured` at every moment.
+
+<CodeTabs>
+
+```java title="Java"
+record Leg(String account, long debit, long credit) {
+    static Leg debit(String a, long v)  { return new Leg(a, v, 0); }
+    static Leg credit(String a, long v) { return new Leg(a, 0, v); }
+}
+
+class Ledger {
+    private final List<LedgerEntry> entries = new ArrayList<>();
+    synchronized void post(String txnId, String currency, List<Leg> legs) {
+        long debits = legs.stream().mapToLong(Leg::debit).sum(), credits = legs.stream().mapToLong(Leg::credit).sum();
+        if (debits != credits) throw new IllegalStateException("unbalanced posting for " + txnId);
+        Instant now = Instant.now();
+        for (Leg l : legs) entries.add(new LedgerEntry(txnId, l.account(), l.debit(), l.credit(), currency, now));
+    }
+    synchronized long balance(String account) {                 // credit-normal: credits minus debits
+        return entries.stream().filter(e -> e.account().equals(account)).mapToLong(e -> e.credit() - e.debit()).sum();
+    }
+    synchronized List<LedgerEntry> entries() { return List.copyOf(entries); }
+}
+
+record OutboxEvent(String merchantId, String type, String paymentId, PaymentStatus status, Instant at) {}
+
+class EventOutbox {                                             // a table in the same DB transaction, in production
+    private final Queue<OutboxEvent> queue = new ConcurrentLinkedQueue<>();
+    void add(OutboxEvent e) { queue.add(e); }
+    List<OutboxEvent> drain() { List<OutboxEvent> out = new ArrayList<>(); OutboxEvent e; while ((e = queue.poll()) != null) out.add(e); return out; }
+}
+
+record CreatePayment(Money amount, PaymentMethod method, CaptureMode captureMode) {
+    String fingerprint() { return amount + "|" + method + "|" + captureMode; }   // a hash of the canonical body in production
+}
+
+class PaymentService {
+    private final Map<String, Merchant> merchants;
+    private final ProviderRouter router; private final IdempotencyStore idempotency;
+    private final RetryPolicy retry; private final Ledger ledger; private final EventOutbox outbox;
+    private final Map<String, Payment> payments = new ConcurrentHashMap<>();
+    private final Map<String, Payment> paymentsByProviderRef = new ConcurrentHashMap<>();
+    private final Map<String, Refund> refundsByProviderRef = new ConcurrentHashMap<>();
+    private final Set<String> processedEvents = ConcurrentHashMap.newKeySet();
+
+    PaymentService(Map<String, Merchant> merchants, ProviderRouter router, IdempotencyStore idempotency,
+                   RetryPolicy retry, Ledger ledger, EventOutbox outbox) {
+        this.merchants = merchants; this.router = router; this.idempotency = idempotency;
+        this.retry = retry; this.ledger = ledger; this.outbox = outbox;
+    }
+
+    // ---------- create (authorize or sale) ----------
+    Payment create(String merchantId, String idempotencyKey, CreatePayment req) {
+        Merchant m = merchant(merchantId);
+        return idempotency.execute(merchantId, "create:" + idempotencyKey, req.fingerprint(), () -> {
+            if (!m.enabledMethods().contains(req.method().type()))
+                throw new IllegalArgumentException("method not enabled for merchant: " + req.method().type());
+            if (req.amount().isZero()) throw new IllegalArgumentException("amount must be positive");
+            CaptureMode mode = req.method().type() == MethodType.UPI ? CaptureMode.AUTOMATIC : req.captureMode();
+            Payment p = new Payment(merchantId, req.amount(), req.method(), mode);
+            payments.put(p.id, p);
+            authorize(p);
+            return p;
+        });
+    }
+
+    private void authorize(Payment p) {
+        PaymentProvider provider = router.route(p.method);
+        boolean sale = p.captureMode == CaptureMode.AUTOMATIC;
+        Transaction txn = new Transaction(p.id, sale ? TxnType.SALE : TxnType.AUTHORIZE, p.amount);
+        p.lock.lock();
+        try { p.provider = provider.name(); p.transactions.add(txn); p.moveTo(PaymentStatus.PROCESSING); }
+        finally { p.lock.unlock(); }
+
+        ProviderResult r = callOrUnknown(txn, () -> provider.authorize(txn.id, p, sale));
+        if (r == null) return;                                  // outcome unknown: stays PROCESSING
+        p.lock.lock();
+        try { applyAuthorization(p, txn, r); } finally { p.lock.unlock(); }
+    }
+
+    /** Applies an authorization outcome; caller holds p.lock. Shared by sync responses, webhooks and reconciliation. */
+    private void applyAuthorization(Payment p, Transaction txn, ProviderResult r) {
+        if (r.providerRef() != null) {
+            txn.providerRef = r.providerRef(); p.providerRef = r.providerRef();
+            paymentsByProviderRef.put(r.providerRef(), p);
+        }
+        switch (r.status()) {
+            case SUCCEEDED -> {
+                txn.status = TxnStatus.SUCCEEDED;
+                if (txn.type == TxnType.SALE) markCaptured(p, p.amount, txn);
+                else { p.moveTo(PaymentStatus.AUTHORIZED); emit(p, "payment.authorized"); }
+            }
+            case FAILED -> {
+                txn.status = TxnStatus.FAILED; txn.errorCode = r.errorCode(); p.failureCode = r.errorCode();
+                p.moveTo(PaymentStatus.FAILED); emit(p, "payment.failed");
+            }
+            case REQUIRES_ACTION -> {
+                txn.status = TxnStatus.PENDING; p.actionUrl = r.actionUrl();
+                p.moveTo(PaymentStatus.REQUIRES_ACTION); emit(p, "payment.requires_action");
+            }
+            case PENDING -> txn.status = TxnStatus.PENDING;    // the webhook will finish it
+        }
+    }
+
+    private void markCaptured(Payment p, Money amount, Transaction txn) {
+        p.moveTo(PaymentStatus.CAPTURED);
+        p.captured = amount;
+        long fee = amount.minor() * merchant(p.merchantId).feeBasisPoints() / 10_000;
+        ledger.post(txn.id, amount.currency(), List.of(
+            Leg.debit("psp_clearing:" + p.provider, amount.minor()),        // the provider owes us
+            Leg.credit("merchant_payable:" + p.merchantId, amount.minor() - fee),   // we owe the merchant
+            Leg.credit("fee_revenue", fee)));
+        emit(p, "payment.captured");
+    }
+
+    // ---------- capture (manual mode) ----------
+    Payment capture(String merchantId, String paymentId, String idempotencyKey, Money amount) {
+        Payment p = owned(merchantId, paymentId);
+        return idempotency.execute(merchantId, "capture:" + idempotencyKey, paymentId + "|" + amount, () -> {
+            p.lock.lock();                                      // held across the call: capture happens once
+            try {
+                if (p.status() == PaymentStatus.CAPTURED) return p;
+                if (p.status() != PaymentStatus.AUTHORIZED) throw new IllegalStateException("cannot capture a " + p.status() + " payment");
+                if (amount.isZero() || amount.greaterThan(p.amount)) throw new IllegalArgumentException("invalid capture amount");
+                Transaction txn = new Transaction(p.id, TxnType.CAPTURE, amount);
+                p.transactions.add(txn);
+                PaymentProvider provider = router.byName(p.provider);
+                ProviderResult r = callOrUnknown(txn, () -> provider.capture(txn.id, p, amount));
+                if (r == null) throw new IllegalStateException("capture outcome unknown; retry with the same key");
+                if (r.status() != ResultStatus.SUCCEEDED) {
+                    txn.status = TxnStatus.FAILED; txn.errorCode = r.errorCode();
+                    throw new IllegalStateException("capture failed: " + r.errorCode());
+                }
+                txn.status = TxnStatus.SUCCEEDED;
+                markCaptured(p, amount, txn);
+                return p;
+            } finally { p.lock.unlock(); }
+        });
+    }
+
+    // ---------- cancel ----------
+    Payment cancel(String merchantId, String paymentId) {
+        Payment p = owned(merchantId, paymentId);
+        p.lock.lock();
+        try {
+            switch (p.status()) {
+                case CANCELLED -> { return p; }                 // idempotent
+                case CREATED, REQUIRES_ACTION -> p.moveTo(PaymentStatus.CANCELLED);
+                case AUTHORIZED -> {
+                    Transaction txn = new Transaction(p.id, TxnType.VOID, p.amount);
+                    p.transactions.add(txn);
+                    ProviderResult r = callOrUnknown(txn, () -> router.byName(p.provider).voidAuthorization(txn.id, p));
+                    if (r == null || r.status() != ResultStatus.SUCCEEDED) throw new IllegalStateException("void failed; retry");
+                    txn.status = TxnStatus.SUCCEEDED;
+                    p.moveTo(PaymentStatus.CANCELLED);
+                }
+                default -> throw new IllegalStateException("cannot cancel a " + p.status() + " payment; refund instead");
+            }
+            emit(p, "payment.cancelled");
+            return p;
+        } finally { p.lock.unlock(); }
+    }
+
+    // ---------- refund (full or partial) ----------
+    Refund refund(String merchantId, String paymentId, String idempotencyKey, Money amount, String reason) {
+        Payment p = owned(merchantId, paymentId);
+        return idempotency.execute(merchantId, "refund:" + idempotencyKey, paymentId + "|" + amount, () -> {
+            Refund rf;
+            p.lock.lock();
+            try {                                               // 1. validate and reserve under the lock
+                if (p.status() != PaymentStatus.CAPTURED && p.status() != PaymentStatus.PARTIALLY_REFUNDED)
+                    throw new IllegalStateException("cannot refund a " + p.status() + " payment");
+                if (amount.isZero() || amount.greaterThan(p.refundable()))
+                    throw new IllegalArgumentException("refund exceeds refundable amount " + p.refundable().minor());
+                Transaction txn = new Transaction(p.id, TxnType.REFUND, amount);
+                rf = new Refund(p.id, amount, reason, txn);
+                p.transactions.add(txn); p.refunds.add(rf);
+                p.refundsInFlight = p.refundsInFlight.plus(amount);
+            } finally { p.lock.unlock(); }
+
+            PaymentProvider provider = router.byName(p.provider);   // 2. call out without the lock
+            ProviderResult r = callOrUnknown(rf.txn, () -> provider.refund(rf.txn.id, p, amount));
+
+            p.lock.lock();
+            try {                                               // 3. settle under the lock
+                if (r == null) return rf;                       // unknown: stays PENDING and reserved
+                if (r.providerRef() != null) {
+                    rf.providerRef = r.providerRef(); rf.txn.providerRef = r.providerRef();
+                    refundsByProviderRef.put(r.providerRef(), rf);
+                }
+                switch (r.status()) {
+                    case SUCCEEDED -> completeRefund(p, rf);
+                    case FAILED -> failRefund(p, rf, r.errorCode());
+                    default -> { }                              // PENDING: the webhook settles it
+                }
+                return rf;
+            } finally { p.lock.unlock(); }
+        });
+    }
+
+    private void completeRefund(Payment p, Refund rf) {        // caller holds p.lock
+        if (rf.status != RefundStatus.PENDING) return;          // already settled by a racing webhook
+        rf.status = RefundStatus.SUCCEEDED; rf.txn.status = TxnStatus.SUCCEEDED;
+        p.refundsInFlight = p.refundsInFlight.minus(rf.amount);
+        p.refunded = p.refunded.plus(rf.amount);
+        p.moveTo(p.refunded.equals(p.captured) ? PaymentStatus.REFUNDED : PaymentStatus.PARTIALLY_REFUNDED);
+        ledger.post(rf.txn.id, rf.amount.currency(), List.of(
+            Leg.debit("merchant_payable:" + p.merchantId, rf.amount.minor()),
+            Leg.credit("psp_clearing:" + p.provider, rf.amount.minor())));
+        emit(p, "refund.succeeded");
+    }
+
+    private void failRefund(Payment p, Refund rf, String code) {
+        if (rf.status != RefundStatus.PENDING) return;
+        rf.status = RefundStatus.FAILED; rf.txn.status = TxnStatus.FAILED; rf.txn.errorCode = code;
+        p.refundsInFlight = p.refundsInFlight.minus(rf.amount);  // release the reservation
+        emit(p, "refund.failed");
+    }
+
+    // ---------- helpers ----------
+    private ProviderResult callOrUnknown(Transaction txn, RetryPolicy.ProviderCall<ProviderResult> call) {
+        try { return retry.execute(txn, call); }
+        catch (ProviderUnavailableException e) {
+            txn.status = TxnStatus.UNKNOWN; txn.errorCode = "provider_unavailable";
+            return null;
+        }
+    }
+    private void emit(Payment p, String type) { outbox.add(new OutboxEvent(p.merchantId, type, p.id, p.status(), Instant.now())); }
+    private Merchant merchant(String id) {
+        Merchant m = merchants.get(id);
+        if (m == null) throw new IllegalArgumentException("unknown merchant " + id);
+        return m;
+    }
+    Payment owned(String merchantId, String paymentId) {        // merchants see only their own payments
+        Payment p = payments.get(paymentId);
+        if (p == null || !p.merchantId.equals(merchantId)) throw new NoSuchElementException("payment not found");
+        return p;
+    }
+    // webhook handling and reconciliation: Part 5
+}
+```
+
+```javascript title="Node.js"
+class Ledger {
+  entries = [];
+  post(txnId, currency, legs) {
+    const debits = legs.reduce((s, l) => s + (l.debit ?? 0), 0);
+    const credits = legs.reduce((s, l) => s + (l.credit ?? 0), 0);
+    if (debits !== credits) throw new Error(`unbalanced posting for ${txnId}`);
+    const at = new Date();
+    for (const l of legs) this.entries.push({ txnId, account: l.account, debit: l.debit ?? 0, credit: l.credit ?? 0, currency, at });
+  }
+  balance(account) {           // credit-normal
+    return this.entries.filter((e) => e.account === account).reduce((s, e) => s + e.credit - e.debit, 0);
+  }
+}
+
+class PaymentService {
+  #payments = new Map(); #byProviderRef = new Map(); #refundsByProviderRef = new Map(); #processedEvents = new Set();
+  constructor({ merchants, router, idempotency, retry, ledger, outbox = [] }) {
+    Object.assign(this, { merchants, router, idempotency, retry, ledger, outbox });
+  }
+
+  // ---------- create ----------
+  async create(merchantId, idempotencyKey, { amount, method, captureMode }) {
+    const m = this.#merchant(merchantId);
+    const fingerprint = JSON.stringify([amount, method, captureMode]);
+    return this.idempotency.execute(merchantId, `create:${idempotencyKey}`, fingerprint, async () => {
+      if (!m.enabledMethods.includes(method.type)) throw new Error(`method not enabled for merchant: ${method.type}`);
+      if (amount.isZero()) throw new Error("amount must be positive");
+      const mode = method.type === MethodType.UPI ? CaptureMode.AUTOMATIC : captureMode;
+      const p = new Payment(merchantId, amount, method, mode);
+      this.#payments.set(p.id, p);
+      await this.#authorize(p);
+      return p;
+    });
+  }
+
+  async #authorize(p) {
+    const provider = this.router.route(p.method);
+    const sale = p.captureMode === CaptureMode.AUTOMATIC;
+    const txn = new Transaction(p.id, sale ? TxnType.SALE : TxnType.AUTHORIZE, p.amount);
+    await p.lock.run(() => { p.provider = provider.name; p.transactions.push(txn); p.moveTo(S.PROCESSING); });
+    const r = await this.#callOrUnknown(txn, () => provider.authorize(txn.id, p, sale));
+    if (!r) return;                                       // unknown: stays PROCESSING
+    await p.lock.run(() => this.#applyAuthorization(p, txn, r));
+  }
+
+  #applyAuthorization(p, txn, r) {                        // caller holds p.lock
+    if (r.providerRef) { txn.providerRef = p.providerRef = r.providerRef; this.#byProviderRef.set(r.providerRef, p); }
+    switch (r.status) {
+      case ResultStatus.SUCCEEDED:
+        txn.status = TxnStatus.SUCCEEDED;
+        if (txn.type === TxnType.SALE) this.#markCaptured(p, p.amount, txn);
+        else { p.moveTo(S.AUTHORIZED); this.#emit(p, "payment.authorized"); }
+        break;
+      case ResultStatus.FAILED:
+        Object.assign(txn, { status: TxnStatus.FAILED, errorCode: r.errorCode });
+        p.failureCode = r.errorCode; p.moveTo(S.FAILED); this.#emit(p, "payment.failed");
+        break;
+      case ResultStatus.REQUIRES_ACTION:
+        p.actionUrl = r.actionUrl; p.moveTo(S.REQUIRES_ACTION); this.#emit(p, "payment.requires_action");
+        break;
+      default: txn.status = TxnStatus.PENDING;            // webhook will finish it
+    }
+  }
+
+  #markCaptured(p, amount, txn) {
+    p.moveTo(S.CAPTURED);
+    p.captured = amount;
+    const fee = Math.floor((amount.minor * this.#merchant(p.merchantId).feeBasisPoints) / 10_000);
+    this.ledger.post(txn.id, amount.currency, [
+      { account: `psp_clearing:${p.provider}`, debit: amount.minor },
+      { account: `merchant_payable:${p.merchantId}`, credit: amount.minor - fee },
+      { account: "fee_revenue", credit: fee },
+    ]);
+    this.#emit(p, "payment.captured");
+  }
+
+  // ---------- capture ----------
+  async capture(merchantId, paymentId, idempotencyKey, amount) {
+    const p = this.owned(merchantId, paymentId);
+    return this.idempotency.execute(merchantId, `capture:${idempotencyKey}`, `${paymentId}|${amount.minor}`, () =>
+      p.lock.run(async () => {                            // held across the call: capture happens once
+        if (p.status === S.CAPTURED) return p;
+        if (p.status !== S.AUTHORIZED) throw new Error(`cannot capture a ${p.status} payment`);
+        if (amount.isZero() || amount.greaterThan(p.amount)) throw new Error("invalid capture amount");
+        const txn = new Transaction(p.id, TxnType.CAPTURE, amount);
+        p.transactions.push(txn);
+        const r = await this.#callOrUnknown(txn, () => this.router.byName(p.provider).capture(txn.id, p, amount));
+        if (!r) throw new Error("capture outcome unknown; retry with the same key");
+        if (r.status !== ResultStatus.SUCCEEDED) {
+          Object.assign(txn, { status: TxnStatus.FAILED, errorCode: r.errorCode });
+          throw new Error(`capture failed: ${r.errorCode}`);
+        }
+        txn.status = TxnStatus.SUCCEEDED;
+        this.#markCaptured(p, amount, txn);
+        return p;
+      }));
+  }
+
+  // ---------- cancel ----------
+  async cancel(merchantId, paymentId) {
+    const p = this.owned(merchantId, paymentId);
+    return p.lock.run(async () => {
+      if (p.status === S.CANCELLED) return p;
+      if (p.status === S.CREATED || p.status === S.REQUIRES_ACTION) p.moveTo(S.CANCELLED);
+      else if (p.status === S.AUTHORIZED) {
+        const txn = new Transaction(p.id, TxnType.VOID, p.amount);
+        p.transactions.push(txn);
+        const r = await this.#callOrUnknown(txn, () => this.router.byName(p.provider).voidAuthorization(txn.id, p));
+        if (!r || r.status !== ResultStatus.SUCCEEDED) throw new Error("void failed; retry");
+        txn.status = TxnStatus.SUCCEEDED;
+        p.moveTo(S.CANCELLED);
+      } else throw new Error(`cannot cancel a ${p.status} payment; refund instead`);
+      this.#emit(p, "payment.cancelled");
+      return p;
+    });
+  }
+
+  // ---------- refund ----------
+  async refund(merchantId, paymentId, idempotencyKey, amount, reason) {
+    const p = this.owned(merchantId, paymentId);
+    return this.idempotency.execute(merchantId, `refund:${idempotencyKey}`, `${paymentId}|${amount.minor}`, async () => {
+      const rf = await p.lock.run(() => {                  // 1. reserve
+        if (p.status !== S.CAPTURED && p.status !== S.PARTIALLY_REFUNDED) throw new Error(`cannot refund a ${p.status} payment`);
+        if (amount.isZero() || amount.greaterThan(p.refundable())) throw new Error(`refund exceeds refundable amount ${p.refundable().minor}`);
+        const txn = new Transaction(p.id, TxnType.REFUND, amount);
+        const refund = new Refund(p.id, amount, reason, txn);
+        p.transactions.push(txn); p.refunds.push(refund);
+        p.refundsInFlight = p.refundsInFlight.plus(amount);
+        return refund;
+      });
+      const r = await this.#callOrUnknown(rf.txn, () => this.router.byName(p.provider).refund(rf.txn.id, p, amount)); // 2. no lock
+      return p.lock.run(() => {                            // 3. settle
+        if (!r) return rf;
+        if (r.providerRef) { rf.providerRef = rf.txn.providerRef = r.providerRef; this.#refundsByProviderRef.set(r.providerRef, rf); }
+        if (r.status === ResultStatus.SUCCEEDED) this.#completeRefund(p, rf);
+        else if (r.status === ResultStatus.FAILED) this.#failRefund(p, rf, r.errorCode);
+        return rf;
+      });
+    });
+  }
+
+  #completeRefund(p, rf) {
+    if (rf.status !== "PENDING") return;
+    rf.status = "SUCCEEDED"; rf.txn.status = TxnStatus.SUCCEEDED;
+    p.refundsInFlight = p.refundsInFlight.minus(rf.amount);
+    p.refunded = p.refunded.plus(rf.amount);
+    p.moveTo(p.refunded.equals(p.captured) ? S.REFUNDED : S.PARTIALLY_REFUNDED);
+    this.ledger.post(rf.txn.id, rf.amount.currency, [
+      { account: `merchant_payable:${p.merchantId}`, debit: rf.amount.minor },
+      { account: `psp_clearing:${p.provider}`, credit: rf.amount.minor },
+    ]);
+    this.#emit(p, "refund.succeeded");
+  }
+
+  #failRefund(p, rf, code) {
+    if (rf.status !== "PENDING") return;
+    rf.status = "FAILED"; Object.assign(rf.txn, { status: TxnStatus.FAILED, errorCode: code });
+    p.refundsInFlight = p.refundsInFlight.minus(rf.amount);
+    this.#emit(p, "refund.failed");
+  }
+
+  // ---------- helpers ----------
+  async #callOrUnknown(txn, call) {
+    try { return await this.retry.execute(txn, call); }
+    catch (e) {
+      if (!(e instanceof ProviderUnavailableError)) throw e;
+      Object.assign(txn, { status: TxnStatus.UNKNOWN, errorCode: "provider_unavailable" });
+      return null;
+    }
+  }
+  #emit(p, type) { this.outbox.push({ merchantId: p.merchantId, type, paymentId: p.id, status: p.status, at: new Date() }); }
+  #merchant(id) { const m = this.merchants.get(id); if (!m) throw new Error(`unknown merchant ${id}`); return m; }
+  owned(merchantId, paymentId) {
+    const p = this.#payments.get(paymentId);
+    if (!p || p.merchantId !== merchantId) throw new Error("payment not found");
+    return p;
+  }
+  // webhooks and reconciliation: Part 5 (methods of this same class)
+}
+```
+
+```go title="Go"
+type Leg struct {
+	Account       string
+	Debit, Credit int64
+}
+
+type Ledger struct {
+	mu      sync.Mutex
+	entries []LedgerEntry
+}
+
+func (l *Ledger) Post(txnID, currency string, legs ...Leg) error {
+	var d, c int64
+	for _, x := range legs {
+		d, c = d+x.Debit, c+x.Credit
+	}
+	if d != c {
+		return fmt.Errorf("unbalanced posting for %s", txnID)
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, x := range legs {
+		l.entries = append(l.entries, LedgerEntry{txnID, x.Account, currency, x.Debit, x.Credit, time.Now()})
+	}
+	return nil
+}
+
+func (l *Ledger) Balance(account string) int64 { // credit-normal
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var b int64
+	for _, e := range l.entries {
+		if e.Account == account {
+			b += e.Credit - e.Debit
+		}
+	}
+	return b
+}
+
+type OutboxEvent struct {
+	MerchantID, Type, PaymentID string
+	Status                      Status
+}
+
+type CreatePayment struct {
+	Amount      Money
+	Method      PaymentMethod
+	CaptureMode CaptureMode
+}
+
+type Service struct {
+	merchants map[string]Merchant
+	router    *Router
+	idem      *IdempotencyStore
+	retry     RetryPolicy
+	Ledger    *Ledger
+
+	mu               sync.Mutex
+	payments         map[string]*Payment
+	byProviderRef    map[string]*Payment
+	refundsByRef     map[string]*Refund
+	processedEvents  map[string]bool
+	Outbox           []OutboxEvent
+}
+
+func NewService(ms map[string]Merchant, r *Router, idem *IdempotencyStore, retry RetryPolicy, l *Ledger) *Service {
+	return &Service{merchants: ms, router: r, idem: idem, retry: retry, Ledger: l,
+		payments: map[string]*Payment{}, byProviderRef: map[string]*Payment{},
+		refundsByRef: map[string]*Refund{}, processedEvents: map[string]bool{}}
+}
+
+// ---------- create ----------
+func (s *Service) Create(merchantID, key string, req CreatePayment) (*Payment, error) {
+	m, ok := s.merchants[merchantID]
+	if !ok {
+		return nil, fmt.Errorf("unknown merchant %s", merchantID)
+	}
+	fp := fmt.Sprintf("%v|%v|%s", req.Amount, req.Method, req.CaptureMode)
+	v, err := s.idem.Execute(merchantID, "create:"+key, fp, func() (any, error) {
+		if !m.EnabledMethods[req.Method.Type] {
+			return nil, fmt.Errorf("method not enabled for merchant: %s", req.Method.Type)
+		}
+		if req.Amount.Minor <= 0 {
+			return nil, errors.New("amount must be positive")
+		}
+		mode := req.CaptureMode
+		if req.Method.Type == UPI {
+			mode = Automatic
+		}
+		p := newPayment(merchantID, req.Amount, req.Method, mode)
+		s.mu.Lock()
+		s.payments[p.ID] = p
+		s.mu.Unlock()
+		return p, s.authorize(p)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return v.(*Payment), nil
+}
+
+func (s *Service) authorize(p *Payment) error {
+	prov, err := s.router.Route(p.Method)
+	if err != nil {
+		return err
+	}
+	sale := p.CaptureMode == Automatic
+	t := TxnAuthorize
+	if sale {
+		t = TxnSale
+	}
+	txn := newTxn(p.ID, t, p.Amount)
+	p.mu.Lock()
+	p.Provider = prov.Name()
+	p.Transactions = append(p.Transactions, txn)
+	_ = p.moveTo(Processing)
+	p.mu.Unlock()
+
+	r, ok := s.callOrUnknown(txn, func() (ProviderResult, error) { return prov.Authorize(txn.ID, p, sale) })
+	if !ok {
+		return nil // unknown: stays PROCESSING
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return s.applyAuthorization(p, txn, r)
+}
+
+// applyAuthorization: caller holds p.mu.
+func (s *Service) applyAuthorization(p *Payment, txn *Transaction, r ProviderResult) error {
+	if r.ProviderRef != "" {
+		txn.ProviderRef, p.ProviderRef = r.ProviderRef, r.ProviderRef
+		s.mu.Lock()
+		s.byProviderRef[r.ProviderRef] = p
+		s.mu.Unlock()
+	}
+	switch r.Status {
+	case ResSucceeded:
+		txn.Status = TxnSucceeded
+		if txn.Type == TxnSale {
+			return s.markCaptured(p, p.Amount, txn)
+		}
+		if err := p.moveTo(Authorized); err != nil {
+			return err
+		}
+		s.emit(p, "payment.authorized")
+	case ResFailed:
+		txn.Status, txn.ErrorCode, p.FailureCode = TxnFailed, r.ErrorCode, r.ErrorCode
+		if err := p.moveTo(Failed); err != nil {
+			return err
+		}
+		s.emit(p, "payment.failed")
+	case ResRequiresAction:
+		p.ActionURL = r.ActionURL
+		if err := p.moveTo(RequiresAction); err != nil {
+			return err
+		}
+		s.emit(p, "payment.requires_action")
+	default:
+		txn.Status = TxnPending // webhook will finish it
+	}
+	return nil
+}
+
+func (s *Service) markCaptured(p *Payment, amt Money, txn *Transaction) error {
+	if err := p.moveTo(Captured); err != nil {
+		return err
+	}
+	p.Captured = amt
+	fee := amt.Minor * s.merchants[p.MerchantID].FeeBasisPoints / 10_000
+	s.emit(p, "payment.captured")
+	return s.Ledger.Post(txn.ID, amt.Currency,
+		Leg{Account: "psp_clearing:" + p.Provider, Debit: amt.Minor},
+		Leg{Account: "merchant_payable:" + p.MerchantID, Credit: amt.Minor - fee},
+		Leg{Account: "fee_revenue", Credit: fee})
+}
+
+// ---------- capture ----------
+func (s *Service) Capture(merchantID, paymentID, key string, amt Money) (*Payment, error) {
+	p, err := s.Owned(merchantID, paymentID)
+	if err != nil {
+		return nil, err
+	}
+	_, err = s.idem.Execute(merchantID, "capture:"+key, fmt.Sprintf("%s|%d", paymentID, amt.Minor), func() (any, error) {
+		p.mu.Lock() // held across the call: capture happens once
+		defer p.mu.Unlock()
+		if p.status == Captured {
+			return p, nil
+		}
+		if p.status != Authorized {
+			return nil, fmt.Errorf("cannot capture a %s payment", p.status)
+		}
+		if amt.Minor <= 0 || amt.GreaterThan(p.Amount) {
+			return nil, errors.New("invalid capture amount")
+		}
+		txn := newTxn(p.ID, TxnCapture, amt)
+		p.Transactions = append(p.Transactions, txn)
+		prov, _ := s.router.ByName(p.Provider)
+		r, ok := s.callOrUnknown(txn, func() (ProviderResult, error) { return prov.Capture(txn.ID, p, amt) })
+		if !ok {
+			return nil, errors.New("capture outcome unknown; retry with the same key")
+		}
+		if r.Status != ResSucceeded {
+			txn.Status, txn.ErrorCode = TxnFailed, r.ErrorCode
+			return nil, fmt.Errorf("capture failed: %s", r.ErrorCode)
+		}
+		txn.Status = TxnSucceeded
+		return p, s.markCaptured(p, amt, txn)
+	})
+	return p, err
+}
+
+// ---------- cancel ----------
+func (s *Service) Cancel(merchantID, paymentID string) (*Payment, error) {
+	p, err := s.Owned(merchantID, paymentID)
+	if err != nil {
+		return nil, err
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	switch p.status {
+	case Cancelled:
+		return p, nil
+	case Created, RequiresAction:
+		_ = p.moveTo(Cancelled)
+	case Authorized:
+		txn := newTxn(p.ID, TxnVoid, p.Amount)
+		p.Transactions = append(p.Transactions, txn)
+		prov, _ := s.router.ByName(p.Provider)
+		r, ok := s.callOrUnknown(txn, func() (ProviderResult, error) { return prov.Void(txn.ID, p) })
+		if !ok || r.Status != ResSucceeded {
+			return nil, errors.New("void failed; retry")
+		}
+		txn.Status = TxnSucceeded
+		_ = p.moveTo(Cancelled)
+	default:
+		return nil, fmt.Errorf("cannot cancel a %s payment; refund instead", p.status)
+	}
+	s.emit(p, "payment.cancelled")
+	return p, nil
+}
+
+// ---------- refund ----------
+func (s *Service) Refund(merchantID, paymentID, key string, amt Money, reason string) (*Refund, error) {
+	p, err := s.Owned(merchantID, paymentID)
+	if err != nil {
+		return nil, err
+	}
+	v, err := s.idem.Execute(merchantID, "refund:"+key, fmt.Sprintf("%s|%d", paymentID, amt.Minor), func() (any, error) {
+		p.mu.Lock() // 1. validate and reserve
+		if p.status != Captured && p.status != PartiallyRefunded {
+			p.mu.Unlock()
+			return nil, fmt.Errorf("cannot refund a %s payment", p.status)
+		}
+		if amt.Minor <= 0 || amt.GreaterThan(p.refundable()) {
+			p.mu.Unlock()
+			return nil, fmt.Errorf("refund exceeds refundable amount %d", p.refundable().Minor)
+		}
+		txn := newTxn(p.ID, TxnRefund, amt)
+		rf := &Refund{ID: newID("rf_"), PaymentID: p.ID, Amount: amt, Reason: reason, Status: "PENDING", Txn: txn}
+		p.Transactions = append(p.Transactions, txn)
+		p.Refunds = append(p.Refunds, rf)
+		p.InFlight = p.InFlight.Plus(amt)
+		p.mu.Unlock()
+
+		prov, _ := s.router.ByName(p.Provider) // 2. call out without the lock
+		r, ok := s.callOrUnknown(txn, func() (ProviderResult, error) { return prov.Refund(txn.ID, p, amt) })
+
+		p.mu.Lock() // 3. settle
+		defer p.mu.Unlock()
+		if !ok {
+			return rf, nil
+		}
+		if r.ProviderRef != "" {
+			rf.ProviderRef, txn.ProviderRef = r.ProviderRef, r.ProviderRef
+			s.mu.Lock()
+			s.refundsByRef[r.ProviderRef] = rf
+			s.mu.Unlock()
+		}
+		switch r.Status {
+		case ResSucceeded:
+			return rf, s.completeRefund(p, rf)
+		case ResFailed:
+			s.failRefund(p, rf, r.ErrorCode)
+		}
+		return rf, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return v.(*Refund), nil
+}
+
+func (s *Service) completeRefund(p *Payment, rf *Refund) error { // caller holds p.mu
+	if rf.Status != "PENDING" {
+		return nil
+	}
+	rf.Status, rf.Txn.Status = "SUCCEEDED", TxnSucceeded
+	p.InFlight = p.InFlight.Minus(rf.Amount)
+	p.RefundedAmt = p.RefundedAmt.Plus(rf.Amount)
+	nextStatus := PartiallyRefunded
+	if p.RefundedAmt == p.Captured {
+		nextStatus = Refunded
+	}
+	if err := p.moveTo(nextStatus); err != nil {
+		return err
+	}
+	s.emit(p, "refund.succeeded")
+	return s.Ledger.Post(rf.Txn.ID, rf.Amount.Currency,
+		Leg{Account: "merchant_payable:" + p.MerchantID, Debit: rf.Amount.Minor},
+		Leg{Account: "psp_clearing:" + p.Provider, Credit: rf.Amount.Minor})
+}
+
+func (s *Service) failRefund(p *Payment, rf *Refund, code string) {
+	if rf.Status != "PENDING" {
+		return
+	}
+	rf.Status, rf.Txn.Status, rf.Txn.ErrorCode = "FAILED", TxnFailed, code
+	p.InFlight = p.InFlight.Minus(rf.Amount)
+	s.emit(p, "refund.failed")
+}
+
+// ---------- helpers ----------
+func (s *Service) callOrUnknown(txn *Transaction, call func() (ProviderResult, error)) (ProviderResult, bool) {
+	r, err := s.retry.Do(txn, call)
+	if err != nil {
+		txn.Status, txn.ErrorCode = TxnUnknown, "provider_unavailable"
+		return ProviderResult{}, false
+	}
+	return r, true
+}
+
+func (s *Service) emit(p *Payment, typ string) {
+	s.mu.Lock()
+	s.Outbox = append(s.Outbox, OutboxEvent{p.MerchantID, typ, p.ID, p.status})
+	s.mu.Unlock()
+}
+
+func (s *Service) Owned(merchantID, paymentID string) (*Payment, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p, ok := s.payments[paymentID]
+	if !ok || p.MerchantID != merchantID {
+		return nil, errors.New("payment not found")
+	}
+	return p, nil
+}
+```
+
+```python title="Python"
+class Ledger:
+    def __init__(self):
+        self.entries: list[LedgerEntry] = []
+        self._lock = threading.Lock()
+
+    def post(self, txn_id: str, currency: str, legs: list[tuple[str, int, int]]):
+        """legs: (account, debit, credit)"""
+        if sum(d for _, d, _ in legs) != sum(c for _, _, c in legs):
+            raise ValueError(f"unbalanced posting for {txn_id}")
+        with self._lock:
+            self.entries += [LedgerEntry(txn_id, a, d, c, currency) for a, d, c in legs]
+
+    def balance(self, account: str) -> int:          # credit-normal
+        with self._lock:
+            return sum(e.credit - e.debit for e in self.entries if e.account == account)
+
+@dataclass(frozen=True)
+class CreatePayment:
+    amount: Money
+    method: PaymentMethod
+    capture_mode: CaptureMode = CaptureMode.AUTOMATIC
+    def fingerprint(self) -> str:
+        return repr((self.amount, self.method, self.capture_mode))
+
+class PaymentService:
+    def __init__(self, merchants: dict[str, Merchant], router: ProviderRouter, idempotency: IdempotencyStore,
+                 retry: RetryPolicy, ledger: Ledger):
+        self.merchants, self.router, self.idempotency, self.retry, self.ledger = merchants, router, idempotency, retry, ledger
+        self.outbox: list[dict] = []
+        self._payments: dict[str, Payment] = {}
+        self._by_provider_ref: dict[str, Payment] = {}
+        self._refunds_by_ref: dict[str, Refund] = {}
+        self._processed_events: set[str] = set()
+        self._lock = threading.Lock()
+
+    # ---------- create ----------
+    def create(self, merchant_id: str, idempotency_key: str, req: CreatePayment) -> Payment:
+        m = self._merchant(merchant_id)
+        def action():
+            if req.method.type not in m.enabled_methods:
+                raise ValueError(f"method not enabled for merchant: {req.method.type.value}")
+            if req.amount.minor == 0:
+                raise ValueError("amount must be positive")
+            mode = CaptureMode.AUTOMATIC if req.method.type is MethodType.UPI else req.capture_mode
+            p = Payment(merchant_id, req.amount, req.method, mode)
+            with self._lock:
+                self._payments[p.id] = p
+            self._authorize(p)
+            return p
+        return self.idempotency.execute(merchant_id, f"create:{idempotency_key}", req.fingerprint(), action)
+
+    def _authorize(self, p: Payment):
+        provider = self.router.route(p.method)
+        sale = p.capture_mode is CaptureMode.AUTOMATIC
+        txn = Transaction(p.id, TxnType.SALE if sale else TxnType.AUTHORIZE, p.amount)
+        with p.lock:
+            p.provider = provider.name
+            p.transactions.append(txn)
+            p.move_to(Status.PROCESSING)
+        r = self._call_or_unknown(txn, lambda: provider.authorize(txn.id, p, sale))
+        if r is None:
+            return                                           # unknown: stays PROCESSING
+        with p.lock:
+            self._apply_authorization(p, txn, r)
+
+    def _apply_authorization(self, p: Payment, txn: Transaction, r: ProviderResult):   # caller holds p.lock
+        if r.provider_ref:
+            txn.provider_ref = p.provider_ref = r.provider_ref
+            with self._lock:
+                self._by_provider_ref[r.provider_ref] = p
+        if r.status is ResultStatus.SUCCEEDED:
+            txn.status = TxnStatus.SUCCEEDED
+            if txn.type is TxnType.SALE:
+                self._mark_captured(p, p.amount, txn)
+            else:
+                p.move_to(Status.AUTHORIZED); self._emit(p, "payment.authorized")
+        elif r.status is ResultStatus.FAILED:
+            txn.status, txn.error_code, p.failure_code = TxnStatus.FAILED, r.error_code, r.error_code
+            p.move_to(Status.FAILED); self._emit(p, "payment.failed")
+        elif r.status is ResultStatus.REQUIRES_ACTION:
+            p.action_url = r.action_url
+            p.move_to(Status.REQUIRES_ACTION); self._emit(p, "payment.requires_action")
+        else:
+            txn.status = TxnStatus.PENDING                   # webhook will finish it
+
+    def _mark_captured(self, p: Payment, amount: Money, txn: Transaction):
+        p.move_to(Status.CAPTURED)
+        p.captured = amount
+        fee = amount.minor * self._merchant(p.merchant_id).fee_basis_points // 10_000
+        self.ledger.post(txn.id, amount.currency, [
+            (f"psp_clearing:{p.provider}", amount.minor, 0),
+            (f"merchant_payable:{p.merchant_id}", 0, amount.minor - fee),
+            ("fee_revenue", 0, fee),
+        ])
+        self._emit(p, "payment.captured")
+
+    # ---------- capture ----------
+    def capture(self, merchant_id: str, payment_id: str, idempotency_key: str, amount: Money) -> Payment:
+        p = self.owned(merchant_id, payment_id)
+        def action():
+            with p.lock:                                     # held across the call: capture happens once
+                if p.status is Status.CAPTURED:
+                    return p
+                if p.status is not Status.AUTHORIZED:
+                    raise InvalidTransition(f"cannot capture a {p.status.value} payment")
+                if amount.minor == 0 or amount > p.amount:
+                    raise ValueError("invalid capture amount")
+                txn = Transaction(p.id, TxnType.CAPTURE, amount)
+                p.transactions.append(txn)
+                provider = self.router.by_name(p.provider)
+                r = self._call_or_unknown(txn, lambda: provider.capture(txn.id, p, amount))
+                if r is None:
+                    raise RuntimeError("capture outcome unknown; retry with the same key")
+                if r.status is not ResultStatus.SUCCEEDED:
+                    txn.status, txn.error_code = TxnStatus.FAILED, r.error_code
+                    raise RuntimeError(f"capture failed: {r.error_code}")
+                txn.status = TxnStatus.SUCCEEDED
+                self._mark_captured(p, amount, txn)
+                return p
+        return self.idempotency.execute(merchant_id, f"capture:{idempotency_key}", f"{payment_id}|{amount.minor}", action)
+
+    # ---------- cancel ----------
+    def cancel(self, merchant_id: str, payment_id: str) -> Payment:
+        p = self.owned(merchant_id, payment_id)
+        with p.lock:
+            if p.status is Status.CANCELLED:
+                return p
+            if p.status in (Status.CREATED, Status.REQUIRES_ACTION):
+                p.move_to(Status.CANCELLED)
+            elif p.status is Status.AUTHORIZED:
+                txn = Transaction(p.id, TxnType.VOID, p.amount)
+                p.transactions.append(txn)
+                r = self._call_or_unknown(txn, lambda: self.router.by_name(p.provider).void(txn.id, p))
+                if r is None or r.status is not ResultStatus.SUCCEEDED:
+                    raise RuntimeError("void failed; retry")
+                txn.status = TxnStatus.SUCCEEDED
+                p.move_to(Status.CANCELLED)
+            else:
+                raise InvalidTransition(f"cannot cancel a {p.status.value} payment; refund instead")
+            self._emit(p, "payment.cancelled")
+            return p
+
+    # ---------- refund ----------
+    def refund(self, merchant_id: str, payment_id: str, idempotency_key: str, amount: Money, reason: str = "") -> Refund:
+        p = self.owned(merchant_id, payment_id)
+        def action():
+            with p.lock:                                     # 1. validate and reserve
+                if p.status not in (Status.CAPTURED, Status.PARTIALLY_REFUNDED):
+                    raise InvalidTransition(f"cannot refund a {p.status.value} payment")
+                if amount.minor == 0 or amount > p.refundable():
+                    raise ValueError(f"refund exceeds refundable amount {p.refundable().minor}")
+                txn = Transaction(p.id, TxnType.REFUND, amount)
+                rf = Refund(p.id, amount, reason, txn)
+                p.transactions.append(txn); p.refunds.append(rf)
+                p.refunds_in_flight = p.refunds_in_flight + amount
+            provider = self.router.by_name(p.provider)       # 2. call out without the lock
+            r = self._call_or_unknown(txn, lambda: provider.refund(txn.id, p, amount))
+            with p.lock:                                     # 3. settle
+                if r is None:
+                    return rf
+                if r.provider_ref:
+                    rf.provider_ref = txn.provider_ref = r.provider_ref
+                    with self._lock:
+                        self._refunds_by_ref[r.provider_ref] = rf
+                if r.status is ResultStatus.SUCCEEDED:
+                    self._complete_refund(p, rf)
+                elif r.status is ResultStatus.FAILED:
+                    self._fail_refund(p, rf, r.error_code)
+                return rf
+        return self.idempotency.execute(merchant_id, f"refund:{idempotency_key}", f"{payment_id}|{amount.minor}", action)
+
+    def _complete_refund(self, p: Payment, rf: Refund):     # caller holds p.lock
+        if rf.status != "PENDING":
+            return
+        rf.status, rf.txn.status = "SUCCEEDED", TxnStatus.SUCCEEDED
+        p.refunds_in_flight = p.refunds_in_flight - rf.amount
+        p.refunded = p.refunded + rf.amount
+        p.move_to(Status.REFUNDED if p.refunded == p.captured else Status.PARTIALLY_REFUNDED)
+        self.ledger.post(rf.txn.id, rf.amount.currency, [
+            (f"merchant_payable:{p.merchant_id}", rf.amount.minor, 0),
+            (f"psp_clearing:{p.provider}", 0, rf.amount.minor),
+        ])
+        self._emit(p, "refund.succeeded")
+
+    def _fail_refund(self, p: Payment, rf: Refund, code: str | None):
+        if rf.status != "PENDING":
+            return
+        rf.status, rf.txn.status, rf.txn.error_code = "FAILED", TxnStatus.FAILED, code
+        p.refunds_in_flight = p.refunds_in_flight - rf.amount
+        self._emit(p, "refund.failed")
+
+    # ---------- helpers ----------
+    def _call_or_unknown(self, txn: Transaction, call) -> ProviderResult | None:
+        try:
+            return self.retry.execute(txn, call)
+        except ProviderUnavailable:
+            txn.status, txn.error_code = TxnStatus.UNKNOWN, "provider_unavailable"
+            return None
+
+    def _emit(self, p: Payment, typ: str):
+        with self._lock:
+            self.outbox.append({"merchant_id": p.merchant_id, "type": typ, "payment_id": p.id, "status": p.status.value})
+
+    def _merchant(self, merchant_id: str) -> Merchant:
+        if merchant_id not in self.merchants:
+            raise KeyError(f"unknown merchant {merchant_id}")
+        return self.merchants[merchant_id]
+
+    def owned(self, merchant_id: str, payment_id: str) -> Payment:
+        p = self._payments.get(payment_id)
+        if p is None or p.merchant_id != merchant_id:
+            raise KeyError("payment not found")
+        return p
+    # webhooks and reconciliation: Part 5
+```
+
+</CodeTabs>
+
+### The ledger postings
+
+With a 2% fee (200 basis points), a ₹1,000.00 capture followed by a ₹300.00 partial refund posts:
+
+```text
+txn_capture   debit  psp_clearing:cardco         100000
+              credit merchant_payable:m_1          98000
+              credit fee_revenue                    2000
+
+txn_refund    debit  merchant_payable:m_1          30000
+              credit psp_clearing:cardco           30000
+
+balances      psp_clearing:cardco    -70000   (the provider owes us ₹700)
+              merchant_payable:m_1    68000   (we owe the merchant ₹680)
+              fee_revenue              2000   (we earned ₹20)
+```
+
+The fee is kept on refund here; whether it is returned is a business rule, and changing it means one extra leg (`debit fee_revenue`, with a smaller debit to merchant payable). Settlement later moves money from the provider to the gateway's bank account (credit `psp_clearing`) and from the gateway to the merchant (debit `merchant_payable`), both as postings in the same ledger.
+
+### Part 5: provider webhooks and reconciliation
+
+Webhook handling has four rules: verify the signature over the raw body before parsing anything; deduplicate by event id because providers deliver at least once; look up the payment or refund by the provider reference; apply the change through the same functions the synchronous path uses, under the same lock, so a webhook that races the synchronous response cannot apply twice. A transition that is no longer valid (the payment is already `CAPTURED`, say) is acknowledged with 200 and ignored, so the provider stops retrying.
+
+Reconciliation finds transactions stuck in `UNKNOWN` and resolves them. Because the provider is idempotent on our transaction id, replaying the identical call returns the original outcome without charging again. Real providers also offer a status lookup API and daily settlement files; production reconciliation compares those against the ledger.
+
+<CodeTabs>
+
+```java title="Java"
+// inside PaymentService
+
+/** Returns the HTTP status for the provider: 200 processed or ignored, 401 bad signature, 404 unknown (provider retries). */
+int handleProviderWebhook(String providerName, String rawBody, Map<String, String> headers) {
+    WebhookEvent ev;
+    try { ev = router.byName(providerName).parseWebhook(rawBody, headers); }
+    catch (InvalidSignatureException e) { return 401; }
+
+    String dedupeKey = providerName + ":" + ev.eventId();
+    if (!processedEvents.add(dedupeKey)) return 200;          // duplicate delivery
+
+    switch (ev.type()) {
+        case PAYMENT_SUCCEEDED, PAYMENT_FAILED -> {
+            Payment p = paymentsByProviderRef.get(ev.providerRef());
+            if (p == null) { processedEvents.remove(dedupeKey); return 404; }
+            p.lock.lock();
+            try {
+                if (p.status() != PaymentStatus.PROCESSING && p.status() != PaymentStatus.REQUIRES_ACTION) return 200; // stale
+                ProviderResult r = ev.type() == WebhookType.PAYMENT_SUCCEEDED
+                    ? ProviderResult.ok(ev.providerRef()) : ProviderResult.declined(ev.errorCode());
+                applyAuthorization(p, p.latestAuthorization(), r);
+            } finally { p.lock.unlock(); }
+        }
+        case REFUND_SUCCEEDED, REFUND_FAILED -> {
+            Refund rf = refundsByProviderRef.get(ev.providerRef());
+            if (rf == null) { processedEvents.remove(dedupeKey); return 404; }
+            Payment p = payments.get(rf.paymentId);
+            p.lock.lock();
+            try {
+                if (ev.type() == WebhookType.REFUND_SUCCEEDED) completeRefund(p, rf);
+                else failRefund(p, rf, ev.errorCode());
+            } finally { p.lock.unlock(); }
+        }
+    }
+    return 200;
+}
+
+/** Run periodically: resolve authorizations whose outcome is unknown by replaying them with the same key. */
+void reconcile() {
+    for (Payment p : payments.values()) {
+        Transaction txn = p.latestAuthorization();
+        if (txn == null || txn.status != TxnStatus.UNKNOWN) continue;
+        try {
+            ProviderResult r = router.byName(p.provider).authorize(txn.id, p, txn.type == TxnType.SALE);
+            p.lock.lock();
+            try { if (p.status() == PaymentStatus.PROCESSING) applyAuthorization(p, txn, r); }
+            finally { p.lock.unlock(); }
+        } catch (ProviderUnavailableException e) {
+            // still down: try again on the next run; alert if a transaction stays UNKNOWN too long
+        }
+    }
+}
+```
+
+```javascript title="Node.js"
+// methods of PaymentService
+handleProviderWebhook(providerName, rawBody, headers) {
+  let ev;
+  try { ev = this.router.byName(providerName).parseWebhook(rawBody, headers); }
+  catch (e) { if (e instanceof InvalidSignatureError) return Promise.resolve(401); throw e; }
+
+  const dedupeKey = `${providerName}:${ev.eventId}`;
+  if (this.#processedEvents.has(dedupeKey)) return Promise.resolve(200);   // duplicate delivery
+  this.#processedEvents.add(dedupeKey);
+
+  if (ev.type === "PAYMENT_SUCCEEDED" || ev.type === "PAYMENT_FAILED") {
+    const p = this.#byProviderRef.get(ev.providerRef);
+    if (!p) { this.#processedEvents.delete(dedupeKey); return Promise.resolve(404); }
+    return p.lock.run(() => {
+      if (p.status !== S.PROCESSING && p.status !== S.REQUIRES_ACTION) return 200;   // stale
+      const r = ev.type === "PAYMENT_SUCCEEDED" ? R.ok(ev.providerRef) : R.declined(ev.errorCode);
+      this.#applyAuthorization(p, p.latestAuthorization(), r);
+      return 200;
+    });
+  }
+  const rf = this.#refundsByProviderRef.get(ev.providerRef);
+  if (!rf) { this.#processedEvents.delete(dedupeKey); return Promise.resolve(404); }
+  const p = this.#payments.get(rf.paymentId);
+  return p.lock.run(() => {
+    if (ev.type === "REFUND_SUCCEEDED") this.#completeRefund(p, rf);
+    else this.#failRefund(p, rf, ev.errorCode);
+    return 200;
+  });
+}
+
+async reconcile() {
+  for (const p of this.#payments.values()) {
+    const txn = p.latestAuthorization();
+    if (!txn || txn.status !== TxnStatus.UNKNOWN) continue;
+    try {
+      const r = await this.router.byName(p.provider).authorize(txn.id, p, txn.type === TxnType.SALE); // same key
+      await p.lock.run(() => { if (p.status === S.PROCESSING) this.#applyAuthorization(p, txn, r); });
+    } catch (e) {
+      if (!(e instanceof ProviderUnavailableError)) throw e;   // still down: next run
+    }
+  }
+}
+```
+
+```go title="Go"
+// HandleProviderWebhook returns the HTTP status for the provider.
+func (s *Service) HandleProviderWebhook(providerName, rawBody string, headers map[string]string) int {
+	prov, err := s.router.ByName(providerName)
+	if err != nil {
+		return 404
+	}
+	ev, err := prov.ParseWebhook(rawBody, headers)
+	if errors.Is(err, ErrInvalidSignature) {
+		return 401
+	} else if err != nil {
+		return 400
+	}
+
+	dedupe := providerName + ":" + ev.EventID
+	s.mu.Lock()
+	if s.processedEvents[dedupe] {
+		s.mu.Unlock()
+		return 200 // duplicate delivery
+	}
+	s.processedEvents[dedupe] = true
+	p := s.byProviderRef[ev.ProviderRef]
+	rf := s.refundsByRef[ev.ProviderRef]
+	s.mu.Unlock()
+
+	forget := func() int { s.mu.Lock(); delete(s.processedEvents, dedupe); s.mu.Unlock(); return 404 }
+
+	switch ev.Type {
+	case PaymentSucceeded, PaymentFailed:
+		if p == nil {
+			return forget()
+		}
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if p.status != Processing && p.status != RequiresAction {
+			return 200 // stale
+		}
+		r := ProviderResult{Status: ResSucceeded, ProviderRef: ev.ProviderRef}
+		if ev.Type == PaymentFailed {
+			r = ProviderResult{Status: ResFailed, ErrorCode: ev.ErrorCode}
+		}
+		_ = s.applyAuthorization(p, p.latestAuthorization(), r)
+	case RefundSucceeded, RefundFailed:
+		if rf == nil {
+			return forget()
+		}
+		s.mu.Lock()
+		p = s.payments[rf.PaymentID]
+		s.mu.Unlock()
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if ev.Type == RefundSucceeded {
+			_ = s.completeRefund(p, rf)
+		} else {
+			s.failRefund(p, rf, ev.ErrorCode)
+		}
+	}
+	return 200
+}
+
+// Reconcile replays authorizations whose outcome is unknown, with the same key.
+func (s *Service) Reconcile() {
+	s.mu.Lock()
+	ps := make([]*Payment, 0, len(s.payments))
+	for _, p := range s.payments {
+		ps = append(ps, p)
+	}
+	s.mu.Unlock()
+	for _, p := range ps {
+		p.mu.Lock()
+		txn := p.latestAuthorization()
+		p.mu.Unlock()
+		if txn == nil || txn.Status != TxnUnknown {
+			continue
+		}
+		prov, _ := s.router.ByName(p.Provider)
+		r, err := prov.Authorize(txn.ID, p, txn.Type == TxnSale)
+		if err != nil {
+			continue // still down: next run
+		}
+		p.mu.Lock()
+		if p.status == Processing {
+			_ = s.applyAuthorization(p, txn, r)
+		}
+		p.mu.Unlock()
+	}
+}
+```
+
+```python title="Python"
+    # methods of PaymentService
+    def handle_provider_webhook(self, provider_name: str, raw_body: str, headers: dict[str, str]) -> int:
+        try:
+            ev = self.router.by_name(provider_name).parse_webhook(raw_body, headers)
+        except InvalidSignature:
+            return 401
+        dedupe = f"{provider_name}:{ev.event_id}"
+        with self._lock:
+            if dedupe in self._processed_events:
+                return 200                                   # duplicate delivery
+            self._processed_events.add(dedupe)
+            p = self._by_provider_ref.get(ev.provider_ref)
+            rf = self._refunds_by_ref.get(ev.provider_ref)
+
+        def forget():
+            with self._lock:
+                self._processed_events.discard(dedupe)
+            return 404
+
+        if ev.type in (WebhookType.PAYMENT_SUCCEEDED, WebhookType.PAYMENT_FAILED):
+            if p is None:
+                return forget()
+            with p.lock:
+                if p.status not in (Status.PROCESSING, Status.REQUIRES_ACTION):
+                    return 200                               # stale
+                r = ok(ev.provider_ref) if ev.type is WebhookType.PAYMENT_SUCCEEDED else declined(ev.error_code)
+                self._apply_authorization(p, p.latest_authorization(), r)
+            return 200
+        if rf is None:
+            return forget()
+        p = self._payments[rf.payment_id]
+        with p.lock:
+            if ev.type is WebhookType.REFUND_SUCCEEDED:
+                self._complete_refund(p, rf)
+            else:
+                self._fail_refund(p, rf, ev.error_code)
+        return 200
+
+    def reconcile(self):
+        for p in list(self._payments.values()):
+            txn = p.latest_authorization()
+            if txn is None or txn.status is not TxnStatus.UNKNOWN:
+                continue
+            try:
+                r = self.router.by_name(p.provider).authorize(txn.id, p, txn.type is TxnType.SALE)  # same key
+            except ProviderUnavailable:
+                continue                                     # still down: next run
+            with p.lock:
+                if p.status is Status.PROCESSING:
+                    self._apply_authorization(p, txn, r)
+```
+
+</CodeTabs>
+
+<Callout type="tip" title="Webhook endpoints in production">
+Verify the signature over the exact raw bytes received (re-serialized JSON will not match), include a timestamp in the signed payload and reject events older than a few minutes to block replays, respond within a couple of seconds and do heavy work asynchronously, and store processed event ids in the same database transaction as the state change so a crash cannot leave one without the other.
+</Callout>
+
+### Notifying merchants
+
+Each `emit` appends an event to the outbox. A dispatcher (a background worker) reads undelivered events in order per payment, POSTs them to the merchant's webhook URL with a signature header (`t=<unix time>,v1=<HMAC-SHA256 of "t.body" with the merchant's secret>`), marks them delivered on a 2xx response, and retries others with exponential backoff for up to a few days before disabling the endpoint and alerting the merchant. Merchants must treat these as at-least-once too, which is why each event carries a stable id. Because the outbox row is written in the same transaction as the payment update, a crash cannot produce a state change without a notification or a notification without a state change.
+
+## Tests
+
+Good tests for this design pin down the guarantees, not the implementation: one charge per idempotency key, no over-refund under concurrency, retries reuse the provider key, webhooks apply exactly once, and the ledger always balances. The test doubles are small: a provider that fails a configurable number of times before succeeding, and a no-op sleeper so retries run instantly.
+
+<CodeTabs>
+
+```java title="Java"
+// JUnit 5. A provider that times out N times, then delegates to the simulated card provider.
+class FlakyCardProvider extends CardProvider {
+    final AtomicInteger calls = new AtomicInteger(); final Set<String> keysSeen = ConcurrentHashMap.newKeySet();
+    volatile int failuresLeft;
+    FlakyCardProvider(String secret) { super(secret); }
+    @Override public ProviderResult authorize(String key, Payment p, boolean capture) throws ProviderUnavailableException {
+        calls.incrementAndGet(); keysSeen.add(key);
+        if (failuresLeft > 0) { failuresLeft--; throw new ProviderUnavailableException("timeout"); }
+        return super.authorize(key, p, capture);
+    }
+}
+
+class PaymentServiceTest {
+    static final String SECRET = "whsec_test";
+    final Merchant merchant = new Merchant("m_1", "Shop", EnumSet.allOf(MethodType.class), 200, "https://shop.test/hooks", "msec");
+    final FlakyCardProvider card = new FlakyCardProvider(SECRET);
+    final Ledger ledger = new Ledger();
+    final PaymentService svc = new PaymentService(Map.of("m_1", merchant),
+        new ProviderRouter(List.of(card, new UpiProvider(SECRET), new WalletProvider(SECRET))),
+        new IdempotencyStore(), new RetryPolicy(3, 1, 10, ms -> {}), ledger, new EventOutbox());
+
+    static Money inr(long minor) { return new Money(minor, "INR"); }
+    static CreatePayment cardSale(String token, long amount) {
+        return new CreatePayment(inr(amount), new Card(token, "4242", "visa"), CaptureMode.AUTOMATIC);
+    }
+    static Map<String, String> signed(String body) { return Map.of("x-signature", Signatures.hmacHex(SECRET, body)); }
+
+    @Test void sameIdempotencyKeyChargesOnce() {
+        Payment a = svc.create("m_1", "key-1", cardSale("tok_visa", 50_000));
+        Payment b = svc.create("m_1", "key-1", cardSale("tok_visa", 50_000));
+        assertSame(a, b);
+        assertEquals(1, card.calls.get());
+        assertEquals(PaymentStatus.CAPTURED, a.status());
+    }
+
+    @Test void reusingAKeyForADifferentRequestIsRejected() {
+        svc.create("m_1", "key-1", cardSale("tok_visa", 50_000));
+        assertThrows(IdempotencyConflictException.class, () -> svc.create("m_1", "key-1", cardSale("tok_visa", 60_000)));
+    }
+
+    @Test void declineIsAFinalResultNotRetried() {
+        Payment p = svc.create("m_1", "k", cardSale("tok_decline", 1_000));
+        assertEquals(PaymentStatus.FAILED, p.status());
+        assertEquals("card_declined", p.failureCode);
+        assertEquals(1, card.calls.get());
+    }
+
+    @Test void transientFailuresAreRetriedWithTheSameProviderKey() {
+        card.failuresLeft = 2;
+        Payment p = svc.create("m_1", "k", cardSale("tok_visa", 1_000));
+        assertEquals(PaymentStatus.CAPTURED, p.status());
+        assertEquals(3, card.calls.get());
+        assertEquals(1, card.keysSeen.size());                // all three attempts used one key
+    }
+
+    @Test void unknownOutcomeStaysProcessingUntilReconciled() {
+        card.failuresLeft = 3;                                 // exhaust all retries
+        Payment p = svc.create("m_1", "k", cardSale("tok_visa", 1_000));
+        assertEquals(PaymentStatus.PROCESSING, p.status());
+        assertEquals(TxnStatus.UNKNOWN, p.latestAuthorization().status);
+        svc.reconcile();
+        assertEquals(PaymentStatus.CAPTURED, p.status());
+    }
+
+    @Test void manualCaptureForLessThanAuthorized() {
+        Payment p = svc.create("m_1", "k", new CreatePayment(inr(10_000), new Card("tok_visa", "4242", "visa"), CaptureMode.MANUAL));
+        assertEquals(PaymentStatus.AUTHORIZED, p.status());
+        svc.capture("m_1", p.id, "cap-1", inr(8_000));
+        assertEquals(inr(8_000), p.captured);
+        assertThrows(IllegalArgumentException.class, () -> svc.refund("m_1", p.id, "r", inr(9_000), "too much"));
+    }
+
+    @Test void partialRefundsThenFullRefund() {
+        Payment p = svc.create("m_1", "k", cardSale("tok_visa", 100_000));
+        svc.refund("m_1", p.id, "r1", inr(30_000), "damaged");
+        assertEquals(PaymentStatus.PARTIALLY_REFUNDED, p.status());
+        svc.refund("m_1", p.id, "r2", inr(70_000), "returned");
+        assertEquals(PaymentStatus.REFUNDED, p.status());
+        assertThrows(IllegalStateException.class, () -> svc.refund("m_1", p.id, "r3", inr(1), "again"));
+        assertEquals(0L, ledger.balance("psp_clearing:cardco"));
+        assertEquals(-2_000L, ledger.balance("merchant_payable:m_1"));   // fee kept, merchant owes ₹20
+    }
+
+    @Test void concurrentRefundsNeverExceedCaptured() throws Exception {
+        Payment p = svc.create("m_1", "k", cardSale("tok_visa", 1_000));
+        ExecutorService pool = Executors.newFixedThreadPool(16);
+        List<Future<?>> fs = new ArrayList<>();
+        for (int i = 0; i < 20; i++) {
+            String key = "r" + i;
+            fs.add(pool.submit(() -> { try { svc.refund("m_1", p.id, key, inr(100), "x"); } catch (RuntimeException ignored) {} }));
+        }
+        for (Future<?> f : fs) f.get();
+        pool.shutdown();
+        assertEquals(inr(1_000), p.refunded);
+        assertEquals(10, p.refunds.stream().filter(r -> r.status == RefundStatus.SUCCEEDED).count());
+        assertEquals(PaymentStatus.REFUNDED, p.status());
+    }
+
+    @Test void upiCompletesOnlyBySignedWebhookAppliedOnce() {
+        Payment p = svc.create("m_1", "k", new CreatePayment(inr(25_000), new Upi("alice@bank"), CaptureMode.AUTOMATIC));
+        assertEquals(PaymentStatus.PROCESSING, p.status());
+        String body = "evt_1|PAYMENT_SUCCEEDED|" + p.providerRef + "|";
+        assertEquals(401, svc.handleProviderWebhook("upipay", body, Map.of("x-signature", "forged")));
+        assertEquals(200, svc.handleProviderWebhook("upipay", body, signed(body)));
+        assertEquals(200, svc.handleProviderWebhook("upipay", body, signed(body)));   // duplicate
+        assertEquals(PaymentStatus.CAPTURED, p.status());
+        long postings = ledger.entries().stream().map(LedgerEntry::transactionId).distinct().count();
+        assertEquals(1, postings);
+        String late = "evt_2|PAYMENT_FAILED|" + p.providerRef + "|timeout";
+        assertEquals(200, svc.handleProviderWebhook("upipay", late, signed(late)));   // stale: ignored
+        assertEquals(PaymentStatus.CAPTURED, p.status());
+    }
+
+    @Test void ledgerAlwaysBalances() {
+        Payment p = svc.create("m_1", "k", cardSale("tok_visa", 12_345));
+        svc.refund("m_1", p.id, "r", inr(345), "x");
+        long debits = ledger.entries().stream().mapToLong(LedgerEntry::debit).sum();
+        long credits = ledger.entries().stream().mapToLong(LedgerEntry::credit).sum();
+        assertEquals(debits, credits);
+    }
+}
+```
+
+```javascript title="Node.js"
+// node --test payments.test.js   (built-in test runner)
+const test = require("node:test");
+const assert = require("node:assert/strict");
+
+class FlakyCardProvider extends CardProvider {
+  calls = 0; keys = new Set(); failuresLeft = 0;
+  async authorize(key, p, capture) {
+    this.calls++; this.keys.add(key);
+    if (this.failuresLeft > 0) { this.failuresLeft--; throw new ProviderUnavailableError("timeout"); }
+    return super.authorize(key, p, capture);
+  }
+}
+
+const SECRET = "whsec_test";
+const inr = (v) => new Money(v, "INR");
+const card = (token) => ({ type: MethodType.CARD, token, last4: "4242" });
+function setup() {
+  const flaky = new FlakyCardProvider(SECRET);
+  const ledger = new Ledger();
+  const svc = new PaymentService({
+    merchants: new Map([["m_1", { id: "m_1", enabledMethods: ["CARD", "UPI", "WALLET"], feeBasisPoints: 200 }]]),
+    router: new ProviderRouter([flaky, new UpiProvider(SECRET), new WalletProvider(SECRET)]),
+    idempotency: new IdempotencyStore(),
+    retry: new RetryPolicy({ maxAttempts: 3, sleep: async () => {} }),
+    ledger,
+  });
+  return { svc, flaky, ledger };
+}
+const sale = (token, v) => ({ amount: inr(v), method: card(token), captureMode: CaptureMode.AUTOMATIC });
+const signed = (body) => ({ "x-signature": hmacHex(SECRET, body) });
+
+test("same idempotency key charges once, even when requests overlap", async () => {
+  const { svc, flaky } = setup();
+  const [a, b] = await Promise.all([svc.create("m_1", "k1", sale("tok_visa", 50000)), svc.create("m_1", "k1", sale("tok_visa", 50000))]);
+  assert.equal(a, b);
+  assert.equal(flaky.calls, 1);
+  assert.equal(a.status, S.CAPTURED);
+});
+
+test("key reuse with a different body is rejected", async () => {
+  const { svc } = setup();
+  await svc.create("m_1", "k1", sale("tok_visa", 50000));
+  await assert.rejects(svc.create("m_1", "k1", sale("tok_visa", 60000)), IdempotencyConflictError);
+});
+
+test("retries reuse the provider key; exhausted retries leave PROCESSING until reconcile", async () => {
+  const { svc, flaky } = setup();
+  flaky.failuresLeft = 2;
+  const p1 = await svc.create("m_1", "a", sale("tok_visa", 1000));
+  assert.equal(p1.status, S.CAPTURED);
+  assert.equal(flaky.calls, 3);
+  flaky.failuresLeft = 3;
+  const p2 = await svc.create("m_1", "b", sale("tok_visa", 1000));
+  assert.equal(p2.status, S.PROCESSING);
+  await svc.reconcile();
+  assert.equal(p2.status, S.CAPTURED);
+});
+
+test("concurrent refunds never exceed captured", async () => {
+  const { svc } = setup();
+  const p = await svc.create("m_1", "k", sale("tok_visa", 1000));
+  const results = await Promise.allSettled(Array.from({ length: 20 }, (_, i) => svc.refund("m_1", p.id, `r${i}`, inr(100), "x")));
+  assert.equal(results.filter((r) => r.status === "fulfilled").length, 10);
+  assert.equal(p.refunded.minor, 1000);
+  assert.equal(p.status, S.REFUNDED);
+});
+
+test("UPI completes by signed webhook exactly once", async () => {
+  const { svc, ledger } = setup();
+  const p = await svc.create("m_1", "k", { amount: inr(25000), method: { type: MethodType.UPI, vpa: "alice@bank" } });
+  assert.equal(p.status, S.PROCESSING);
+  const body = `evt_1|PAYMENT_SUCCEEDED|${p.providerRef}|`;
+  assert.equal(await svc.handleProviderWebhook("upipay", body, { "x-signature": "forged" }), 401);
+  assert.equal(await svc.handleProviderWebhook("upipay", body, signed(body)), 200);
+  assert.equal(await svc.handleProviderWebhook("upipay", body, signed(body)), 200);
+  assert.equal(p.status, S.CAPTURED);
+  assert.equal(new Set(ledger.entries.map((e) => e.txnId)).size, 1);
+  const debits = ledger.entries.reduce((s, e) => s + e.debit, 0), credits = ledger.entries.reduce((s, e) => s + e.credit, 0);
+  assert.equal(debits, credits);
+});
+```
+
+```go title="Go"
+// payments_test.go — go test -race ./...
+package payments
+
+import (
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+type flakyCard struct {
+	*CardProvider
+	calls, failuresLeft atomic.Int32
+	keys                sync.Map
+}
+
+func (f *flakyCard) Authorize(key string, p *Payment, c bool) (ProviderResult, error) {
+	f.calls.Add(1)
+	f.keys.Store(key, true)
+	if f.failuresLeft.Add(-1) >= 0 {
+		return ProviderResult{}, ErrProviderUnavailable
+	}
+	return f.CardProvider.Authorize(key, p, c)
+}
+
+const secret = "whsec_test"
+
+func inr(v int64) Money { return Money{v, "INR"} }
+
+func setup() (*Service, *flakyCard) {
+	fc := &flakyCard{CardProvider: NewCardProvider(secret)}
+	m := Merchant{ID: "m_1", FeeBasisPoints: 200, EnabledMethods: map[MethodType]bool{Card: true, UPI: true}}
+	svc := NewService(map[string]Merchant{"m_1": m}, NewRouter(fc, NewUpiProvider(secret)), NewIdempotencyStore(),
+		RetryPolicy{MaxAttempts: 3, Base: time.Millisecond, Cap: 10 * time.Millisecond, Sleep: func(time.Duration) {}}, &Ledger{})
+	return svc, fc
+}
+
+func sale(token string, v int64) CreatePayment {
+	return CreatePayment{Amount: inr(v), Method: PaymentMethod{Type: Card, Token: token}, CaptureMode: Automatic}
+}
+
+func TestIdempotentCreate(t *testing.T) {
+	svc, fc := setup()
+	a, _ := svc.Create("m_1", "k1", sale("tok_visa", 50000))
+	b, _ := svc.Create("m_1", "k1", sale("tok_visa", 50000))
+	if a != b || fc.calls.Load() != 1 || a.Status() != Captured {
+		t.Fatalf("want one capture, got calls=%d status=%s", fc.calls.Load(), a.Status())
+	}
+	if _, err := svc.Create("m_1", "k1", sale("tok_visa", 1)); err != ErrIdempotencyConflict {
+		t.Fatalf("want conflict, got %v", err)
+	}
+}
+
+func TestRetryThenReconcile(t *testing.T) {
+	svc, fc := setup()
+	fc.failuresLeft.Store(3) // exhaust retries
+	p, _ := svc.Create("m_1", "k", sale("tok_visa", 1000))
+	if p.Status() != Processing {
+		t.Fatalf("want PROCESSING, got %s", p.Status())
+	}
+	svc.Reconcile()
+	if p.Status() != Captured || fc.calls.Load() != 4 {
+		t.Fatalf("want CAPTURED after reconcile, got %s", p.Status())
+	}
+}
+
+func TestConcurrentRefunds(t *testing.T) {
+	svc, _ := setup()
+	p, _ := svc.Create("m_1", "k", sale("tok_visa", 1000))
+	var wg sync.WaitGroup
+	var ok atomic.Int32
+	for i := 0; i < 20; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			if _, err := svc.Refund("m_1", p.ID, "r"+string(rune('a'+i)), inr(100), "x"); err == nil {
+				ok.Add(1)
+			}
+		}(i)
+	}
+	wg.Wait()
+	if ok.Load() != 10 || p.RefundedAmt.Minor != 1000 || p.Status() != Refunded {
+		t.Fatalf("ok=%d refunded=%d status=%s", ok.Load(), p.RefundedAmt.Minor, p.Status())
+	}
+}
+
+func TestUpiWebhookOnce(t *testing.T) {
+	svc, _ := setup()
+	p, _ := svc.Create("m_1", "k", CreatePayment{Amount: inr(25000), Method: PaymentMethod{Type: UPI, VPA: "alice@bank"}})
+	body := "evt_1|PAYMENT_SUCCEEDED|" + p.ProviderRef + "|"
+	if code := svc.HandleProviderWebhook("upipay", body, map[string]string{"x-signature": "forged"}); code != 401 {
+		t.Fatalf("want 401, got %d", code)
+	}
+	h := map[string]string{"x-signature": HMACHex(secret, body)}
+	svc.HandleProviderWebhook("upipay", body, h)
+	svc.HandleProviderWebhook("upipay", body, h)
+	if p.Status() != Captured || svc.Ledger.Balance("fee_revenue") != 500 {
+		t.Fatalf("status=%s fee=%d", p.Status(), svc.Ledger.Balance("fee_revenue"))
+	}
+}
+```
+
+```python title="Python"
+# pytest test_payments.py
+import pytest
+from concurrent.futures import ThreadPoolExecutor
+
+SECRET = "whsec_test"
+
+class FlakyCard(CardProvider):
+    def __init__(self, secret):
+        super().__init__(secret)
+        self.calls, self.keys, self.failures_left = 0, set(), 0
+    def authorize(self, key, p, capture):
+        self.calls += 1; self.keys.add(key)
+        if self.failures_left > 0:
+            self.failures_left -= 1
+            raise ProviderUnavailable("timeout")
+        return super().authorize(key, p, capture)
+
+def inr(v): return Money(v, "INR")
+def sale(token, v): return CreatePayment(inr(v), Card(token, "4242", "visa"), CaptureMode.AUTOMATIC)
+def signed(body): return {"x-signature": hmac_hex(SECRET, body)}
+
+@pytest.fixture
+def env():
+    card = FlakyCard(SECRET)
+    ledger = Ledger()
+    merchant = Merchant("m_1", frozenset(MethodType), 200, "https://shop.test/hooks", "msec")
+    svc = PaymentService({"m_1": merchant}, ProviderRouter([card, UpiProvider(SECRET), WalletProvider(SECRET)]),
+                         IdempotencyStore(), RetryPolicy(sleep=lambda s: None), ledger)
+    return svc, card, ledger
+
+def test_same_key_charges_once(env):
+    svc, card, _ = env
+    a = svc.create("m_1", "k1", sale("tok_visa", 50_000))
+    b = svc.create("m_1", "k1", sale("tok_visa", 50_000))
+    assert a is b and card.calls == 1 and a.status is Status.CAPTURED
+    with pytest.raises(IdempotencyConflict):
+        svc.create("m_1", "k1", sale("tok_visa", 60_000))
+
+def test_retries_use_one_key_and_reconcile_resolves_unknown(env):
+    svc, card, _ = env
+    card.failures_left = 2
+    assert svc.create("m_1", "a", sale("tok_visa", 1_000)).status is Status.CAPTURED
+    assert card.calls == 3 and len(card.keys) == 1
+    card.failures_left = 3
+    p = svc.create("m_1", "b", sale("tok_visa", 1_000))
+    assert p.status is Status.PROCESSING
+    svc.reconcile()
+    assert p.status is Status.CAPTURED
+
+def test_decline_and_manual_capture(env):
+    svc, _, _ = env
+    assert svc.create("m_1", "d", sale("tok_decline", 100)).status is Status.FAILED
+    p = svc.create("m_1", "m", CreatePayment(inr(10_000), Card("tok_visa", "4242", "visa"), CaptureMode.MANUAL))
+    assert p.status is Status.AUTHORIZED
+    svc.capture("m_1", p.id, "c1", inr(8_000))
+    assert p.captured == inr(8_000)
+    with pytest.raises(ValueError):
+        svc.refund("m_1", p.id, "r", inr(9_000))
+
+def test_concurrent_refunds_never_exceed_captured(env):
+    svc, _, _ = env
+    p = svc.create("m_1", "k", sale("tok_visa", 1_000))
+    def attempt(i):
+        try:
+            svc.refund("m_1", p.id, f"r{i}", inr(100)); return True
+        except (ValueError, InvalidTransition):
+            return False
+    with ThreadPoolExecutor(16) as ex:
+        results = list(ex.map(attempt, range(20)))
+    assert sum(results) == 10 and p.refunded == inr(1_000) and p.status is Status.REFUNDED
+
+def test_upi_webhook_applied_once_and_ledger_balances(env):
+    svc, _, ledger = env
+    p = svc.create("m_1", "k", CreatePayment(inr(25_000), Upi("alice@bank")))
+    assert p.status is Status.PROCESSING
+    body = f"evt_1|PAYMENT_SUCCEEDED|{p.provider_ref}|"
+    assert svc.handle_provider_webhook("upipay", body, {"x-signature": "forged"}) == 401
+    assert svc.handle_provider_webhook("upipay", body, signed(body)) == 200
+    assert svc.handle_provider_webhook("upipay", body, signed(body)) == 200
+    assert p.status is Status.CAPTURED
+    assert len({e.transaction_id for e in ledger.entries}) == 1
+    assert sum(e.debit for e in ledger.entries) == sum(e.credit for e in ledger.entries)
+```
+
+</CodeTabs>
+
+## Extensibility
+
+| Change | What you touch |
+|---|---|
+| New provider (another card processor) | One new `PaymentProvider` class, one registration in the router's list |
+| New method (net banking, BNPL) | A new `PaymentMethod` variant and a provider that supports it; the service is unchanged |
+| Smart routing (by cost, success rate, BIN, amount) | Replace `ProviderRouter.route` with a scoring strategy; capture and refund still use `byName` |
+| Provider failover | Router health tracking with a circuit breaker; retry on a second provider only after a definite failure |
+| Fee rules per method or tier | Extract a `FeeCalculator` strategy used by `markCaptured` |
+| Partial capture with multiple captures | Track `captured` as a running sum, allow `AUTHORIZED` to stay open until fully captured or expired |
+| Authorization expiry | Scheduled job that voids `AUTHORIZED` payments older than the network limit (often 7 days for cards) |
+| Persistence | Repositories for payments, transactions, idempotency and the outbox; replace the in-memory lock with `SELECT ... FOR UPDATE` or a version column with optimistic locking |
+
+## Concurrency summary
+
+- **Per-payment lock** for every state change, so the synchronous response, webhooks, reconciliation and merchant calls serialize per payment while different payments proceed in parallel. In a database-backed version, this becomes a row lock (`SELECT ... FOR UPDATE`) or an optimistic version check with retry.
+- **Reservation for refunds** so concurrent refunds respect `refunded + inFlight ≤ captured` without holding the lock during network calls.
+- **Idempotency store** handles concurrent requests with the same key: the second waits for the first and returns the same result.
+- **Settlement functions are idempotent** (`completeRefund` and `failRefund` return early if the refund is no longer `PENDING`; `applyAuthorization` is only called from `PROCESSING` or `REQUIRES_ACTION`), so racing paths cannot apply an outcome twice.
+- **Ledger posting is synchronized** and validates balance; in a database it is one transaction inserting all legs.
+
+<KeyPoints>
+- Separate the merchant-facing `Payment` (one status) from provider `Transaction`s (one per operation, each with its own idempotency key and outcome).
+- Encode the lifecycle as an explicit transition table and route every status change through it; stale or out-of-order events are rejected by construction.
+- Use the Strategy pattern for providers; route only new authorizations, and send capture, void and refund to the original provider.
+- Two layers of idempotency: merchant keys with a request fingerprint, and transaction ids as provider keys so retries never double charge.
+- Retry only transport errors, with backoff and jitter; declines are results. A timeout means unknown: keep the payment `PROCESSING` and reconcile.
+- Verify webhook signatures over the raw body in constant time, deduplicate by event id, and apply through the same locked code path as synchronous responses.
+- Refunds reserve the amount under the lock, call the provider outside it, and settle under it; the invariant holds under any interleaving.
+- Post balanced double-entry ledger entries on capture and refund, and notify merchants through an outbox written with the state change.
+</KeyPoints>
+
+<Interview>
+<QA q="How is a payment gateway design different from a digital wallet design?" level="easy">
+A wallet holds balances and moves money between its own accounts, so its core problem is atomic, deadlock-free balance updates in a ledger it fully controls. A gateway does not hold customer balances; money moves at external providers that can be slow, asynchronous (UPI, 3-D Secure), or fail with an unknown outcome. Its core problems are the lifecycle state machine, idempotency in both directions, webhooks, reconciliation of unknown outcomes and routing across providers. Both use a double-entry ledger, but the gateway's ledger records receivables from providers and payables to merchants.
+</QA>
+<QA q="The call to the card processor times out. What do you do?" level="medium">
+Do not mark the payment failed or succeeded, because the charge may have gone through. Retry with backoff using the same provider idempotency key (the transaction id), so the processor returns the original result instead of charging again. If retries are exhausted, mark the transaction `UNKNOWN`, keep the payment `PROCESSING`, tell the merchant it is pending, and let reconciliation resolve it by replaying the same request or querying the provider's status API, with an alert if it stays unresolved. Never fail over to a different provider after a timeout, because that can charge the customer twice.
+</QA>
+<QA q="How do you make the create-payment API idempotent, and what happens if the same key is sent with a different amount?" level="medium">
+Store each merchant-scoped idempotency key with a fingerprint (hash) of the request body and the eventual response, under a unique constraint, with a status of in-progress or done and an expiry. A repeat with the same key and fingerprint returns the stored response, waiting if the first request is still running. A repeat with a different fingerprint is a client bug, rejected with a 422-style error, because silently returning the old result or charging the new amount would both be wrong. Validation errors and transient server errors are not stored, so the client can retry after fixing them; business outcomes such as a decline are stored.
+</QA>
+<QA q="Two refund requests for ₹600 arrive at the same time on a ₹1,000 payment. How do you guarantee only one succeeds?" level="medium">
+Under the payment's lock (or a row lock in the database), check `captured − refunded − inFlight` and reserve the amount by adding it to `inFlight` before calling the provider. The first request reserves ₹600; the second sees only ₹400 refundable and is rejected. The provider call happens outside the lock, and settlement moves the amount from in-flight to refunded on success or releases it on failure. Holding the lock across the network call would also be correct but would serialize refunds and block webhooks for that payment.
+</QA>
+<QA q="A provider sends the same success webhook three times, and a failure webhook arrives after the success. How does your design behave?" level="hard">
+The signature is verified first. The event id is checked against processed events, so the second and third copies of the success are acknowledged with 200 and ignored. The late failure has a new event id, but when it is applied under the payment lock, the payment is already `CAPTURED`, and the state machine has no `CAPTURED` to `FAILED` transition, so it is acknowledged and ignored (and logged for investigation). In production, the processed event id is stored in the same database transaction as the state change, and webhook handling uses the same `applyAuthorization` code as the synchronous path, so a webhook racing the synchronous response cannot apply twice either.
+</QA>
+<QA q="How would you add smart routing across two card processors with failover?" level="hard">
+Replace the router's first-match rule with a strategy that scores eligible providers by success rate (from recent metrics, per card network or BIN range), cost, latency and health, using a circuit breaker per provider to exclude ones with high error rates. Routing applies only to new authorizations; capture, void and refund always go to the provider stored on the payment. Fail over to the second processor only when the first definitely did not process the request, such as a connection refused before sending or an explicit retryable decline, never after a timeout. Record the routing decision on the transaction for analysis, and keep provider-specific details behind the `PaymentProvider` interface so the service stays unchanged.
+</QA>
+</Interview>

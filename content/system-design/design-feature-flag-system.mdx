@@ -1,0 +1,579 @@
+---
+title: "Case Study: Feature Flag System"
+description: "Design a feature flag and experimentation platform like LaunchDarkly, Unleash or an in-house equivalent: requirements and estimates, the flag, variation, rule and segment data model, targeting rules and evaluation order, percentage rollouts with deterministic hashing and stable buckets, server-side SDKs with local evaluation versus client-side remote evaluation, streaming updates over SSE with polling fallback, relay proxies and CDN-cached flag payloads, kill switches, audit logs and approvals, experiments with exposure events, flag lifecycle and cleanup, failure handling and trade-offs."
+difficulty: intermediate
+tags: [system design interview, feature flags, feature toggles, progressive delivery, a/b testing, consistent hashing, sdk, streaming, case study]
+---
+
+A **feature flag** (feature toggle) lets a team change what code does in production without deploying: turn a feature on for internal users, roll it out to 5% of customers, run an A/B test, or switch off a broken integration in seconds. A flag system is small in data volume but sits on the **hot path of every request** in every service, so it must be extremely fast, extremely available, and consistent enough that a user does not flip between variants.
+
+This case study designs a platform like LaunchDarkly, Unleash, Flagsmith, or an in-house system, including the SDKs that evaluate flags inside applications.
+
+## 1. Requirements
+
+**Functional**
+
+- Create flags with two or more **variations** (boolean on/off, strings, numbers, JSON configs).
+- **Targeting rules**: individual users, attributes (`country = DE`, `plan = enterprise`, `appVersion >= 5.2`), and reusable **segments** ("beta testers", "EU customers").
+- **Percentage rollouts**: serve variation B to 10% of users, stable per user, and increase gradually.
+- Separate configuration per **environment** (dev, staging, prod) and per project.
+- **Kill switch**: turn a feature off everywhere within seconds.
+- **Experiments**: assign users to variants, record exposures, connect to metrics.
+- **Audit log**, role-based permissions, change approvals for production, scheduled changes.
+- SDKs for backend languages, browsers and mobile apps.
+- Flag lifecycle: owners, tags, stale-flag detection.
+
+**Non-functional**
+
+- **Evaluation latency**: microseconds in backend services; no network call per evaluation.
+- **Propagation**: changes reach all SDKs within a few seconds (p99 under ~5 s).
+- **Availability**: applications must keep working if the flag service is down; flags fall back to last known values or safe defaults.
+- **Consistency of assignment**: the same user gets the same variation across servers, restarts and languages.
+- **Security**: client-side SDKs must not leak other users' targeting rules or PII.
+
+## 2. Back-of-the-envelope estimates
+
+| Quantity | Assumption | Result |
+|---|---|---|
+| Customers (tenants) / environments | 5,000 orgs × 3 environments | 15k environments |
+| Flags per environment | ~500 average, large customers 10k+ | ~7.5 M flag configs total |
+| Flag config size | ~1–2 KB with rules | full ruleset per environment ~0.5–20 MB |
+| Connected server SDKs | 500k service instances | 500k streaming connections |
+| Connected client SDKs | 50 M browsers and mobile apps | 50 M sessions (most poll or stream via edge) |
+| Flag changes | ~100k per day across all tenants | ~1–5 per second, bursty |
+| Evaluations | trillions per day | **all local, never hit the backend** |
+| Exposure and evaluation events | sampled and aggregated | millions per second before aggregation |
+
+The control plane is tiny (a few GB of configuration, a few writes per second). The challenge is **distribution**: pushing changes to millions of connected SDKs quickly, and the **event pipeline** for analytics and experiments.
+
+## 3. Data model
+
+```text
+Project ─┬─ Environment (dev, staging, prod)  ── sdkKey, version
+         └─ Flag
+              key: "new-checkout"
+              variations: [ {id: 0, value: false}, {id: 1, value: true} ]
+              per environment:
+                on: true
+                offVariation: 0
+                targets:       [ {variation: 1, values: ["user-123", "user-456"]} ]
+                rules: [
+                  { id: "r1", clauses: [ {attr: "email", op: "endsWith", values: ["@acme.com"]} ],
+                    serve: {variation: 1} },
+                  { id: "r2", clauses: [ {attr: "segment", op: "in", values: ["beta-testers"]} ],
+                    serve: {rollout: {bucketBy: "key", weights: [{variation: 1, weight: 50000}, {variation: 0, weight: 50000}]}} }
+                ]
+                fallthrough:   {rollout: {weights: [{variation: 1, weight: 10000}, {variation: 0, weight: 90000}]}, salt: "a1f3"}
+                prerequisites: [ {flag: "payments-v2", variation: 1} ]
+                version: 42
+Segment
+  key: "beta-testers", included: [...keys], excluded: [...], rules: [...]
+```
+
+Relational storage (Postgres) works well for the control plane: flags, environments, segments, rules, users and permissions, audit log, with a version number per environment that increases on every change. Each change also produces a **change event** used to update caches and push to SDKs.
+
+**Weights** are expressed in units of 1/100,000 (so 10% = 10,000) to allow fine-grained rollouts such as 0.1%.
+
+**Contexts**: the thing being evaluated is not always a user. Modern systems evaluate against a **context** with a kind (user, organisation, device, request) and attributes. Rolling out by organisation keeps all users in one company on the same variant, which avoids support confusion.
+
+## 4. API design
+
+```http
+# Management API (dashboard, Terraform, CI)
+POST   /api/v2/projects/{p}/flags                      { key, name, variations, tags, maintainer }
+PATCH  /api/v2/projects/{p}/flags/{key}?env=prod       semantic patch with comment
+       { "comment": "ramp to 25%", "instructions": [{ "kind": "updateFallthroughRollout", "weights": {...} }] }
+POST   /api/v2/projects/{p}/flags/{key}/approvals       request review for a prod change
+GET    /api/v2/audit?flag=new-checkout
+
+# SDK endpoints (data plane)
+GET    /sdk/latest-all            Authorization: <server SDK key>   -> full ruleset for environment + version
+GET    /sdk/stream                SSE: put (full), patch (one flag), delete
+POST   /sdk/evalx/{envKey}/context   client SDK: { context } -> evaluated values only
+POST   /events/bulk               analytics: summaries, exposures, custom metrics
+```
+
+Two kinds of SDK keys:
+
+- **Server SDK key** (secret): downloads the **full ruleset** for an environment, because servers evaluate locally.
+- **Client-side ID / mobile key** (not secret): can only obtain **evaluated values for one context**, never the rules, segment lists or other users' targeting.
+
+## 5. High-level architecture
+
+<BoxDiagram width={900} height={440} nodes={[
+  {id:"ui",label:"Dashboard / API / Terraform",x:120,y:70,w:210,tone:"slate"},
+  {id:"cp",label:"Control plane",sub:"validate, approvals, audit",x:360,y:70,w:190,tone:"blue"},
+  {id:"db",label:"Postgres",sub:"flags, segments, audit",x:590,y:70,w:160,tone:"green",shape:"db"},
+  {id:"bus",label:"Change bus",sub:"Kafka / Redis pub-sub",x:360,y:180,w:190,tone:"amber"},
+  {id:"stream",label:"Streaming servers",sub:"SSE fan-out",x:590,y:180,w:170,tone:"violet"},
+  {id:"cdn",label:"CDN / edge",sub:"ruleset snapshots, client evals",x:800,y:180,w:160,tone:"cyan"},
+  {id:"relay",label:"Relay proxy",sub:"in customer network",x:590,y:300,w:170,tone:"violet"},
+  {id:"srv",label:"Server SDKs",sub:"local evaluation",x:800,y:300,w:160,tone:"blue"},
+  {id:"cli",label:"Client SDKs",sub:"browser, mobile",x:800,y:400,w:160,tone:"blue"},
+  {id:"ev",label:"Event ingest",sub:"Kafka → analytics",x:360,y:330,w:190,tone:"rose"}
+]} edges={[
+  {from:"ui",to:"cp"},{from:"cp",to:"db"},{from:"cp",to:"bus",label:"change events"},{from:"bus",to:"stream"},{from:"stream",to:"srv",label:"SSE"},
+  {from:"stream",to:"relay"},{from:"relay",to:"srv",dashed:true},{from:"cdn",to:"srv",dashed:true,label:"poll / init"},{from:"cdn",to:"cli",dashed:true},
+  {from:"srv",to:"ev",dashed:true},{from:"cli",to:"ev",dashed:true},{from:"stream",to:"cli",dashed:true}
+]} />
+
+- The **control plane** handles writes: validation, permissions, approvals, audit, versioning. It is low-traffic and can be a conventional service on Postgres.
+- The **data plane** distributes configuration: snapshots served from CDN and object storage, streaming servers that push changes, and optional **relay proxies** that customers run inside their own networks.
+- **SDKs** evaluate flags in-process and send summarised events.
+- **Event ingest** collects evaluation summaries, exposures and custom metrics for dashboards and experiments.
+
+## 6. Evaluation algorithm
+
+Evaluation is a pure function: `evaluate(flagConfig, context) → (variation, reason)`. It must behave identically in every SDK language.
+
+<Steps>
+
+1. If the flag is **off**, return `offVariation` (reason: OFF).
+2. Check **prerequisites**: each prerequisite flag must evaluate to the required variation; otherwise return `offVariation` (reason: PREREQUISITE_FAILED).
+3. **Individual targets**: if the context key is listed for a variation, return it (reason: TARGET_MATCH).
+4. **Rules in order**: for each rule, if all clauses match (AND within a rule), serve its variation or rollout (reason: RULE_MATCH with rule id). First match wins.
+5. **Fallthrough** (default rule): serve its variation or rollout (reason: FALLTHROUGH).
+6. On any error (missing flag, malformed rule, wrong type), return the **application-provided default** (reason: ERROR).
+
+</Steps>
+
+Clause operators: `in`, `endsWith`, `startsWith`, `matches` (regex), `contains`, numeric `lessThan`/`greaterThan`, semantic version comparisons, date before/after, and `segmentMatch`. Clauses can be negated.
+
+Returning the **reason** with the value is valuable: it shows up in debugging tools and in exposure events ("this user got the new checkout because of rule r1").
+
+## 7. Percentage rollouts with deterministic hashing
+
+The core requirement: a given user must land in the same bucket every time, on every server, in every language, without storing per-user assignments. The answer is **deterministic hashing**.
+
+```text
+bucket = hash( flagKey + "." + salt + "." + contextKey ) → integer in [0, 100000)
+walk the weighted variations cumulatively; the first whose cumulative weight exceeds bucket wins
+```
+
+Properties:
+
+- **Deterministic**: the same inputs always produce the same bucket, so no state is stored.
+- **Independent across flags**: including the flag key (and a per-flag salt) means a user in the first 10% for one flag is not automatically in the first 10% for every flag. Otherwise the same unlucky users would get every risky feature first.
+- **Monotonic ramps**: when increasing a rollout from 10% to 25%, users with buckets below 10,000 stay in, and users between 10,000 and 25,000 join. Nobody who had the feature loses it. This works because variation order and bucket boundaries are fixed and only the boundary moves.
+- **Uniform**: a good hash (SHA-1, MurmurHash3, xxHash) distributes keys evenly. The hash only needs uniformity, not cryptographic strength, but it must be **specified exactly** so all SDKs agree byte for byte.
+- **Re-randomisation**: changing the salt reshuffles everyone, which is used when starting a fresh experiment so previous assignments do not carry over.
+
+This is the same idea as [consistent hashing](/system-design/consistent-hashing): a stable mapping from keys to a fixed space, so changing the configuration moves only the keys that must move.
+
+**Bucketing by other attributes**: `bucketBy: "organizationId"` rolls out per company; `bucketBy: "deviceId"` for logged-out users. If the attribute is missing, fall back to the context key or to bucket 0 deterministically.
+
+<CodeTabs>
+
+```javascript title="Node.js"
+const crypto = require("node:crypto");
+const BUCKETS = 100_000;
+
+// Deterministic bucket in [0, 100000): same inputs give the same bucket in every SDK.
+function bucket(flagKey, salt, bucketValue) {
+  const h = crypto.createHash("sha1").update(`${flagKey}.${salt}.${bucketValue}`).digest("hex");
+  const n = parseInt(h.slice(0, 15), 16);          // first 60 bits
+  return n % BUCKETS;
+}
+
+function variationForRollout(flag, rollout, ctx) {
+  const by = rollout.bucketBy ?? "key";
+  const value = by === "key" ? ctx.key : ctx.attributes?.[by];
+  const b = value == null ? 0 : bucket(flag.key, flag.salt, String(value));
+  let cumulative = 0;
+  for (const w of rollout.weights) {               // fixed order => monotonic ramps
+    cumulative += w.weight;
+    if (b < cumulative) return w.variation;
+  }
+  return rollout.weights.at(-1).variation;         // weights should sum to 100000
+}
+
+function evaluate(flag, ctx, defaultValue) {
+  try {
+    if (!flag.on) return { value: flag.variations[flag.offVariation], reason: "OFF" };
+    for (const t of flag.targets ?? []) {
+      if (t.values.includes(ctx.key)) return { value: flag.variations[t.variation], reason: "TARGET_MATCH" };
+    }
+    for (const rule of flag.rules ?? []) {
+      if (rule.clauses.every((c) => matchClause(c, ctx))) {
+        const v = rule.serve.rollout ? variationForRollout(flag, rule.serve.rollout, ctx) : rule.serve.variation;
+        return { value: flag.variations[v], reason: "RULE_MATCH", ruleId: rule.id };
+      }
+    }
+    const ft = flag.fallthrough;
+    const v = ft.rollout ? variationForRollout(flag, ft.rollout, ctx) : ft.variation;
+    return { value: flag.variations[v], reason: "FALLTHROUGH" };
+  } catch {
+    return { value: defaultValue, reason: "ERROR" };
+  }
+}
+
+function matchClause(c, ctx) {
+  const actual = c.attr === "key" ? ctx.key : ctx.attributes?.[c.attr];
+  const hit = c.op === "in" ? c.values.includes(actual)
+            : c.op === "endsWith" ? c.values.some((v) => String(actual ?? "").endsWith(v))
+            : false;                                // other operators omitted
+  return c.negate ? !hit : hit;
+}
+module.exports = { evaluate, bucket };
+```
+
+```java title="Spring Boot"
+public final class FlagEvaluator {
+  private static final int BUCKETS = 100_000;
+
+  /** Deterministic bucket in [0, 100000): identical across SDKs. */
+  static int bucket(String flagKey, String salt, String bucketValue) {
+    try {
+      byte[] d = MessageDigest.getInstance("SHA-1")
+          .digest((flagKey + "." + salt + "." + bucketValue).getBytes(StandardCharsets.UTF_8));
+      String hex = HexFormat.of().formatHex(d).substring(0, 15);   // first 60 bits
+      return (int) (Long.parseLong(hex, 16) % BUCKETS);
+    } catch (NoSuchAlgorithmException e) {
+      throw new IllegalStateException(e);
+    }
+  }
+
+  static int variationForRollout(Flag flag, Rollout r, Context ctx) {
+    String value = "key".equals(r.bucketBy()) ? ctx.key() : ctx.attr(r.bucketBy());
+    int b = value == null ? 0 : bucket(flag.key(), flag.salt(), value);
+    int cumulative = 0;
+    for (WeightedVariation w : r.weights()) {
+      cumulative += w.weight();
+      if (b < cumulative) return w.variation();
+    }
+    return r.weights().get(r.weights().size() - 1).variation();
+  }
+
+  public static <T> Evaluation<T> evaluate(Flag flag, Context ctx, T defaultValue) {
+    try {
+      if (!flag.on()) return Evaluation.of(flag.variation(flag.offVariation()), "OFF");
+      for (Target t : flag.targets()) {
+        if (t.values().contains(ctx.key())) return Evaluation.of(flag.variation(t.variation()), "TARGET_MATCH");
+      }
+      for (Rule rule : flag.rules()) {
+        if (rule.clauses().stream().allMatch(c -> c.matches(ctx))) {
+          int v = rule.rollout() != null ? variationForRollout(flag, rule.rollout(), ctx) : rule.variation();
+          return Evaluation.of(flag.variation(v), "RULE_MATCH", rule.id());
+        }
+      }
+      Serve ft = flag.fallthrough();
+      int v = ft.rollout() != null ? variationForRollout(flag, ft.rollout(), ctx) : ft.variation();
+      return Evaluation.of(flag.variation(v), "FALLTHROUGH");
+    } catch (RuntimeException e) {
+      return Evaluation.of(defaultValue, "ERROR");
+    }
+  }
+}
+```
+
+```go title="Go"
+package flags
+
+import (
+	"crypto/sha1"
+	"encoding/hex"
+	"slices"
+	"strconv"
+	"strings"
+)
+
+const buckets = 100000
+
+// Bucket returns a deterministic value in [0, 100000).
+func Bucket(flagKey, salt, bucketValue string) int {
+	sum := sha1.Sum([]byte(flagKey + "." + salt + "." + bucketValue))
+	n, _ := strconv.ParseUint(hex.EncodeToString(sum[:])[:15], 16, 64) // first 60 bits
+	return int(n % buckets)
+}
+
+func variationForRollout(f *Flag, r *Rollout, ctx Context) int {
+	value, ok := ctx.Key, true
+	if r.BucketBy != "" && r.BucketBy != "key" {
+		value, ok = ctx.Attributes[r.BucketBy]
+	}
+	b := 0
+	if ok {
+		b = Bucket(f.Key, f.Salt, value)
+	}
+	cumulative := 0
+	for _, w := range r.Weights {
+		cumulative += w.Weight
+		if b < cumulative {
+			return w.Variation
+		}
+	}
+	return r.Weights[len(r.Weights)-1].Variation
+}
+
+func Evaluate(f *Flag, ctx Context, def any) (any, string) {
+	if f == nil {
+		return def, "ERROR"
+	}
+	if !f.On {
+		return f.Variations[f.OffVariation], "OFF"
+	}
+	for _, t := range f.Targets {
+		if slices.Contains(t.Values, ctx.Key) {
+			return f.Variations[t.Variation], "TARGET_MATCH"
+		}
+	}
+	for _, rule := range f.Rules {
+		if matchAll(rule.Clauses, ctx) {
+			v := rule.Variation
+			if rule.Rollout != nil {
+				v = variationForRollout(f, rule.Rollout, ctx)
+			}
+			return f.Variations[v], "RULE_MATCH"
+		}
+	}
+	v := f.Fallthrough.Variation
+	if f.Fallthrough.Rollout != nil {
+		v = variationForRollout(f, f.Fallthrough.Rollout, ctx)
+	}
+	return f.Variations[v], "FALLTHROUGH"
+}
+
+func matchAll(cs []Clause, ctx Context) bool {
+	for _, c := range cs {
+		actual := ctx.Attributes[c.Attr]
+		if c.Attr == "key" {
+			actual = ctx.Key
+		}
+		hit := false
+		switch c.Op {
+		case "in":
+			hit = slices.Contains(c.Values, actual)
+		case "endsWith":
+			hit = slices.ContainsFunc(c.Values, func(v string) bool { return strings.HasSuffix(actual, v) })
+		}
+		if hit == c.Negate {
+			return false
+		}
+	}
+	return true
+}
+```
+
+```python title="Python"
+import hashlib
+
+BUCKETS = 100_000
+
+def bucket(flag_key: str, salt: str, bucket_value: str) -> int:
+    """Deterministic bucket in [0, 100000), identical across SDK languages."""
+    h = hashlib.sha1(f"{flag_key}.{salt}.{bucket_value}".encode()).hexdigest()
+    return int(h[:15], 16) % BUCKETS  # first 60 bits
+
+def variation_for_rollout(flag: dict, rollout: dict, ctx: dict) -> int:
+    by = rollout.get("bucketBy", "key")
+    value = ctx["key"] if by == "key" else ctx.get("attributes", {}).get(by)
+    b = 0 if value is None else bucket(flag["key"], flag["salt"], str(value))
+    cumulative = 0
+    for w in rollout["weights"]:          # fixed order keeps ramps monotonic
+        cumulative += w["weight"]
+        if b < cumulative:
+            return w["variation"]
+    return rollout["weights"][-1]["variation"]
+
+def match_clause(c: dict, ctx: dict) -> bool:
+    actual = ctx["key"] if c["attr"] == "key" else ctx.get("attributes", {}).get(c["attr"])
+    if c["op"] == "in":
+        hit = actual in c["values"]
+    elif c["op"] == "endsWith":
+        hit = any(str(actual or "").endswith(v) for v in c["values"])
+    else:
+        hit = False
+    return not hit if c.get("negate") else hit
+
+def evaluate(flag: dict | None, ctx: dict, default):
+    try:
+        if not flag["on"]:
+            return flag["variations"][flag["offVariation"]], "OFF"
+        for t in flag.get("targets", []):
+            if ctx["key"] in t["values"]:
+                return flag["variations"][t["variation"]], "TARGET_MATCH"
+        for rule in flag.get("rules", []):
+            if all(match_clause(c, ctx) for c in rule["clauses"]):
+                serve = rule["serve"]
+                v = variation_for_rollout(flag, serve["rollout"], ctx) if "rollout" in serve else serve["variation"]
+                return flag["variations"][v], "RULE_MATCH"
+        ft = flag["fallthrough"]
+        v = variation_for_rollout(flag, ft["rollout"], ctx) if "rollout" in ft else ft["variation"]
+        return flag["variations"][v], "FALLTHROUGH"
+    except (KeyError, IndexError, TypeError):
+        return default, "ERROR"
+```
+
+</CodeTabs>
+
+<Callout type="tip" title="Ship a shared test suite with the SDKs">
+Every SDK must produce identical buckets and identical rule results. Maintain a language-neutral set of test cases (flag JSON, context, expected variation and reason) and run it in every SDK's CI. A tiny difference, such as hashing a number as `"42"` in one language and `"42.0"` in another, would silently split users differently across services.
+</Callout>
+
+## 8. SDK evaluation: local versus remote
+
+| | **Server-side, local evaluation** | **Client-side, remote evaluation** |
+|---|---|---|
+| Where rules run | Inside the backend process | On the flag service (or edge) |
+| What the SDK downloads | Full ruleset for the environment | Evaluated values for one context |
+| Evaluation latency | Microseconds, in memory | Values cached in the app after init |
+| Network per evaluation | None | None after init; one call at start and when context changes |
+| Security | Server key is secret; rules may include emails and IDs | Rules and segment lists never leave the server |
+| Updates | Stream patches to the in-memory store | Stream or poll for re-evaluated values |
+| Used by | API servers, workers | Browsers, mobile apps, untrusted environments |
+
+**Server SDK lifecycle:**
+
+<Steps>
+
+1. On startup, fetch the full ruleset (`/sdk/latest-all`) from CDN or relay, with a timeout of a few seconds; optionally load a **bootstrap file** or persistent cache if the service is unreachable.
+2. Open a **streaming connection** (SSE) and apply `patch` events (single flag or segment with a version) to the in-memory store, ignoring patches with older versions than stored.
+3. Evaluate flags locally on every call. No I/O.
+4. Buffer analytics: count evaluations per (flag, variation, version) and send **summaries** every few seconds, plus exposure events for flags in experiments.
+5. On stream disconnect, reconnect with exponential backoff and jitter; on reconnect, receive a full `put` to resynchronise. Fall back to polling if streaming is blocked by proxies.
+
+</Steps>
+
+**Client SDK lifecycle:** at app start, send the context (user key and attributes) to the evaluation endpoint, receive a map of flag values, cache them locally (localStorage, device storage) for the next cold start, and subscribe to changes. When the user logs in, call `identify(newContext)` and re-fetch. Server-side rendered web apps can **bootstrap** the values into the HTML so the page renders the right variant without a flicker.
+
+## 9. Streaming updates
+
+Propagating a change in a few seconds to 500k server SDKs and millions of clients:
+
+<Steps>
+
+1. The control plane commits the change in Postgres, increments the environment version, writes an audit record, and publishes a change event (via the outbox pattern) to the **change bus**.
+2. **Streaming servers** (stateless, horizontally scaled) subscribe to change events for all environments and hold SSE connections, indexed by environment.
+3. Each server sends a `patch` event `{path: "/flags/new-checkout", data: {...flag, version: 43}}` to all connections for that environment.
+4. SDKs apply the patch if `version` is newer than what they have.
+5. The **snapshot** for the environment (used by new SDK instances and polling) is regenerated and pushed to object storage behind a CDN, with cache invalidation or a short TTL.
+
+</Steps>
+
+Why **SSE** rather than WebSockets: updates are one-way (server to SDK), SSE works over plain HTTP, through most proxies, has built-in reconnection with `Last-Event-ID`, and is trivial to implement in every language. See [real-time communication](/system-design/real-time-communication-polling-websockets-sse).
+
+**Scale**: 500k server connections at ~50k connections per streaming node is about 10–20 nodes per region. Client-side connections are far more numerous; they are usually served through an edge network, or clients poll a CDN-cached evaluation endpoint every 30–60 seconds and stream only when real-time updates matter.
+
+**Relay proxy**: large customers run a relay inside their network. It holds one upstream stream per environment and serves many local SDKs, reducing outbound connections, allowing SDKs to work in locked-down networks, and acting as a local cache during upstream outages. Relays can also persist the ruleset in Redis so SDKs read it from there (daemon mode).
+
+## 10. Kill switches and safe rollouts
+
+A kill switch is just a flag whose purpose is to turn something off fast. What makes it reliable:
+
+- **Off path never depends on the flag service being up**: if SDKs cannot reach the service, they use the last known values. That is why the kill switch must be flipped while the service is working, and why the stream must propagate within seconds.
+- **Defaults fail safe**: in code, `flags.bool("use-new-payment-provider", ctx, false)`. If evaluation errors, the default (old, proven path) is used.
+- **Operational flags** for degrading gracefully: disable recommendations, reduce image quality, stop a background job. On-call runbooks reference them.
+- **Guarded rollouts**: ramp 1% → 5% → 25% → 50% → 100% on a schedule, while monitoring error rates and latency per variation (the SDK tags metrics or traces with the variation). Automated rollback flips the flag if guardrail metrics degrade.
+- **Prerequisites** model dependencies: a feature that depends on `payments-v2` is off whenever `payments-v2` is off.
+
+## 11. Audit, approvals and governance
+
+A flag change is a production change. It deserves the same controls as a deploy.
+
+- **Audit log**: every change records who, when, what (before and after JSON diff), why (required comment), and from where (UI, API token, Terraform). Stored append-only and exportable.
+- **Approvals**: production environments can require a second person to approve changes; approvals are tied to the exact diff.
+- **RBAC**: roles per project and environment (viewers, editors for dev, editors for prod, admins). Custom roles for "can toggle kill switches but cannot change targeting".
+- **Scheduled changes**: ramp at 09:00 Monday, turn off a promotion at midnight.
+- **Change integrations**: post to Slack, link to tickets, emit events to observability tools so dashboards show "flag X changed" annotations next to metric graphs.
+- **Flags as code**: manage flags with Terraform or a config repo for teams that want reviews in Git, with the API as the source of truth.
+
+## 12. Experiments
+
+Feature flags and A/B tests share the same assignment mechanism. An experiment adds measurement.
+
+- **Assignment**: a flag with a percentage rollout across variations, bucketed by user (or organisation), using a dedicated salt. Optionally restricted to a targeting rule (only new users in the US).
+- **Exposure event**: when the code actually evaluates the flag for a user in the experiment, the SDK sends an exposure `{flag, variation, contextKey, timestamp, ruleId}`. Analysis uses only exposed users, not everyone who could have been assigned, which avoids diluting effects.
+- **Metrics**: conversion events sent from SDKs (`track("checkout_completed", value)`) or imported from the warehouse. Join exposures with metric events by context key and time.
+- **Statistics**: frequentist (t-tests with sequential testing corrections) or Bayesian; sample ratio mismatch checks (if a 50/50 split shows 52/48, assignment or logging is broken).
+- **Mutual exclusion and layers**: experiments that might interact are placed in a layer that splits traffic so a user is in at most one of them.
+- **Do not change weights mid-experiment** in a way that reassigns users; to restart, change the salt and start a fresh analysis.
+
+The [recommendation engine case study](/system-design/design-recommendation-engine) discusses experiment metrics for ranking systems.
+
+## 13. Event pipeline
+
+SDKs would generate trillions of evaluation events if each were sent individually. Instead:
+
+- **Summary events**: per flush interval, counts per `(flag, version, variation)` plus first and last timestamps. Used for "is this flag still being evaluated" and "which variations are served" dashboards.
+- **Context index events**: a sample of contexts seen, to populate the dashboard's user list (with PII controls: private attributes are never sent).
+- **Exposure events**: full events only for flags in experiments, deduplicated per context per flag per session in the SDK.
+- **Custom events**: metrics for experiments.
+
+Events go to an ingest endpoint, Kafka, then aggregation jobs and a columnar store for analysis. Event delivery is best effort with retry and bounded buffers in the SDK; losing some analytics must never affect evaluation.
+
+## 14. Flag lifecycle and technical debt
+
+Flags that live forever become dangerous: dead code paths, confusing combinations, and accidental toggles of features everyone assumed were permanent.
+
+- Classify flags: **release** (temporary, remove after rollout), **experiment** (temporary), **operational/kill switch** (long-lived), **permission/entitlement** (long-lived, often better served by a real entitlements system).
+- Require an **owner** and an expected removal date for temporary flags.
+- **Stale detection**: flags serving one variation to 100% for 30 days, or flags not evaluated anywhere in 7 days (from summary events), are flagged for cleanup.
+- **Code references**: scan repositories for flag keys to show where each flag is used and to confirm removal.
+- Archive rather than delete, so the audit trail remains.
+
+## 15. Failure handling
+
+| Failure | Behaviour |
+|---|---|
+| Flag service unreachable at SDK startup | Initialise from relay, persistent cache or bootstrap file; if none, evaluate with code defaults and keep retrying in the background |
+| Stream disconnects | Keep serving last known values; reconnect with backoff; full resync on reconnect; poll as fallback |
+| Control plane down | Data plane keeps serving the last snapshots from CDN and streaming servers; no changes possible until it recovers |
+| Bad flag change (wrong rule) | Audit log shows the diff; one-click revert to the previous version; changes propagate in seconds |
+| Malformed config for one flag | That flag evaluates to its code default with reason ERROR; others are unaffected |
+| Event ingest down | SDK buffers up to a limit then drops analytics; evaluation unaffected |
+| Regional outage | Multi-region streaming and CDN; SDKs reconnect to another region |
+
+The guiding principle: **the flag platform must be a soft dependency**. An outage of the platform should mean "flags cannot be changed for a while", never "applications fail".
+
+## 16. Trade-offs
+
+| Decision | Choice | Benefit | Cost |
+|---|---|---|---|
+| Server evaluation | Local, in-process | Microsecond latency, works offline | Full ruleset (with PII in targeting lists) shipped to servers |
+| Client evaluation | Remote, values only | No rule leakage | Network call on init and context change |
+| Bucketing | Deterministic hash of flag key, salt, context key | Stateless, consistent across languages, monotonic ramps | Cannot hand-pick buckets; changing salt reshuffles everyone |
+| Propagation | SSE streaming + CDN snapshots | Seconds to propagate, cheap reconnects | Many long-lived connections |
+| Control plane store | Relational with versions and audit | Simple, transactional, auditable | Not on the hot path, so its scale needs are small |
+| Analytics | Summaries + exposures, best effort | Low overhead | Some events lost under failure |
+
+## 17. What interviewers look for
+
+- Recognising that evaluation must be **local and in-memory** for servers, and that the platform is a **soft dependency**.
+- A precise **evaluation order** (off, prerequisites, targets, rules, fallthrough, default).
+- **Deterministic hashing** for percentage rollouts, including per-flag salt and monotonic ramps.
+- A propagation design: **streaming with versioned patches**, snapshots on CDN, relay proxies, polling fallback.
+- The **client-side security** difference: never ship rules to browsers.
+- **Kill switches, audit, approvals** and experiment exposure tracking.
+- Flag lifecycle and cleanup.
+
+<KeyPoints>
+- A flag has variations, individual targets, ordered rules with clauses and segments, a fallthrough rollout and an off variation, versioned per environment.
+- Evaluation is a pure function with a fixed order; first matching rule wins and errors return the code default.
+- Percentage rollouts hash flag key, salt and context key into 100,000 buckets; the same user always lands in the same bucket and ramps only add users.
+- Server SDKs download the full ruleset and evaluate in microseconds; client SDKs receive only evaluated values for their context.
+- Changes propagate through an outbox, a change bus and SSE streaming servers as versioned patches, with CDN snapshots and polling as fallback.
+- SDKs keep last known values and defaults, so the flag platform is a soft dependency.
+- Audit logs, approvals, RBAC and scheduled or guarded rollouts treat flag changes as production changes.
+- Experiments reuse flag bucketing, record exposure events when flags are evaluated, and check for sample ratio mismatch.
+</KeyPoints>
+
+<Interview>
+<QA q="How do you make sure a user stays in the same rollout bucket across servers and restarts?" level="medium">
+Compute the bucket deterministically: hash the flag key, a per-flag salt and the user key with a specified hash function, take a fixed number of bits and reduce modulo 100,000. Every SDK in every language runs the same algorithm, so the same user always gets the same bucket without storing assignments. Weights are walked in a fixed order, so increasing the rollout percentage only moves the boundary and adds new users without removing existing ones.
+</QA>
+<QA q="Why evaluate flags locally in server SDKs instead of calling a flag service?" level="easy">
+Flags are checked on almost every request, often many times. A network call per evaluation would add latency and make every service depend on the flag service being up. Local evaluation against an in-memory ruleset takes microseconds and keeps working from the last known configuration if the service is unreachable; the service only needs to push changes.
+</QA>
+<QA q="How do flag changes reach 500,000 running service instances within seconds?" level="hard">
+The control plane commits the change with a new version and publishes a change event through an outbox to a bus. Stateless streaming servers subscribed to the bus hold SSE connections grouped by environment and push a versioned patch to every connection for that environment. SDKs apply patches with newer versions. New instances load a snapshot from a CDN, relay proxies multiplex many SDKs onto one upstream stream, and polling covers networks where streaming fails. Streaming servers scale horizontally at tens of thousands of connections each.
+</QA>
+<QA q="Why can't browser SDKs download the full ruleset like server SDKs?" level="medium">
+The ruleset can contain targeting lists with user ids and emails, internal segment definitions and unreleased feature names. Anything sent to a browser is visible to the user. Client SDKs therefore send the user's context to an evaluation endpoint and receive only the resulting values for that user, using a non-secret client key that cannot fetch rules.
+</QA>
+<QA q="How would you run an A/B test with the flag system and make the analysis trustworthy?" level="hard">
+Create a flag with a 50/50 rollout using a fresh salt, optionally limited by a targeting rule. The SDK sends an exposure event whenever the flag is evaluated for a user in the experiment, and the app tracks conversion events. Analysis joins exposures to metrics by user and time, using only exposed users. Check for sample ratio mismatch, avoid changing weights mid-test in ways that reassign users, use sequential testing corrections if peeking, and place interacting experiments in mutually exclusive layers.
+</QA>
+<QA q="What happens to applications if the whole flag platform goes down?" level="easy">
+Running SDKs keep evaluating with their last known in-memory ruleset, so behaviour does not change. New instances start from a relay, persistent cache, CDN snapshot or bootstrap file, or fall back to the defaults written in code, which should be the safe option. Only changing flags is impossible until the platform recovers; analytics events may be dropped.
+</QA>
+</Interview>

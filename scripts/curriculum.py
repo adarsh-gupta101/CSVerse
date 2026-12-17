@@ -84,7 +84,7 @@ track("lld", "Low-Level Design", "OOP, SOLID, class relationships, design patter
   ("Problems: Booking & Scheduling", ["design-elevator-system", "design-bookmyshow", "design-library-management", "design-hotel-booking-system", "design-meeting-room-scheduler", "design-car-rental-system", "design-airline-reservation-system", "design-hospital-management-system"]),
   ("Problems: Games", ["design-tic-tac-toe-and-chess", "design-snake-and-ladder", "design-deck-of-cards-and-blackjack", "design-minesweeper", "design-cricket-scoreboard"]),
   ("Problems: Data Structures in Design", ["design-lru-and-lfu-cache", "design-logger-and-rate-limiter", "design-autocomplete-system", "design-url-shortener-lld", "design-file-system", "design-text-editor-with-undo-redo", "design-spreadsheet-with-formulas"]),
-  ("Problems: Money & Commerce", ["design-splitwise", "design-shopping-cart-and-checkout", "design-digital-wallet", "design-coupon-and-discount-engine", "design-inventory-management-system", "design-online-auction-system", "design-stock-brokerage-system", "design-order-matching-engine"]),
+  ("Problems: Money & Commerce", ["design-splitwise", "design-shopping-cart-and-checkout", "design-digital-wallet", "design-coupon-and-discount-engine", "design-inventory-management-system", "design-online-auction-system", "design-stock-brokerage-system", "design-order-matching-engine", "design-payment-gateway-lld"]),
   ("Problems: Platforms & Social", ["design-ride-sharing-app", "design-food-delivery-system", "design-restaurant-management-system", "design-notification-service", "design-chat-application", "design-social-media-feed", "design-stack-overflow", "design-music-player-and-playlist"]),
   ("Problems: Concurrency & Infrastructure", ["design-pub-sub-message-queue", "design-task-scheduler", "design-key-value-store-with-transactions", "design-thread-pool-and-connection-pool"]),
   ("Review", ["lld-patterns-cheatsheet-and-interview-questions"]),
@@ -93,16 +93,16 @@ track("lld", "Low-Level Design", "OOP, SOLID, class relationships, design patter
 track("system-design", "System Design (HLD)", "Scale from one server to millions of users: concepts, technologies and 40+ case studies.",
   "High-level design explained simply but in depth: the fundamentals (scaling, latency, availability, estimates), every building block (load balancers, proxies, caches, CDNs, queues, object storage, real-time connections, search, geo indexes), data at scale (CAP, consistency, replication, sharding, distributed transactions, consensus, batch and stream processing), the technologies you will name in interviews (Redis, Kafka, Cassandra, DynamoDB, Elasticsearch and more) and end-to-end case studies from URL shorteners to stock exchanges and LLM chat apps.",
   "layers", "#ec4899", "Interview Prep", 6, [
-  ("Fundamentals", ["intro-to-system-design", "system-design-interview-framework", "networking-basics-for-system-design", "scalability-basics", "latency-and-throughput", "availability-reliability-and-slas", "back-of-the-envelope"]),
+  ("Fundamentals", ["intro-to-system-design", "system-design-interview-framework", "networking-basics-for-system-design", "scalability-basics", "latency-and-throughput", "availability-reliability-and-slas", "back-of-the-envelope", "queueing-theory-and-littles-law"]),
   ("Building Blocks", ["load-balancing", "proxies-api-gateway-and-service-discovery", "caching", "cdn", "blob-and-object-storage", "database-scaling", "choosing-a-database", "consistent-hashing", "message-queues", "real-time-communication-polling-websockets-sse", "api-design", "rate-limiting", "unique-id-generation", "search-and-indexing", "geospatial-indexing", "bloom-filters-and-probabilistic-data-structures"]),
   ("Data at Scale", ["cap-theorem-and-pacelc-in-practice", "consistency-models-in-system-design", "replication-in-system-design", "sharding-and-partitioning-in-depth", "distributed-transactions-2pc-and-saga", "consensus-leader-election-and-coordination", "batch-and-stream-processing"]),
   ("Architecture", ["microservices", "event-driven-architecture-and-cqrs", "auth-and-security-in-system-design", "observability", "reliability-patterns"]),
   ("Technologies", ["system-design-technology-cheatsheet", "redis-in-system-design", "kafka-in-system-design", "cassandra-and-dynamodb-in-system-design"]),
   ("Case Studies: Classics", ["design-url-shortener", "design-pastebin", "design-rate-limiter", "design-key-value-store", "design-distributed-cache", "design-typeahead", "design-web-crawler", "design-notification-system"]),
-  ("Case Studies: Social & Media", ["design-chat-system", "design-news-feed", "design-instagram", "design-video-streaming", "design-live-streaming-and-live-comments", "design-video-conferencing-zoom", "design-collaborative-editor", "design-file-storage"]),
+  ("Case Studies: Social & Media", ["design-chat-system", "design-news-feed", "design-instagram", "design-video-streaming", "design-live-streaming-and-live-comments", "design-video-conferencing-zoom", "design-collaborative-editor", "design-file-storage", "design-music-streaming-spotify", "design-team-chat-slack", "design-reddit-forum"]),
   ("Case Studies: Location & Marketplaces", ["design-proximity-service-yelp", "design-google-maps", "design-ride-sharing", "design-food-delivery", "design-hotel-reservation-airbnb"]),
-  ("Case Studies: Commerce & Money", ["design-ecommerce-amazon", "design-ticket-booking", "design-payment-system", "design-stock-exchange", "design-leaderboard"]),
-  ("Case Studies: Infrastructure & Data", ["design-distributed-message-queue", "design-object-storage-s3", "design-job-scheduler", "design-metrics-monitoring", "design-ad-click-aggregator", "design-top-k-heavy-hitters", "design-email-service", "design-online-judge-leetcode", "design-llm-chat-application"]),
+  ("Case Studies: Commerce & Money", ["design-ecommerce-amazon", "design-ticket-booking", "design-payment-system", "design-stock-exchange", "design-leaderboard", "design-banking-ledger"]),
+  ("Case Studies: Infrastructure & Data", ["design-distributed-message-queue", "design-object-storage-s3", "design-job-scheduler", "design-metrics-monitoring", "design-ad-click-aggregator", "design-top-k-heavy-hitters", "design-email-service", "design-online-judge-leetcode", "design-llm-chat-application", "design-web-search-engine", "design-distributed-logging-system", "design-recommendation-engine", "design-feature-flag-system"]),
 ])
 
 track("coa", "Computer Architecture", "Logic gates to multicore CPUs — how hardware executes your code.",
@@ -300,7 +300,7 @@ track("web", "Web Development", "HTML, CSS, browsers, React, Node, APIs, auth, s
   ("Frontend Foundations", ["html", "css-fundamentals", "css-layout", "responsive-design-and-modern-css", "css-architecture-tailwind-and-design-systems", "browser-rendering", "dom-and-events"]),
   ("Frameworks", ["react-fundamentals", "react-state-and-hooks", "rendering-strategies"]),
   ("React in Depth", ["react-performance-and-rendering-internals", "react-data-fetching-forms-and-routing", "state-management-at-scale", "nextjs-app-router-in-practice"]),
-  ("Backend", ["backend-fundamentals", "rest-and-graphql", "authentication"]),
+  ("Backend", ["backend-fundamentals", "rest-and-graphql", "authentication", "soap-and-wsdl-web-services"]),
   ("Quality", ["web-security", "web-performance", "accessibility"]),
   ("Tooling, Testing & Offline", ["frontend-build-tools-bundlers-and-vite", "frontend-testing-vitest-testing-library-and-playwright", "pwas-service-workers-and-offline"]),
   ("Hands-On & Interviews", ["frontend-support-search-capstone", "web-development-interview-questions"]),
@@ -503,7 +503,7 @@ track("career", "Career & Interview Toolkit", "Interview strategy, behavioural a
   ("Interview Performance", ["how-interviews-are-evaluated", "live-coding-interview-communication", "take-home-assignments-and-pair-programming-rounds", "behavioral-interviews-star", "mock-interviews-and-practice-plan"]),
   ("CS Fundamentals Q&A", ["os-interview-questions", "dbms-and-sql-interview-questions", "networking-interview-questions", "docker-and-kubernetes-interview-questions", "oop-and-core-cs-rapid-fire"]),
   ("Offers & Starting Out", ["compensation-and-equity-explained", "offers-and-negotiation", "first-90-days-at-a-new-job"]),
-  ("Growth", ["engineering-career-growth", "performance-reviews-and-promotion-packets", "senior-staff-and-tech-lead-paths", "interviewing-candidates-as-an-engineer", "remote-work-freelancing-and-contracting", "learning-and-staying-current", "open-source-contributions", "rejection-burnout-and-imposter-syndrome"]),
+  ("Growth", ["engineering-career-growth", "performance-reviews-and-promotion-packets", "senior-staff-and-tech-lead-paths", "interviewing-candidates-as-an-engineer", "remote-work-freelancing-and-contracting", "learning-and-staying-current", "open-source-contributions", "rejection-burnout-and-imposter-syndrome", "amazon-leadership-principles-and-values-interviews", "first-principles-and-structured-problem-solving", "stakeholder-management-and-influence", "product-and-business-thinking-for-engineers", "decision-making-under-ambiguity"]),
 ])
 
 track("projects", "Build Real Systems", "Hands-on projects: URL shortener, mini Redis, HTTP server, load balancer, LSM store, shell, interpreter, Git clone and more.",
@@ -521,7 +521,7 @@ track("ai", "AI & Machine Learning", "From linear regression to transformers, LL
   ("Foundations", ["what-is-machine-learning", "math-for-ml", "linear-and-logistic-regression", "gradient-descent"]),
   ("Classical ML", ["classical-ml-algorithms", "model-evaluation", "feature-engineering-and-data-preprocessing", "gradient-boosting-in-depth", "clustering-and-dimensionality-reduction"]),
   ("Deep Learning", ["neural-networks", "backpropagation", "cnns", "rnns-and-sequence-models", "training-deep-networks", "pytorch-in-depth"]),
-  ("Modern AI", ["attention-and-transformers", "large-language-models", "tokenization-and-llm-pretraining", "fine-tuning-and-alignment", "llm-inference-optimization", "embeddings-and-rag", "building-llm-agents", "diffusion-models-and-generative-ai", "reinforcement-learning-fundamentals", "mlops"]),
+  ("Modern AI", ["attention-and-transformers", "large-language-models", "tokenization-and-llm-pretraining", "fine-tuning-and-alignment", "llm-inference-optimization", "embeddings-and-rag", "building-llm-agents", "diffusion-models-and-generative-ai", "reinforcement-learning-fundamentals", "mlops", "llm-hallucinations-and-grounding", "llm-evals-and-testing", "llm-observability-and-production-monitoring"]),
   ("Interview Prep", ["ai-ml-interview-questions"]),
 ])
 
@@ -539,7 +539,7 @@ track("security", "Application & Systems Security", "Threat modeling, OWASP, web
   "A practical security curriculum for developers: threat modeling, the OWASP Top 10 in depth, injection, XSS, CSRF and SSRF, authentication and sessions, secure coding and secrets, the software supply chain, security testing, cloud security and incident response.",
   "shield", "#ef4444", "AI & Security", 22.5, [
   ("Foundations", ["security-fundamentals-and-threat-modeling", "owasp-top-10-in-depth", "web-security-headers-cors-and-csp"]),
-  ("Attacks and Defences", ["injection-xss-csrf-and-ssrf-deep-dive", "authentication-and-session-security", "oauth2-oidc-and-jwt-deep-dive", "authorization-models-rbac-abac-rebac", "access-control-bugs-idor-and-business-logic-flaws", "account-takeover-passwords-mfa-and-credential-attacks", "api-security", "secure-coding-secrets-and-supply-chain"]),
+  ("Attacks and Defences", ["injection-xss-csrf-and-ssrf-deep-dive", "authentication-and-session-security", "oauth2-oidc-and-jwt-deep-dive", "authorization-models-rbac-abac-rebac", "access-control-bugs-idor-and-business-logic-flaws", "account-takeover-passwords-mfa-and-credential-attacks", "api-security", "secure-coding-secrets-and-supply-chain", "saml-and-enterprise-sso"]),
   ("Systems and Emerging Threats", ["memory-safety-and-binary-exploitation", "network-security-firewalls-ids-and-zero-trust", "malware-ransomware-and-endpoint-security", "ddos-bot-and-abuse-protection", "llm-and-ai-application-security"]),
   ("Testing and Operations", ["application-security-testing", "penetration-testing-methodology", "devsecops-and-secure-sdlc", "vulnerability-management-cves-and-patching", "cloud-and-infrastructure-security", "detection-engineering-logging-and-siem", "incident-response-and-security-operations", "privacy-engineering-and-compliance"]),
   ("Interview Prep", ["security-interview-questions"]),
@@ -549,7 +549,7 @@ track("theory", "Math & Theory", "Discrete math, probability, automata, computab
   "The mathematical foundations of computer science: logic and proofs, sets and functions, combinatorics, probability, graph theory, automata and formal languages, computability and complexity theory.",
   "sigma", "#7c3aed", "Theory", 23, [
   ("Discrete Math", ["logic-and-proofs", "induction-and-recursive-definitions", "sets-relations-functions", "combinatorics", "advanced-counting-and-generating-functions", "number-theory-for-cs", "probability", "graph-theory", "matchings-flows-and-graph-coloring"]),
-  ("Math for Engineers", ["recurrence-relations-and-master-theorem", "linear-algebra-for-cs", "statistics-for-engineers", "calculus-and-optimization-for-cs", "markov-chains-and-random-processes", "information-theory-and-coding"]),
+  ("Math for Engineers", ["recurrence-relations-and-master-theorem", "linear-algebra-for-cs", "statistics-for-engineers", "calculus-and-optimization-for-cs", "markov-chains-and-random-processes", "information-theory-and-coding", "numerical-methods-for-programmers"]),
   ("Theory of Computation", ["automata-and-regular-languages", "context-free-grammars", "pumping-lemmas-and-closure-properties", "turing-machines-and-computability", "complexity-classes", "np-completeness-and-reductions", "space-complexity-and-beyond-np", "approximation-and-randomized-algorithms"]),
   ("Interview Prep", ["theory-of-computation-practice-problems", "math-and-probability-interview-puzzles"]),
 ])
@@ -569,8 +569,8 @@ track("software-engineering", "Engineering Practice", "SDLC, agile, testing, cod
   "git", "#f43f5e", "Engineering Practice", 24, [
   ("Process & Teamwork", ["sdlc-and-agile", "requirements-and-estimation", "collaboration-and-communication-for-engineers", "reading-and-navigating-large-codebases", "design-docs-and-rfcs"]),
   ("Code Quality", ["clean-code", "code-review", "refactoring-and-legacy-code", "technical-debt-management", "static-analysis-and-code-quality-gates", "modularity-coupling-and-cohesion", "functional-programming-for-everyday-code"]),
-  ("Robust Code", ["error-handling-and-defensive-programming", "debugging", "logging-and-instrumenting-code", "performance-engineering-fundamentals", "concurrency-bugs-in-application-code", "configuration-and-twelve-factor-apps"]),
-  ("Testing", ["testing", "unit-testing-and-tdd-in-practice", "integration-contract-and-e2e-testing", "property-based-fuzz-and-mutation-testing"]),
+  ("Robust Code", ["error-handling-and-defensive-programming", "debugging", "logging-and-instrumenting-code", "performance-engineering-fundamentals", "concurrency-bugs-in-application-code", "configuration-and-twelve-factor-apps", "tuning-thread-pools-connection-pools-and-gc"]),
+  ("Testing", ["testing", "unit-testing-and-tdd-in-practice", "integration-contract-and-e2e-testing", "property-based-fuzz-and-mutation-testing", "testing-types-and-bdd", "performance-and-load-testing-jmeter-gatling-k6"]),
   ("Shipping", ["version-control-workflows", "semantic-versioning-and-releases", "dependency-management", "documentation", "feature-flags-and-trunk-based-development", "backward-compatibility-and-evolving-interfaces", "build-systems-and-developer-tooling"]),
   ("Modern Practice & Interviews", ["ai-assisted-software-development", "software-engineering-interview-questions"]),
 ])

@@ -1,0 +1,532 @@
+---
+title: "Case Study: Distributed Logging System"
+description: "Design a centralised logging platform like ELK, Splunk or Grafana Loki: requirements and volume estimates, structured logs and the log record schema, node agents with buffering and backpressure, Kafka as the ingestion buffer, full-text indexing versus label-only indexing, hot, warm and cold retention tiers on object storage, query execution and LogQL-style queries, multi-tenancy with quotas and isolation, sampling and rate limiting, PII redaction, cost control, failure handling and trade-offs."
+difficulty: advanced
+tags: [system design interview, logging, observability, elasticsearch, loki, kafka, retention, multi-tenancy, case study]
+---
+
+Every service writes logs. In a company with thousands of services across many clusters, those logs are scattered over hundreds of thousands of containers that come and go every few minutes. A **distributed logging system** collects them reliably, stores them cheaply, and lets engineers search them in seconds during an incident.
+
+The interesting problems are **volume** (terabytes to petabytes per day), **cost** (logging bills often rival compute bills), **durability under bursts** (incidents produce the most logs exactly when systems are struggling), and **fast search** over huge, mostly never-read data.
+
+Logs are one pillar of [observability](/system-design/observability); metrics are covered in the [metrics monitoring case study](/system-design/design-metrics-monitoring).
+
+## 1. Requirements
+
+**Functional**
+
+- Collect logs from containers, VMs, serverless functions and managed services.
+- Accept structured (JSON) and unstructured (plain text) logs; parse and enrich them with metadata (service, pod, host, region, trace id).
+- Search by time range plus filters on fields and free text; tail logs live; aggregate (count errors per service per minute).
+- Retention per tenant and per log class: for example 7 days searchable, 90 days archived, 1–7 years for audit logs.
+- Alerts on log patterns (error rate spikes, specific messages).
+- Multi-tenant: many teams share the platform with isolation, quotas and access control.
+
+**Non-functional**
+
+- **Ingest**: millions of lines per second, with bursts of 5–10×.
+- **Freshness**: logs searchable within ~10–30 seconds of being written.
+- **Durability**: once accepted, no loss for audit logs; best effort with bounded loss acceptable for debug logs.
+- **Query latency**: seconds for the last hour; tens of seconds acceptable for multi-day scans.
+- **Availability**: ingestion must keep accepting during query-side outages, and vice versa.
+- **Cost-efficient**: storage and compute per GB must be low enough that teams do not stop logging.
+
+## 2. Back-of-the-envelope estimates
+
+| Quantity | Assumption | Result |
+|---|---|---|
+| Hosts / pods | 200k pods | |
+| Log rate | average 50 lines/s per pod | **10 M lines/s** |
+| Line size | ~300 bytes average | ~3 GB/s ≈ **260 TB/day raw** |
+| Peak | 3× average during incidents and deploys | ~9 GB/s |
+| Compression | ~10:1 for logs (highly repetitive) | ~26 TB/day compressed |
+| Full-text index overhead | 50–150% of compressed data in Elasticsearch-style systems | 13–40 TB/day extra |
+| 7-day hot storage | 26 TB × 7, replicated ×2 | ~360 TB compressed (+ indexes) |
+| 1-year archive | 26 TB × 365 | ~9.5 PB in object storage |
+| Queries | a few thousand per minute, mostly recent and filtered | small QPS, but each scans a lot |
+
+The workload is the opposite of most systems: **write-heavy, read-rarely**. Most log lines are never read. That argues for cheap writes and cheap storage, with query cost paid only when someone searches.
+
+## 3. The log record
+
+Structured logs make everything downstream easier. A canonical record after enrichment:
+
+```json
+{
+  "ts": "2026-12-17T10:42:13.512Z",
+  "tenant": "payments",
+  "service": "checkout-api",
+  "env": "prod",
+  "region": "eu-west-1",
+  "cluster": "prod-eu-3",
+  "pod": "checkout-api-7d9f8-x2k4l",
+  "level": "error",
+  "msg": "card authorisation failed",
+  "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
+  "span_id": "00f067aa0ba902b7",
+  "attrs": { "order_id": "o_8812", "psp": "adyen", "latency_ms": 2034, "http_status": 502 }
+}
+```
+
+Two kinds of fields:
+
+- **Low-cardinality labels** (tenant, service, env, region, level): few distinct values, used to route, partition and filter.
+- **High-cardinality fields** (trace_id, order_id, user id, message text): many distinct values, used for search but expensive to index.
+
+That distinction drives the biggest architectural choice: what to index. Follow the OpenTelemetry log data model so logs correlate with traces and metrics through `trace_id` and resource attributes.
+
+## 4. API design
+
+```http
+# Ingest (used by agents; also OTLP/HTTP and OTLP/gRPC)
+POST /v1/logs
+Headers: X-Tenant-Id, Authorization, Content-Encoding: zstd
+Body: batch of records (protobuf or NDJSON)                -> 200 | 429 (retry-after) | 503
+
+# Query
+POST /v1/query
+{ "tenant": "payments", "from": "now-1h", "to": "now",
+  "query": "{service=\"checkout-api\", level=\"error\"} |= \"authorisation\" | json | latency_ms > 1000",
+  "limit": 500 }
+
+POST /v1/query_range       -> time-bucketed counts for charts
+GET  /v1/tail?query=...    -> WebSocket/SSE live tail
+
+# Admin
+PUT  /v1/tenants/{id}/limits     { ingestMBps, retentionDays, maxQueryRangeHours }
+PUT  /v1/tenants/{id}/pipelines  { parsing, redaction, sampling rules }
+```
+
+The ingest API answers **429 with Retry-After** when a tenant exceeds its quota, so agents back off and buffer instead of the platform falling over.
+
+## 5. High-level architecture
+
+<BoxDiagram width={900} height={440} nodes={[
+  {id:"app",label:"Apps / containers",sub:"stdout, files, OTLP",x:90,y:90,w:160,tone:"slate"},
+  {id:"agent",label:"Node agent",sub:"Fluent Bit / Vector / OTel",x:90,y:220,w:170,tone:"blue"},
+  {id:"gw",label:"Ingest gateway",sub:"auth, quotas, validate",x:290,y:220,w:160,tone:"blue"},
+  {id:"kafka",label:"Kafka",sub:"buffer, partition by tenant+stream",x:480,y:220,w:180,tone:"amber"},
+  {id:"proc",label:"Processors",sub:"parse, enrich, redact, sample",x:480,y:90,w:190,tone:"violet"},
+  {id:"idx",label:"Indexers / ingesters",sub:"build chunks + index",x:690,y:220,w:170,tone:"violet"},
+  {id:"hot",label:"Hot store",sub:"SSD, recent hours/days",x:690,y:330,w:170,tone:"green",shape:"db"},
+  {id:"obj",label:"Object storage",sub:"warm + cold chunks",x:860,y:330,w:110,tone:"green",shape:"db"},
+  {id:"q",label:"Query frontend",sub:"split, cache, fan-out",x:480,y:380,w:180,tone:"rose"},
+  {id:"ui",label:"UI / alerts",x:290,y:380,w:140,tone:"slate"}
+]} edges={[
+  {from:"app",to:"agent"},{from:"agent",to:"gw",label:"batched, compressed"},{from:"gw",to:"kafka"},{from:"kafka",to:"proc"},
+  {from:"proc",to:"kafka",dashed:true,label:"processed topic"},{from:"kafka",to:"idx"},{from:"idx",to:"hot"},{from:"idx",to:"obj",dashed:true},
+  {from:"ui",to:"q"},{from:"q",to:"hot"},{from:"q",to:"obj"},{from:"q",to:"idx",dashed:true,label:"recent, unflushed"}
+]} />
+
+The pipeline is split into stages connected by Kafka so that each stage can scale, fail and be upgraded independently:
+
+1. **Agents** on every node tail log files and container stdout, batch, compress and ship.
+2. **Ingest gateways** authenticate, enforce quotas, validate and write to Kafka.
+3. **Processors** parse, enrich, redact and sample, writing to a processed topic.
+4. **Indexers** consume processed logs, build compressed chunks and indexes, and write them to hot storage and object storage.
+5. **Query** services read from indexers (for the newest data), hot storage and object storage.
+
+## 6. Collection: node agents
+
+Agents run as a DaemonSet on Kubernetes (one per node) or a system service on VMs. Common choices: Fluent Bit, Vector, the OpenTelemetry Collector, or vendor agents.
+
+Responsibilities:
+
+- **Tail sources**: container log files under `/var/log/pods`, journald, application files, or receive OTLP directly from SDKs.
+- **Attach metadata**: query the Kubernetes API (cached) for pod labels, namespace, node and team owner annotations.
+- **Multiline handling**: join stack traces into one record using start-of-record patterns.
+- **Batch and compress**: send batches of ~1 MB or every ~1 s with zstd or gzip; compression on logs is typically 5–10×.
+- **Buffer to disk**: if the gateway is slow or unreachable, spill batches to a bounded on-disk buffer and retry with exponential backoff and jitter. Track file offsets (checkpoints) so a restart resumes where it stopped without duplicating or skipping much.
+- **Backpressure policy** when the disk buffer fills: drop debug before error, and drop oldest or newest according to tenant policy. Never block the application.
+
+<Callout type="warning" title="Logging must never take down the application">
+Applications should write logs asynchronously to stdout or a local file and let the agent ship them. If an app sends logs synchronously over the network and the logging platform slows down, request threads block and the outage spreads. Agents should also have CPU and memory limits so a log storm does not starve the workloads on the node.
+</Callout>
+
+## 7. Ingestion and the Kafka buffer
+
+The ingest gateway is stateless:
+
+- Authenticate the agent (mTLS or token) and resolve the tenant.
+- Check **per-tenant rate limits** (token bucket on bytes per second, see [rate limiting](/system-design/rate-limiting)); return 429 with Retry-After when exceeded.
+- Validate size limits (for example max 256 KB per line, truncating longer lines), and reject malformed batches.
+- Write to Kafka with `acks=all` and only then return 200 to the agent. That is the durability point.
+
+**Why Kafka in the middle?** Indexing is the slow, fragile part. Kafka absorbs bursts (hours of buffer), lets indexers be restarted or rebalanced without losing data, allows replay to rebuild an index after a bug, and lets other consumers (security analytics, a data lake, alerting) read the same stream. See [Kafka in system design](/system-design/kafka-in-system-design).
+
+**Partitioning.** Partition by `(tenant, service)` or by a stream hash so related logs land together (better compression and index locality), with enough partitions to spread large tenants. A very large tenant might get its own topic. Pure random partitioning balances best but scatters each stream across every indexer, which hurts chunk compression and query locality.
+
+A simplified ingest gateway handler:
+
+<CodeTabs>
+
+```javascript title="Node.js"
+// Ingest gateway: auth -> per-tenant token bucket -> validate -> Kafka (acks=all) -> 200.
+const express = require("express");
+const zlib = require("node:zlib");
+const { Kafka, CompressionTypes } = require("kafkajs");
+
+const producer = new Kafka({ brokers: ["kafka:9092"] }).producer({ idempotent: true });
+const buckets = new Map(); // tenant -> { tokens, last, rate, burst }  (per-node share of the quota)
+const MAX_LINE = 256 * 1024;
+
+function allow(tenant, bytes, limits) {
+  const now = Date.now() / 1000;
+  const b = buckets.get(tenant) ?? { tokens: limits.burst, last: now, ...limits };
+  b.tokens = Math.min(b.burst, b.tokens + (now - b.last) * b.rate);
+  b.last = now;
+  buckets.set(tenant, b);
+  if (b.tokens < bytes) return false;
+  b.tokens -= bytes;
+  return true;
+}
+
+const app = express();
+app.post("/v1/logs", express.raw({ type: "*/*", limit: "10mb" }), async (req, res) => {
+  const tenant = req.auth.tenant;                       // from mTLS / token middleware
+  const limits = await tenantLimits(tenant);            // cached: { rate: bytes/s, burst }
+  if (!allow(tenant, req.body.length, limits)) {
+    return res.status(429).set("Retry-After", "2").end();
+  }
+  const lines = zlib.gunzipSync(req.body).toString("utf8").split("\n").filter(Boolean);
+  const messages = lines.map((l) => {
+    const rec = JSON.parse(l.length > MAX_LINE ? JSON.stringify({ msg: l.slice(0, MAX_LINE), truncated: true }) : l);
+    rec.tenant = tenant;                                 // never trust a tenant field from the client
+    return { key: `${tenant}/${rec.service ?? "unknown"}`, value: JSON.stringify(rec) };
+  });
+  try {
+    await producer.send({ topic: "logs.raw", acks: -1, compression: CompressionTypes.ZSTD, messages });
+    res.status(200).json({ accepted: messages.length });
+  } catch {
+    res.status(503).set("Retry-After", "1").end();       // agent keeps the batch on disk and retries
+  }
+});
+producer.connect().then(() => app.listen(8080));
+```
+
+```java title="Spring Boot"
+@RestController
+public class IngestController {
+  private static final int MAX_LINE = 256 * 1024;
+  private final KafkaTemplate<String, String> kafka;   // acks=all, idempotence, zstd
+  private final TenantLimiter limiter;                 // Bucket4j token bucket per tenant
+  private final ObjectMapper json = new ObjectMapper();
+
+  public IngestController(KafkaTemplate<String, String> kafka, TenantLimiter limiter) {
+    this.kafka = kafka; this.limiter = limiter;
+  }
+
+  @PostMapping(value = "/v1/logs", consumes = MediaType.ALL_VALUE)
+  public ResponseEntity<?> ingest(@RequestAttribute("tenant") String tenant,
+                                  @RequestBody byte[] gz) throws Exception {
+    if (!limiter.tryConsume(tenant, gz.length)) {
+      return ResponseEntity.status(429).header("Retry-After", "2").build();
+    }
+    String body = new String(new GZIPInputStream(new ByteArrayInputStream(gz)).readAllBytes(), UTF_8);
+    List<CompletableFuture<?>> sends = new ArrayList<>();
+    for (String line : body.split("\n")) {
+      if (line.isBlank()) continue;
+      ObjectNode rec = line.length() > MAX_LINE
+          ? json.createObjectNode().put("msg", line.substring(0, MAX_LINE)).put("truncated", true)
+          : (ObjectNode) json.readTree(line);
+      rec.put("tenant", tenant);
+      String key = tenant + "/" + rec.path("service").asText("unknown");
+      sends.add(kafka.send("logs.raw", key, rec.toString()));
+    }
+    try {
+      CompletableFuture.allOf(sends.toArray(new CompletableFuture[0])).get(5, TimeUnit.SECONDS);
+      return ResponseEntity.ok(Map.of("accepted", sends.size()));
+    } catch (Exception e) {
+      return ResponseEntity.status(503).header("Retry-After", "1").build();
+    }
+  }
+}
+```
+
+```go title="Go"
+package ingest
+
+import (
+	"bufio"
+	"compress/gzip"
+	"context"
+	"encoding/json"
+	"net/http"
+
+	"github.com/twmb/franz-go/pkg/kgo"
+	"golang.org/x/time/rate"
+)
+
+const maxLine = 256 * 1024
+
+type Gateway struct {
+	Kafka    *kgo.Client // RequiredAcks(AllISRAcks), ProducerBatchCompression(ZstdCompression())
+	Limiters func(tenant string) *rate.Limiter // bytes per second per tenant
+}
+
+func (g *Gateway) Logs(w http.ResponseWriter, r *http.Request) {
+	tenant := r.Context().Value("tenant").(string)
+	if !g.Limiters(tenant).AllowN(nowFn(), int(r.ContentLength)) {
+		w.Header().Set("Retry-After", "2")
+		w.WriteHeader(http.StatusTooManyRequests)
+		return
+	}
+	zr, err := gzip.NewReader(r.Body)
+	if err != nil {
+		http.Error(w, "bad encoding", http.StatusBadRequest)
+		return
+	}
+	sc := bufio.NewScanner(zr)
+	sc.Buffer(make([]byte, 64*1024), 4*maxLine)
+	var recs []*kgo.Record
+	for sc.Scan() {
+		line := sc.Bytes()
+		rec := map[string]any{}
+		if len(line) > maxLine || json.Unmarshal(line, &rec) != nil {
+			rec = map[string]any{"msg": string(line[:min(len(line), maxLine)]), "truncated": len(line) > maxLine}
+		}
+		rec["tenant"] = tenant
+		svc, _ := rec["service"].(string)
+		v, _ := json.Marshal(rec)
+		recs = append(recs, &kgo.Record{Topic: "logs.raw", Key: []byte(tenant + "/" + svc), Value: v})
+	}
+	if err := g.Kafka.ProduceSync(context.Background(), recs...).FirstErr(); err != nil {
+		w.Header().Set("Retry-After", "1")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	json.NewEncoder(w).Encode(map[string]int{"accepted": len(recs)})
+}
+```
+
+```python title="Python"
+import gzip, json, time
+from fastapi import FastAPI, Request, Response
+from confluent_kafka import Producer
+
+MAX_LINE = 256 * 1024
+app = FastAPI()
+producer = Producer({"bootstrap.servers": "kafka:9092", "acks": "all",
+                     "enable.idempotence": True, "compression.type": "zstd"})
+buckets: dict[str, list[float]] = {}  # tenant -> [tokens, last_ts]
+
+def allow(tenant: str, nbytes: int, rate: float, burst: float) -> bool:
+    now = time.monotonic()
+    tokens, last = buckets.get(tenant, [burst, now])
+    tokens = min(burst, tokens + (now - last) * rate)
+    ok = tokens >= nbytes
+    buckets[tenant] = [tokens - nbytes if ok else tokens, now]
+    return ok
+
+@app.post("/v1/logs")
+async def ingest(request: Request):
+    tenant = request.state.tenant              # set by auth middleware
+    body = await request.body()
+    rate, burst = tenant_limits(tenant)        # cached lookup
+    if not allow(tenant, len(body), rate, burst):
+        return Response(status_code=429, headers={"Retry-After": "2"})
+    failed = []
+    count = 0
+    for line in gzip.decompress(body).decode().splitlines():
+        if not line:
+            continue
+        try:
+            rec = json.loads(line) if len(line) <= MAX_LINE else None
+        except ValueError:
+            rec = None
+        rec = rec or {"msg": line[:MAX_LINE], "truncated": len(line) > MAX_LINE}
+        rec["tenant"] = tenant
+        producer.produce("logs.raw", key=f"{tenant}/{rec.get('service', 'unknown')}",
+                         value=json.dumps(rec), on_delivery=lambda err, _m: err and failed.append(err))
+        count += 1
+    producer.flush(5)
+    if failed:
+        return Response(status_code=503, headers={"Retry-After": "1"})
+    return {"accepted": count}
+```
+
+</CodeTabs>
+
+In production each gateway enforces only its share of a tenant's quota (quota divided by gateway count), or uses a shared counter in Redis, so the global limit holds without a network call per request.
+
+## 8. Processing: parse, enrich, redact, sample
+
+Processors consume `logs.raw` and write `logs.processed`:
+
+- **Parse**: JSON as-is; for plain text apply per-source parsers (regex, grok patterns for nginx or syslog) to extract level, status code and latency.
+- **Normalise**: timestamps to UTC with nanosecond precision, level names (`WARN`, `warning` → `warn`), field names to a schema.
+- **Enrich**: add team ownership from a service catalog, geo info for IPs, deployment version.
+- **Redact PII and secrets**: patterns for emails, card numbers (with Luhn check), tokens, passwords in query strings. Redaction must happen before anything is indexed or archived, because deleting PII from immutable chunks later is expensive.
+- **Route**: audit logs to a long-retention, immutable pipeline; security logs also to the SIEM; debug logs to a short-retention tier.
+- **Sample and drop**: apply tenant rules such as "keep 10% of `level=debug` from service X" or "drop health-check access logs".
+
+Processing can also live in the agent (cheaper, distributed) or in the indexers. Keeping it in a separate stage makes rules changeable centrally and replayable.
+
+## 9. Indexing: full-text versus label-only
+
+This is the defining decision. Two families of systems exist:
+
+| | **Full-text index** (Elasticsearch, OpenSearch, Splunk) | **Label index + brute-force scan** (Grafana Loki, many cloud services) |
+|---|---|---|
+| What is indexed | Every token of every field: inverted index per shard | Only a small set of labels per stream; log lines are stored in compressed chunks |
+| Query `"timeout" AND order_id:o_8812` | Index lookup; very fast even over days | Select streams by labels, then decompress and grep the chunks in the time range |
+| Write cost | High: tokenising, index building, segment merges | Low: append to chunks, compress |
+| Storage | Index often as large as the data | Small index; chunks compress ~10× |
+| Storage medium | Local SSD for hot indices | Object storage for almost everything |
+| Best for | Ad-hoc search over high-cardinality fields, security analytics | Recent debugging where you know the service; cost-sensitive at huge volume |
+
+**Columnar stores** (ClickHouse and similar) are a third option: logs as rows in a column-oriented table, sorted by `(tenant, service, ts)`, with skip indexes and Bloom filters on high-cardinality fields. They compress very well and are fast at aggregations and filtered scans.
+
+A common hybrid:
+
+- Label index on `tenant, service, env, level, cluster` to select streams.
+- **Bloom filters per chunk** on high-cardinality fields such as `trace_id` and `request_id`, so "find trace X" skips almost all chunks without a full inverted index (see [Bloom filters](/system-design/bloom-filters-and-probabilistic-data-structures)).
+- Brute-force parallel scan over the remaining chunks for free text.
+
+### How a label-indexed store writes
+
+- An **ingester** keeps an in-memory chunk per stream (a stream is a unique label set). Lines are appended in time order and compressed in blocks.
+- Chunks are flushed to object storage when they reach a target size (around 1–2 MB compressed) or age (around 1–2 hours), and the index records `(stream labels, time range) → chunk key`.
+- Each stream is written by several ingesters (replication factor 3) using a consistent-hash ring, so losing one ingester before flush does not lose data. Ingesters also keep a **write-ahead log** on local disk.
+- **High label cardinality is the enemy**: putting `user_id` in labels creates millions of tiny streams and chunks. Keep labels to tens of values per dimension and put identifiers in the line.
+
+### How a full-text store writes
+
+- Time-based indices (one per tenant per day, or rollover by size), each split into shards of 10–50 GB.
+- Documents are buffered in memory, written as immutable segments every refresh interval (for example 5–30 s, which sets freshness), and merged in the background.
+- Index templates define mappings: keyword fields for exact match, text fields for tokenised search, and disabled indexing for fields nobody searches. Mapping explosions (thousands of dynamic fields) must be prevented with limits.
+
+## 10. Storage tiers and retention
+
+| Tier | Age | Medium | Query speed | Cost |
+|---|---|---|---|---|
+| **Hot** | 0–3 days | Local NVMe on indexers | Sub-second to seconds | Highest |
+| **Warm** | 3–30 days | Object storage with local cache, or cheaper nodes with HDD | Seconds to tens of seconds | Medium |
+| **Cold** | 30 days – 1 year | Object storage (infrequent access class) | Minutes; may need restore | Low |
+| **Archive** | 1–7 years | Archive class (Glacier-like), compressed Parquet or raw chunks | Hours; restore on request | Very low |
+
+- **Lifecycle policies** move data automatically (for example Elasticsearch ILM: rollover, shrink, force-merge, move to warm nodes, snapshot to object storage, delete).
+- **Retention is per tenant and per stream class**: debug 3 days, application 14 days, audit 7 years. The cost difference between "keep everything 30 days" and "keep debug 3 days" is often several times.
+- **Deletion** is cheap when data is partitioned by time: drop whole daily indices or chunk prefixes instead of deleting individual records.
+- **Compliance**: audit logs go to write-once (WORM) storage, such as object lock, to prevent tampering.
+
+## 11. Querying
+
+A query has a time range, a stream selector, filters and optional aggregation:
+
+```text
+{service="checkout-api", env="prod", level="error"} |= "authorisation" | json | latency_ms > 1000
+sum by (psp) (count_over_time({service="checkout-api"} |= "timeout" [5m]))
+```
+
+Execution in a label-indexed system:
+
+<Steps>
+
+1. **Query frontend** authenticates, checks the tenant's limits (maximum time range, maximum bytes scanned), and looks up a results cache.
+2. **Split** the time range into intervals (for example 15-minute or 1-hour slices) and shard by stream hash, producing many sub-queries that run in parallel.
+3. **Index lookup**: find the streams matching the label selector and the chunk keys that overlap each slice.
+4. **Querier** workers fetch chunks (from object storage through a chunk cache), check Bloom filters, decompress, and apply line filters and parsers.
+5. Recent data not yet flushed is fetched from the **ingesters** directly.
+6. Results are merged, sorted by time (for log lines) or summed (for metrics queries), and cached per slice so repeated dashboard queries only compute the newest slice.
+
+</Steps>
+
+Guardrails matter more than raw speed:
+
+- Limit bytes scanned and series returned per query and per tenant; cancel queries that exceed them with a clear message.
+- **Fair scheduling**: a per-tenant query queue so one team scanning 30 days does not starve everyone else's incident debugging.
+- Encourage label filters: a query without a selective label set over a week of data is rejected or queued at low priority.
+
+**Live tail** subscribes to the ingesters (or directly to the Kafka processed topic) with a filter and streams matching lines over a WebSocket.
+
+**Log-based alerts** run as scheduled metric queries (count errors over 5 minutes) or as stream processors on Kafka for low-latency pattern alerts. Converting frequent log queries into metrics (log-derived metrics) is far cheaper than re-scanning logs every minute.
+
+## 12. Multi-tenancy
+
+Many teams share one platform. Isolation has several dimensions:
+
+| Dimension | Mechanism |
+|---|---|
+| **Data access** | Tenant id set by the gateway from credentials, never from the payload; every index and chunk keyed by tenant; query layer enforces tenant scoping and role-based access (some teams can see only their services; security sees all) |
+| **Ingest quotas** | Per-tenant bytes/s and lines/s limits with burst; 429 on excess |
+| **Query fairness** | Per-tenant query concurrency and scan limits; fair queues |
+| **Noisy neighbours** | Large tenants on dedicated Kafka topics, indexer pools or index shards ("cell" deployment) |
+| **Retention and cost** | Per-tenant retention; usage metering (GB ingested, GB-days stored, bytes scanned) feeding chargeback or showback reports |
+| **Data residency** | Tenant pinned to a region; pipelines and storage in that region only |
+
+Showback reports ("your team logged 40 TB last month, 70% at debug level from one service") are one of the most effective cost controls.
+
+## 13. Sampling, rate limiting and cost control
+
+Logging cost scales with volume, so the platform should make reducing volume easy:
+
+- **Drop at the source**: log levels configurable at runtime per service (raise to debug for 10 minutes during an incident, then back).
+- **Sampling**: keep 100% of errors and warnings, sample info and debug logs per service. Use **consistent sampling by trace id** so that when a request is kept, all its logs across services are kept together.
+- **Deduplication and aggregation**: collapse identical repeated lines ("connection refused" 50,000 times) into one record with a count.
+- **Rate limits** per stream in the agent so a single runaway pod in a crash loop cannot flood the pipeline.
+- **Tiering and retention** as above; most savings come from shorter retention for verbose classes.
+- **Convert to metrics**: for patterns queried constantly (request counts by status), produce metrics in the pipeline and drop or sample the raw lines.
+- **Columnar or label-only storage** instead of full-text indexing for high-volume, rarely searched sources.
+
+## 14. Scaling and failure handling
+
+- **Agent cannot reach the gateway**: buffer to disk, retry with backoff; alert on buffer fill. Bounded loss only when the disk buffer overflows.
+- **Gateway overloaded**: stateless; autoscale on CPU and request rate; return 429 or 503 so agents back off.
+- **Kafka**: replication factor 3, `min.insync.replicas=2`; retention of 24–72 hours gives time to recover from indexer outages. Monitor consumer lag per tenant.
+- **Indexer failure**: Kafka consumer group rebalances partitions to other indexers, which resume from committed offsets. Commit offsets only after chunks or segments are durably written (or after the WAL is fsynced), so a crash reprocesses rather than loses data. Duplicates from reprocessing are tolerated or removed by a per-record id.
+- **Query overload**: limits, fair queues and caching keep ingestion unaffected, because query and ingest paths use separate resources.
+- **Incident storms**: log volume spikes during outages. Kafka absorbs the spike, autoscaling adds indexers, and sampling rules can tighten automatically for debug levels when lag crosses a threshold. Error-level logs keep priority.
+- **Clock skew**: trust the agent's receive timestamp as a fallback when application timestamps are far off; reject or clamp timestamps outside an allowed window so they do not create chunks in the distant past or future.
+
+## 15. Trade-offs
+
+| Decision | Option A | Option B | Guidance |
+|---|---|---|---|
+| Index | Full-text (Elasticsearch) | Labels + scan (Loki) or columnar (ClickHouse) | Full-text for security and ad-hoc search; labels or columnar for cost at huge volume |
+| Buffer | Agents write directly to storage | Kafka between ingest and indexing | Kafka for burst absorption, replay and multiple consumers |
+| Processing location | In the agent | Central processors | Central for consistency and replay; agent for cheap drops at source |
+| Durability | Ack after Kafka write | Ack after index write | Ack after Kafka: faster, decouples ingest from indexing |
+| Retention | One policy for all | Per tenant and class | Per class; the biggest cost lever |
+| Sampling | None | Level-based and trace-consistent | Sample verbose levels; keep all errors and audit logs |
+
+## 16. What interviewers look for
+
+- Recognising the **write-heavy, read-rarely** nature and designing for cheap ingestion and storage.
+- A **buffer** (Kafka) decoupling ingestion from indexing, with clear durability points and backpressure all the way to the agent.
+- A reasoned **indexing choice** and an understanding of label cardinality.
+- **Retention tiers** on object storage and time-partitioned deletion.
+- **Multi-tenancy**: quotas, fair query scheduling, access control, chargeback.
+- Practical cost controls: sampling, dropping, log-derived metrics.
+
+<KeyPoints>
+- Logs are high-volume and rarely read: optimise for cheap writes and storage, pay at query time.
+- Node agents tail, enrich, batch, compress and buffer to disk; logging must never block applications.
+- Gateways authenticate, enforce per-tenant quotas with 429s and acknowledge only after Kafka has the data.
+- Kafka absorbs bursts, enables replay and lets indexing fail and scale independently.
+- Full-text indexes are fast but expensive; label indexes with compressed chunks on object storage are cheap; Bloom filters bridge high-cardinality lookups.
+- Partition storage by tenant and time so retention is dropping whole chunks or indices; move data from hot SSD to object storage tiers.
+- Split queries by time and stream, cache per slice, and enforce per-tenant scan limits and fair queues.
+- Sampling, per-class retention, deduplication and log-derived metrics are the main cost levers.
+</KeyPoints>
+
+<Interview>
+<QA q="Why put Kafka between the ingest gateways and the indexers?" level="medium">
+Indexing is slower and less reliable than accepting writes. Kafka gives a durable buffer of hours to days, so bursts during incidents and indexer outages or upgrades do not lose data or push back on applications. It also allows replay to rebuild indexes after a bug or schema change and lets several consumers, such as security analytics, alerting and a data lake, read the same stream independently.
+</QA>
+<QA q="Elasticsearch or Loki for a 300 TB per day logging platform?" level="hard">
+At that volume a full inverted index on every token roughly doubles storage and needs a large fleet of SSD nodes, which is very expensive. A label-indexed design that stores compressed chunks in object storage, with Bloom filters for trace and request ids, costs far less and handles the common query of "errors for service X in the last hour" well. Keep a smaller full-text or columnar tier for security logs and other sources that need fast ad-hoc search across high-cardinality fields.
+</QA>
+<QA q="How do you stop one team from overwhelming the shared platform?" level="medium">
+Enforce per-tenant ingest quotas at the gateway with token buckets, returning 429 so agents buffer and back off. Put agent-level rate limits per stream to contain crash-looping pods. On the query side, use per-tenant concurrency and bytes-scanned limits with fair queues. Very large tenants get dedicated topics, indexer pools or cells. Usage metering and chargeback make the cost visible to the team.
+</QA>
+<QA q="How do you guarantee audit logs are never lost?" level="hard">
+Route audit logs to a dedicated pipeline: the application writes them to a durable local file or directly with acknowledgements, the agent buffers on disk without drop policies, the gateway acknowledges only after Kafka confirms with acks=all and min in-sync replicas of 2, and the indexer commits offsets only after data is durably written. Store the final copy in object storage with object lock (WORM) for the required retention, and reconcile counts between source and sink to detect gaps.
+</QA>
+<QA q="Why is high label cardinality a problem in Loki-style systems?" level="medium">
+Each unique combination of labels is a separate stream with its own in-memory chunk and index entries. Putting identifiers such as user id or request id into labels creates millions of tiny streams, which inflates memory on ingesters, produces tiny poorly compressed chunks, and makes the index huge. Identifiers belong in the log line, found with line filters or Bloom filters, while labels stay low-cardinality.
+</QA>
+<QA q="How would you reduce logging cost by half without losing debugging ability?" level="medium">
+Measure volume per service and level first. Then shorten retention for debug and info classes while keeping errors longer, sample info and debug logs with trace-consistent sampling, drop noisy sources such as health checks, collapse repeated lines, and convert frequently queried patterns into metrics. Move older data to object storage tiers, and give teams showback reports so they fix their own noisy services.
+</QA>
+</Interview>

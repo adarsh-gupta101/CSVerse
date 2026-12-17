@@ -1,0 +1,785 @@
+---
+title: "Tuning Thread Pools, Connection Pools and Garbage Collection"
+description: "A practical tuning guide: sizing CPU-bound and I/O-bound thread pools with Little's law, bounded queues and rejection policies, virtual threads, goroutines and async event loops, connection pool sizing and timeouts for HikariCP, node-postgres, Go database/sql and SQLAlchemy, HTTP client pools, JVM GC tuning (G1, ZGC, heap sizing, GC logs), Go GC with GOGC and GOMEMLIMIT, V8 heap flags in Node.js, Python's GC and memory, measuring with metrics and profilers, and a step-by-step troubleshooting playbook."
+difficulty: advanced
+tags: [thread pool, connection pool, hikaricp, virtual threads, goroutines, event loop, garbage collection, g1, zgc, gogc, gomemlimit, v8, performance tuning]
+---
+
+Most production performance problems in backend services are not slow algorithms. They are **resources sized wrong**: a thread pool too small so requests queue, a connection pool too large so the database thrashes, an unbounded queue that grows until the process dies, or a garbage collector pausing for seconds because the heap was set to the container's entire memory limit.
+
+This lesson covers the three resource managers every service has: **thread pools** (or their equivalents: goroutines, event loops), **connection pools** (database and HTTP), and the **garbage collector**. For each, it explains how to choose a starting configuration from first principles, what to measure, and how to change it safely. The sizing math comes from [queueing theory and Little's law](/system-design/queueing-theory-and-littles-law); read that first if `L = λW` is new to you. Related: [performance engineering fundamentals](/software-engineering/performance-engineering-fundamentals), [designing a thread pool and connection pool](/lld/design-thread-pool-and-connection-pool).
+
+## The one formula: Little's law for pools
+
+Any pool is a set of servers. The number of pool members busy on average is:
+
+```text
+busy members = arrival rate × time each request holds a member
+```
+
+If a service handles 400 requests per second and each request holds a database connection for 15 ms, on average `400 × 0.015 = 6` connections are busy. The pool needs more than 6 to absorb bursts, and a modest multiple (about 1.5× to 2×) is usually enough. It does **not** need 100.
+
+The same formula sizes threads: if each request occupies a thread for 120 ms (including time blocked on I/O), then 400 requests per second needs about `400 × 0.12 = 48` busy threads.
+
+Two consequences follow:
+
+1. **Hold time matters more than pool size.** Halving how long a connection is held halves the connections needed. Holding a connection across an HTTP call or user think time is the most common pool-exhaustion bug.
+2. **Utilization near 100% means queueing.** As the queueing lesson shows, waiting grows as `1 / (1 − ρ)`. Size pools so that busy members are 60 to 80% of the pool at peak.
+
+## Thread pools
+
+### CPU-bound work
+
+If tasks only compute (image resizing, JSON encoding of large payloads, compression, cryptography), more threads than cores just adds context switching and cache misses. The classic formula:
+
+```text
+threads ≈ number of cores (sometimes cores + 1 to cover occasional page faults)
+```
+
+In containers, "cores" means the **CPU limit** of the container, not the host's cores. Modern runtimes detect cgroup limits: the JVM since 10 (`Runtime.availableProcessors()` honors CPU quota), Go 1.25+ sets `GOMAXPROCS` from the cgroup CPU limit (older versions need `go.uber.org/automaxprocs`), and Node's `os.availableParallelism()` reports the usable count. Python processes are limited by the GIL for CPU-bound threads; use processes (`ProcessPoolExecutor`), or the free-threaded build in 3.13+.
+
+### I/O-bound work
+
+If tasks spend most of their time waiting for databases, caches or other services, a thread is idle while it waits, and you need more threads to keep the CPU busy. Brian Goetz's formula from *Java Concurrency in Practice*:
+
+```text
+threads = cores × target CPU utilization × (1 + wait time / compute time)
+```
+
+With 4 cores, 80% CPU target, 5 ms compute and 95 ms waiting per request: `4 × 0.8 × (1 + 95/5) = 64` threads.
+
+Cross-check with Little's law using the arrival rate: if that service must handle 500 requests per second with 100 ms per request, busy threads `= 500 × 0.1 = 50`. Sixty-four leaves sensible headroom.
+
+But note the trap: **more threads only help if the thing they wait on has spare capacity.** If 64 threads all wait on a database pool of 10 connections, 54 of them wait on the pool, not on the database. Size the thread pool and the downstream pools together.
+
+### Bounded queues and rejection policies
+
+Every thread pool has a queue in front of it. The queue decides what happens under overload.
+
+| Queue type | Behavior under overload | When to use |
+|---|---|---|
+| Unbounded (`LinkedBlockingQueue()` with no capacity, Node's event queue, Python's default `ThreadPoolExecutor`) | Accepts everything; latency and memory grow until a crash | Almost never on a request path |
+| Bounded (`ArrayBlockingQueue(n)`, buffered channel) | Accepts up to n waiting tasks, then applies a rejection policy | Default for servers |
+| Direct handoff (`SynchronousQueue`) | No waiting; a task needs a free thread or it is rejected (or a new thread is created up to max) | Elastic pools, strict latency |
+
+Java's `ThreadPoolExecutor` has four built-in rejection policies:
+
+- `AbortPolicy` (default): throw `RejectedExecutionException`. Map it to HTTP 503.
+- `CallerRunsPolicy`: run the task on the submitting thread. This is natural back-pressure: the producer slows down because it is busy doing the work. Good for internal pipelines; dangerous if the caller is an event-loop or I/O thread.
+- `DiscardPolicy`: silently drop. Only for truly optional work such as metrics sampling.
+- `DiscardOldestPolicy`: drop the oldest queued task and retry. Suits "latest value wins" workloads.
+
+<Callout type="warning" title="The ThreadPoolExecutor core/max trap">
+A Java `ThreadPoolExecutor` only grows beyond `corePoolSize` toward `maximumPoolSize` **when the queue is full**. With an unbounded queue, the queue is never full, so `maximumPoolSize` is ignored and the pool stays at core size forever. Either use a fixed pool (core equals max) with a bounded queue, or a small bounded queue so the pool can grow.
+</Callout>
+
+<CodeTabs>
+
+```javascript title="Node.js"
+// Node runs JS on one thread; offload CPU work to a bounded worker pool (piscina).
+// npm i piscina
+const Piscina = require("piscina");
+const os = require("node:os");
+
+const pool = new Piscina({
+  filename: require.resolve("./resize-worker.js"),
+  maxThreads: os.availableParallelism(),   // CPU-bound: one per usable core
+  maxQueue: 256,                           // bounded; beyond this run() rejects
+  idleTimeout: 30_000,
+});
+
+async function resize(buf) {
+  try {
+    return await pool.run(buf, { transferList: [buf.buffer] });
+  } catch (e) {
+    if (e.message.includes("queue is full")) throw Object.assign(new Error("busy"), { status: 503 });
+    throw e;
+  }
+}
+
+// I/O-bound work needs no pool at all: the event loop multiplexes thousands of sockets.
+// Instead, limit concurrency per downstream so you don't overwhelm it:
+// npm i p-limit
+const pLimit = require("p-limit");
+const limitInventory = pLimit(32);   // at most 32 concurrent calls to the inventory service
+const check = (sku) => limitInventory(() => fetch(`http://inventory/sku/${sku}`).then((r) => r.json()));
+```
+
+```java title="Spring Boot"
+@Configuration
+public class ExecutorsConfig {
+
+    // CPU-bound: fixed size = cores, bounded queue, fail fast.
+    @Bean(destroyMethod = "shutdown")
+    public ThreadPoolExecutor cpuPool() {
+        int cores = Runtime.getRuntime().availableProcessors();   // honors container CPU limits
+        return new ThreadPoolExecutor(cores, cores, 0, TimeUnit.SECONDS,
+            new ArrayBlockingQueue<>(cores * 50),
+            new ThreadFactoryBuilder().setNameFormat("cpu-%d").build(),   // Guava; name your threads
+            new ThreadPoolExecutor.AbortPolicy());
+    }
+
+    // I/O-bound background work: bigger pool, CallerRunsPolicy for back-pressure.
+    @Bean
+    public ThreadPoolTaskExecutor ioPool() {
+        var ex = new ThreadPoolTaskExecutor();
+        ex.setCorePoolSize(64);
+        ex.setMaxPoolSize(64);
+        ex.setQueueCapacity(500);
+        ex.setThreadNamePrefix("io-");
+        ex.setRejectedExecutionHandler(new ThreadPoolExecutor.CallerRunsPolicy());
+        ex.setWaitForTasksToCompleteOnShutdown(true);
+        ex.setAwaitTerminationSeconds(30);
+        ex.initialize();
+        return ex;
+    }
+}
+// Tomcat request threads (application.yml):
+// server.tomcat.threads.max: 200        # request-handling threads
+// server.tomcat.accept-count: 100       # OS backlog once all threads are busy
+// server.tomcat.max-connections: 8192   # keep-alive connections tracked by NIO
+```
+
+```go title="Go"
+package main
+
+import (
+	"context"
+	"errors"
+	"runtime"
+
+	"golang.org/x/sync/errgroup"
+	"golang.org/x/sync/semaphore"
+)
+
+// Goroutines are cheap, so you rarely build a thread pool. You bound CONCURRENCY instead.
+var cpuSem = semaphore.NewWeighted(int64(runtime.GOMAXPROCS(0))) // CPU-bound: one per P
+var ErrBusy = errors.New("busy")
+
+func Resize(ctx context.Context, img []byte) ([]byte, error) {
+	if !cpuSem.TryAcquire(1) { // fail fast instead of queueing
+		return nil, ErrBusy
+	}
+	defer cpuSem.Release(1)
+	return doResize(img), nil
+}
+
+// Fan-out with a concurrency cap: at most 32 concurrent downstream calls.
+func CheckAll(ctx context.Context, skus []string) error {
+	g, ctx := errgroup.WithContext(ctx)
+	g.SetLimit(32)
+	for _, sku := range skus {
+		g.Go(func() error { return checkInventory(ctx, sku) })
+	}
+	return g.Wait()
+}
+
+func doResize(b []byte) []byte                            { return b }
+func checkInventory(ctx context.Context, s string) error { return nil }
+```
+
+```python title="Python"
+import os
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+import threading
+
+# CPU-bound: processes sidestep the GIL (or threads on a free-threaded 3.13+ build).
+cpu_pool = ProcessPoolExecutor(max_workers=os.process_cpu_count() or 1)  # 3.13+; else os.cpu_count()
+
+# I/O-bound: threads are fine; Python's executor queue is UNBOUNDED, so bound it yourself.
+class BoundedExecutor:
+    def __init__(self, workers: int, queue_size: int):
+        self._pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="io")
+        self._slots = threading.BoundedSemaphore(workers + queue_size)
+
+    def submit(self, fn, *args, **kwargs):
+        if not self._slots.acquire(blocking=False):
+            raise RuntimeError("busy")          # map to 503
+        fut = self._pool.submit(fn, *args, **kwargs)
+        fut.add_done_callback(lambda _: self._slots.release())
+        return fut
+
+io_pool = BoundedExecutor(workers=64, queue_size=256)
+```
+
+</CodeTabs>
+
+### Separate pools for separate work (bulkheads)
+
+If one pool serves both a fast endpoint and a slow one that calls a flaky partner API, the slow requests eventually occupy every thread and the fast endpoint dies too. Give each dependency or request class its own bounded pool or concurrency limit. When the partner API hangs, only its pool fills and starts rejecting; everything else continues. This is the **bulkhead** pattern, and it is one of the most effective resilience changes you can make.
+
+### Virtual threads, goroutines and event loops
+
+The reason I/O-bound pools need hundreds of threads is that a classic OS thread is expensive: a megabyte of stack reservation, a kernel scheduling entity, microseconds per context switch. Three models remove that cost.
+
+| Model | How waiting works | What to bound |
+|---|---|---|
+| **Java virtual threads** (21+) | A virtual thread blocked on I/O unmounts from its carrier thread; millions are possible | Not threads: bound downstream concurrency with semaphores and pool sizes |
+| **Go goroutines** | The runtime parks a goroutine on I/O and runs another on the same OS thread | Same: semaphores, `errgroup.SetLimit`, buffered channels |
+| **Node.js event loop, Python asyncio** | One thread; I/O is non-blocking and callbacks or coroutines resume when ready | Concurrent outbound calls per dependency; never block the loop with CPU work |
+
+With virtual threads, **do not pool them**: create one per task (`Executors.newVirtualThreadPerTaskExecutor()`, or `spring.threads.virtual.enabled=true` in Spring Boot 3.2+). The pool that matters becomes the database connection pool, which now sees unlimited concurrent demand. If 10,000 virtual threads all want one of 20 connections, 9,980 wait on the pool. That is correct behavior, but set an acquire timeout so they do not wait forever.
+
+Caveats: before JDK 24, a virtual thread blocked inside a `synchronized` block **pins** its carrier thread, which can starve the small carrier pool; JDK 24 (JEP 491) removed most pinning. Detect it with `-Djdk.tracePinnedThreads=full` on older JDKs, or JFR's `jdk.VirtualThreadPinned` event. Also, `ThreadLocal`-heavy libraries create a copy per virtual thread, which can use a lot of memory.
+
+For event loops, the rule is **never block the loop**. A 200 ms synchronous JSON parse or bcrypt hash in Node stalls every request on that process for 200 ms. Measure event-loop delay (`perf_hooks.monitorEventLoopDelay()` in Node, `loop.slow_callback_duration` with asyncio debug mode) and move CPU work to worker threads or processes.
+
+## Connection pools
+
+A database connection is expensive to create (TCP and TLS handshakes, authentication, session setup: often 5 to 50 ms) and expensive for the database to hold (PostgreSQL forks a process per connection with several MB of memory; MySQL uses a thread per connection). Pools reuse a fixed set of connections.
+
+### How big should a database pool be?
+
+Smaller than you think. A database can only execute as many queries truly in parallel as it has cores and disk queues. Beyond that, extra connections just make queries compete for CPU, locks and buffers, so each query takes longer and total throughput **falls**. The HikariCP wiki's starting formula, derived from PostgreSQL benchmarks:
+
+```text
+connections = (database core count × 2) + effective spindle count
+```
+
+For a 16-core database on SSDs, that is around 33 to 40 connections **total across all clients**. Then divide among application instances:
+
+```text
+per-instance pool = total useful DB connections / number of app instances
+```
+
+Twenty app instances with a pool of 50 each means 1,000 connections to a database that is most efficient around 40. Options in that situation: smaller per-instance pools (often 5 to 10 is plenty, check with Little's law), or a server-side pooler such as **PgBouncer** in transaction mode, **RDS Proxy**, or **ProxySQL** for MySQL, which multiplexes many client connections onto a few server connections.
+
+Verify with Little's law: per-instance λ × average hold time should be comfortably below the pool size. If it is not, reduce hold time first (faster queries, fewer round trips, do not hold connections during external calls), and only then grow the pool.
+
+### The settings that matter
+
+| Setting | HikariCP | node-postgres (`pg.Pool`) | Go `database/sql` | SQLAlchemy |
+|---|---|---|---|---|
+| Max connections | `maximumPoolSize` (10) | `max` (10) | `SetMaxOpenConns` (unlimited!) | `pool_size` (5) + `max_overflow` (10) |
+| Min idle | `minimumIdle` (= max) | `min` (0) | `SetMaxIdleConns` (2) | part of `pool_size` |
+| Wait for a connection | `connectionTimeout` (30 s) | `connectionTimeoutMillis` (0 = forever) | context deadline on the query | `pool_timeout` (30 s) |
+| Max lifetime | `maxLifetime` (30 min) | `maxLifetimeSeconds` (0) | `SetConnMaxLifetime` (forever) | `pool_recycle` (-1) |
+| Idle timeout | `idleTimeout` (10 min) | `idleTimeoutMillis` (10 s) | `SetConnMaxIdleTime` | none |
+| Validation | `connectionTestQuery` / JDBC4 `isValid` | none | ping on reuse via driver | `pool_pre_ping` |
+| Leak detection | `leakDetectionThreshold` | none | none (watch `InUse`) | warns on GC of unreturned conns |
+
+The values that cause the most incidents:
+
+- **Unbounded max** (Go's default `MaxOpenConns = 0`): under load the service opens thousands of connections and the database falls over. Always set it.
+- **Infinite acquire wait** (node-postgres default): when the pool is exhausted, requests hang until the client times out. Set a short acquire timeout (a few hundred ms to a few seconds) and fail fast.
+- **No max lifetime**: connections stay open through database failovers, DNS changes and load-balancer idle cutoffs, then fail mysteriously. Set max lifetime a bit below any network idle timeout (AWS NLB is 350 s; many firewalls are 1 hour) and below the database's own `wait_timeout`.
+- **Statement timeout missing**: a pool protects you from too many connections, not from one query that runs for 20 minutes holding a connection. Set a server-side statement timeout.
+
+<CodeTabs>
+
+```javascript title="Node.js"
+// npm i pg
+const { Pool } = require("pg");
+
+const pool = new Pool({
+  host: process.env.PGHOST,
+  max: 10,                          // per process; Node clusters multiply this
+  min: 2,
+  connectionTimeoutMillis: 2000,    // fail fast when exhausted (default 0 = wait forever)
+  idleTimeoutMillis: 30_000,
+  maxLifetimeSeconds: 1800,
+  statement_timeout: 5000,          // server-side per-statement limit (ms)
+  query_timeout: 6000,              // client-side limit
+  application_name: "orders-api",   // shows up in pg_stat_activity
+});
+
+pool.on("error", (err) => console.error("idle client error", err)); // don't crash on idle errors
+
+async function getOrder(id) {
+  // pool.query checks out, runs, and releases even on error
+  const { rows } = await pool.query("SELECT * FROM orders WHERE id = $1", [id]);
+  return rows[0];
+}
+
+async function transfer(from, to, amount) {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query("UPDATE accounts SET balance = balance - $1 WHERE id = $2", [amount, from]);
+    await client.query("UPDATE accounts SET balance = balance + $1 WHERE id = $2", [amount, to]);
+    await client.query("COMMIT");
+  } catch (e) {
+    await client.query("ROLLBACK");
+    throw e;
+  } finally {
+    client.release();               // forgetting this is the classic leak
+  }
+}
+
+// metrics: pool.totalCount, pool.idleCount, pool.waitingCount
+setInterval(() => console.log({ total: pool.totalCount, idle: pool.idleCount, waiting: pool.waitingCount }), 10_000);
+```
+
+```java title="Spring Boot"
+// application.yml
+// spring:
+//   datasource:
+//     url: jdbc:postgresql://db:5432/orders?ApplicationName=orders-api&options=-c%20statement_timeout=5000
+//     hikari:
+//       maximum-pool-size: 10        # per instance; total across fleet must fit the DB
+//       minimum-idle: 10             # Hikari recommends a fixed-size pool
+//       connection-timeout: 2000     # ms to wait for a connection before SQLTransientConnectionException
+//       max-lifetime: 1680000        # 28 min, below DB/network idle cutoffs
+//       idle-timeout: 600000
+//       keepalive-time: 300000       # ping idle connections every 5 min
+//       leak-detection-threshold: 20000   # log a stack trace if a connection is held > 20 s
+//       pool-name: orders-db
+//   jpa:
+//     open-in-view: false            # do NOT hold a connection for the whole web request
+
+@Service
+@RequiredArgsConstructor
+public class ReportService {
+    private final OrderRepository orders;
+    private final PartnerClient partner;
+
+    // Anti-pattern: @Transactional around a slow HTTP call holds a connection for its duration.
+    // Fix: do the remote call outside the transaction, then write in a short transaction.
+    public Report build(long customerId) {
+        var external = partner.fetchCreditScore(customerId);   // no connection held here
+        return saveReport(customerId, external);
+    }
+
+    @Transactional
+    Report saveReport(long customerId, CreditScore score) {   // note: call through a proxy (another bean) for @Transactional to apply
+        return orders.saveReport(customerId, score);
+    }
+}
+// Micrometer exposes hikaricp_connections_active, _idle, _pending, _acquire_seconds, _usage_seconds.
+```
+
+```go title="Go"
+package main
+
+import (
+	"context"
+	"database/sql"
+	"log"
+	"time"
+
+	_ "github.com/jackc/pgx/v5/stdlib"
+)
+
+func openDB(dsn string) *sql.DB {
+	db, err := sql.Open("pgx", dsn)
+	if err != nil {
+		log.Fatal(err)
+	}
+	db.SetMaxOpenConns(10)                  // default is UNLIMITED: always set this
+	db.SetMaxIdleConns(10)                  // default 2 causes constant reconnects under load
+	db.SetConnMaxLifetime(28 * time.Minute) // survive failovers and LB idle cutoffs
+	db.SetConnMaxIdleTime(5 * time.Minute)
+	return db
+}
+
+func getOrder(ctx context.Context, db *sql.DB, id int64) (string, error) {
+	// The context bounds BOTH waiting for a pooled connection and running the query.
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	var status string
+	err := db.QueryRowContext(ctx, "SELECT status FROM orders WHERE id = $1", id).Scan(&status)
+	return status, err
+}
+
+func logPoolStats(db *sql.DB) {
+	for range time.Tick(10 * time.Second) {
+		s := db.Stats()
+		// WaitCount/WaitDuration rising = pool too small or hold times too long
+		log.Printf("open=%d inUse=%d idle=%d waitCount=%d waitDur=%s maxIdleClosed=%d",
+			s.OpenConnections, s.InUse, s.Idle, s.WaitCount, s.WaitDuration, s.MaxIdleClosed)
+	}
+}
+// rows.Close() must always be called (defer it); an unclosed *sql.Rows leaks its connection.
+```
+
+```python title="Python"
+from sqlalchemy import create_engine, text, event
+
+engine = create_engine(
+    "postgresql+psycopg://app@db/orders",
+    pool_size=10,          # steady-state connections per process
+    max_overflow=5,        # temporary extras under bursts
+    pool_timeout=2,        # seconds to wait for a connection, then raise TimeoutError
+    pool_recycle=1680,     # seconds; replace connections older than this
+    pool_pre_ping=True,    # validate on checkout (cheap; avoids "server closed the connection")
+    connect_args={"options": "-c statement_timeout=5000", "application_name": "orders-api"},
+)
+
+def get_order(order_id: int):
+    with engine.connect() as conn:                 # returned to the pool at block exit
+        return conn.execute(text("SELECT * FROM orders WHERE id = :id"), {"id": order_id}).first()
+
+@event.listens_for(engine, "checkout")
+def on_checkout(dbapi_conn, record, proxy):
+    pass  # hook for metrics: count checkouts, record timestamps to measure hold time
+
+# Gunicorn with 8 workers × (10 + 5) = up to 120 connections per host. Multiply by hosts.
+# For many processes, prefer a small pool per process plus PgBouncer in transaction mode.
+print(engine.pool.status())
+```
+
+</CodeTabs>
+
+<Callout type="tip" title="Count connections across the whole fleet">
+Total connections = instances × processes per instance × max pool size, plus migrations, cron jobs, admin tools and replicas of all of these during a rolling deploy (which briefly doubles the fleet). Compare that with the database's `max_connections` and, more importantly, with the much smaller number it handles efficiently.
+</Callout>
+
+### HTTP client pools
+
+Outbound HTTP calls have pools too: keep-alive connections per host. Creating a new TLS connection per request adds one to three round trips plus CPU for the handshake, and can exhaust ephemeral ports under load (`TIME_WAIT` buildup).
+
+The rules: **create one client per process and reuse it**, set a per-host connection limit sized with Little's law, and set every timeout explicitly (connect, TLS, response headers, total), because several defaults are infinite.
+
+<CodeTabs>
+
+```javascript title="Node.js"
+// Node 18+ fetch is built on undici. Configure a shared dispatcher.
+const { Agent, setGlobalDispatcher } = require("undici");
+
+setGlobalDispatcher(new Agent({
+  connections: 50,              // max sockets per origin
+  keepAliveTimeout: 30_000,     // idle socket lifetime
+  connect: { timeout: 2000 },   // TCP + TLS connect
+  headersTimeout: 5000,         // time to first response headers
+  bodyTimeout: 10_000,          // time between body chunks
+}));
+
+async function getUser(id) {
+  const res = await fetch(`https://users.internal/users/${id}`, { signal: AbortSignal.timeout(3000) });
+  if (!res.ok) throw new Error(`users: ${res.status}`);
+  return res.json();
+}
+```
+
+```java title="Spring Boot"
+// Apache HttpClient 5 behind RestClient (Spring Boot 3.2+).
+@Bean
+RestClient usersClient() {
+    var cm = PoolingHttpClientConnectionManagerBuilder.create()
+        .setMaxConnTotal(200)
+        .setMaxConnPerRoute(50)                         // per host
+        .setDefaultConnectionConfig(ConnectionConfig.custom()
+            .setConnectTimeout(Timeout.ofSeconds(2))
+            .setSocketTimeout(Timeout.ofSeconds(5))
+            .setTimeToLive(TimeValue.ofMinutes(5))
+            .build())
+        .build();
+    var http = HttpClients.custom()
+        .setConnectionManager(cm)
+        .setDefaultRequestConfig(RequestConfig.custom()
+            .setConnectionRequestTimeout(Timeout.ofMilliseconds(500))   // wait for a pooled conn
+            .setResponseTimeout(Timeout.ofSeconds(5))
+            .build())
+        .evictIdleConnections(TimeValue.ofSeconds(30))
+        .build();
+    return RestClient.builder()
+        .baseUrl("https://users.internal")
+        .requestFactory(new HttpComponentsClientHttpRequestFactory(http))
+        .build();
+}
+```
+
+```go title="Go"
+// One shared client. http.DefaultClient has NO timeout; never use it for production calls.
+var client = &http.Client{
+	Timeout: 5 * time.Second, // whole request including body read
+	Transport: &http.Transport{
+		MaxIdleConns:          200,
+		MaxIdleConnsPerHost:   50,  // default is 2: causes constant reconnects to one busy host
+		MaxConnsPerHost:       50,  // hard cap including active
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   2 * time.Second,
+		ResponseHeaderTimeout: 3 * time.Second,
+		DialContext: (&net.Dialer{Timeout: 2 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+	},
+}
+
+func getUser(ctx context.Context, id string) ([]byte, error) {
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://users.internal/users/"+id, nil)
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close() // and read the body fully, or the connection is not reused
+	return io.ReadAll(resp.Body)
+}
+```
+
+```python title="Python"
+import httpx
+
+# One client per process; requests.get() without a Session opens a new connection every time.
+client = httpx.Client(
+    base_url="https://users.internal",
+    limits=httpx.Limits(max_connections=100, max_keepalive_connections=50, keepalive_expiry=30),
+    timeout=httpx.Timeout(connect=2.0, read=5.0, write=5.0, pool=0.5),  # pool = wait for a free conn
+    http2=True,
+)
+
+def get_user(user_id: str) -> dict:
+    r = client.get(f"/users/{user_id}")
+    r.raise_for_status()
+    return r.json()
+
+# asyncio: httpx.AsyncClient with the same limits, created once at startup and closed at shutdown.
+```
+
+</CodeTabs>
+
+## Garbage collection
+
+GC frees memory you no longer reference. Its costs are **pauses** (application threads stopped), **CPU** (GC threads competing with your code) and **memory overhead** (headroom the collector needs to work efficiently). Tuning means choosing which of those three to trade for the others. Background: [JVM memory and GC](/java/jvm-memory-and-gc), [garbage collectors in depth](/java/garbage-collectors-in-depth), [Go runtime scheduler and GC](/go/go-runtime-scheduler-and-gc).
+
+The best GC tuning is **allocating less**: reuse buffers, avoid boxing, stream large payloads instead of loading them, and cache wisely. A collector has less to do when the allocation rate falls.
+
+### JVM
+
+#### Choose a collector
+
+| Collector | Flag | Pauses | Throughput | Use for |
+|---|---|---|---|---|
+| **G1** (default since JDK 9) | `-XX:+UseG1GC` | Targets `MaxGCPauseMillis` (200 ms default), usually 10 to 100 ms | Good | Most services, heaps from 1 GB to tens of GB |
+| **ZGC** (generational since JDK 21, default mode since 23) | `-XX:+UseZGC` | Sub-millisecond, independent of heap size | Slightly lower; uses more CPU and memory headroom | Latency-sensitive services, large heaps |
+| **Shenandoah** | `-XX:+UseShenandoahGC` | Low, concurrent compaction | Similar to ZGC | Low-latency on OpenJDK builds that include it |
+| **Parallel** | `-XX:+UseParallelGC` | Long stop-the-world pauses | Highest | Batch jobs where only throughput matters |
+| **Serial** | `-XX:+UseSerialGC` | Stop-the-world, single thread | Fine for tiny heaps | Containers with under about 2 CPUs and small heaps (the JVM picks it automatically there) |
+
+#### Size the heap for containers
+
+```bash
+# Set heap as a percentage of the container memory limit, leaving room for non-heap memory:
+# metaspace, thread stacks, code cache, direct buffers (Netty), GC structures, and the JVM itself.
+java -XX:MaxRAMPercentage=70 -XX:InitialRAMPercentage=70 \
+     -XX:+UseG1GC -XX:MaxGCPauseMillis=100 \
+     -XX:+ExitOnOutOfMemoryError -XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath=/dumps \
+     -Xlog:gc*,safepoint:file=/logs/gc.log:time,uptime,level,tags:filecount=5,filesize=20m \
+     -jar app.jar
+```
+
+- **Xms equal to Xmx** (or Initial equal to Max percentage) avoids resize pauses and makes memory use predictable.
+- **Do not set heap to 100% of the container limit.** Non-heap memory is often 200 to 500 MB or more. The kernel OOM-kills the container (exit code 137) with no Java stack trace when total RSS exceeds the limit. 60 to 75% is a safe start; measure RSS and adjust.
+- **Bigger heaps mean fewer collections**, and with G1 roughly the same pause per young collection, so throughput improves. With ZGC, extra headroom directly reduces the risk of allocation stalls.
+
+#### Read GC logs
+
+Unified logging (`-Xlog:gc*`) prints one line per pause. Look for:
+
+```text
+[12.345s][info][gc] GC(41) Pause Young (Normal) (G1 Evacuation Pause) 812M->214M(1024M) 18.234ms
+[98.110s][info][gc] GC(97) Pause Young (Concurrent Start) (G1 Humongous Allocation) 900M->880M(1024M) 25.1ms
+[99.502s][info][gc] GC(98) Pause Full (G1 Compaction Pause) 1010M->950M(1024M) 2310.4ms
+```
+
+- Heap after GC (`214M`, `880M`, `950M`) is the **live set**. If it keeps rising across collections, you have a leak or a growing cache.
+- **Full GC** lines with G1 mean the concurrent cycle could not keep up: heap too small, allocation spike or leak. Second-long pauses follow.
+- **Humongous allocations** are objects at least half a G1 region (for example 2 MB arrays with 4 MB regions). Many of them fragment the heap; raise `-XX:G1HeapRegionSize` or avoid huge arrays.
+- **To-space exhausted** or **evacuation failure** means not enough free regions to copy survivors into: give more heap.
+
+Tools: GCeasy and GCViewer parse logs into charts; `jstat -gcutil <pid> 1s` shows live occupancy; **Java Flight Recorder** (`-XX:StartFlightRecording`) with JDK Mission Control shows allocation hot spots and GC phases with low overhead. See [JVM tuning and troubleshooting](/java/jvm-tuning-and-troubleshooting).
+
+<Callout type="insight" title="Tune by goals, not by flags">
+G1 and ZGC are designed to self-tune. Set heap size, pick the collector, optionally set `MaxGCPauseMillis` for G1, and stop. Copying dozens of flags from a 2014 blog post (`NewRatio`, `SurvivorRatio`, CMS options) usually makes things worse on modern JVMs. Change one thing at a time and compare GC logs before and after.
+</Callout>
+
+### Go
+
+Go has one concurrent, non-moving, tri-color mark-sweep collector with very short stop-the-world phases (typically well under a millisecond). You tune it with two knobs.
+
+- **GOGC** (default 100): the next GC starts when the heap has grown by GOGC percent over the live heap after the last GC. With 200 MB live and GOGC=100, the next cycle starts at about 400 MB. Higher GOGC means fewer collections and less CPU but more memory; lower means more CPU and less memory. `GOGC=off` disables GC unless a memory limit is set.
+- **GOMEMLIMIT** (Go 1.19+): a soft limit on total Go-managed memory. As the heap approaches it, GC runs more often regardless of GOGC. Set it to about 80 to 90% of the container memory limit so the runtime collects harder before the kernel OOM-kills the process.
+
+A common container recipe: `GOMEMLIMIT` at 90% of the limit with default GOGC, or `GOGC=off` plus `GOMEMLIMIT` for services with a stable live set, which lets the heap use available memory and collect only when needed. The risk with the latter: if the live set itself approaches the limit, the GC runs continuously (a "death spiral" that the runtime caps at about 50% CPU for GC).
+
+<CodeTabs>
+
+```go title="Go"
+package main
+
+import (
+	"log"
+	"net/http"
+	_ "net/http/pprof" // exposes /debug/pprof/ on the default mux
+	"runtime"
+	"runtime/debug"
+	"time"
+)
+
+func main() {
+	// Equivalent to GOMEMLIMIT=900MiB GOGC=100 env vars; env vars are preferred in deployment.
+	debug.SetMemoryLimit(900 << 20)
+	debug.SetGCPercent(100)
+
+	go func() { log.Println(http.ListenAndServe("localhost:6060", nil)) }()
+
+	for range time.Tick(15 * time.Second) {
+		var m runtime.MemStats
+		runtime.ReadMemStats(&m) // briefly stops the world; fine at low frequency
+		log.Printf("heapAlloc=%dMB heapSys=%dMB numGC=%d pauseTotal=%s gcCPU=%.2f%%",
+			m.HeapAlloc>>20, m.HeapSys>>20, m.NumGC, time.Duration(m.PauseTotalNs), m.GCCPUFraction*100)
+	}
+}
+// Diagnose:
+//   GODEBUG=gctrace=1 ./app          one line per GC: heap sizes, CPU, wall time
+//   go tool pprof http://localhost:6060/debug/pprof/heap        live heap by allocation site
+//   go tool pprof -sample_index=alloc_space .../heap            total allocations (GC pressure)
+//   go tool trace                                                 GC and scheduler timeline
+// Reduce allocation: sync.Pool for buffers, preallocate slices (make([]T, 0, n)), avoid
+// converting []byte <-> string in hot loops, and check escape analysis with go build -gcflags=-m.
+```
+
+```java title="Java"
+// JVM equivalents for comparison:
+//   GOGC ~ heap headroom (bigger Xmx relative to live set = fewer collections)
+//   GOMEMLIMIT ~ -Xmx / MaxRAMPercentage (the hard ceiling the collector works within)
+// Read GC stats at runtime:
+for (var gc : ManagementFactory.getGarbageCollectorMXBeans()) {
+    System.out.printf("%s count=%d time=%dms%n", gc.getName(), gc.getCollectionCount(), gc.getCollectionTime());
+}
+var heap = ManagementFactory.getMemoryMXBean().getHeapMemoryUsage();
+System.out.printf("heap used=%dMB committed=%dMB max=%dMB%n",
+    heap.getUsed() >> 20, heap.getCommitted() >> 20, heap.getMax() >> 20);
+```
+
+```javascript title="Node.js"
+// V8 equivalents: --max-old-space-size is the ceiling, like GOMEMLIMIT/Xmx.
+const v8 = require("node:v8");
+const s = v8.getHeapStatistics();
+console.log(`heap used=${s.used_heap_size >> 20}MB limit=${s.heap_size_limit >> 20}MB`);
+```
+
+```python title="Python"
+# CPython: reference counting frees most objects immediately; the cyclic GC handles cycles.
+import gc
+print(gc.get_threshold(), gc.get_count(), gc.get_stats()[-1])
+```
+
+</CodeTabs>
+
+### Node.js (V8)
+
+V8 uses a generational collector: a small **young generation** (semi-space scavenger, fast and frequent) and an **old generation** (concurrent and incremental mark-sweep-compact, with some stop-the-world phases). The main flags:
+
+- `--max-old-space-size=<MB>`: the old-generation ceiling. Since Node 20, the default is derived from available memory, including cgroup limits in recent versions, but setting it explicitly to about 75% of the container limit is still safest. When the heap reaches the limit and GC cannot free enough, the process crashes with `FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory`.
+- `--max-semi-space-size=<MB>`: young-generation semi-space size (default 16 MB on 64-bit). Raising it to 32 or 64 MB reduces scavenges and premature promotion for allocation-heavy servers, often cutting GC time noticeably at the cost of a little memory.
+- `--trace-gc`: one line per collection, for quick diagnosis.
+- `--heapsnapshot-near-heap-limit=2`: writes heap snapshots as the heap nears its limit, to debug OOMs after the fact.
+
+```bash
+NODE_OPTIONS="--max-old-space-size=1536 --max-semi-space-size=64 --heapsnapshot-near-heap-limit=2" node server.js
+node --trace-gc server.js            # [12345:0x...] 1234 ms: Scavenge 48.1 (52.3) -> 40.2 (53.1) MB, 1.2 / 0.0 ms
+node --cpu-prof --heap-prof server.js   # profiles readable in Chrome DevTools
+```
+
+Typical Node memory problems are leaks rather than GC tuning: growing `Map` caches without eviction, listeners added per request and never removed, closures capturing large objects, and unbounded in-memory queues. Compare two heap snapshots taken minutes apart in Chrome DevTools (Comparison view) to find what grows. Also remember that `Buffer` memory lives outside the V8 heap: watch RSS as well as heap used.
+
+### Python
+
+CPython frees most objects immediately through **reference counting**. A separate **generational cyclic garbage collector** finds reference cycles (objects that refer to each other but are unreachable). Key facts:
+
+- `gc.get_threshold()` returns `(700, 10, 10)` by default: generation 0 is collected after 700 net allocations of container objects. Python 3.14 introduced an incremental collector that changed the generation scheme; check your version's docs.
+- Long-lived services that build large object graphs at startup can benefit from **`gc.freeze()`** (3.7+), which moves all current objects to a permanent generation the GC ignores. Instagram used this with pre-fork servers: call `gc.freeze()` in the master before forking so children do not touch (and copy-on-write) those pages.
+- **`gc.disable()`** is safe only if your code creates no cycles, and risky in general. Raising the generation-0 threshold (for example `gc.set_threshold(50_000, 20, 20)`) is a gentler way to cut GC overhead for allocation-heavy code.
+- Memory growth in Python is often **fragmentation** rather than a leak: pymalloc's arenas cannot be returned to the OS until every object in them is freed. Restarting workers periodically (Gunicorn `max_requests` with `max_requests_jitter`) is a pragmatic mitigation.
+- Tools: `tracemalloc` (snapshot and compare allocations by line), `memray` (native and Python allocations with flame graphs), `objgraph` (find what holds references), `py-spy dump` for live stack inspection.
+
+```python title="memory_debug.py"
+import gc, tracemalloc
+
+tracemalloc.start(25)                 # keep 25 frames per allocation
+before = tracemalloc.take_snapshot()
+
+run_workload()                         # your code here
+
+after = tracemalloc.take_snapshot()
+for stat in after.compare_to(before, "lineno")[:10]:
+    print(stat)                        # biggest growth by source line
+
+gc.collect()
+print("uncollectable:", gc.garbage)    # objects the GC could not free
+print("gen counts:", gc.get_count(), "stats:", gc.get_stats())
+```
+
+## Measuring: what to put on the dashboard
+
+You cannot tune what you do not measure. For each resource, track utilization, saturation (queueing) and errors, the USE method.
+
+| Resource | Utilization | Saturation | Errors |
+|---|---|---|---|
+| Thread pool | Active threads / max | Queue depth, task wait time | Rejections |
+| Event loop | Loop utilization (Node `performance.eventLoopUtilization()`) | Event-loop delay p99 | Timeouts |
+| DB pool | Active / max | Pending acquirers, acquire time p99 | Acquire timeouts, connection errors |
+| HTTP client pool | Active / max per host | Pending requests | Connect timeouts, resets |
+| GC | GC CPU % | Pause time p99, allocation stalls | OOMs, Full GCs |
+| Memory | Heap used / max, RSS / container limit | Live set after GC trend | OOM kills (exit 137) |
+
+Libraries that expose these: **Micrometer** in Spring Boot (`executor_*`, `hikaricp_*`, `jvm_gc_*`, `jvm_memory_*`), **prom-client** in Node (`collectDefaultMetrics()` includes event-loop lag and heap), Go's **`prometheus/client_golang`** collectors (`go_gc_duration_seconds`, `go_memstats_*`, plus `db.Stats()`), and **prometheus_client** in Python (process metrics, plus SQLAlchemy pool events).
+
+Profilers for the "where is time going" question:
+
+- **JVM**: async-profiler (CPU, allocation, lock and wall-clock flame graphs), JFR, VisualVM.
+- **Go**: `pprof` (CPU, heap, goroutine, block and mutex profiles), `go tool trace`.
+- **Node**: `--cpu-prof`, Chrome DevTools, `0x`, Clinic.js (Doctor, Flame, Bubbleprof).
+- **Python**: py-spy (sampling, attaches to a running process, no code changes), Scalene (CPU and memory), cProfile for deterministic profiling.
+- **Continuous profiling** (Pyroscope, Parca, Datadog, Grafana): always-on low-overhead profiles so you can look at the incident after it happened.
+
+## A troubleshooting playbook
+
+<Steps>
+
+1. **Confirm the symptom with numbers.** Latency p50/p99, error rate, throughput, over the incident window. Is it all endpoints or one? All instances or one? Did it start with a deploy, a traffic change or a dependency change?
+2. **Check saturation before utilization.** Look for queues: thread-pool queue depth, DB pool pending count, event-loop delay, consumer lag. A queue that is growing is where time goes.
+3. **Apply Little's law.** In-flight requests should equal throughput × latency. If threads are all busy and throughput has not increased, latency increased: find what they are waiting on.
+4. **Take thread dumps or goroutine dumps.** `jstack <pid>` (or `jcmd <pid> Thread.print`) three times, 5 seconds apart; `curl localhost:6060/debug/pprof/goroutine?debug=2`; `py-spy dump --pid`. If 180 of 200 threads are in `HikariPool.getConnection`, the DB pool is the bottleneck; if they are all in `SocketInputStream.read` on one host, that dependency is slow.
+5. **Check the pool's downstream.** If threads wait on the DB pool, look at the database: active queries (`pg_stat_activity`), lock waits, slow query log, CPU. Growing the pool when the DB is saturated makes things worse.
+6. **Check GC.** GC CPU above about 10%, frequent Full GCs, a rising live set or long pauses point at memory. Correlate pauses with latency spikes: a 500 ms pause shows up directly as a p99 spike.
+7. **Check memory against limits.** RSS approaching the container limit, OOM kills (`kubectl describe pod` shows `OOMKilled`, exit code 137), heap snapshots or dumps for leaks.
+8. **Check CPU and throttling.** CPU throttling in containers (`container_cpu_cfs_throttled_periods_total`) causes latency spikes even at modest average CPU, especially with GC threads and many runtime threads. Match thread counts and GC threads to the CPU limit, or raise the limit.
+9. **Mitigate first, then fix.** Shed load, scale out (only if the bottleneck is the app, not the DB), roll back, or open a circuit breaker. Then fix root causes: reduce hold times, add indexes, bound queues, fix leaks.
+10. **Change one thing at a time and load-test.** Compare p99, throughput and resource metrics before and after, at the same open-loop load.
+
+</Steps>
+
+### Common symptoms and causes
+
+| Symptom | Likely cause | Fix |
+|---|---|---|
+| Latency climbs, CPU low, threads all busy | Waiting on a slow dependency or an exhausted pool | Timeouts, bulkheads, reduce hold time, check downstream |
+| `Connection is not available, request timed out after 30000ms` (Hikari) | Pool exhausted: leaks, long transactions, or holding connections during remote calls | `leak-detection-threshold`, shorter transactions, `open-in-view: false` |
+| Database CPU at 100% after scaling the app out | Too many concurrent connections and queries | Smaller per-instance pools, PgBouncer, query optimization |
+| Periodic latency spikes every few minutes | GC pauses, cron jobs, connection max-lifetime churn all at once | GC logs, jitter schedules, stagger lifetimes (Hikari adds variance automatically) |
+| Memory grows until OOM kill | Leak, unbounded cache or queue, heap set too close to the container limit | Heap dumps or snapshots, bound caches, lower heap percentage |
+| Node p99 terrible but average fine | Event-loop blocking by synchronous CPU work | Measure loop delay, move work to worker threads |
+| Go service RSS much higher than heap | GOGC headroom, or memory returned to the OS lazily | Set GOMEMLIMIT; check `HeapReleased` and `/debug/pprof/heap` |
+| `Too many open files`, `EADDRNOTAVAIL` | New connection per request, sockets not closed | Reuse one HTTP client, close response bodies, raise ulimit only after fixing |
+
+<KeyPoints>
+- Pool size follows from Little's law: busy members = arrival rate × hold time. Reduce hold time before growing pools.
+- CPU-bound pools: about one thread per available core (container limit). I/O-bound pools: cores × utilization × (1 + wait/compute), cross-checked against downstream capacity.
+- Bound every queue and choose a rejection policy; Java's `maximumPoolSize` only matters with a bounded queue. Use bulkheads per dependency.
+- With virtual threads, goroutines and event loops, do not pool threads; bound concurrency toward each downstream instead, and never block an event loop.
+- Database pools should be small: roughly cores × 2 for the whole fleet. Always set max size, acquire timeout, max lifetime and a statement timeout; Go's default max is unlimited and node-postgres waits forever by default.
+- Reuse one HTTP client per process with explicit per-host limits and every timeout set.
+- GC: pick a collector (G1 default, ZGC for low latency), set heap to about 70% of the container limit, read GC logs. In Go use GOMEMLIMIT plus GOGC; in Node set `--max-old-space-size` and consider a larger semi-space; in Python use `gc.freeze()`, thresholds and tracemalloc.
+- Troubleshoot by finding the growing queue, taking thread dumps, checking the downstream, then GC and memory, and change one thing at a time.
+</KeyPoints>
+
+<Interview>
+<QA q="How would you size a thread pool for a service that spends 10 ms on CPU and 90 ms waiting on I/O per request, on a 4-core container?" level="easy">
+Using the Goetz formula, threads = cores × target utilization × (1 + wait/compute) = 4 × 0.8 × (1 + 9) = 32. Cross-check with Little's law against expected traffic: at 300 requests per second, busy threads = 300 × 0.1 = 30, so 32 is tight and 40 to 48 gives headroom. Then make sure the downstream (database pool, partner API limits) can handle that concurrency; otherwise extra threads just wait on that pool. With virtual threads you would skip this and bound downstream concurrency instead.
+</QA>
+<QA q="Your team wants to raise the database pool from 20 to 100 per instance because of connection timeouts. What do you check first?" level="medium">
+Why connections are held so long. Compute λ × average hold time per instance: if it is near 20, find what holds connections, such as long transactions, `open-in-view`, remote calls inside `@Transactional`, N+1 query patterns or leaks (enable `leak-detection-threshold`). Check the database: if CPU or lock waits are already high, more connections will increase contention and reduce throughput. Total connections across the fleet should be near what the database handles efficiently (about 2 × cores), so for many instances use smaller pools or PgBouncer rather than bigger pools.
+</QA>
+<QA q="Why is a Java ThreadPoolExecutor with core size 10, max size 100 and an unbounded LinkedBlockingQueue a bug?" level="medium">
+The executor creates threads beyond the core size only when the queue rejects an offer, which an unbounded queue never does. So the pool never grows past 10 threads, the max of 100 is ignored, and under overload tasks pile up in the queue, increasing latency and memory without bound until an OutOfMemoryError. Use a fixed pool with a bounded queue and an explicit rejection policy, or a small bounded queue if you want elastic growth.
+</QA>
+<QA q="A containerized Java service is killed with exit code 137 but never logs an OutOfMemoryError. What is happening?" level="medium">
+The Linux kernel OOM killer terminated it because the process RSS exceeded the container memory limit. The Java heap did not fill (or an OutOfMemoryError would be thrown); non-heap memory pushed the total over: metaspace, thread stacks, direct buffers, code cache, GC structures, or native libraries. The usual cause is a heap set to 90 to 100% of the limit. Fix by setting `MaxRAMPercentage` around 70, capping direct memory with `MaxDirectMemorySize`, and using Native Memory Tracking (`-XX:NativeMemoryTracking=summary` and `jcmd VM.native_memory`) to see what uses the rest.
+</QA>
+<QA q="When would you set GOMEMLIMIT and how does it interact with GOGC?" level="hard">
+Set GOMEMLIMIT whenever a Go service runs with a memory limit, to about 80 to 90% of that limit. GOGC controls proportional growth: with GOGC=100 the next cycle starts when the heap doubles over the live set. GOMEMLIMIT is a soft ceiling: as total Go memory approaches it, the GC runs more often regardless of GOGC, preventing an OOM kill when the heap would otherwise overshoot. Setting GOGC=off with GOMEMLIMIT lets the heap grow freely and collect only near the limit, minimizing GC CPU for services with a stable live set; the risk is that if the live set approaches the limit, GC runs nearly continuously (the runtime caps it at about 50% CPU), so monitor GC CPU fraction.
+</QA>
+<QA q="Users report that a Node.js API has fine average latency but terrible p99. How do you investigate?" level="hard">
+Suspect event-loop blocking: one synchronous task stalls every concurrent request. Measure event-loop delay with `perf_hooks.monitorEventLoopDelay()` or prom-client's lag metric and correlate with p99 spikes. Take a CPU profile (`--cpu-prof` or Clinic Flame) under load to find long synchronous frames: large `JSON.parse` or `JSON.stringify`, synchronous crypto, regex backtracking, sorting big arrays, or `fs.*Sync`. Also check GC with `--trace-gc` for long mark-compact pauses from a large old generation, and consider a larger `--max-semi-space-size` if scavenges are frequent. Fix by moving CPU work to worker threads, streaming large payloads, and capping input sizes.
+</QA>
+</Interview>
