@@ -1,0 +1,296 @@
+---
+title: "Kafka Troubleshooting and Performance Tuning"
+description: "A symptom-driven playbook for Kafka incidents: growing consumer lag, rebalance storms, duplicate and missing messages, producer timeouts, NotEnoughReplicas, RecordTooLarge, OffsetOutOfRange, under-replicated partitions, full disks, hot partitions, slow brokers, client memory problems, TLS and ACL errors, with the commands to diagnose each, end-to-end tuning for throughput and latency, and a lag-inspection tool in Node.js, Spring Boot, Go and Python."
+difficulty: advanced
+tags: [kafka troubleshooting, consumer lag, rebalancing, kafka tuning, performance, under replicated partitions, record too large, offset out of range, kafka debugging]
+---
+
+When Kafka misbehaves, the symptom is rarely where the cause is: "lag is growing" might be a slow database, a hot key, a rebalance loop or an undersized topic. This lesson is organised by **symptom**, with the likely causes, how to confirm each, and the fix. Keep it next to your alerts as a runbook.
+
+## Your diagnostic toolkit
+
+```bash
+# group state, members, assignments and lag per partition
+kafka-consumer-groups.sh --bootstrap-server $B --describe --group billing
+kafka-consumer-groups.sh --bootstrap-server $B --describe --group billing --members --verbose
+kafka-consumer-groups.sh --bootstrap-server $B --describe --group billing --state
+
+# partitions that are unhealthy
+kafka-topics.sh --bootstrap-server $B --describe --under-replicated-partitions
+kafka-topics.sh --bootstrap-server $B --describe --under-min-isr-partitions
+kafka-topics.sh --bootstrap-server $B --describe --unavailable-partitions
+
+# topic and broker configs (including defaults and overrides)
+kafka-configs.sh --bootstrap-server $B --describe --entity-type topics --entity-name orders.v1 --all
+kafka-configs.sh --bootstrap-server $B --describe --entity-type brokers --entity-name 1
+
+# per-partition sizes on disk (find skew)
+kafka-log-dirs.sh --bootstrap-server $B --describe --topic-list orders.v1
+
+# earliest/latest offsets per partition
+kafka-get-offsets.sh --bootstrap-server $B --topic orders.v1 --time -1   # latest
+kafka-get-offsets.sh --bootstrap-server $B --topic orders.v1 --time -2   # earliest
+
+# KRaft quorum and metadata
+kafka-metadata-quorum.sh --bootstrap-server $B describe --status
+
+# read specific records
+kcat -b $B -t orders.v1 -p 7 -o 1234567 -c 5 -f '%o %k %T %h\n%s\n'
+```
+
+Plus your dashboards ([monitoring](/messaging/kafka-monitoring-and-observability)), broker logs (`server.log`, `controller.log`, authorizer log) and client logs.
+
+## Consumer lag keeps growing
+
+**Confirm** with `--describe`: is lag growing on all partitions or a few? Are all partitions assigned (CONSUMER-ID present)? Is CURRENT-OFFSET moving at all?
+
+| Pattern | Likely cause | Fix |
+|---|---|---|
+| All partitions, offsets moving slowly | Processing is slower than the produce rate (slow DB, API, per-record commits) | Profile handler time; batch DB writes; commit per batch; add consumers up to the partition count; increase partitions for future headroom |
+| All partitions, offsets not moving | Consumers stuck (deadlock, blocked on a dependency, crash loop), or paused | Thread dumps, logs, dependency health; check for an open circuit breaker; restart after fixing |
+| Some partitions not assigned | Fewer consumers alive than expected, or a rebalance loop | See rebalance storms below |
+| One or two partitions lag | Hot key, a poison record being retried forever, or a slow instance | Inspect the stuck offset with kcat; check per-partition produce rate; fix the key or dead-letter the record |
+| Lag spikes then recovers in a cycle | Rebalances (each pauses consumption), GC pauses, or periodic batch producers | Static membership, cooperative rebalancing; GC tuning; accept if within SLO |
+| Lag after a deploy | New version slower, or `max.poll.records`/fetch settings changed | Compare processing-time metrics across versions |
+
+Quick capacity check: `required consumers ≈ produce rate ÷ per-consumer throughput`. If that exceeds the partition count, you need more partitions (or per-key parallelism inside consumers).
+
+## Rebalance storms
+
+**Symptoms**: logs full of "Revoking previously assigned partitions", "Attempt to heartbeat failed since group is rebalancing", `CommitFailedException`, `RebalanceInProgressException`, and lag climbing because nobody processes for long.
+
+| Cause | How to confirm | Fix |
+|---|---|---|
+| Processing exceeds `max.poll.interval.ms` | Log line "consumer poll timeout has expired"; long handler times | Lower `max.poll.records`, speed up processing, raise `max.poll.interval.ms`, or move slow work off the poll thread with proper offset tracking |
+| Heartbeats missed (`session.timeout.ms`) | GC pauses, CPU throttling in Kubernetes (check `container_cpu_cfs_throttled_seconds_total`), network issues | Raise CPU limits or remove them, tune GC, raise session timeout |
+| Rolling deploys / autoscaling | Rebalances line up with deploy or HPA/KEDA events | Static membership (`group.instance.id`), cooperative-sticky or `group.protocol=consumer`, KEDA cooldowns |
+| Crash-looping pod | Restart counts, OOMKilled | Fix the crash; memory limits vs client buffers |
+| Many topics subscribed by regex | Topic creation triggers rebalances | Narrow subscriptions |
+
+## Duplicate messages
+
+| Cause | Fix |
+|---|---|
+| Consumer crashed or was rebalanced after processing, before committing | Expected with at-least-once: make processing idempotent; commit more often; commit on revoke |
+| Producer retried without idempotence | `enable.idempotence=true` (and `acks=all`) |
+| Application sent twice (HTTP retry, job re-run) | Event IDs + consumer dedup; idempotency keys at the API layer |
+| Offsets reset to earlier position (expired offsets, manual reset, new group ID) | Check `offsets.retention.minutes`; avoid changing `group.id` accidentally |
+| Retry topic + main topic both processed | Ensure records are committed on the main topic after being forwarded |
+| MirrorMaker failover | Translated offsets are approximate: dedupe |
+
+## Missing messages
+
+Work through the path:
+
+1. **Was it produced?** Check producer logs and `record-error-rate`. A fire-and-forget `send()` without callbacks hides failures. Was the process killed before `flush()`?
+2. **Is it in the topic?** Find it with kcat by time range (`-o s@<ms>`) or key; check you are looking at the right partition (mixed partitioners across languages put keys in different partitions).
+3. **Was it deleted?** Retention may have removed it before a lagging consumer got there (`kafka-get-offsets --time -2` shows the earliest available offset). Compaction removes older values for a key.
+4. **Was it skipped?** `auto.offset.reset=latest` for a new group; a manual reset; a consumer that caught an exception, logged it and committed anyway; auto-commit with asynchronous processing.
+5. **Was it filtered?** `read_committed` consumers never see records from aborted transactions; a transaction left open blocks visibility until it times out.
+6. **Was it lost by the cluster?** Only possible with `acks=0/1`, `min.insync.replicas=1` or unclean leader election during failures. Check the configuration.
+
+## Producer errors
+
+| Error | Meaning | Fix |
+|---|---|---|
+| `TimeoutException: Expiring N record(s) ... has passed since batch creation` | Records sat in the buffer beyond `delivery.timeout.ms`: brokers unreachable, leader unavailable, or the producer is overloaded | Check broker connectivity and advertised listeners; under-min-ISR partitions; increase throughput (batching, compression) or capacity |
+| `NotEnoughReplicasException` / `NOT_ENOUGH_REPLICAS` | ISR smaller than `min.insync.replicas` | Bring brokers back; investigate why followers fell out of ISR (disk, network, overload) |
+| `RecordTooLargeException` / `MESSAGE_TOO_LARGE` | Record bigger than `max.request.size` or topic `max.message.bytes` | Shrink the payload or use a claim check; raise limits on producer, topic and consumer fetch sizes together |
+| `TopicAuthorizationException`, `ClusterAuthorizationException` | ACLs missing (including `IdempotentWrite` or transactional ID ACLs) | Check the authorizer log for the denied principal and operation; add the ACL as code |
+| `UnknownTopicOrPartitionException` (persistent) | Topic does not exist and auto-create is off; typo | Create the topic via your pipeline |
+| `ProducerFencedException` | Another instance with the same `transactional.id` started | Expected for zombies: shut down this instance; make transactional IDs unique per instance |
+| `OutOfOrderSequenceException` | Broker lost the producer's sequence state (rare: data loss or very long idle) | Close and recreate the producer; check for unclean elections |
+| `send()` blocks | `buffer.memory` full (brokers slow or unreachable) | Back-pressure is working: find the downstream slowness |
+
+## Consumer errors
+
+| Error | Meaning | Fix |
+|---|---|---|
+| `OffsetOutOfRangeException` or reset logs | The committed offset no longer exists (deleted by retention) or is beyond the end | `auto.offset.reset` decides what happens; decide consciously; increase retention or fix the lag that caused it |
+| `CommitFailedException` | The group rebalanced; this member no longer owns the partition | See rebalance storms; records will be reprocessed by the new owner |
+| `SerializationException` / deserialization loop | Poison record or schema mismatch | `ErrorHandlingDeserializer` or try/catch → DLT ([error handling](/messaging/kafka-error-handling-retries-and-dead-letter-topics)) |
+| `GroupAuthorizationException` | Missing Read ACL on the consumer group | Add the group ACL |
+| Consumer receives nothing | Wrong `group.id` with already-committed offsets at the end; `latest` reset; subscribed to the wrong topic; `read_committed` blocked by an open transaction | Describe the group; check LSO vs high watermark |
+
+## Broker-side problems
+
+### Under-replicated partitions
+
+1. Is a broker down? (Count online brokers; check pod/VM status.)
+2. If all are up, which broker do the lagging followers fetch from? A single slow broker (disk latency, noisy neighbour, CPU throttling, GC) usually shows up as high `RemoteTimeMs` on producers and lagging followers.
+3. Is the network saturated? Compare bytes in/out with instance limits; reassignments without throttles often cause this.
+4. Too many partitions per broker? Replica fetchers fall behind; raise `num.replica.fetchers`, or rebalance.
+
+### Disk filling up
+
+- Which topic? `kafka-log-dirs --describe` per partition. A runaway producer, a new topic with long retention, or compaction not keeping up (`log-cleaner` threads dead: check `log-cleaner.log` and `max-dirty-percent` metrics).
+- Immediate relief: lower `retention.ms` or `retention.bytes` on the offending topic (takes effect at the next retention check, default every 5 minutes); expand volumes; add brokers and reassign.
+- Never delete segment files by hand while the broker runs.
+
+### Leader imbalance and hot brokers
+
+One broker leading far more partitions (or the busiest ones) has higher CPU and latency. Run preferred leader election (`kafka-leader-election.sh --election-type PREFERRED --all-topic-partitions`) and use Cruise Control to balance by actual load, not partition counts.
+
+### Hot partitions
+
+Per-partition bytes in (`kafka-log-dirs` sizes, or the JMX metrics per partition) shows the skew. Sample keys on the hot partition with kcat and fix the key design ([hot partitions](/messaging/kafka-topic-design-partitions-keys-and-retention#hot-partitions)).
+
+## Client resource problems
+
+- **Consumer OOM**: each fetch can hold up to `fetch.max.bytes` (50 MB) and `max.partition.fetch.bytes` × assigned partitions; librdkafka pre-fetches up to `queued.max.messages.kbytes` (64 MB by default) per consumer. Lower these for memory-constrained pods with many partitions.
+- **Producer memory**: `buffer.memory` (32 MB) per producer; creating a producer per request multiplies this (and connections). Share one producer.
+- **Too many connections**: every client connects to every broker that leads a partition it uses. Thousands of short-lived clients (serverless functions) can overwhelm brokers; reuse clients across invocations or use an HTTP proxy (REST proxy, Strimzi Bridge).
+
+## TLS and authentication failures
+
+| Error | Usual cause |
+|---|---|
+| `SSLHandshakeException: PKIX path building failed` / `certificate verify failed` | Client truststore lacks the CA that signed broker certs |
+| `No subject alternative names matching` | Broker certificate SANs do not include the advertised hostname the client uses |
+| `SaslAuthenticationException: Authentication failed` | Wrong credentials or mechanism; SCRAM user not created on this cluster |
+| Connections drop at a specific date | A certificate expired; check `notAfter` on broker and client certs |
+| Works locally, fails in Kubernetes | Advertised listeners or DNS differ between networks |
+
+## Performance tuning end to end
+
+Tune with measurements: change one thing, run the perf tools or a load test, compare.
+
+### Throughput
+
+| Layer | Levers |
+|---|---|
+| Producer | `linger.ms` 10–100, `batch.size` 256 KB–1 MB, `compression.type=zstd/lz4`, async sends, enough `buffer.memory`, several producers |
+| Topic | Enough partitions for parallelism; balanced keys; avoid tiny messages (batch them) |
+| Broker | Disk throughput (more disks, JBOD), network bandwidth, `num.io.threads`/`num.network.threads`, `num.replica.fetchers`, avoid broker-side recompression |
+| Consumer | `fetch.min.bytes` 64 KB–1 MB, `max.partition.fetch.bytes`, batch processing, more consumers, efficient deserialization (Avro/Protobuf over JSON) |
+
+### Latency
+
+| Layer | Levers |
+|---|---|
+| Producer | `linger.ms=0–5`, smaller batches, lz4, keep `acks=all` unless loss is acceptable |
+| Broker | Fast disks, no saturation, fewer partitions per broker, low cross-AZ latency, avoid GC pauses |
+| Consumer | `fetch.min.bytes=1`, `fetch.max.wait.ms` low (e.g. 50–100), process immediately, commit asynchronously |
+| End to end | `read_committed` adds up to the transaction commit interval; Kafka Streams adds `commit.interval.ms`; follower fetching adds replication delay |
+
+Typical well-tuned numbers: single-digit millisecond produce latency within an AZ with `acks=1`, 10–30 ms p99 with `acks=all` across three AZs, and end-to-end p99 under 50–100 ms for consumers that keep up.
+
+## A lag inspection tool
+
+When dashboards are unavailable or you need lag inside an application (for health checks or custom autoscaling), compute it from the Admin API: committed offsets for the group vs latest offsets for each partition.
+
+<CodeTabs>
+
+```javascript title="Node.js (kafkajs)"
+const { Kafka } = require("kafkajs");
+async function groupLag(brokers, groupId, topic) {
+  const admin = new Kafka({ brokers }).admin();
+  await admin.connect();
+  const [committed] = await admin.fetchOffsets({ groupId, topics: [topic] });
+  const latest = await admin.fetchTopicOffsets(topic);
+  const lag = latest.map((p) => {
+    const c = committed.partitions.find((x) => x.partition === p.partition);
+    const cur = c && c.offset !== "-1" ? BigInt(c.offset) : 0n;
+    return { partition: p.partition, end: p.high, committed: c?.offset, lag: Number(BigInt(p.high) - cur) };
+  });
+  await admin.disconnect();
+  console.table(lag);
+  return lag.reduce((s, p) => s + p.lag, 0);
+}
+groupLag(["localhost:19092"], "billing", "orders.v1");
+```
+
+```java title="Spring Boot"
+@Component
+@RequiredArgsConstructor
+class LagInspector {
+  private final KafkaAdmin kafkaAdmin;
+
+  public Map<TopicPartition, Long> lag(String groupId) throws Exception {
+    try (AdminClient admin = AdminClient.create(kafkaAdmin.getConfigurationProperties())) {
+      Map<TopicPartition, OffsetAndMetadata> committed =
+          admin.listConsumerGroupOffsets(groupId).partitionsToOffsetAndMetadata().get();
+      Map<TopicPartition, OffsetSpec> latestSpec = committed.keySet().stream()
+          .collect(Collectors.toMap(tp -> tp, tp -> OffsetSpec.latest()));
+      var latest = admin.listOffsets(latestSpec).all().get();
+      return committed.entrySet().stream().collect(Collectors.toMap(Map.Entry::getKey,
+          e -> latest.get(e.getKey()).offset() - e.getValue().offset()));
+    }
+  }
+}
+// Expose as a Micrometer gauge or an actuator endpoint for on-call use.
+```
+
+```go title="Go (franz-go kadm)"
+func GroupLag(ctx context.Context, brokers []string, group string) error {
+	cl, err := kgo.NewClient(kgo.SeedBrokers(brokers...))
+	if err != nil {
+		return err
+	}
+	defer cl.Close()
+	adm := kadm.NewClient(cl)
+
+	lags, err := adm.Lag(ctx, group) // committed vs end offsets, plus member assignment
+	if err != nil {
+		return err
+	}
+	for _, gl := range lags {
+		fmt.Printf("group %s state %s total lag %d\n", gl.Group, gl.State, gl.Lag.Total())
+		for _, l := range gl.Lag.Sorted() {
+			fmt.Printf("  %s/%d committed=%d end=%d lag=%d member=%s\n",
+				l.Topic, l.Partition, l.Commit.At, l.End.Offset, l.Lag, l.Member.ClientID)
+		}
+	}
+	return nil
+}
+```
+
+```python title="Python (confluent-kafka)"
+from confluent_kafka import Consumer, TopicPartition
+
+def group_lag(bootstrap: str, group: str, topic: str) -> int:
+    # a consumer with the target group.id can read committed offsets without joining the group
+    c = Consumer({"bootstrap.servers": bootstrap, "group.id": group, "enable.auto.commit": False})
+    parts = [TopicPartition(topic, p) for p in c.list_topics(topic, timeout=10).topics[topic].partitions]
+    total = 0
+    for tp in c.committed(parts, timeout=10):
+        low, high = c.get_watermark_offsets(tp, timeout=10)
+        committed = tp.offset if tp.offset >= 0 else low
+        lag = high - committed
+        total += lag
+        print(f"{topic}/{tp.partition} committed={committed} end={high} lag={lag}")
+    c.close()
+    return total
+
+group_lag("localhost:19092", "billing", "orders.v1")
+```
+
+</CodeTabs>
+
+## Incident habits
+
+- Write down the timeline as you go: when lag started, what deployed, what changed.
+- Look at the **first** error, not the loudest; a rebalance storm often starts with one slow pod.
+- Prefer reversible actions: pause a consumer, lower retention a little, throttle a client with a quota, roll back a deploy.
+- After the incident, add the missing alert, dashboard panel or runbook step.
+
+<KeyPoints>
+- Start from the symptom: describe the group, check per-partition lag, under-replicated and under-min-ISR partitions, then dashboards and logs.
+- Growing lag is usually slow processing, stuck consumers, hot partitions or rebalance loops; capacity needs consumers ≤ partitions.
+- Rebalance storms come from slow processing, missed heartbeats (often CPU throttling), deploys and crash loops: fix with tuning, static membership and cooperative protocols.
+- Duplicates are expected with at-least-once; missing messages come from unchecked producer errors, retention, offset resets, skipping on errors or unsafe durability settings.
+- Map producer and consumer exceptions to causes (NotEnoughReplicas, RecordTooLarge, OffsetOutOfRange, fencing, authorization).
+- Tune throughput with batching, compression and partitions; tune latency with small linger, low fetch waits and healthy brokers. Measure every change.
+</KeyPoints>
+
+<Interview>
+<QA q="Consumer lag is increasing. Walk me through your investigation." level="medium">
+Describe the group to see whether lag grows on all partitions or a few and whether offsets move at all. If all partitions move slowly, processing is too slow: profile the handler, batch work, add consumers up to the partition count. If offsets do not move, consumers are stuck or crash-looping: check logs, thread dumps and dependencies. If only some partitions lag, look for a hot key or a poison record retried forever. Check for rebalance loops and recent deploys, and compare produce rate to processing capacity.
+</QA>
+<QA q="Users report missing events. How do you find out where they went?" level="hard">
+Trace the path. Check producer error metrics and whether sends were awaited and flushed. Search the topic by time or key with kcat, considering which partition the key maps to. Compare the earliest available offset with when the event was produced to rule out retention. Check the consumer group's offset history for resets, auto.offset.reset=latest on a new group, error handling that commits after swallowing exceptions, read_committed with aborted transactions, and durability settings (acks, min ISR, unclean election) during any broker failure.
+</QA>
+<QA q="How do you tune Kafka for maximum throughput?" level="medium">
+Producers: larger batches via linger.ms and batch.size, zstd or lz4 compression, asynchronous sends, enough buffer memory. Topics: enough partitions and balanced keys. Brokers: disk and network throughput, enough I/O, network and replica fetcher threads, no recompression. Consumers: larger fetch.min.bytes and partition fetch sizes, batch processing, efficient formats, enough instances. Measure with the perf-test tools and watch batch sizes, request latencies and resource saturation.
+</QA>
+</Interview>

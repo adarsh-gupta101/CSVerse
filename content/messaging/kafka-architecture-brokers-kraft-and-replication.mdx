@@ -1,0 +1,390 @@
+---
+title: "Kafka Architecture: Brokers, Storage, KRaft and Replication"
+description: "How Kafka works inside: brokers and partitions, the on-disk log (segments, offset and time indexes), why sequential I/O, the page cache and zero-copy make it fast, leaders, followers and the ISR, high watermark and leader epochs, acks and min.insync.replicas, unclean leader election, the KRaft controller quorum and metadata log, rack awareness, follower fetching, tiered storage, share groups (queues for Kafka), failure walkthroughs and the Admin API in Node.js, Spring, Go and Python."
+difficulty: intermediate
+tags: [kafka, kraft, replication, isr, high watermark, segments, page cache, zero copy, tiered storage, admin client, share groups]
+---
+
+[Kafka from zero](/messaging/kafka-from-zero) treated the cluster as a black box. This lesson opens it: how a partition is stored on disk, how it is replicated so that losing a broker loses no data, how the cluster agrees on who leads what, and what actually happens during failures. Every production setting in later lessons (`acks`, `min.insync.replicas`, replication factor, rack awareness) is a consequence of what is here.
+
+## The big picture
+
+<BoxDiagram width={900} height={330} nodes={[
+  {id:"ctl",label:"KRaft controller quorum",sub:"3 or 5 controllers, Raft metadata log",x:450,y:45,w:360,tone:"violet"},
+  {id:"b1",label:"Broker 1 (rack a)",sub:"orders-0 L, orders-1 F, orders-2 F",x:170,y:170,w:250,tone:"blue"},
+  {id:"b2",label:"Broker 2 (rack b)",sub:"orders-0 F, orders-1 L, orders-2 F",x:450,y:170,w:250,tone:"blue"},
+  {id:"b3",label:"Broker 3 (rack c)",sub:"orders-0 F, orders-1 F, orders-2 L",x:730,y:170,w:250,tone:"blue"},
+  {id:"p",label:"Producers",x:250,y:290,w:150,tone:"green"},
+  {id:"c",label:"Consumers",x:650,y:290,w:150,tone:"green"}
+]} edges={[
+  {from:"ctl",to:"b1",label:"metadata",dashed:true},{from:"ctl",to:"b2",dashed:true},{from:"ctl",to:"b3",dashed:true},
+  {from:"p",to:"b1"},{from:"p",to:"b2"},{from:"b3",to:"c"},{from:"b2",to:"c"}
+]} />
+
+- **Brokers** store partitions and serve clients. Each partition has one **leader** (L) and zero or more **followers** (F) on other brokers. By default, clients read from and write to leaders only.
+- **Controllers** manage metadata: which topics exist, where each partition's replicas are, who the leader is, which replicas are in sync, and ACLs and configs. In KRaft mode, a small quorum of controllers replicates this metadata as an internal Raft log (`__cluster_metadata`); one of them is the **active controller**.
+- **Clients** bootstrap from any broker, fetch metadata, then talk directly to partition leaders. There is no proxy in the data path.
+
+Leadership is spread so every broker leads some partitions and follows others; load is shared and a broker failure moves only its leaderships.
+
+## How a partition is stored
+
+Each partition replica is a directory on the broker's disk, such as `/var/lib/kafka/data/orders-0/`. Inside, the log is split into **segments**:
+
+```text
+orders-0/
+  00000000000000000000.log        # records with offsets 0 ... 48 211
+  00000000000000000000.index      # sparse map: offset -> byte position in .log
+  00000000000000000000.timeindex  # sparse map: timestamp -> offset
+  00000000000000048212.log        # next segment, named by its first offset
+  00000000000000048212.index
+  00000000000000048212.timeindex
+  00000000000000048212.snapshot   # producer state for idempotence
+  leader-epoch-checkpoint
+  partition.metadata
+```
+
+- Only the newest (**active**) segment is written to; older segments are immutable. A segment rolls when it reaches `segment.bytes` (1 GB) or `segment.ms` (7 days).
+- **Retention deletes whole segments**: when the newest record in a segment is older than `retention.ms`, or the partition exceeds `retention.bytes`, the oldest segment files are removed. That is why retention is approximate.
+- To read from offset N, the broker finds the segment by file name (binary search), looks up the nearest earlier entry in the sparse `.index`, then scans forward a few KB. `--reset-offsets --to-datetime` uses `.timeindex` the same way.
+- Records are stored in **batches** exactly as the producer compressed them. The broker does not decompress or re-serialize them on the normal path.
+
+```bash
+# look inside a segment
+kafka-dump-log.sh --files /var/lib/kafka/data/orders-0/00000000000000000000.log --print-data-log | head
+# baseOffset: 0 lastOffset: 4 count: 5 ... producerId: 1000 producerEpoch: 0 ... compresscodec: lz4
+```
+
+### Why Kafka is fast on ordinary disks
+
+1. **Sequential I/O.** Appends go to the end of a file, and consumers mostly read recent data sequentially. Disks and SSDs are far faster sequentially than at random access.
+2. **The OS page cache.** Kafka does not keep its own cache of records. Writes land in the page cache and are flushed by the OS; consumers that are caught up read straight from memory. This is why Kafka brokers want a modest JVM heap (6 to 8 GB) and lots of free RAM for the OS.
+3. **Zero-copy.** For plaintext connections, the broker sends file bytes to the socket with `sendfile()`, without copying through user space. (TLS prevents true zero-copy, which is one reason TLS costs CPU.)
+4. **Batching and compression end to end.** Producers batch and compress; the broker stores batches as they are; consumers fetch batches. Per-record overhead is tiny.
+5. **No per-message bookkeeping.** The broker does not track which consumer has read which message; it stores one committed offset per group per partition.
+
+<Callout type="insight" title="Kafka does not fsync each write">
+By default Kafka acknowledges a write once it is in the page cache of the required replicas, not on disk. Durability comes from **replication across machines**, not from fsync: a single machine losing power can lose its last few writes, but the copies on the other brokers survive. `flush.messages` and `flush.ms` can force fsync, but they are rarely worth their cost.
+</Callout>
+
+## Replication: leaders, followers and the ISR
+
+Each partition has a **replication factor** (RF), typically 3. Followers continuously send fetch requests to the leader, just like consumers, and append what they receive.
+
+| Term | Meaning |
+|---|---|
+| **LEO (log end offset)** | The next offset to be written on a given replica |
+| **ISR (in-sync replicas)** | Replicas that have caught up with the leader within `replica.lag.time.max.ms` (30 s). The leader is always in the ISR |
+| **High watermark (HW)** | The highest offset replicated to every ISR member. Records above it are **not visible to consumers** yet |
+| **Leader epoch** | A number incremented each time leadership changes, stored with each batch; used to truncate divergent logs safely after failover |
+
+<BoxDiagram width={900} height={220} nodes={[
+  {id:"l",label:"Leader (broker 1): 0 ... 104 105 106",sub:"LEO 107",x:450,y:40,w:420,tone:"blue"},
+  {id:"f1",label:"Follower (broker 2): 0 ... 104 105",sub:"LEO 106, in ISR",x:250,y:150,w:300,tone:"green"},
+  {id:"f2",label:"Follower (broker 3): 0 ... 104",sub:"LEO 105, in ISR",x:650,y:150,w:300,tone:"green"}
+]} edges={[
+  {from:"f1",to:"l",label:"fetch"},{from:"f2",to:"l",label:"fetch"}
+]} />
+
+Here the high watermark is 105: every ISR member has offsets 0 to 104. Consumers can read up to offset 104. Offsets 105 and 106 exist on the leader but are not yet **committed** in Kafka's sense.
+
+### acks and min.insync.replicas
+
+The producer's `acks` setting and the topic's `min.insync.replicas` decide when a write counts as successful.
+
+| `acks` | The leader responds when... | Data loss possible when... |
+|---|---|---|
+| `0` | Never (fire and forget) | Any failure; the producer does not even know |
+| `1` | The leader has appended to its log | The leader fails before followers copy the record |
+| `all` (`-1`) | Every **current ISR member** has the record | Fewer than `min.insync.replicas` copies exist and all of them fail |
+
+`acks=all` alone is not enough: if the ISR shrinks to just the leader, "all ISR members" means one copy. **`min.insync.replicas`** closes the gap: if the ISR is smaller than this value, the leader **rejects** `acks=all` writes with `NotEnoughReplicasException` rather than accepting them with too few copies.
+
+The standard production setting is **RF=3, `min.insync.replicas=2`, `acks=all`**: every acknowledged write is on at least two machines, and the partition stays writable with one broker down. (With RF=3 and min ISR 3, any single broker restart blocks writes; with min ISR 1, acks=all degrades to acks=1.) Since Kafka 3.0, producers default to `acks=all` with idempotence enabled.
+
+### Unclean leader election
+
+If the leader dies and no ISR member survives, Kafka must choose between:
+
+- **Waiting** for an ISR member to come back (the partition is unavailable meanwhile), which is the default (`unclean.leader.election.enable=false`); or
+- **Electing an out-of-sync replica**, which restores availability but **loses** every record the new leader never received.
+
+Keep it disabled for business data. Enable it per topic only where availability beats completeness (some metrics or logs). This is the CAP trade-off made explicit as a config flag.
+
+### How followers stay consistent after failover
+
+When a new leader is elected, a follower might have records the new leader never got (they were above the high watermark). On becoming a follower again, a replica asks the leader for the end offset of its **leader epoch** and truncates anything after that point, then fetches forward. This leader-epoch mechanism (KIP-101) replaced older high-watermark-based truncation, which could lose or diverge data in rare double-failure cases.
+
+## The controller and KRaft
+
+Something must decide leaders, track the ISR, create topics and react to broker failures. Before Kafka 4.0, that was one elected broker (the controller) coordinating through **ZooKeeper**. That design had limits: metadata lived in two places, controller failover meant reloading all metadata from ZooKeeper (minutes for large clusters), and clusters topped out at around 200 000 partitions.
+
+**KRaft** (Kafka Raft, KIP-500), production-ready since 3.3 and the only mode in 4.0+, moves metadata into Kafka itself:
+
+- A **controller quorum** (3 controllers tolerate 1 failure; 5 tolerate 2) runs Raft over the `__cluster_metadata` log. The leader of that log is the **active controller**.
+- Every metadata change (topic created, ISR shrunk, leader moved, config changed) is a record in the metadata log.
+- Brokers replicate the metadata log and apply it to an in-memory image, so all brokers hold current metadata and failover to a standby controller takes milliseconds rather than minutes.
+- Clusters can scale to millions of partitions.
+- Brokers send **heartbeats** to the active controller; a broker that misses them for `broker.session.timeout.ms` (9 s) is fenced and its leaderships move.
+
+```properties
+# a dedicated controller node
+process.roles=controller
+node.id=1
+controller.quorum.bootstrap.servers=ctl1:9093,ctl2:9093,ctl3:9093
+listeners=CONTROLLER://:9093
+controller.listener.names=CONTROLLER
+
+# a broker node
+process.roles=broker
+node.id=101
+controller.quorum.bootstrap.servers=ctl1:9093,ctl2:9093,ctl3:9093
+listeners=INTERNAL://:9092,EXTERNAL://:9094
+```
+
+```bash
+# format storage once per node (with the cluster id) before first start
+kafka-storage.sh random-uuid
+kafka-storage.sh format -t <cluster-id> -c server.properties
+
+# inspect the quorum
+kafka-metadata-quorum.sh --bootstrap-server broker:9092 describe --status
+kafka-metadata-quorum.sh --bootstrap-server broker:9092 describe --replication
+```
+
+Combined mode (`process.roles=broker,controller`) is fine for development and small clusters. In production, run **dedicated controllers** so a busy broker cannot starve the quorum. Kafka 3.9 added dynamic controller membership (KIP-853), so the quorum can be changed without downtime. Clusters still on ZooKeeper must migrate on 3.9 before upgrading to 4.x; see [Kafka in production](/messaging/kafka-in-production-sizing-config-and-security).
+
+## Partition placement and leadership
+
+- **Replica assignment.** When a topic is created, replicas are spread round-robin across brokers. With `broker.rack` set on each broker (rack, availability zone or data centre), Kafka places replicas of each partition in **different racks**, so losing a whole AZ loses no partition.
+- **Preferred leader.** The first replica in the list is the preferred leader. After a broker restarts, it comes back as a follower; with `auto.leader.rebalance.enable=true`, the controller periodically moves leadership back so load stays balanced.
+- **Reassignment.** Adding brokers does not move existing partitions automatically. Use `kafka-reassign-partitions.sh` with throttling, or **Cruise Control** (open source, from LinkedIn), which builds and executes rebalance plans from load metrics. Managed services and Strimzi wrap Cruise Control.
+- **Follower fetching** (KIP-392). Consumers with `client.rack` set can read from a follower in their own AZ, which cuts cross-AZ data-transfer costs, a large share of cloud Kafka bills. Brokers need `replica.selector.class=org.apache.kafka.common.replica.RackAwareReplicaSelector`.
+
+## Internal topics
+
+| Topic | Purpose |
+|---|---|
+| `__consumer_offsets` | Committed offsets for every consumer group (50 partitions, compacted) |
+| `__transaction_state` | State of producer transactions for exactly-once |
+| `__cluster_metadata` | The KRaft metadata log (controllers only) |
+| `__share_group_state` | Delivery state for share groups (Kafka 4.x queues) |
+| `_schemas`, `connect-configs`, `connect-offsets`, `connect-status` | Schema Registry and Kafka Connect state (not core Kafka, but common) |
+
+Each consumer group is mapped to one partition of `__consumer_offsets` by hashing the group ID, and the leader of that partition acts as the group's **coordinator**: it manages membership and stores commits.
+
+## Newer architecture features
+
+### Tiered storage (KIP-405)
+
+Production-ready in Kafka 3.9. Brokers keep recent segments on local disk and copy older ones to object storage (S3, GCS, Azure Blob) through a remote storage plugin. Consumers reading old data are served from the remote tier transparently.
+
+```properties
+remote.log.storage.system.enable=true
+# per topic:
+remote.storage.enable=true
+local.retention.ms=86400000     # keep 1 day locally
+retention.ms=31536000000        # keep 1 year in total
+```
+
+Benefits: months of retention without huge broker disks, faster broker replacement and rebalancing (less local data to move), and cheaper storage. Confluent, Aiven, Redpanda and AWS MSK all offer variants.
+
+### The next-generation consumer rebalance protocol (KIP-848)
+
+Generally available in Kafka 4.0. Assignment moves from the client-side group leader to the **broker-side group coordinator**, and rebalances become incremental: members heartbeat, the coordinator computes a target assignment, and only partitions that move are revoked. No global "stop the world" barrier. Opt in with `group.protocol=consumer` on clients. Details are in [consumers](/messaging/kafka-consumers-groups-and-offsets).
+
+### Share groups: queues for Kafka (KIP-932)
+
+Early access in 4.0 and preview in 4.1. A **share group** lets many consumers read the same partition cooperatively, with **per-record acknowledgement**, redelivery after a lock timeout and a delivery-count limit, which is queue semantics on top of the log. It removes the "parallelism is capped by the partition count" limit for work-queue use cases. It is newer than everything else here, so check your client and broker versions before relying on it.
+
+### Diskless and object-storage-native designs
+
+Several Kafka-compatible systems (WarpStream, Confluent Freight, AutoMQ, Bufstream, and the proposed KIP-1150 "diskless topics") write directly to object storage and accept higher latency in exchange for no cross-AZ replication traffic and stateless brokers. They suit high-volume logs and analytics, where cost matters more than tens-of-milliseconds latency.
+
+## Failure walkthroughs
+
+**A follower broker dies.** Its replicas drop out of the ISR after `replica.lag.time.max.ms`. With RF=3 and min ISR 2, writes continue. When it returns, it truncates to the leader epoch boundary, catches up and rejoins the ISR.
+
+**A leader broker dies.** The controller notices missed heartbeats (about 9 seconds), picks a new leader from the ISR for each affected partition, and writes the change to the metadata log. Clients get `NOT_LEADER_OR_FOLLOWER`, refresh metadata and retry against the new leader. Idempotent producers retry without creating duplicates. Expect a few seconds of elevated latency, not data loss.
+
+**Two of three brokers die.** Partitions whose ISR shrinks to one replica reject `acks=all` writes (`NotEnoughReplicas`) but still serve reads. Partitions with no surviving ISR member go offline (no leader) until a replica returns, unless unclean election is enabled.
+
+**A whole AZ fails.** With rack awareness and RF=3 across three AZs, each partition loses one replica; the cluster keeps working. Without rack awareness, some partitions may have had all replicas in that AZ.
+
+**The active controller dies.** Another controller in the quorum wins the Raft election within a second or so; data traffic is unaffected because brokers already hold the metadata.
+
+**A disk fills up.** The broker marks the log directory offline; its replicas leave the ISR and leadership moves. Alert on disk usage long before this.
+
+## The Admin API in four languages
+
+Clients use the Admin API for topic management, describing the cluster and checking offsets, for example to create topics at application startup in development, or in an internal platform tool.
+
+<CodeTabs>
+
+```javascript title="Node.js (kafkajs)"
+const { Kafka } = require("kafkajs");
+const admin = new Kafka({ clientId: "admin", brokers: ["localhost:19092"] }).admin();
+
+async function main() {
+  await admin.connect();
+  const cluster = await admin.describeCluster();
+  console.log("controller", cluster.controller, "brokers", cluster.brokers.map((b) => b.nodeId));
+
+  await admin.createTopics({
+    waitForLeaders: true,
+    topics: [{
+      topic: "payments",
+      numPartitions: 6,
+      replicationFactor: 3,
+      configEntries: [
+        { name: "min.insync.replicas", value: "2" },
+        { name: "retention.ms", value: String(14 * 24 * 3600 * 1000) },
+      ],
+    }],
+  });
+
+  const meta = await admin.fetchTopicMetadata({ topics: ["payments"] });
+  for (const p of meta.topics[0].partitions) {
+    console.log(`p${p.partitionId} leader=${p.leader} replicas=${p.replicas} isr=${p.isr}`);
+  }
+  await admin.disconnect();
+}
+main().catch(console.error);
+```
+
+```java title="Spring Boot"
+// Spring Boot creates a KafkaAdmin bean automatically; any NewTopic beans are
+// created at startup if they do not exist (and partitions increased if lower).
+@Configuration
+public class Topics {
+  @Bean
+  NewTopic payments() {
+    return TopicBuilder.name("payments")
+        .partitions(6)
+        .replicas(3)
+        .config(TopicConfig.MIN_IN_SYNC_REPLICAS_CONFIG, "2")
+        .config(TopicConfig.RETENTION_MS_CONFIG, String.valueOf(Duration.ofDays(14).toMillis()))
+        .build();
+  }
+}
+
+// Inspecting the cluster with the plain AdminClient
+@Component
+@RequiredArgsConstructor
+class ClusterInfo implements ApplicationRunner {
+  private final KafkaAdmin kafkaAdmin;
+
+  public void run(ApplicationArguments args) throws Exception {
+    try (AdminClient admin = AdminClient.create(kafkaAdmin.getConfigurationProperties())) {
+      var cluster = admin.describeCluster();
+      log.info("cluster {} controller {} nodes {}", cluster.clusterId().get(),
+          cluster.controller().get().id(), cluster.nodes().get().size());
+      var desc = admin.describeTopics(List.of("payments")).allTopicNames().get().get("payments");
+      desc.partitions().forEach(p -> log.info("p{} leader={} isr={}", p.partition(),
+          p.leader().id(), p.isr().stream().map(Node::id).toList()));
+    }
+  }
+}
+```
+
+```go title="Go (franz-go kadm)"
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+
+	"github.com/twmb/franz-go/pkg/kadm"
+	"github.com/twmb/franz-go/pkg/kgo"
+)
+
+func ptr(s string) *string { return &s }
+
+func main() {
+	ctx := context.Background()
+	cl, err := kgo.NewClient(kgo.SeedBrokers("localhost:19092"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer cl.Close()
+	adm := kadm.NewClient(cl)
+
+	brokers, _ := adm.ListBrokers(ctx)
+	fmt.Println("brokers:", brokers.NodeIDs())
+
+	resp, err := adm.CreateTopics(ctx, 6, 3, map[string]*string{
+		"min.insync.replicas": ptr("2"),
+		"retention.ms":        ptr("1209600000"),
+	}, "payments")
+	if err != nil {
+		log.Fatal(err)
+	}
+	for _, r := range resp {
+		fmt.Println("created", r.Topic, r.Err)
+	}
+
+	details, _ := adm.ListTopics(ctx, "payments")
+	for _, p := range details["payments"].Partitions.Sorted() {
+		fmt.Printf("p%d leader=%d replicas=%v isr=%v\n", p.Partition, p.Leader, p.Replicas, p.ISR)
+	}
+}
+```
+
+```python title="Python (confluent-kafka)"
+from confluent_kafka.admin import AdminClient, NewTopic
+
+admin = AdminClient({"bootstrap.servers": "localhost:19092"})
+
+md = admin.list_topics(timeout=10)
+print("brokers:", sorted(md.brokers))
+
+futures = admin.create_topics([
+    NewTopic("payments", num_partitions=6, replication_factor=3,
+             config={"min.insync.replicas": "2", "retention.ms": str(14 * 24 * 3600 * 1000)})
+])
+for topic, f in futures.items():
+    try:
+        f.result()
+        print("created", topic)
+    except Exception as e:
+        print("failed", topic, e)
+
+for pid, p in admin.list_topics("payments", timeout=10).topics["payments"].partitions.items():
+    print(f"p{pid} leader={p.leader} replicas={p.replicas} isr={p.isrs}")
+```
+
+</CodeTabs>
+
+<Callout type="tip" title="Who should create topics?">
+In production, disable `auto.create.topics.enable` and manage topics declaratively: Terraform's Kafka provider, Strimzi `KafkaTopic` resources, Confluent's Terraform provider or a GitOps repo, reviewed like code. Application-created topics (as above) are convenient in development but tend to produce wrong partition counts and replication factors in production.
+</Callout>
+
+<KeyPoints>
+- A partition is a directory of immutable segment files plus sparse offset and time indexes; retention deletes whole segments.
+- Speed comes from sequential I/O, the page cache, zero-copy, end-to-end batching and no per-message tracking.
+- Durability comes from replication, not fsync: RF=3, `min.insync.replicas=2`, `acks=all` is the standard.
+- Consumers see only records below the high watermark (replicated to the whole ISR).
+- Keep unclean leader election off for business data; it trades data loss for availability.
+- KRaft replaces ZooKeeper with a Raft controller quorum and a metadata log; Kafka 4.x supports only KRaft.
+- Rack awareness spreads replicas across AZs; follower fetching cuts cross-AZ costs; tiered storage moves old segments to object storage.
+- Share groups (KIP-932) add queue semantics; KIP-848 makes rebalances broker-driven and incremental.
+</KeyPoints>
+
+<Interview>
+<QA q="Explain ISR, high watermark and how acks=all interacts with min.insync.replicas." level="medium">
+The ISR is the set of replicas caught up with the leader within replica.lag.time.max.ms. The high watermark is the highest offset copied to every ISR member, and only records below it are visible to consumers. With acks=all the leader acknowledges a write once every current ISR member has it. Because the ISR can shrink to the leader alone, min.insync.replicas sets a floor: if the ISR is smaller, acks=all writes are rejected with NotEnoughReplicas. RF=3 with min ISR 2 means every acknowledged write exists on at least two brokers while tolerating one broker down.
+</QA>
+<QA q="Why is Kafka fast even though it writes everything to disk?" level="medium">
+Appends and most reads are sequential; Kafka relies on the OS page cache instead of its own cache, so caught-up consumers read from memory; zero-copy sendfile moves bytes from page cache to socket without user-space copies; producers batch and compress, and the broker stores and serves those batches unchanged; and the broker keeps no per-message delivery state, only an offset per group per partition.
+</QA>
+<QA q="What did KRaft change and why?" level="medium">
+It removed ZooKeeper. Cluster metadata is now a Raft-replicated log managed by a quorum of controllers inside Kafka. This means one system to run and secure, controller failover in milliseconds instead of reloading metadata from ZooKeeper, brokers that always hold an up-to-date metadata image, and support for millions of partitions. Kafka 4.0 removed ZooKeeper mode entirely.
+</QA>
+<QA q="A broker holding partition leaders crashes. Walk through what happens." level="hard">
+The broker stops heartbeating to the active controller and is fenced after broker.session.timeout.ms. The controller elects new leaders from each affected partition's ISR, records the changes in the metadata log, and brokers apply them. Producers and consumers get NOT_LEADER_OR_FOLLOWER or connection errors, refresh metadata and retry against the new leaders; idempotent producers retry without duplicates. The ISR shrinks, so with RF=3 and min ISR 2 writes continue. When the broker returns, it truncates any divergent suffix using leader epochs, catches up, rejoins the ISR, and preferred-leader election later moves leadership back.
+</QA>
+<QA q="When would you enable unclean leader election?" level="hard">
+Only for topics where availability matters more than completeness and some loss is acceptable, such as high-volume metrics or debug logs. It lets an out-of-sync replica become leader when no ISR member survives, which brings the partition back online but discards every record the new leader never received and can make consumers see offsets that later disappear. For orders, payments or anything used for state, keep it disabled.
+</QA>
+</Interview>

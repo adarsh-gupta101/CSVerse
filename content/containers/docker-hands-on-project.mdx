@@ -1,0 +1,562 @@
+---
+title: "Docker Hands-On Project: A Multi-Service App from Laptop to Registry"
+description: "Build and ship a realistic multi-service application with Docker: a Node.js API, a Python background worker, a Go statistics service, PostgreSQL, Redis and an NGINX reverse proxy. Production-grade Dockerfiles, Compose with health checks, profiles, secrets and watch mode, migrations, logs, resource limits, image scanning, and a GitHub Actions pipeline that builds multi-platform images and pushes them to a registry."
+difficulty: intermediate
+tags: [docker, docker compose, project, node.js, python, go, postgres, redis, nginx, github actions, ci, multi-stage]
+---
+
+This project ties the Docker lessons together. You will build **"linkshort"**, a small URL shortener with analytics, made of five containers, run it locally with one command, make it production-ready, and publish its images from CI. Each service uses a different language on purpose, so you see how Docker treats them all the same.
+
+<BoxDiagram width={940} height={300} nodes={[
+  {id:"u",label:"Browser / curl",x:90,y:150,w:140,tone:"slate"},
+  {id:"ng",label:"nginx",sub:"reverse proxy :80",x:270,y:150,w:140,tone:"violet"},
+  {id:"api",label:"api (Node.js)",sub:"create + redirect",x:480,y:80,w:170,tone:"blue"},
+  {id:"st",label:"stats (Go)",sub:"read analytics",x:480,y:220,w:170,tone:"blue"},
+  {id:"r",label:"redis",sub:"cache + click queue",x:700,y:80,w:150,tone:"rose"},
+  {id:"w",label:"worker (Python)",sub:"aggregate clicks",x:700,y:220,w:170,tone:"amber"},
+  {id:"pg",label:"postgres",sub:"links + daily counts",x:880,y:150,w:130,tone:"green"}
+]} edges={[{from:"u",to:"ng"},{from:"ng",to:"api"},{from:"ng",to:"st"},{from:"api",to:"r"},{from:"api",to:"pg"},{from:"w",to:"r"},{from:"w",to:"pg"},{from:"st",to:"pg"}]} />
+
+| Service | Language | Job |
+| --- | --- | --- |
+| `api` | Node.js (Fastify) | `POST /api/links` creates a short code; `GET /:code` redirects, caches lookups in Redis and pushes a click event onto a Redis list |
+| `worker` | Python | Pops click events, aggregates them per link per day into PostgreSQL |
+| `stats` | Go | `GET /stats/:code` returns daily click counts |
+| `postgres` | — | Source of truth |
+| `redis` | — | Cache and lightweight queue |
+| `nginx` | — | Single entry point, routes `/api` and `/:code` to `api`, `/stats` to `stats` |
+
+## Project layout
+
+```text
+linkshort/
+├── api/            Dockerfile, package.json, src/server.js
+├── worker/         Dockerfile, requirements.txt, worker.py
+├── stats/          Dockerfile, go.mod, main.go
+├── db/             migrations/001_init.sql
+├── nginx/          nginx.conf
+├── compose.yaml            # base definition
+├── compose.override.yaml   # development extras (auto-loaded)
+├── compose.prod.yaml       # production overrides
+├── .env.example
+└── .github/workflows/images.yml
+```
+
+## Step 1: the database schema
+
+```sql title="db/migrations/001_init.sql"
+CREATE TABLE IF NOT EXISTS links (
+  code        TEXT PRIMARY KEY,
+  url         TEXT NOT NULL,
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS daily_clicks (
+  code   TEXT NOT NULL REFERENCES links(code),
+  day    DATE NOT NULL,
+  clicks BIGINT NOT NULL DEFAULT 0,
+  PRIMARY KEY (code, day)
+);
+```
+
+## Step 2: the services
+
+<CodeTabs>
+
+```javascript title="api/src/server.js (Node.js)"
+import Fastify from "fastify";
+import pg from "pg";
+import { createClient } from "redis";
+import { randomBytes } from "node:crypto";
+
+const app = Fastify({ logger: true });
+const db = new pg.Pool({ connectionString: process.env.DATABASE_URL, max: 10 });
+const redis = createClient({ url: process.env.REDIS_URL });
+await redis.connect();
+
+app.get("/healthz", async () => {
+  await db.query("SELECT 1");
+  await redis.ping();
+  return "ok";
+});
+
+app.post("/api/links", async (req, reply) => {
+  const { url } = req.body ?? {};
+  if (!/^https?:\/\//.test(url ?? "")) return reply.code(400).send({ error: "invalid url" });
+  const code = randomBytes(4).toString("base64url");
+  await db.query("INSERT INTO links(code, url) VALUES ($1, $2)", [code, url]);
+  return reply.code(201).send({ code, short: `${process.env.PUBLIC_URL}/${code}` });
+});
+
+app.get("/:code", async (req, reply) => {
+  const { code } = req.params;
+  let url = await redis.get(`link:${code}`);
+  if (!url) {
+    const { rows } = await db.query("SELECT url FROM links WHERE code = $1", [code]);
+    if (!rows.length) return reply.code(404).send({ error: "not found" });
+    url = rows[0].url;
+    await redis.set(`link:${code}`, url, { EX: 3600 });
+  }
+  await redis.lPush("clicks", JSON.stringify({ code, at: new Date().toISOString() }));
+  return reply.redirect(url, 302);
+});
+
+const close = async () => { await app.close(); await db.end(); await redis.quit(); process.exit(0); };
+process.on("SIGTERM", close);
+process.on("SIGINT", close);
+await app.listen({ host: "0.0.0.0", port: 3000 });
+```
+
+```python title="worker/worker.py (Python)"
+import json, os, signal, sys, time
+from collections import Counter
+
+import psycopg
+import redis
+
+r = redis.Redis.from_url(os.environ["REDIS_URL"])
+conn = psycopg.connect(os.environ["DATABASE_URL"], autocommit=False)
+running = True
+
+def stop(*_):
+    global running
+    running = False
+
+signal.signal(signal.SIGTERM, stop)
+signal.signal(signal.SIGINT, stop)
+
+UPSERT = """
+INSERT INTO daily_clicks(code, day, clicks) VALUES (%s, %s, %s)
+ON CONFLICT (code, day) DO UPDATE SET clicks = daily_clicks.clicks + EXCLUDED.clicks
+"""
+
+print("worker started", flush=True)
+while running:
+    item = r.brpop("clicks", timeout=2)          # block up to 2 s for the first event
+    if not item:
+        continue
+    batch = [item[1]] + [x for x in (r.rpop("clicks") for _ in range(499)) if x]
+    counts = Counter()
+    for raw in batch:
+        ev = json.loads(raw)
+        counts[(ev["code"], ev["at"][:10])] += 1
+    with conn.cursor() as cur:
+        cur.executemany(UPSERT, [(c, d, n) for (c, d), n in counts.items()])
+    conn.commit()
+    print(f"aggregated {len(batch)} clicks", flush=True)
+
+conn.close()
+sys.exit(0)
+```
+
+```go title="stats/main.go (Go)"
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+func main() {
+	ctx := context.Background()
+	pool, err := pgxpool.New(ctx, os.Getenv("DATABASE_URL"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		if err := pool.Ping(r.Context()); err != nil {
+			http.Error(w, err.Error(), 503)
+			return
+		}
+		w.Write([]byte("ok"))
+	})
+	mux.HandleFunc("GET /stats/{code}", func(w http.ResponseWriter, r *http.Request) {
+		rows, err := pool.Query(r.Context(),
+			`SELECT day::text, clicks FROM daily_clicks WHERE code = $1 ORDER BY day`, r.PathValue("code"))
+		if err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		defer rows.Close()
+		out := []map[string]any{}
+		for rows.Next() {
+			var day string
+			var clicks int64
+			rows.Scan(&day, &clicks)
+			out = append(out, map[string]any{"day": day, "clicks": clicks})
+		}
+		w.Header().Set("content-type", "application/json")
+		json.NewEncoder(w).Encode(out)
+	})
+	srv := &http.Server{Addr: ":8080", Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	go func() { log.Println("stats on :8080"); srv.ListenAndServe() }()
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, syscall.SIGTERM, os.Interrupt)
+	<-stop
+	c, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	srv.Shutdown(c)
+	pool.Close()
+}
+```
+
+</CodeTabs>
+
+## Step 3: production-grade Dockerfiles
+
+<CodeTabs>
+
+```dockerfile title="api/Dockerfile"
+# syntax=docker/dockerfile:1
+FROM node:22-slim AS deps
+WORKDIR /app
+COPY package.json package-lock.json ./
+RUN --mount=type=cache,target=/root/.npm npm ci --omit=dev
+
+FROM node:22-slim
+ENV NODE_ENV=production
+WORKDIR /app
+COPY --from=deps /app/node_modules ./node_modules
+COPY src ./src
+COPY package.json ./
+USER node
+EXPOSE 3000
+HEALTHCHECK --interval=10s --timeout=3s --retries=3 \
+  CMD node -e "fetch('http://127.0.0.1:3000/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+CMD ["node", "src/server.js"]
+```
+
+```dockerfile title="worker/Dockerfile"
+# syntax=docker/dockerfile:1
+FROM python:3.13-slim
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+WORKDIR /app
+COPY requirements.txt .
+RUN --mount=type=cache,target=/root/.cache/pip pip install -r requirements.txt
+COPY worker.py .
+RUN useradd --system --uid 10001 worker
+USER worker
+CMD ["python", "worker.py"]
+```
+
+```dockerfile title="stats/Dockerfile"
+# syntax=docker/dockerfile:1
+FROM golang:1.23 AS build
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN --mount=type=cache,target=/go/pkg/mod go mod download
+COPY . .
+ARG TARGETOS TARGETARCH
+RUN --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags="-s -w" -o /out/stats .
+
+FROM gcr.io/distroless/static-debian12:nonroot
+COPY --from=build /out/stats /stats
+EXPOSE 8080
+ENTRYPOINT ["/stats"]
+```
+
+</CodeTabs>
+
+Notice the shared techniques: dependency layers before source, BuildKit cache mounts, non-root users, exec-form commands, and a minimal runtime image for the compiled service. `TARGETOS`/`TARGETARCH` let the Go build cross-compile natively for each platform instead of emulating.
+
+## Step 4: the reverse proxy
+
+```nginx title="nginx/nginx.conf"
+events {}
+http {
+  upstream api   { server api:3000; }
+  upstream stats { server stats:8080; }
+
+  server {
+    listen 80;
+    location /stats/ { proxy_pass http://stats; }
+    location /api/   { proxy_pass http://api; }
+    location /       { proxy_pass http://api; }
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+  }
+}
+```
+
+`api` and `stats` resolve through Docker's embedded DNS on the Compose network, so service names are hostnames.
+
+## Step 5: Compose
+
+```yaml title="compose.yaml"
+name: linkshort
+
+services:
+  postgres:
+    image: postgres:17.2
+    environment:
+      POSTGRES_DB: linkshort
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_password
+    secrets: [db_password]
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./db/migrations:/docker-entrypoint-initdb.d:ro    # runs on first start only
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U app -d linkshort"]
+      interval: 5s
+      retries: 10
+    networks: [backend]
+
+  redis:
+    image: redis:7.4-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes: [redisdata:/data]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+    networks: [backend]
+
+  api:
+    build: ./api
+    image: ghcr.io/acme/linkshort-api:${TAG:-dev}
+    environment:
+      DATABASE_URL: postgres://app:${DB_PASSWORD}@postgres:5432/linkshort
+      REDIS_URL: redis://redis:6379
+      PUBLIC_URL: ${PUBLIC_URL:-http://localhost:8080}
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    networks: [frontend, backend]
+
+  worker:
+    build: ./worker
+    image: ghcr.io/acme/linkshort-worker:${TAG:-dev}
+    environment:
+      DATABASE_URL: postgresql://app:${DB_PASSWORD}@postgres:5432/linkshort
+      REDIS_URL: redis://redis:6379
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    networks: [backend]
+
+  stats:
+    build: ./stats
+    image: ghcr.io/acme/linkshort-stats:${TAG:-dev}
+    environment:
+      DATABASE_URL: postgres://app:${DB_PASSWORD}@postgres:5432/linkshort
+    depends_on:
+      postgres: { condition: service_healthy }
+    networks: [frontend, backend]
+
+  nginx:
+    image: nginx:1.27-alpine
+    volumes: [./nginx/nginx.conf:/etc/nginx/nginx.conf:ro]
+    ports: ["8080:80"]
+    depends_on: [api, stats]
+    networks: [frontend]
+
+networks:
+  frontend: {}
+  backend: {}          # postgres and redis are unreachable from nginx
+
+volumes:
+  pgdata: {}
+  redisdata: {}
+
+secrets:
+  db_password:
+    file: ./secrets/db_password.txt
+```
+
+```bash
+mkdir -p secrets && printf 'devpassword' > secrets/db_password.txt
+echo "DB_PASSWORD=devpassword" > .env
+docker compose up -d --build
+docker compose ps                     # every service healthy?
+curl -s -XPOST localhost:8080/api/links -H 'content-type: application/json' -d '{"url":"https://example.com"}'
+curl -si localhost:8080/<code>        # 302 to example.com
+curl -s localhost:8080/stats/<code>   # [{"day":"2026-12-17","clicks":1}]
+docker compose logs -f worker
+```
+
+Design points:
+
+- **Two networks**: nginx sits only on `frontend`; databases only on `backend`. Only nginx publishes a port.
+- **`depends_on` with `service_healthy`** waits for real readiness, not just "container started".
+- **Secrets as files** (`/run/secrets/…`) instead of environment variables for the database's own password. (The connection strings still use an env var here for simplicity; in production, read the secret file in the app.)
+- **Named volumes** keep data across `docker compose down` (`down -v` deletes them).
+
+## Step 6: a pleasant development loop
+
+```yaml title="compose.override.yaml"
+services:
+  api:
+    command: ["node", "--watch", "src/server.js"]
+    develop:
+      watch:
+        - action: sync           # copy changed files into the container
+          path: ./api/src
+          target: /app/src
+        - action: rebuild        # rebuild the image when dependencies change
+          path: ./api/package.json
+  stats:
+    develop:
+      watch:
+        - action: rebuild
+          path: ./stats
+  postgres:
+    ports: ["5432:5432"]         # reach the DB from your IDE in development only
+  adminer:
+    image: adminer
+    ports: ["8081:8080"]
+    profiles: [tools]            # only started with --profile tools
+    networks: [backend]
+```
+
+```bash
+docker compose watch                         # live sync and rebuilds
+docker compose --profile tools up -d adminer # optional tools on demand
+docker compose exec postgres psql -U app linkshort
+docker compose run --rm worker python -c "print('one-off task')"
+```
+
+## Step 7: production overrides
+
+```yaml title="compose.prod.yaml"
+services:
+  api:
+    build: !reset null          # use the pushed image, never build on the server
+    restart: unless-stopped
+    deploy:
+      replicas: 2
+      resources:
+        limits: { cpus: "1.0", memory: 512M }
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "5" }
+  worker:
+    build: !reset null
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits: { cpus: "0.5", memory: 256M }
+    read_only: true
+    cap_drop: [ALL]
+  stats:
+    build: !reset null
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+  postgres:
+    restart: unless-stopped
+  redis:
+    restart: unless-stopped
+  nginx:
+    restart: unless-stopped
+```
+
+```bash
+TAG=1.0.0 docker compose -f compose.yaml -f compose.prod.yaml pull
+TAG=1.0.0 docker compose -f compose.yaml -f compose.prod.yaml up -d
+```
+
+Hardening applied: restart policies, CPU and memory limits, read-only root filesystems, all Linux capabilities dropped, no privilege escalation, rotated logs. For a single server this is a solid setup; beyond one host, move to Kubernetes ([Kubernetes Hands-On Project](/containers/kubernetes-hands-on-project)).
+
+## Step 8: check the images
+
+```bash
+docker images 'ghcr.io/acme/linkshort-*'            # sizes
+trivy image --severity HIGH,CRITICAL ghcr.io/acme/linkshort-api:dev
+docker scout cves ghcr.io/acme/linkshort-worker:dev
+docker run --rm --entrypoint id ghcr.io/acme/linkshort-api:dev     # not root
+dive ghcr.io/acme/linkshort-api:dev                                 # explore layers for waste
+```
+
+## Step 9: build and publish from CI
+
+```yaml title=".github/workflows/images.yml"
+name: images
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+
+permissions:
+  contents: read
+  packages: write          # push to ghcr.io with GITHUB_TOKEN
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        service: [api, worker, stats]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/linkshort-${{ matrix.service }}
+          tags: |
+            type=sha,prefix=sha-
+            type=semver,pattern={{version}}
+            type=raw,value=main,enable={{is_default_branch}}
+      - uses: docker/build-push-action@v6
+        with:
+          context: ./${{ matrix.service }}
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=${{ matrix.service }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.service }}
+          provenance: true
+          sbom: true
+      - uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ghcr.io/${{ github.repository_owner }}/linkshort-${{ matrix.service }}:sha-${{ github.sha }}
+          severity: CRITICAL,HIGH
+          exit-code: "1"
+```
+
+Every push to `main` produces images tagged with the commit SHA (and `main`); a Git tag `v1.2.0` adds `1.2.0`. Images are multi-platform, cached between runs, carry an SBOM and provenance attestation, and the build fails on critical vulnerabilities ([Supply Chain Security](/cicd-tools/software-supply-chain-security)).
+
+## Extensions
+
+- Add an integration test job that runs `docker compose up -d --wait` and calls the endpoints.
+- Replace the Redis list with a proper queue or Kafka topic ([Messaging track](/messaging/messaging-fundamentals)).
+- Add Prometheus and Grafana containers and expose metrics from each service.
+- Deploy the same images to Kubernetes with the manifests from the Kubernetes project.
+
+<KeyPoints>
+- One `compose.yaml` describes the whole system; overrides add development tools or production hardening.
+- Health checks plus `depends_on: condition: service_healthy` give a reliable start order.
+- Split networks so only the proxy is exposed; databases stay on an internal network.
+- Production containers: pinned images, restart policies, limits, read-only filesystems, dropped capabilities, log rotation.
+- CI builds multi-platform images with cache, SBOM and provenance, tags them by SHA and version, and scans them.
+</KeyPoints>
+
+<Interview>
+<QA q="How do you make sure the API container starts only after PostgreSQL is ready?" level="easy">
+Give the database service a healthcheck (`pg_isready`) and declare `depends_on: postgres: condition: service_healthy` on the API. Plain `depends_on` only orders container start, not readiness. The application should still retry connections, because databases can restart later too.
+</QA>
+<QA q="What would you change in a Compose file before running it in production?" level="medium">
+Use pinned, pre-built images instead of `build`, add restart policies, resource limits and log rotation, run read-only with dropped capabilities and no-new-privileges, keep secrets in files or a secret manager, publish only the proxy's port, keep databases on an internal network with backups, and remove development conveniences like source bind mounts and exposed database ports.
+</QA>
+</Interview>

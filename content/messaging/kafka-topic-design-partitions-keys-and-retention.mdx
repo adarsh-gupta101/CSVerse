@@ -1,0 +1,412 @@
+---
+title: "Kafka Topic Design: Partitions, Keys, Ordering and Retention"
+description: "How to design Kafka topics that last: naming conventions, one event type per topic vs several, choosing keys for ordering and balance, hot partitions and key salting, how many partitions (throughput math, consumer parallelism, broker limits), why adding partitions breaks key ordering, replication settings, time and size retention, log compaction with tombstones and its settings, message size limits and claim checks, topics as code with Terraform and Strimzi, and tombstones and compacted tables in Node.js, Spring Boot, Go and Python."
+difficulty: intermediate
+tags: [kafka, topic design, partitions, keys, ordering, hot partition, retention, log compaction, tombstone, naming conventions, terraform]
+---
+
+Topic design decisions are expensive to undo. Partition counts cannot be reduced, increasing them reshuffles keys, a bad key creates permanent hot spots, and a topic shared by twenty services is hard to change. Spend an hour on design up front; this lesson is the checklist.
+
+## Naming topics
+
+Pick one convention and enforce it (in review or with a policy tool). A common pattern:
+
+```text
+<domain>.<entity-or-event>.<version>       orders.order-placed.v1
+<env>.<domain>.<dataset>                   prod.payments.transactions
+<source-system>.<schema>.<table>           pg-orders.public.orders   (CDC topics)
+<app>.<purpose>                            invoicer.retry-1, invoicer.dlt
+```
+
+Guidelines:
+
+- Lowercase, dots or hyphens, no spaces. Avoid mixing `.` and `_`: Kafka metric names collide on them.
+- Include a **version** for public topics so a breaking change can go to `.v2` while `.v1` drains.
+- Name after the business fact (`order-placed`), not the producing service (`checkout-service-events`): producers change, facts do not.
+- Prefix internal and retry topics with the owning application, and use prefix ACLs (`orders.*`) to grant teams their namespace.
+- Do not put the environment in the name if each environment has its own cluster.
+
+## How many event types per topic?
+
+| Approach | Pros | Cons |
+|---|---|---|
+| **One event type per topic** (`order-placed`, `order-shipped`) | Simple schemas, consumers subscribe to exactly what they need | **No ordering across types**: an `OrderShipped` can be read before `OrderPlaced` for the same order |
+| **One topic per entity/aggregate** with several event types (`orders` carries Placed, Paid, Shipped, Cancelled) | Per-entity order across all its events, natural for event sourcing and state machines | Consumers must filter types; needs schema support for unions (Schema Registry `RecordNameStrategy` or Avro/Protobuf unions) |
+| **One giant topic for everything** | Nothing to set up | Every consumer reads everything; impossible to secure, version or tune separately |
+
+Rule of thumb: **events whose relative order matters for the same entity belong in the same topic, keyed by that entity.** Unrelated facts go in separate topics.
+
+## Choosing the key
+
+The key decides **ordering** (same key, same partition, in order) and **load distribution** (keys spread across partitions).
+
+| Use case | Key |
+|---|---|
+| Order lifecycle events | `orderId` |
+| Account balance updates | `accountId` |
+| Per-user activity where cross-user order is irrelevant | `userId` |
+| Database CDC | Primary key (Debezium does this by default) |
+| Logs and metrics with no ordering needs | No key (sticky partitioning spreads evenly) |
+| Multi-tenant SaaS events | `tenantId:entityId`, rarely just `tenantId` (see hot keys) |
+
+Ask two questions: *Which records must be processed in order relative to each other?* Their common attribute is the key. *Is any single key value a large share of traffic?* If so, you have a hot key.
+
+### Hot partitions
+
+If one key value carries much of the traffic (one huge customer, a `null` or `"unknown"` default, a celebrity's user ID), its partition and the consumer that owns it become the bottleneck while others idle.
+
+Mitigations:
+
+- **Use a finer-grained key**: `tenantId:orderId` instead of `tenantId`, when only per-order ordering is needed.
+- **Salt the key**: `bigTenant#0 ... bigTenant#7` spread over 8 partitions, giving up strict ordering for that tenant (or keep per-sub-entity ordering by choosing the salt from a sub-entity ID).
+- **Dedicated topic or custom partitioner** for the outlier (see [custom partitioners](/messaging/kafka-producers-in-depth#a-custom-partitioner)).
+- **Never default a missing key to a constant.** Use `null` (sticky spreading) when there is no key.
+
+Detect skew by comparing per-partition `BytesInPerSec` or log-end offsets: `kafka-log-dirs.sh --describe` shows per-partition size.
+
+## How many partitions?
+
+Partitions are the unit of parallelism, but each also costs file handles, memory, replication traffic, leader elections during failover and end-to-end latency. Choose deliberately.
+
+**1. Throughput.** Measure what one partition can do in your environment for producers (`P`, often 10–50 MB/s) and what one consumer instance can process (`C`). For a target throughput `T`:
+
+```text
+partitions ≥ max(T / P, T / C)
+```
+
+The consumer side usually dominates: if one consumer processes 2 000 records/s (because each record does a DB write) and you need 30 000/s at peak, you need at least 15 partitions.
+
+**2. Consumer parallelism.** Partitions cap the number of active consumers per group. Plan for 2–3 years of growth, because increasing later remaps keys.
+
+**3. Headroom.** Round up to a number with many divisors (6, 12, 24, 48) so consumers balance evenly at different scales.
+
+**4. Limits.** Per broker, aim for no more than about 4 000 partition replicas (KRaft allows more, but recovery and rebalancing get slower). Cluster-wide, KRaft supports millions, but managed services enforce per-broker partition limits by instance size. Lots of tiny topics with 50 partitions each is a common way to run out.
+
+| Topic type | Typical partitions |
+|---|---|
+| Low-volume business events (< 1 MB/s) | 3–6 |
+| Core domain events | 12–48 |
+| High-volume clickstream, logs, CDC of big tables | 48–200+ |
+| Compacted reference data | 1–12 (small) |
+
+### Why adding partitions is dangerous
+
+`kafka-topics --alter --partitions` works instantly, but the key-to-partition mapping is `hash(key) % numPartitions`. After going from 12 to 24, most keys map to a different partition. Old records for `order-42` remain in partition 5 while new ones go to partition 17, and two consumers may now process that order's events concurrently and out of order. Compacted topics also end up with stale values in the old partition.
+
+Safe options: over-provision from the start; or create a new topic with more partitions, dual-write or mirror with a re-keying job, migrate consumers, and retire the old topic. For keyless topics, adding partitions is harmless.
+
+## Replication settings per topic
+
+| Setting | Recommendation |
+|---|---|
+| `replication.factor` | 3 for anything important (RF 2 cannot tolerate a failure during maintenance) |
+| `min.insync.replicas` | 2 with RF 3 |
+| `unclean.leader.election.enable` | false (the default) |
+| Rack awareness | `broker.rack` set on every broker so replicas span AZs |
+
+## Retention
+
+Retention decides how long data stays, and therefore how far back consumers can replay and how much disk you need.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `cleanup.policy` | `delete` | `delete`, `compact`, or `compact,delete` |
+| `retention.ms` | 7 days | Delete segments whose newest record is older. `-1` = forever |
+| `retention.bytes` | -1 (unlimited) | Per-partition size cap |
+| `segment.bytes` | 1 GB | Segment size; only closed segments can be deleted or compacted |
+| `segment.ms` | 7 days | Roll a segment after this time even if it is not full |
+| `local.retention.ms` / `local.retention.bytes` | -2 (same as total) | With tiered storage: how much stays on broker disks |
+
+Retention removes whole closed segments, so data can live up to `retention.ms + segment.ms` (or until the segment fills). On a low-volume topic with 1 GB segments, "1 day" retention might keep data for a week. Lower `segment.ms` on such topics if retention must be precise (for example for GDPR).
+
+Choosing retention: at least long enough to survive your worst realistic consumer outage plus time to fix it (3–7 days is common), longer for topics used to bootstrap new services or re-run pipelines (30–90 days, or forever with tiered storage). Disk needed is about `write rate × retention × replication factor`, plus 30–40 % headroom.
+
+## Log compaction
+
+With `cleanup.policy=compact`, Kafka keeps **at least the latest record for every key** and eventually removes older ones. A compacted topic is a durable, replayable **table**: reading it from the start gives you the current value of every key.
+
+```text
+before compaction:  k1=A  k2=B  k1=C  k3=D  k2=E  k1=null
+after compaction:                      k3=D  k2=E  k1=null   (tombstone, removed later)
+```
+
+- A **tombstone** (a record with the key and a `null` value) deletes a key. Tombstones are kept for `delete.retention.ms` (1 day) so consumers that are catching up see the deletion, then removed.
+- Compaction runs in background cleaner threads on closed segments, so the active segment always contains duplicates. Consumers must handle seeing several values per key.
+- Offsets are preserved; compaction leaves gaps in offset sequences.
+- **Order per key is preserved**, so the last value read for a key is its current value.
+
+Uses: Kafka's own `__consumer_offsets`, Kafka Streams changelog topics and KTables, CDC topics that represent current table state, configuration and reference data (product catalogue, feature flags, user profiles), and the Connect configuration topics.
+
+| Compaction setting | Default | Meaning |
+|---|---|---|
+| `min.cleanable.dirty.ratio` | 0.5 | Compact when at least half the log is uncompacted |
+| `min.compaction.lag.ms` | 0 | Minimum age before a record may be compacted away (guarantees consumers see recent intermediate values) |
+| `max.compaction.lag.ms` | infinite | Force compaction of records older than this (useful for GDPR deletes via tombstones) |
+| `delete.retention.ms` | 1 day | How long tombstones survive |
+| `cleanup.policy=compact,delete` | | Compact, and also delete anything older than `retention.ms` (a table with a time limit) |
+
+### Compacted topic in practice
+
+Create a compacted `customer-profiles` topic, upsert profiles, delete one with a tombstone, and rebuild the table by reading from the beginning.
+
+<CodeTabs>
+
+```javascript title="Node.js (kafkajs)"
+const { Kafka } = require("kafkajs");
+const kafka = new Kafka({ clientId: "profiles", brokers: ["localhost:19092"] });
+
+async function main() {
+  const admin = kafka.admin();
+  await admin.connect();
+  await admin.createTopics({ topics: [{
+    topic: "customer-profiles", numPartitions: 6, replicationFactor: 3,
+    configEntries: [
+      { name: "cleanup.policy", value: "compact" },
+      { name: "min.compaction.lag.ms", value: "60000" },
+      { name: "segment.ms", value: "3600000" },
+    ],
+  }] });
+  await admin.disconnect();
+
+  const producer = kafka.producer({ idempotent: true });
+  await producer.connect();
+  await producer.send({ topic: "customer-profiles", messages: [
+    { key: "c-1", value: JSON.stringify({ name: "Ana", tier: "gold" }) },
+    { key: "c-2", value: JSON.stringify({ name: "Bo", tier: "silver" }) },
+    { key: "c-1", value: JSON.stringify({ name: "Ana", tier: "platinum" }) }, // update
+    { key: "c-2", value: null },                                            // tombstone: delete c-2
+  ] });
+  await producer.disconnect();
+
+  // rebuild the table: read everything, last write per key wins
+  const table = new Map();
+  const consumer = kafka.consumer({ groupId: `profiles-loader-${Date.now()}` });
+  await consumer.connect();
+  await consumer.subscribe({ topic: "customer-profiles", fromBeginning: true });
+  await consumer.run({ eachMessage: async ({ message }) => {
+    const k = message.key.toString();
+    if (message.value === null) table.delete(k);
+    else table.set(k, JSON.parse(message.value.toString()));
+    console.log([...table.entries()]);
+  } });
+}
+main().catch(console.error);
+```
+
+```java title="Spring Boot"
+@Configuration
+class ProfileTopics {
+  @Bean
+  NewTopic customerProfiles() {
+    return TopicBuilder.name("customer-profiles").partitions(6).replicas(3).compact()
+        .config(TopicConfig.MIN_COMPACTION_LAG_MS_CONFIG, "60000")
+        .config(TopicConfig.SEGMENT_MS_CONFIG, "3600000")
+        .build();
+  }
+}
+
+@Service
+@RequiredArgsConstructor
+class ProfilePublisher {
+  private final KafkaTemplate<String, CustomerProfile> kafka;
+  void upsert(String id, CustomerProfile p) { kafka.send("customer-profiles", id, p); }
+  void delete(String id) { kafka.send("customer-profiles", id, null); }   // tombstone
+}
+
+// Rebuild an in-memory table on startup. A null payload (tombstone) needs @Payload(required = false).
+@Component
+class ProfileCache {
+  private final Map<String, CustomerProfile> table = new ConcurrentHashMap<>();
+
+  @KafkaListener(topics = "customer-profiles",
+      groupId = "#{T(java.util.UUID).randomUUID().toString()}",   // fresh group: always read all
+      properties = "auto.offset.reset=earliest")
+  void on(@Header(KafkaHeaders.RECEIVED_KEY) String key,
+          @Payload(required = false) CustomerProfile profile) {
+    if (profile == null) table.remove(key); else table.put(key, profile);
+  }
+  Optional<CustomerProfile> get(String id) { return Optional.ofNullable(table.get(id)); }
+}
+// For a fully managed, queryable table, use a Kafka Streams GlobalKTable instead.
+```
+
+```go title="Go (franz-go)"
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+
+	"github.com/twmb/franz-go/pkg/kadm"
+	"github.com/twmb/franz-go/pkg/kgo"
+)
+
+func s(v string) *string { return &v }
+
+func main() {
+	ctx := context.Background()
+	cl, _ := kgo.NewClient(kgo.SeedBrokers("localhost:19092"))
+	defer cl.Close()
+
+	adm := kadm.NewClient(cl)
+	adm.CreateTopics(ctx, 6, 3, map[string]*string{
+		"cleanup.policy":        s("compact"),
+		"min.compaction.lag.ms": s("60000"),
+	}, "customer-profiles")
+
+	put := func(k string, v any) {
+		var b []byte
+		if v != nil {
+			b, _ = json.Marshal(v)
+		} // nil Value = tombstone
+		cl.ProduceSync(ctx, &kgo.Record{Topic: "customer-profiles", Key: []byte(k), Value: b})
+	}
+	put("c-1", map[string]string{"name": "Ana", "tier": "gold"})
+	put("c-2", map[string]string{"name": "Bo", "tier": "silver"})
+	put("c-1", map[string]string{"name": "Ana", "tier": "platinum"})
+	put("c-2", nil)
+
+	// read the whole topic without a group (direct partition consumption)
+	reader, _ := kgo.NewClient(
+		kgo.SeedBrokers("localhost:19092"),
+		kgo.ConsumeTopics("customer-profiles"),
+		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
+	)
+	defer reader.Close()
+	table := map[string]json.RawMessage{}
+	for i := 0; i < 3; i++ { // a few polls for the demo
+		reader.PollFetches(ctx).EachRecord(func(r *kgo.Record) {
+			if r.Value == nil {
+				delete(table, string(r.Key))
+			} else {
+				table[string(r.Key)] = r.Value
+			}
+		})
+	}
+	fmt.Println(len(table), "live keys")
+}
+```
+
+```python title="Python (confluent-kafka)"
+import json, uuid
+from confluent_kafka import Producer, Consumer
+from confluent_kafka.admin import AdminClient, NewTopic
+
+admin = AdminClient({"bootstrap.servers": "localhost:19092"})
+admin.create_topics([NewTopic("customer-profiles", 6, 3, config={
+    "cleanup.policy": "compact", "min.compaction.lag.ms": "60000", "segment.ms": "3600000"})])
+
+p = Producer({"bootstrap.servers": "localhost:19092", "enable.idempotence": True})
+p.produce("customer-profiles", key="c-1", value=json.dumps({"name": "Ana", "tier": "gold"}))
+p.produce("customer-profiles", key="c-2", value=json.dumps({"name": "Bo", "tier": "silver"}))
+p.produce("customer-profiles", key="c-1", value=json.dumps({"name": "Ana", "tier": "platinum"}))
+p.produce("customer-profiles", key="c-2", value=None)     # tombstone
+p.flush()
+
+c = Consumer({"bootstrap.servers": "localhost:19092", "group.id": f"loader-{uuid.uuid4()}",
+              "auto.offset.reset": "earliest", "enable.partition.eof": True})
+c.subscribe(["customer-profiles"])
+table, eof = {}, set()
+while len(eof) < 6:            # stop once every partition reached its end
+    m = c.poll(1.0)
+    if m is None:
+        continue
+    if m.error():
+        eof.add(m.partition())
+        continue
+    k = m.key().decode()
+    if m.value() is None:
+        table.pop(k, None)
+    else:
+        table[k] = json.loads(m.value())
+c.close()
+print(table)   # {'c-1': {'name': 'Ana', 'tier': 'platinum'}}
+```
+
+</CodeTabs>
+
+<Callout type="warning" title="Compaction is not a database">
+A compacted topic gives the latest value per key, eventually. It has no secondary indexes, no point queries (you must read the whole topic or materialize it into a store), and compaction lag means old values linger. Materialize it into a local store (RocksDB via Kafka Streams, Redis, a database) for lookups.
+</Callout>
+
+## Message size
+
+The default maximum record batch is about 1 MB (`message.max.bytes` on the broker, `max.message.bytes` per topic, `max.request.size` on producers, and fetch sizes on consumers must all agree). Large messages hurt: they occupy page cache, slow replication, block small messages behind them and can exceed consumer fetch limits.
+
+- Keep events small: IDs and changed fields, not entire documents with embedded images.
+- For large payloads, use the **claim-check pattern**: upload the payload to S3, GCS or Blob storage and send the object URL, size and checksum in the event.
+- Compression helps JSON a lot; it does not help already-compressed media.
+- If you must raise limits (say to 5–10 MB for a specific topic), change the topic, producer and consumer fetch settings together and test replication behaviour.
+
+## Topics as code
+
+Manage topics like any other infrastructure: declared, reviewed and applied by a pipeline. Disable `auto.create.topics.enable` so typos do not create topics.
+
+```hcl title="Terraform (Mongey/kafka provider)"
+resource "kafka_topic" "orders" {
+  name               = "orders.order-placed.v1"
+  partitions         = 24
+  replication_factor = 3
+  config = {
+    "cleanup.policy"      = "delete"
+    "retention.ms"        = "604800000"
+    "min.insync.replicas" = "2"
+    "compression.type"    = "producer"
+  }
+}
+```
+
+```yaml title="Strimzi KafkaTopic"
+apiVersion: kafka.strimzi.io/v1beta2
+kind: KafkaTopic
+metadata:
+  name: orders.order-placed.v1
+  labels:
+    strimzi.io/cluster: prod
+spec:
+  partitions: 24
+  replicas: 3
+  config:
+    retention.ms: 604800000
+    min.insync.replicas: 2
+```
+
+Confluent Cloud has its own Terraform provider (`confluent_kafka_topic`), and AWS MSK topics can be managed with the same Kafka provider. Pair topic definitions with ACLs and Schema Registry subjects in the same repository so a new event stream is one reviewed pull request.
+
+## Topic design checklist
+
+- [ ] Name follows the convention and includes a version for shared topics.
+- [ ] Events that must be ordered together share a topic and a key.
+- [ ] Key chosen for per-entity ordering; hot-key risk assessed.
+- [ ] Partition count covers peak consumer parallelism for 2–3 years; divisible count.
+- [ ] RF 3, `min.insync.replicas` 2, rack awareness on.
+- [ ] Retention covers worst-case outage plus replay needs; disk sized.
+- [ ] Compaction for table-like data, with tombstone handling in consumers.
+- [ ] Message size well below 1 MB; claim check for large payloads.
+- [ ] Schema registered with a compatibility mode ([Schema Registry](/messaging/schema-registry-avro-protobuf-and-evolution)).
+- [ ] Owner, ACLs and documentation (what the events mean, who consumes them) recorded with the topic definition.
+
+<KeyPoints>
+- Put events that need relative ordering for one entity in the same topic, keyed by that entity.
+- The key controls both ordering and load; avoid hot keys and never default missing keys to a constant.
+- Size partitions from consumer throughput and future parallelism; adding partitions later remaps keys and breaks per-key order.
+- Retention deletes whole closed segments; size disk as rate × retention × RF plus headroom.
+- Compaction keeps the latest value per key; tombstones delete; materialize compacted topics for lookups.
+- Keep messages small, use claim checks for big payloads, and manage topics as code.
+</KeyPoints>
+
+<Interview>
+<QA q="How do you choose the number of partitions for a topic?" level="medium">
+Estimate peak throughput and divide by measured per-partition producer throughput and per-consumer processing throughput, taking the larger; add headroom for 2–3 years of growth because increasing partitions later remaps keys; pick a count with many divisors so consumers balance; and stay within per-broker partition limits, since each partition costs memory, file handles, replication and failover time.
+</QA>
+<QA q="What happens to ordering when you add partitions to a keyed topic?" level="medium">
+The partition for a key is hash(key) mod partition count, so most keys move to a different partition. Older events for a key remain in the old partition and new ones go to the new partition, and two consumers may process them concurrently, out of order. Compacted topics end up with stale values in old partitions. Avoid it by over-provisioning, or migrate to a new topic with a re-keying job.
+</QA>
+<QA q="What is log compaction and when would you use it?" level="medium">
+A cleanup policy that keeps at least the latest record per key and removes older ones, with null-value tombstones deleting keys. It turns a topic into a durable, replayable table of current state. It is used for consumer offsets, Kafka Streams changelogs, CDC current-state topics and reference data such as product catalogues or configuration that services load on startup.
+</QA>
+<QA q="One partition has 10x the traffic of the others. What do you do?" level="medium">
+It is a hot key. Find it by sampling keys on that partition. Then use a finer-grained key if ordering only matters at a lower level, salt the key across several partitions if strict ordering for that key can be relaxed or kept per sub-entity, or route that key to a dedicated topic or partitions with a custom partitioner. Also check for constant default keys such as empty strings or "unknown".
+</QA>
+</Interview>

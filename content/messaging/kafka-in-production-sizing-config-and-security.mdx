@@ -1,0 +1,401 @@
+---
+title: "Kafka in Production: Sizing, Configuration, Security and Operations"
+description: "Running Kafka for real: capacity planning math, hardware and cloud instance choices, disks and JBOD, OS and JVM tuning, the broker and topic settings that matter, security (listeners, TLS, mTLS, SASL/SCRAM, OAUTHBEARER, AWS IAM, ACLs, quotas, encryption), multi-tenancy, rolling upgrades and ZooKeeper-to-KRaft migration, partition reassignment and Cruise Control, multi-region with MirrorMaker 2 and cluster linking, disaster recovery, a production checklist, and secure client configuration in Node.js, Spring Boot, Go and Python."
+difficulty: advanced
+tags: [kafka production, capacity planning, kafka security, sasl, scram, mtls, acls, quotas, mirrormaker 2, cruise control, kraft migration, kafka tuning]
+---
+
+A Kafka cluster that works on a laptop and a cluster that survives Black Friday, a disk failure, an AZ outage and an auditor are different things. This lesson is the production playbook: how big, how configured, how secured, how upgraded, and how recovered.
+
+## Capacity planning
+
+Start from the workload, not the hardware:
+
+| Input | Example |
+|---|---|
+| Peak write throughput (after compression) | 200 MB/s |
+| Average record size | 1 KB → 200 000 records/s |
+| Replication factor | 3 |
+| Number of consumer groups reading everything | 4 |
+| Retention | 7 days |
+| Headroom | 40 % (failures, rebalancing, growth) |
+
+**Disk**: `write rate × retention × RF ÷ (1 − headroom)`
+
+```text
+200 MB/s × 604 800 s × 3 ≈ 363 TB, ÷ 0.6 ≈ 605 TB of broker storage
+```
+
+That number is why **tiered storage** exists: keep 1 day locally (≈ 86 TB) and the rest in S3.
+
+**Network in** per cluster: `writes × RF` (leader receives once, followers replicate twice) = 600 MB/s. **Network out**: `writes × (RF − 1)` for replication + `writes × consumer groups` = 400 + 800 = 1 200 MB/s. Consumers reading from caught-up page cache cost network, not disk.
+
+**Brokers**: divide by what one broker can sustain at ~60 % utilization. With instances offering ~1.2 GB/s of network and fast disks, network out dominates here: 1 800 MB/s total ÷ (~700 MB/s usable per broker) ≈ 3, rounded up to at least 6 brokers across 3 AZs for failure tolerance and partition spread.
+
+**Partitions**: from consumer parallelism and throughput per partition (see [topic design](/messaging/kafka-topic-design-partitions-keys-and-retention#how-many-partitions)), keeping per-broker replica counts below a few thousand.
+
+Validate with `kafka-producer-perf-test` and `kafka-consumer-perf-test` (or the OpenMessaging Benchmark) on the real instance type before committing.
+
+## Hardware and cloud instances
+
+| Resource | Guidance |
+|---|---|
+| **Disk** | Throughput matters more than IOPS. Local NVMe (i4i, i3en, Lsv3) for the best performance; network volumes (gp3 with provisioned throughput, Premium SSD v2, pd-balanced/hyperdisk) for easy replacement. XFS, mounted `noatime`. Several disks per broker as JBOD (`log.dirs=/data1,/data2`) instead of RAID; Kafka replication is the redundancy |
+| **Memory** | 32–64 GB+: a 6–8 GB JVM heap and the rest for the page cache, so consumers read recent data from memory |
+| **CPU** | 8–16+ cores; TLS, compression (when brokers recompress) and many partitions use CPU |
+| **Network** | Often the real bottleneck in cloud; check the instance's sustained (not burst) bandwidth |
+| **Controllers** (KRaft) | 3 (or 5) small dedicated nodes: 4 cores, 8–16 GB, fast disk for the metadata log |
+
+Cross-AZ data transfer is often the largest line on a cloud Kafka bill: replication (RF − 1 copies) and consumers in other AZs. Follower fetching with `client.rack`, compression and tiered storage reduce it.
+
+## OS and JVM tuning
+
+```bash
+# /etc/sysctl.d/99-kafka.conf
+vm.swappiness = 1                 # keep the page cache, avoid swapping the JVM
+vm.dirty_background_ratio = 5
+vm.dirty_ratio = 60
+vm.max_map_count = 262144         # each segment index is mmapped
+net.core.wmem_max = 2097152
+net.core.rmem_max = 2097152
+net.ipv4.tcp_wmem = 4096 65536 2097152
+net.ipv4.tcp_rmem = 4096 65536 2097152
+
+# /etc/security/limits.d/kafka.conf
+kafka  -  nofile  128000           # one handle per segment file and per connection
+```
+
+```bash
+# JVM: G1, modest heap, no huge heaps
+KAFKA_HEAP_OPTS="-Xms6g -Xmx6g"
+KAFKA_JVM_PERFORMANCE_OPTS="-XX:+UseG1GC -XX:MaxGCPauseMillis=20 -XX:InitiatingHeapOccupancyPercent=35 -XX:+ExplicitGCInvokesConcurrent"
+```
+
+Kafka 4.x requires Java 17 for brokers (Java 11 for clients). Keep GC pauses well below the controller session timeout.
+
+## Broker configuration that matters
+
+| Setting | Recommended | Why |
+|---|---|---|
+| `default.replication.factor` | 3 | Durable defaults for new topics |
+| `min.insync.replicas` | 2 | With acks=all, every write on ≥ 2 brokers |
+| `unclean.leader.election.enable` | false | Never trade data for availability silently |
+| `auto.create.topics.enable` | false | Topics are created deliberately, as code |
+| `broker.rack` | AZ name | Rack-aware replica placement |
+| `num.partitions` | 6–12 | Default for topics created without a count |
+| `offsets.topic.replication.factor`, `transaction.state.log.replication.factor` | 3 | Internal topics must be as durable as data |
+| `transaction.state.log.min.isr` | 2 | |
+| `num.network.threads` / `num.io.threads` | 8 / 16+ (scale with cores and disks) | Request handling capacity |
+| `num.replica.fetchers` | 2–4 | Replication parallelism |
+| `log.retention.hours` | 168 | Explicit default |
+| `log.segment.bytes` | 1 GB | |
+| `message.max.bytes` | 1 MB (raise only per topic) | |
+| `replica.lag.time.max.ms` | 30 000 | ISR eviction threshold |
+| `group.initial.rebalance.delay.ms` | 3 000 | Lets groups form before the first rebalance |
+| `auto.leader.rebalance.enable` | true | Restore preferred leaders |
+| `replica.selector.class` | `RackAwareReplicaSelector` | Enables follower fetching |
+| `delete.topic.enable` | true, but restrict with ACLs | |
+
+## Security
+
+A default Kafka install has no authentication, no encryption and no authorization: anyone who can reach port 9092 can read, write and delete everything. Production needs all three.
+
+### Listeners
+
+Separate listeners per purpose so each can have its own security:
+
+```properties
+listeners=INTERNAL://:9092,CLIENTS://:9094,CONTROLLER://:9093
+advertised.listeners=INTERNAL://b1.kafka.internal:9092,CLIENTS://b1.kafka.example.com:9094
+listener.security.protocol.map=INTERNAL:SSL,CLIENTS:SASL_SSL,CONTROLLER:SSL
+inter.broker.listener.name=INTERNAL
+controller.listener.names=CONTROLLER
+```
+
+### Encryption in transit (TLS)
+
+Every listener uses TLS (`SSL` or `SASL_SSL`). Brokers need a keystore with a certificate whose SANs cover their advertised hostnames; clients need a truststore (or the system CA bundle). Automate certificates (cert-manager or the operator on Kubernetes, ACM/Vault elsewhere) and rotate before expiry: an expired broker certificate takes the whole cluster offline at once.
+
+```properties
+ssl.keystore.type=PKCS12
+ssl.keystore.location=/etc/kafka/tls/broker.p12
+ssl.keystore.password=${file:/etc/kafka/secrets.properties:keystore.password}
+ssl.truststore.location=/etc/kafka/tls/truststore.p12
+ssl.endpoint.identification.algorithm=https
+ssl.enabled.protocols=TLSv1.3,TLSv1.2
+```
+
+TLS costs CPU and disables zero-copy; budget 20–40 % more broker CPU.
+
+### Authentication
+
+| Mechanism | How | Notes |
+|---|---|---|
+| **mTLS** (`ssl.client.auth=required`) | Client certificate; principal from the certificate DN | Strong; certificate lifecycle per client |
+| **SASL/SCRAM-SHA-512** | Username and salted password stored in KRaft metadata | Simple and common; rotate credentials |
+| **SASL/OAUTHBEARER (OIDC)** | Clients get a JWT from an identity provider (Keycloak, Okta, Entra ID) | Central identity, short-lived tokens; best for large organizations |
+| **SASL/GSSAPI (Kerberos)** | Active Directory / Kerberos | Enterprise and Hadoop shops |
+| **AWS IAM** (MSK) | SigV4-signed SASL via the `aws-msk-iam-auth` library | IAM roles and policies instead of ACLs |
+| SASL/PLAIN | Plain password | Only over TLS, with an external credential store; used by Confluent Cloud API keys |
+
+```bash
+# create a SCRAM user (stored in the cluster metadata)
+kafka-configs.sh --bootstrap-server b1:9092 --command-config admin.properties \
+  --alter --add-config 'SCRAM-SHA-512=[password=change-me]' --entity-type users --entity-name orders-service
+```
+
+### Authorization (ACLs)
+
+Enable the KRaft authorizer and deny by default:
+
+```properties
+authorizer.class.name=org.apache.kafka.metadata.authorizer.StandardAuthorizer
+allow.everyone.if.no.acl.found=false
+super.users=User:admin;User:CN=broker
+```
+
+Grant least privilege, preferably with **prefixed** resources so each team owns a namespace:
+
+```bash
+# orders-service may write to orders.* topics
+kafka-acls.sh --bootstrap-server b1:9092 --command-config admin.properties --add \
+  --allow-principal User:orders-service --operation Write --operation Describe \
+  --topic orders. --resource-pattern-type prefixed
+
+# billing may read orders.* using consumer groups billing*
+kafka-acls.sh ... --add --allow-principal User:billing --operation Read --operation Describe \
+  --topic orders. --resource-pattern-type prefixed
+kafka-acls.sh ... --add --allow-principal User:billing --operation Read \
+  --group billing --resource-pattern-type prefixed
+
+# transactional producers also need the transactional id, and idempotent writes need cluster IdempotentWrite (implied by Write in modern versions)
+kafka-acls.sh ... --add --allow-principal User:invoicer --operation Write --operation Describe \
+  --transactional-id invoicer- --resource-pattern-type prefixed
+```
+
+Manage ACLs as code (Terraform, Strimzi `KafkaUser`, JulieOps-style GitOps), never by hand. Confluent Platform and Cloud add **RBAC**; MSK with IAM uses IAM policies.
+
+### Quotas
+
+Without quotas, one misbehaving client (a replay at full speed, a producer bug in a loop) can saturate brokers for everyone.
+
+```bash
+kafka-configs.sh --bootstrap-server b1:9092 --alter --entity-type users --entity-name analytics \
+  --add-config 'producer_byte_rate=10485760,consumer_byte_rate=52428800,request_percentage=25'
+kafka-configs.sh ... --alter --entity-type users --entity-default --add-config 'consumer_byte_rate=20971520'
+```
+
+Throttled clients are slowed down (the broker delays responses), not rejected. Also cap connections (`max.connections.per.ip`, `max.connection.creation.rate`) and limit partition creation via policy.
+
+### Encryption at rest and data protection
+
+Kafka does not encrypt data on disk itself: use encrypted volumes (EBS/KMS, LUKS). For sensitive fields, encrypt in the client (Schema Registry field-level encryption, or your own envelope encryption with a KMS) so even operators and backups cannot read them. Plan for **GDPR deletion**: personal data in immutable logs can be removed by retention, by compaction with tombstones (keyed by user), or by crypto-shredding (encrypt per user, delete the key).
+
+## Secure client configuration
+
+<CodeTabs>
+
+```javascript title="Node.js (kafkajs)"
+const fs = require("node:fs");
+const { Kafka } = require("kafkajs");
+
+const kafka = new Kafka({
+  clientId: "orders-service",
+  brokers: ["b1.kafka.example.com:9094", "b2.kafka.example.com:9094"],
+  ssl: { ca: [fs.readFileSync("/etc/kafka/ca.pem", "utf8")] },   // or ssl: true for public CAs
+  sasl: {
+    mechanism: "scram-sha-512",
+    username: process.env.KAFKA_USERNAME,
+    password: process.env.KAFKA_PASSWORD,
+  },
+  connectionTimeout: 10000,
+  requestTimeout: 30000,
+});
+// OAUTHBEARER: sasl: { mechanism: "oauthbearer", oauthBearerProvider: async () => ({ value: await getToken() }) }
+// MSK IAM: use the aws-msk-iam-sasl-signer-js package with mechanism "oauthbearer".
+```
+
+```java title="Spring Boot"
+// application.yml
+// spring:
+//   kafka:
+//     bootstrap-servers: b1.kafka.example.com:9094,b2.kafka.example.com:9094
+//     security:
+//       protocol: SASL_SSL
+//     ssl:
+//       trust-store-location: file:/etc/kafka/truststore.p12
+//       trust-store-password: ${TRUSTSTORE_PASSWORD}
+//       trust-store-type: PKCS12
+//     properties:
+//       sasl.mechanism: SCRAM-SHA-512
+//       sasl.jaas.config: >
+//         org.apache.kafka.common.security.scram.ScramLoginModule required
+//         username="${KAFKA_USERNAME}" password="${KAFKA_PASSWORD}";
+//
+// mTLS instead of SASL:
+//     security.protocol: SSL
+//     ssl.key-store-location: file:/etc/kafka/client.p12
+//
+// AWS MSK IAM:
+//     security.protocol: SASL_SSL
+//     sasl.mechanism: AWS_MSK_IAM
+//     sasl.jaas.config: software.amazon.msk.auth.iam.IAMLoginModule required;
+//     sasl.client.callback.handler.class: software.amazon.msk.auth.iam.IAMClientCallbackHandler
+```
+
+```go title="Go (franz-go)"
+import (
+	"crypto/tls"
+	"crypto/x509"
+	"os"
+
+	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/twmb/franz-go/pkg/sasl/scram"
+)
+
+func secureClient() (*kgo.Client, error) {
+	pool := x509.NewCertPool()
+	ca, err := os.ReadFile("/etc/kafka/ca.pem")
+	if err != nil {
+		return nil, err
+	}
+	pool.AppendCertsFromPEM(ca)
+
+	return kgo.NewClient(
+		kgo.SeedBrokers("b1.kafka.example.com:9094", "b2.kafka.example.com:9094"),
+		kgo.DialTLSConfig(&tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}),
+		kgo.SASL(scram.Auth{
+			User: os.Getenv("KAFKA_USERNAME"),
+			Pass: os.Getenv("KAFKA_PASSWORD"),
+		}.AsSha512Mechanism()),
+	)
+	// OAUTHBEARER: github.com/twmb/franz-go/pkg/sasl/oauth
+	// MSK IAM:     github.com/twmb/franz-go/pkg/sasl/aws
+}
+```
+
+```python title="Python (confluent-kafka)"
+import os
+from confluent_kafka import Producer
+
+producer = Producer({
+    "bootstrap.servers": "b1.kafka.example.com:9094,b2.kafka.example.com:9094",
+    "security.protocol": "SASL_SSL",
+    "ssl.ca.location": "/etc/kafka/ca.pem",          # omit to use the system CA store
+    "sasl.mechanisms": "SCRAM-SHA-512",
+    "sasl.username": os.environ["KAFKA_USERNAME"],
+    "sasl.password": os.environ["KAFKA_PASSWORD"],
+    "enable.idempotence": True,
+})
+# mTLS: "security.protocol": "SSL", "ssl.certificate.location", "ssl.key.location"
+# OIDC: "sasl.mechanisms": "OAUTHBEARER", "sasl.oauthbearer.method": "oidc",
+#       "sasl.oauthbearer.client.id", "sasl.oauthbearer.client.secret", "sasl.oauthbearer.token.endpoint.url"
+```
+
+</CodeTabs>
+
+Credentials come from a secret store (Kubernetes Secrets synced from Vault or a cloud secret manager), never from source code or images.
+
+## Multi-tenancy
+
+When many teams share a cluster:
+
+- **Namespaces by prefix**: topics, consumer groups and transactional IDs prefixed by team, with prefixed ACLs.
+- **Quotas per principal** so no tenant starves others.
+- **Self-service with guard-rails**: topics requested through a pull request or an internal portal that enforces naming, partition limits, retention caps and RF 3 (`create.topic.policy.class.name` can enforce rules on the broker).
+- **Chargeback**: bytes in/out and storage per principal or prefix.
+- Very large or noisy tenants get their own cluster.
+
+## Upgrades
+
+Kafka supports **rolling upgrades** without downtime:
+
+<Steps>
+
+1. Read the upgrade notes for every version you cross (removed configs, changed defaults, client compatibility).
+2. Upgrade controllers one at a time, then brokers one at a time: stop cleanly (`controlled.shutdown` moves leadership away), upgrade the binary, start, and wait until **under-replicated partitions return to 0** before the next node.
+3. When every node runs the new version, bump the **metadata version** to enable new features: `kafka-features.sh --bootstrap-server b1:9092 upgrade --metadata 4.1`. This step can be irreversible, so wait a few days first.
+4. Upgrade clients at their own pace: brokers support older clients (Kafka 4.0 dropped very old protocol versions, so clients older than about 2.1 must upgrade first).
+
+</Steps>
+
+### ZooKeeper to KRaft migration
+
+Kafka 4.0 has no ZooKeeper mode. Clusters on 3.x with ZooKeeper must migrate **on 3.9** (the bridge release) before upgrading:
+
+1. Upgrade the ZooKeeper-mode cluster to 3.9.
+2. Deploy a KRaft controller quorum configured with `zookeeper.metadata.migration.enable=true`; it copies metadata from ZooKeeper.
+3. Roll brokers with migration enabled so they talk to the new controllers (dual-write phase: metadata is written to both).
+4. Roll brokers into pure KRaft mode, then remove the migration settings from controllers and decommission ZooKeeper.
+
+Rollback is possible until the final step. Managed services (MSK, Confluent) handle this for you or offer KRaft-based clusters to move to.
+
+## Rebalancing and broker changes
+
+- **Adding brokers** gives them no partitions; existing load stays put until reassigned.
+- `kafka-reassign-partitions.sh --generate/--execute/--verify` with `--throttle` (bytes/s) moves replicas without saturating the network.
+- **Cruise Control** continuously models load (disk, network, CPU, replica counts, rack constraints) and generates and executes rebalance plans; it can also self-heal after broker failure and decommission brokers. Strimzi exposes it through `KafkaRebalance` resources; Confluent has Self-Balancing Clusters.
+- **Replacing a failed broker**: start a new broker with the same `node.id`; it re-replicates its partitions from leaders (with tiered storage, far less to copy).
+
+## Multi-region and disaster recovery
+
+| Approach | How | RPO / RTO | Notes |
+|---|---|---|---|
+| **Stretch cluster** across 3 AZs | One cluster, RF 3, rack-aware | RPO 0 / seconds | Standard within a region; cross-region stretch needs low latency (< ~50 ms) and a third site for the quorum |
+| **Active-passive with MirrorMaker 2** | Kafka Connect-based replication to a DR cluster; topics prefixed (`primary.orders`); offsets translated via checkpoints | RPO seconds-minutes / minutes | Open source; consumers fail over with translated offsets (`RemoteClusterUtils`); duplicates on failover |
+| **Cluster Linking** (Confluent) / **MSK Replicator** | Broker-level byte-for-byte replication preserving offsets | RPO seconds / minutes | Simpler failover because offsets match |
+| **Active-active** | Each region produces locally and mirrors to the others | Per region | Needs conflict-free design (region-scoped keys or topics), loop prevention, and consumers that merge |
+
+```properties title="mm2.properties (MirrorMaker 2, active-passive)"
+clusters = primary, dr
+primary.bootstrap.servers = primary-b1:9092
+dr.bootstrap.servers = dr-b1:9092
+primary->dr.enabled = true
+primary->dr.topics = orders\..*, payments\..*
+primary->dr.groups = .*
+sync.group.offsets.enabled = true          # write translated offsets into the DR cluster
+emit.checkpoints.interval.seconds = 30
+replication.factor = 3
+```
+
+Practise failover. A DR plan that has never been exercised usually fails on the day: missing ACLs, schemas not replicated, clients with hardcoded bootstrap servers, or consumers that do not handle duplicates.
+
+**Backups**: Kafka is not usually "backed up" like a database; replication and mirroring are the protection. For compliance or to recover from logical errors (someone deleted a topic), archive important topics to object storage with a sink connector, and back up configuration: topic definitions, ACLs and schemas live in Git if you manage them as code.
+
+## Production checklist
+
+- [ ] RF 3, `min.insync.replicas=2`, producers `acks=all` with idempotence; unclean election off.
+- [ ] Brokers spread over 3 AZs with `broker.rack`; dedicated KRaft controllers (3 or 5).
+- [ ] Disk, network and partition capacity planned with 40 % headroom; tiered storage considered.
+- [ ] TLS everywhere, authentication for every client, `allow.everyone.if.no.acl.found=false`, ACLs as code.
+- [ ] Quotas on all principals; connection limits.
+- [ ] `auto.create.topics.enable=false`; topics, ACLs and schemas managed in Git.
+- [ ] Monitoring and alerting for under-replicated and offline partitions, ISR shrinks, disk, request latency, controller health and consumer lag ([monitoring](/messaging/kafka-monitoring-and-observability)).
+- [ ] Rolling-upgrade runbook tested; certificate expiry monitored.
+- [ ] Cruise Control (or equivalent) for rebalancing.
+- [ ] DR strategy chosen, documented and rehearsed.
+- [ ] Clients: one producer per process, delivery error handling, graceful shutdown, consumer idempotency.
+
+<KeyPoints>
+- Size from workload: disk = rate × retention × RF ÷ (1 − headroom); network out often dominates.
+- Use throughput-oriented disks (JBOD, XFS), a small JVM heap and a large page cache; dedicated controllers.
+- Secure every listener with TLS, authenticate every client (SCRAM, mTLS, OAuth or IAM), and deny by default with prefixed ACLs.
+- Quotas protect the cluster from noisy clients; manage topics, ACLs and quotas as code.
+- Roll upgrades one node at a time, waiting for zero under-replicated partitions; migrate ZooKeeper clusters on 3.9.
+- Rebalance with reassignment throttles or Cruise Control; plan DR with MirrorMaker 2 or offset-preserving replication, and rehearse it.
+</KeyPoints>
+
+<Interview>
+<QA q="How would you size a Kafka cluster for 100 MB/s of writes with 7-day retention?" level="hard">
+Storage: 100 MB/s × 604 800 s × RF 3 ≈ 181 TB, plus about 40 % headroom ≈ 300 TB (or much less locally with tiered storage). Network: 300 MB/s in including replication; out = 200 MB/s replication + 100 MB/s per consumer group. Divide by per-broker capacity at around 60 % utilization (network and disk throughput of the chosen instance), round up to a multiple of three for AZ spread, size partitions for consumer parallelism, and validate with perf tests on that instance type.
+</QA>
+<QA q="How do you secure a Kafka cluster?" level="medium">
+TLS on every listener, including inter-broker and controller traffic; client authentication with SASL/SCRAM, mTLS, OAUTHBEARER or cloud IAM; the KRaft StandardAuthorizer with allow.everyone.if.no.acl.found=false and least-privilege prefixed ACLs managed as code; quotas and connection limits; encrypted disks and client-side field encryption for sensitive data; secrets from a vault; and network isolation so brokers are not publicly reachable.
+</QA>
+<QA q="Walk through a rolling broker upgrade." level="medium">
+Check release notes, then upgrade controllers and brokers one node at a time: controlled shutdown moves leadership off the node, upgrade and restart it, and wait for under-replicated partitions to return to zero and leadership to rebalance before moving on. After all nodes run the new version and have been stable, bump the metadata version with kafka-features to enable new features. Clients are upgraded independently because brokers support older protocol versions.
+</QA>
+<QA q="How does MirrorMaker 2 handle consumer offsets during failover?" level="hard">
+Offsets in the DR cluster differ from the primary because records are re-produced. MM2 emits checkpoints mapping each group's committed offsets in the source to equivalent offsets in the target (from offset-sync records), and with sync.group.offsets.enabled it writes translated offsets for groups in the target cluster. Consumers that fail over resume from the translated position, possibly reprocessing a little, so they must be idempotent. Offset-preserving replication such as Cluster Linking avoids translation.
+</QA>
+</Interview>

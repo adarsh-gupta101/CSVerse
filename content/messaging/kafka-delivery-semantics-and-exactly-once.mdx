@@ -1,0 +1,414 @@
+---
+title: "Delivery Semantics and Exactly-Once in Kafka"
+description: "At-most-once, at-least-once and exactly-once precisely defined, where duplicates and losses come from at each hop, idempotent producers, Kafka transactions (transactional.id, zombie fencing, sendOffsetsToTransaction, control markers, the last stable offset, read_committed), consume-transform-produce loops in Node.js, Spring Boot, Go and Python, exactly-once in Kafka Streams, what EOS does not cover (databases, HTTP, email), and idempotent consumers as the general answer."
+difficulty: advanced
+tags: [kafka, exactly once, transactions, idempotence, read_committed, zombie fencing, eos, delivery semantics, idempotent consumer]
+---
+
+"Does Kafka guarantee exactly-once?" is a favourite interview question, because the honest answer is "yes, within a specific boundary, and you must still be careful outside it". This lesson maps where messages are lost or duplicated, how Kafka's idempotence and transactions close those gaps, and what you must do yourself.
+
+## Three guarantees, precisely
+
+| Guarantee | Meaning | How |
+|---|---|---|
+| **At-most-once** | Each record is processed zero or one times. Loss possible, no duplicates | Commit the offset before processing; producer `acks=0` or no retries |
+| **At-least-once** | Each record is processed one or more times. No loss, duplicates possible | Producer `acks=all` with retries; consumer commits after processing |
+| **Exactly-once** | Each record's effect appears once | Idempotent producer + transactions for Kafka-to-Kafka, or idempotent/transactional sinks |
+
+The precise term is **exactly-once processing semantics** or **effectively-once**: a record may be *read* or *attempted* more than once, but the *outcome* reflects it once.
+
+## Where things go wrong
+
+<BoxDiagram width={900} height={210} nodes={[
+  {id:"p",label:"Producer",x:110,y:100,w:140,tone:"blue"},
+  {id:"b",label:"Kafka",x:340,y:100,w:140,tone:"violet"},
+  {id:"c",label:"Consumer",sub:"process",x:570,y:100,w:140,tone:"green"},
+  {id:"s",label:"Side effect",sub:"DB, Kafka topic, API",x:800,y:100,w:160,tone:"amber"}
+]} edges={[
+  {from:"p",to:"b",label:"① send, ack lost → retry"},{from:"b",to:"c",label:"② crash before commit"},{from:"c",to:"s",label:"③ write, then crash"}
+]} />
+
+1. **Producer → broker.** The broker writes the batch but the acknowledgement is lost; the producer retries and writes it again. Fixed by the **idempotent producer**.
+2. **Broker → consumer.** The consumer processes records and crashes before committing; the new owner reprocesses them. Or a rebalance revokes the partition mid-batch.
+3. **Consumer → output.** The consumer writes output (a Kafka topic, a database row, an HTTP call) and crashes before committing the input offset. The output is written again on retry.
+4. **Application-level double sends.** Your code calls `send()` twice for one business event (a retried HTTP request, a re-run job). No broker feature can tell these apart: they are two different records.
+
+Losses come from the opposite mistakes: `acks=0/1` with a leader failure, unclean leader election, committing before processing, auto-commit with asynchronous processing, or retention deleting data before a lagging consumer reads it.
+
+## Step 1: the idempotent producer
+
+Covered in [producers](/messaging/kafka-producers-in-depth#idempotence-and-ordering): a producer ID plus per-partition sequence numbers let the broker drop duplicate batches from retries, and keep order. It is on by default in modern clients. It fixes hop 1 for a single producer session only.
+
+## Step 2: transactions
+
+Kafka transactions make a group of writes to **multiple partitions and topics** plus **consumer offset commits** atomic: either all become visible, or none do. That is exactly what a **consume-transform-produce** loop needs: read from `orders`, write to `invoices`, and commit the `orders` offset, as one unit.
+
+### How it works
+
+<Steps>
+
+1. The producer is configured with a stable **`transactional.id`** (unique per logical producer instance, stable across restarts) and calls `initTransactions()`. The **transaction coordinator** (a broker owning the matching `__transaction_state` partition) assigns a producer ID and bumps the **epoch** for that `transactional.id`.
+2. `beginTransaction()` starts a transaction locally.
+3. Each `send()` to a new partition registers that partition with the coordinator; records are written to the partitions immediately, marked as transactional.
+4. `sendOffsetsToTransaction(offsets, groupMetadata)` adds the consumer group's offset commit to the same transaction.
+5. `commitTransaction()`: the coordinator writes PREPARE_COMMIT to its log, then writes **commit markers** (control records) to every involved partition, then COMPLETE_COMMIT. `abortTransaction()` writes abort markers instead.
+
+</Steps>
+
+Consumers with **`isolation.level=read_committed`** read only committed transactional records: the broker serves data up to the **last stable offset (LSO)**, the first offset of the oldest open transaction, and the client filters out records from aborted transactions. Consumers with the default `read_uncommitted` see everything, including aborted records, so **every downstream consumer of transactional topics must use `read_committed`**.
+
+### Zombie fencing
+
+Imagine an instance that pauses (a long GC, a network partition), is presumed dead, and is replaced. The old instance wakes up and tries to commit: a **zombie**. Because the replacement called `initTransactions()` with the same `transactional.id`, the coordinator bumped the epoch, and any request from the old epoch fails with `ProducerFencedException`. The zombie must shut down.
+
+Since Kafka 2.5 (KIP-447, "EOS v2"), fencing also uses the **consumer group generation** passed in `sendOffsetsToTransaction(offsets, consumer.groupMetadata())`. That means you no longer need one producer per input partition: one transactional producer per application instance is enough, with a `transactional.id` that is simply stable per instance (for example the pod name).
+
+### Costs and limits
+
+- Each transaction adds a few round trips. Commit every N records or T ms (100–1000 ms is typical) rather than per record.
+- `read_committed` consumers see data only after commit, so end-to-end latency rises by up to the commit interval.
+- A long-open transaction holds back the LSO, so `read_committed` consumers stall behind it. `transaction.timeout.ms` (60 s by default) bounds this; the coordinator aborts transactions that exceed it.
+- Kafka 4.0 shipped KIP-890 server-side transaction hardening (each transaction gets a new epoch, which prevents "hanging" transactions caused by late or duplicate writes).
+
+## Consume-transform-produce in four languages
+
+Read `orders`, compute an invoice, write it to `invoices`, and commit the input offset, atomically.
+
+<CodeTabs>
+
+```javascript title="Node.js (kafkajs)"
+const { Kafka } = require("kafkajs");
+const kafka = new Kafka({ clientId: "invoicer", brokers: ["localhost:19092"] });
+
+const consumer = kafka.consumer({ groupId: "invoicer", readUncommitted: false }); // read_committed
+const producer = kafka.producer({
+  transactionalId: `invoicer-${process.env.HOSTNAME ?? "local"}`, // stable per instance
+  idempotent: true,
+  maxInFlightRequests: 1,
+});
+
+async function main() {
+  await Promise.all([consumer.connect(), producer.connect()]);
+  await consumer.subscribe({ topic: "orders.v1", fromBeginning: true });
+
+  await consumer.run({
+    autoCommit: false,
+    eachBatch: async ({ batch, isRunning, isStale }) => {
+      if (!batch.messages.length) return;
+      const txn = await producer.transaction();
+      try {
+        for (const m of batch.messages) {
+          if (!isRunning() || isStale()) break;
+          const order = JSON.parse(m.value.toString());
+          const invoice = { orderId: order.orderId, amount: order.total * 1.2 };
+          await txn.send({ topic: "invoices.v1", messages: [{ key: order.orderId, value: JSON.stringify(invoice) }] });
+        }
+        const last = batch.messages[batch.messages.length - 1];
+        await txn.sendOffsets({
+          consumerGroupId: "invoicer",
+          topics: [{ topic: batch.topic, partitions: [{ partition: batch.partition, offset: (BigInt(last.offset) + 1n).toString() }] }],
+        });
+        await txn.commit();
+      } catch (err) {
+        await txn.abort();   // nothing written becomes visible; the batch will be re-read
+        throw err;
+      }
+    },
+  });
+}
+main().catch((e) => { console.error(e); process.exit(1); });
+```
+
+```java title="Spring Boot"
+// application.yml
+// spring:
+//   kafka:
+//     producer:
+//       transaction-id-prefix: invoicer-${HOSTNAME}-   # enables transactions on the KafkaTemplate
+//       acks: all
+//     consumer:
+//       group-id: invoicer
+//       enable-auto-commit: false
+//       isolation-level: read_committed
+//       auto-offset-reset: earliest
+//
+// With a transaction-id-prefix, Spring Boot wires a KafkaTransactionManager into the
+// listener container: each listener invocation runs in a Kafka transaction, and the
+// container sends the consumed offsets to that transaction before committing it.
+
+@Component
+@RequiredArgsConstructor
+public class Invoicer {
+  private final KafkaTemplate<String, Invoice> kafka;
+
+  @KafkaListener(topics = "orders.v1", groupId = "invoicer")
+  public void onOrder(OrderPlaced order) {
+    var invoice = new Invoice(order.orderId(), order.total().multiply(new BigDecimal("1.2")));
+    kafka.send("invoices.v1", order.orderId(), invoice); // joins the container's transaction
+    // throwing here aborts the transaction: the invoice is discarded and the order re-read
+  }
+}
+
+// Outside a listener, use executeInTransaction:
+// kafka.executeInTransaction(ops -> { ops.send("a", k, v1); ops.send("b", k, v2); return null; });
+```
+
+```go title="Go (franz-go)"
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"log"
+	"os"
+
+	"github.com/twmb/franz-go/pkg/kgo"
+)
+
+type Order struct {
+	OrderID string  `json:"orderId"`
+	Total   float64 `json:"total"`
+}
+type Invoice struct {
+	OrderID string  `json:"orderId"`
+	Amount  float64 `json:"amount"`
+}
+
+func main() {
+	ctx := context.Background()
+	// GroupTransactSession wires a consumer group and a transactional producer together,
+	// handling fencing and aborting correctly across rebalances.
+	sess, err := kgo.NewGroupTransactSession(
+		kgo.SeedBrokers("localhost:19092"),
+		kgo.TransactionalID("invoicer-"+os.Getenv("HOSTNAME")),
+		kgo.ConsumerGroup("invoicer"),
+		kgo.ConsumeTopics("orders.v1"),
+		kgo.FetchIsolationLevel(kgo.ReadCommitted()),
+		kgo.RequireStableFetchOffsets(),
+		kgo.DefaultProduceTopic("invoices.v1"),
+	)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer sess.Close()
+
+	for {
+		fetches := sess.PollFetches(ctx)
+		if fetches.IsClientClosed() {
+			return
+		}
+		if err := sess.Begin(); err != nil {
+			log.Fatal(err)
+		}
+		fetches.EachRecord(func(r *kgo.Record) {
+			var o Order
+			if json.Unmarshal(r.Value, &o) != nil {
+				return
+			}
+			b, _ := json.Marshal(Invoice{OrderID: o.OrderID, Amount: o.Total * 1.2})
+			sess.Produce(ctx, &kgo.Record{Key: []byte(o.OrderID), Value: b}, nil)
+		})
+		// End flushes, adds the polled offsets to the transaction and commits.
+		// If a rebalance happened mid-batch it aborts instead (committed == false).
+		committed, err := sess.End(ctx, kgo.TryCommit)
+		if err != nil {
+			log.Printf("transaction error: %v", err)
+		}
+		if !committed {
+			log.Printf("transaction aborted; records will be re-read")
+		}
+	}
+}
+```
+
+```python title="Python (confluent-kafka)"
+import json, os
+from confluent_kafka import Consumer, Producer, KafkaException, TopicPartition
+
+consumer = Consumer({
+    "bootstrap.servers": "localhost:19092",
+    "group.id": "invoicer",
+    "enable.auto.commit": False,
+    "isolation.level": "read_committed",
+    "auto.offset.reset": "earliest",
+})
+producer = Producer({
+    "bootstrap.servers": "localhost:19092",
+    "transactional.id": f"invoicer-{os.environ.get('HOSTNAME', 'local')}",
+})
+
+producer.init_transactions()      # fences older instances with the same transactional.id
+consumer.subscribe(["orders.v1"])
+
+while True:
+    msgs = consumer.consume(num_messages=500, timeout=1.0)
+    msgs = [m for m in msgs if not m.error()]
+    if not msgs:
+        continue
+    producer.begin_transaction()
+    try:
+        for m in msgs:
+            order = json.loads(m.value())
+            invoice = {"orderId": order["orderId"], "amount": order["total"] * 1.2}
+            producer.produce("invoices.v1", key=order["orderId"], value=json.dumps(invoice))
+        # commit the consumer's current positions as part of this transaction
+        producer.send_offsets_to_transaction(
+            consumer.position(consumer.assignment()),
+            consumer.consumer_group_metadata(),
+        )
+        producer.commit_transaction()
+    except KafkaException as e:
+        err = e.args[0]
+        if err.txn_requires_abort():
+            producer.abort_transaction()
+            # rewind to the last committed offsets so the batch is reprocessed
+            committed = consumer.committed(consumer.assignment())
+            for tp in committed:
+                consumer.seek(tp)
+        elif err.retriable():
+            continue
+        else:
+            raise   # fatal (e.g. fenced): exit and let the orchestrator restart us
+```
+
+</CodeTabs>
+
+## Exactly-once in Kafka Streams
+
+[Kafka Streams](/messaging/kafka-streams-and-stream-processing) does all of the above with one setting:
+
+```properties
+processing.guarantee=exactly_once_v2
+```
+
+Every task's output records, state-store changelog writes and input offset commits go into one transaction per commit interval (`commit.interval.ms`, 100 ms under EOS). Stateful aggregations, joins and windowing are exactly-once as long as inputs and outputs are Kafka topics. Flink's Kafka sink offers the same through two-phase commit.
+
+## What exactly-once does not cover
+
+Kafka transactions cover **Kafka writes and Kafka offset commits**. Anything else (a database insert, an S3 upload, a Stripe charge, an email) is outside the transaction. If the consumer charges a card and then crashes before committing, the record is reprocessed and the card is charged again, unless you make that effect idempotent.
+
+| Sink | How to get effectively-once |
+|---|---|
+| Relational database | Store the offset in the same DB transaction and seek on assignment, **or** keep a `processed_events(event_id PRIMARY KEY)` table written in the same transaction, **or** use natural upserts (`INSERT ... ON CONFLICT DO UPDATE`) |
+| Key-value or document store | Idempotent writes keyed by entity ID, with a version check (`if version < incoming.version`) |
+| External HTTP API | Send an **idempotency key** (the event ID) that the API deduplicates on (Stripe, Adyen and most payment APIs support this) |
+| Email, SMS, push | Dedup table checked before sending; accept a tiny duplicate risk or use the provider's idempotency features |
+| Object storage | Deterministic object names (`topic/partition/offset-range`), so a rewrite overwrites the same object (how the S3 sink connector achieves exactly-once) |
+| Another broker | Dedupe on the consumer side of that broker |
+
+KIP-939 (two-phase commit participation, in progress for Kafka 4.x) lets a Kafka producer take part in an external transaction coordinator's 2PC, so a database and Kafka can commit together. Until it is widely available, the [transactional outbox](/messaging/messaging-patterns-outbox-inbox-and-idempotency) is the standard way to update a database and publish an event atomically.
+
+## The idempotent consumer pattern
+
+Because duplicates can come from anywhere (producer restarts, application double sends, replays, at-least-once hops in other systems), every consumer with side effects should be idempotent, whether or not you use transactions.
+
+<CodeTabs>
+
+```javascript title="Node.js (pg)"
+// processed_events(event_id text primary key, processed_at timestamptz default now())
+async function handleOnce(pool, eventId, fn) {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const r = await client.query(
+      "INSERT INTO processed_events(event_id) VALUES ($1) ON CONFLICT DO NOTHING", [eventId]);
+    if (r.rowCount === 0) { await client.query("ROLLBACK"); return false; } // duplicate
+    await fn(client);                       // business writes in the same transaction
+    await client.query("COMMIT");
+    return true;
+  } catch (e) {
+    await client.query("ROLLBACK");
+    throw e;
+  } finally {
+    client.release();
+  }
+}
+```
+
+```java title="Spring Boot"
+@Service
+@RequiredArgsConstructor
+public class IdempotentHandler {
+  private final JdbcTemplate jdbc;
+
+  @Transactional
+  public boolean handleOnce(String eventId, Runnable businessLogic) {
+    int inserted = jdbc.update(
+        "INSERT INTO processed_events(event_id) VALUES (?) ON CONFLICT DO NOTHING", eventId);
+    if (inserted == 0) return false;   // already processed
+    businessLogic.run();               // same DB transaction
+    return true;
+  }
+}
+```
+
+```go title="Go (pgx)"
+func HandleOnce(ctx context.Context, db *pgxpool.Pool, eventID string, fn func(pgx.Tx) error) (bool, error) {
+	tx, err := db.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback(ctx) // no-op after commit
+
+	tag, err := tx.Exec(ctx, `INSERT INTO processed_events(event_id) VALUES ($1) ON CONFLICT DO NOTHING`, eventID)
+	if err != nil {
+		return false, err
+	}
+	if tag.RowsAffected() == 0 {
+		return false, nil // duplicate
+	}
+	if err := fn(tx); err != nil {
+		return false, err
+	}
+	return true, tx.Commit(ctx)
+}
+```
+
+```python title="Python (psycopg)"
+def handle_once(conn, event_id: str, fn) -> bool:
+    with conn.transaction():
+        cur = conn.execute(
+            "INSERT INTO processed_events(event_id) VALUES (%s) ON CONFLICT DO NOTHING", (event_id,))
+        if cur.rowcount == 0:
+            return False          # duplicate
+        fn(conn)                  # business writes in the same transaction
+        return True
+```
+
+</CodeTabs>
+
+Prune `processed_events` after a window longer than any possible redelivery (retention plus replay horizon), or partition the table by day and drop old partitions.
+
+## Choosing
+
+| Situation | Use |
+|---|---|
+| Kafka in, Kafka out (enrichment, routing, aggregation) | Kafka transactions or Kafka Streams with `exactly_once_v2` |
+| Kafka in, database out | At-least-once + idempotent writes or offsets stored with the data |
+| Database change must publish an event | Transactional outbox (or CDC with Debezium) |
+| Kafka in, external API out | At-least-once + idempotency keys |
+| Metrics and logs where small loss or duplication is fine | At-least-once without extra machinery, or at-most-once |
+
+<KeyPoints>
+- At-least-once is the practical default; exactly-once means effects appear once, not that delivery happens once.
+- The idempotent producer removes duplicates from producer retries within a session.
+- Transactions atomically write to many partitions and commit consumer offsets; `read_committed` consumers see only committed data.
+- A stable `transactional.id` plus epochs (and group generation in EOS v2) fence zombie instances.
+- Kafka Streams gets exactly-once with `processing.guarantee=exactly_once_v2`.
+- Databases, APIs and emails are outside Kafka transactions: use idempotent consumers, offsets stored with data, idempotency keys or the outbox.
+</KeyPoints>
+
+<Interview>
+<QA q="Does Kafka support exactly-once delivery?" level="medium">
+It supports exactly-once processing for read-process-write pipelines where input and output are Kafka: idempotent producers remove retry duplicates, and transactions atomically commit output records together with input offsets, with read_committed consumers ignoring aborted data. It does not make external side effects exactly-once; for databases or APIs you need idempotent processing, offsets stored transactionally with the data, or idempotency keys.
+</QA>
+<QA q="What is zombie fencing?" level="hard">
+A producer instance that is presumed dead but is still running (after a GC pause or partition) could commit stale results. With transactions, the replacement instance calls initTransactions with the same transactional.id, which bumps the producer epoch at the coordinator; requests from the old epoch are rejected with ProducerFencedException. In EOS v2 the consumer group generation passed with sendOffsetsToTransaction also fences instances that lost their partitions in a rebalance.
+</QA>
+<QA q="Why must downstream consumers use read_committed?" level="medium">
+Transactional records are written to partitions before the transaction commits, and aborted transactions leave their records in the log. read_uncommitted consumers would see uncommitted and aborted data. read_committed consumers read only up to the last stable offset and filter aborted records using the transaction markers.
+</QA>
+<QA q="A consumer sends an email per order event. How do you avoid duplicate emails?" level="medium">
+Kafka transactions cannot cover the email. Keep at-least-once delivery and dedupe: record the event ID (or a business key such as order ID plus email type) in a table, in a transaction or with a unique constraint, before or atomically with sending; skip if already present. Use the email provider's idempotency features if available, and accept that a crash between sending and recording can still rarely duplicate, unless the provider dedupes.
+</QA>
+</Interview>

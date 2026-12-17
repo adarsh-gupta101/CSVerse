@@ -1,0 +1,496 @@
+---
+title: "Kafka Consumers: Groups, Offsets and Rebalancing"
+description: "How Kafka consumers really work: the poll loop, fetch tuning, consumer groups and the group coordinator, partition assignment strategies (range, round-robin, sticky, cooperative-sticky), the new KIP-848 consumer protocol, static membership, session and poll timeouts, offset commits (auto, sync, async, per-record, batch), auto.offset.reset, rebalance listeners, seeking and replay, parallel processing beyond the partition count, pause/resume back-pressure, consumer lag and a production consumer in Node.js, Spring Boot, Go and Python."
+difficulty: intermediate
+tags: [kafka, consumer, consumer group, offsets, rebalancing, cooperative sticky, static membership, max.poll.interval.ms, consumer lag, spring kafka, kafkajs, franz-go, confluent-kafka]
+---
+
+Producers are simple compared with consumers. A consumer must share partitions with its group, track and commit positions, survive rebalances without losing or duplicating too much work, keep up with load, and shut down cleanly. Most Kafka incidents ("lag is growing", "messages processed twice", "consumers keep rebalancing") are consumer problems. This lesson covers all of it.
+
+## The poll loop
+
+A Kafka consumer is a loop:
+
+```text
+subscribe(topics)
+while running:
+    records = poll(timeout)      # fetch a batch from the leaders of my assigned partitions
+    for r in records:
+        process(r)
+    commit(offsets)              # remember how far we got
+close()                          # leave the group, triggering a fast rebalance
+```
+
+`poll()` does much more than fetch: it sends heartbeats (in older clients), joins rebalances, runs rebalance callbacks and triggers auto-commits. In the Java client and librdkafka, **you must call `poll()` frequently**: if processing between two polls takes longer than `max.poll.interval.ms` (5 minutes by default), the consumer is considered stuck, is removed from the group, and its partitions are reassigned. That is the most common cause of "endless rebalancing".
+
+kafkajs (`eachMessage`/`eachBatch`), Spring Kafka (`@KafkaListener`) and franz-go (`PollFetches`) wrap this loop for you, but the same rules apply underneath.
+
+### Fetch tuning
+
+| Setting | Default | Effect |
+|---|---|---|
+| `fetch.min.bytes` | 1 B | The broker waits until this much data is available... |
+| `fetch.max.wait.ms` | 500 ms | ...or until this much time has passed |
+| `max.partition.fetch.bytes` | 1 MB | Maximum data per partition per fetch |
+| `fetch.max.bytes` | 50 MB | Maximum data per fetch response |
+| `max.poll.records` | 500 | Maximum records returned by one `poll()` (Java). Lower it if each record is slow |
+
+Raising `fetch.min.bytes` (say to 64 KB) reduces broker CPU and request rate for high-volume topics; leave it low for latency-sensitive ones.
+
+## Consumer groups and the coordinator
+
+Consumers with the same `group.id` form a **group**. Each partition of the subscribed topics is assigned to **exactly one** member. Kafka stores the group's committed offset for each partition in `__consumer_offsets`.
+
+- The **group coordinator** is the broker leading the `__consumer_offsets` partition for that group. It tracks members and stores commits.
+- Members **heartbeat** to the coordinator. If heartbeats stop for `session.timeout.ms` (45 s), the member is removed.
+- Membership changes (a member joins, leaves, crashes or exceeds `max.poll.interval.ms`; partitions are added; subscriptions change) trigger a **rebalance**: partitions are reassigned.
+
+<BoxDiagram width={900} height={240} nodes={[
+  {id:"co",label:"Group coordinator",sub:"broker 2",x:450,y:40,w:220,tone:"violet"},
+  {id:"c1",label:"Consumer A",sub:"p0, p1",x:170,y:170,w:170,tone:"green"},
+  {id:"c2",label:"Consumer B",sub:"p2, p3",x:450,y:170,w:170,tone:"green"},
+  {id:"c3",label:"Consumer C (joins)",sub:"gets p1, p3 after rebalance",x:740,y:170,w:230,tone:"amber"}
+]} edges={[
+  {from:"c1",to:"co",label:"heartbeat",dashed:true},{from:"c2",to:"co",dashed:true},{from:"c3",to:"co",label:"join"}
+]} />
+
+### Assignment strategies
+
+| Strategy | How it assigns | Rebalance style |
+|---|---|---|
+| `RangeAssignor` (old Java default) | Contiguous ranges per topic; co-partitions topics (partition 0 of A and B go to the same member) | Eager |
+| `RoundRobinAssignor` | Round-robin across all partitions | Eager |
+| `StickyAssignor` | Balanced, and keeps existing assignments where possible | Eager |
+| `CooperativeStickyAssignor` | Sticky, and **incremental**: only moved partitions are revoked | Cooperative |
+| KIP-848 server-side assignors (`uniform`, `range`) | Computed by the broker | Incremental, no global barrier |
+
+**Eager** rebalancing ("stop the world"): every member revokes **all** partitions, everyone rejoins, and a new assignment is handed out. Nothing is processed in the meantime; with many members and slow commits this takes seconds to minutes.
+
+**Cooperative** rebalancing: members keep the partitions they are not losing and continue processing; only partitions that must move are revoked, followed by a second, smaller round. Use `CooperativeStickyAssignor` on Java and librdkafka (`partition.assignment.strategy=cooperative-sticky`). Moving a running group from eager to cooperative needs a two-step rolling deploy (add cooperative-sticky to the list, then remove the old assignor).
+
+### The new consumer protocol (KIP-848)
+
+Kafka 4.0 made the next-generation protocol generally available. Enable it with `group.protocol=consumer` (Java 4.0+, librdkafka 2.10+ and recent franz-go). The coordinator computes assignments, members reconcile incrementally through regular heartbeats, and there is no group-wide synchronization barrier, so one slow member no longer stalls everyone's rebalance. Assignor choice moves to `group.remote.assignor` and broker config. It is the recommended protocol for new deployments on Kafka 4.x.
+
+### Static membership
+
+In Kubernetes, every rolling deploy restarts each pod. Without static membership, each restart is a leave and a join, so two rebalances per pod. With **static membership** (`group.instance.id` set to a stable identity such as the StatefulSet pod name), a member that restarts within `session.timeout.ms` gets its old partitions back with **no rebalance at all**. Pair it with a session timeout that covers your restart time (for example 60–120 s). The trade-off: a member that really dies keeps its partitions unprocessed until the session times out.
+
+## Offsets and commits
+
+The committed offset is **the next offset to read**, not the last one processed. After processing offset 41, commit 42.
+
+| Approach | Behaviour | Guarantee |
+|---|---|---|
+| **Auto-commit** (`enable.auto.commit=true`, every `auto.commit.interval.ms`=5 s) | Commits the positions returned by the previous `poll()` on the next `poll()` | At-least-once if you finish processing a batch before polling again; **at-most-once (loss) if you hand records to other threads and poll again** |
+| **Synchronous commit after processing** | `commitSync()` blocks until the broker confirms | At-least-once; simple; costs a round trip |
+| **Asynchronous commit** | `commitAsync()` with a callback, plus a final `commitSync()` on shutdown and on revocation | At-least-once; higher throughput; a later commit can overwrite a failed earlier one harmlessly |
+| **Commit before processing** | Commit, then process | At-most-once |
+| **Transactional** | Offsets committed inside a producer transaction | Exactly-once for read-process-write to Kafka |
+
+Commit granularity is a trade-off between overhead and the amount of reprocessing after a crash: per record (safe, slow), per batch (common), or every N records / T seconds.
+
+### auto.offset.reset
+
+Used only when a group has **no committed offset** for a partition (a new group, or the committed offset fell outside retention):
+
+- `latest` (default): start from new records only. A brand-new consumer misses everything produced before it started.
+- `earliest`: start from the oldest retained record.
+- `none`: throw, so you decide explicitly.
+
+A classic bug: a new service deploys with `latest`, events are produced before its first poll, and they are never processed. Use `earliest` for business consumers unless replaying history would be harmful.
+
+<Callout type="warning" title="Offsets expire">
+Committed offsets of an empty group are deleted after `offsets.retention.minutes` (7 days). A consumer group stopped for longer than that loses its position and restarts according to `auto.offset.reset`. Alert on stopped groups, and raise the retention if your consumers can be paused for long periods.
+</Callout>
+
+## Rebalance listeners
+
+When partitions are revoked, you must commit what you have processed for them (and flush any in-memory state); when they are assigned, you may need to load state or seek to a stored position.
+
+<CodeTabs>
+
+```javascript title="Node.js (kafkajs)"
+// kafkajs commits resolved offsets on rebalance automatically when using eachBatch
+// with autoCommit. Instrumentation events let you observe assignments.
+consumer.on(consumer.events.GROUP_JOIN, ({ payload }) =>
+  console.log("assigned", JSON.stringify(payload.memberAssignment)));
+consumer.on(consumer.events.REBALANCING, () => console.log("rebalancing"));
+consumer.on(consumer.events.CRASH, ({ payload }) => console.error("crash", payload.error));
+```
+
+```java title="Spring Boot"
+@Component
+@Slf4j
+public class AuditRebalanceListener implements ConsumerAwareRebalanceListener {
+  @Override
+  public void onPartitionsRevokedBeforeCommit(Consumer<?, ?> consumer, Collection<TopicPartition> parts) {
+    log.info("revoking {}", parts);   // flush buffers for these partitions here
+  }
+  @Override
+  public void onPartitionsAssigned(Consumer<?, ?> consumer, Collection<TopicPartition> parts) {
+    log.info("assigned {}", parts);   // e.g. consumer.seek(tp, offsetFromMyDb(tp))
+  }
+}
+
+@Bean
+ConcurrentKafkaListenerContainerFactory<String, String> kafkaListenerContainerFactory(
+    ConsumerFactory<String, String> cf, AuditRebalanceListener listener) {
+  var f = new ConcurrentKafkaListenerContainerFactory<String, String>();
+  f.setConsumerFactory(cf);
+  f.getContainerProperties().setConsumerRebalanceListener(listener);
+  return f;
+}
+```
+
+```go title="Go (franz-go)"
+cl, _ := kgo.NewClient(
+	kgo.SeedBrokers("localhost:19092"),
+	kgo.ConsumerGroup("billing"),
+	kgo.ConsumeTopics("orders.v1"),
+	kgo.DisableAutoCommit(),
+	kgo.Balancers(kgo.CooperativeStickyBalancer()),
+	kgo.OnPartitionsAssigned(func(ctx context.Context, c *kgo.Client, m map[string][]int32) {
+		slog.Info("assigned", "partitions", m)
+	}),
+	kgo.OnPartitionsRevoked(func(ctx context.Context, c *kgo.Client, m map[string][]int32) {
+		// commit what we have processed before losing these partitions
+		if err := c.CommitMarkedOffsets(ctx); err != nil {
+			slog.Error("commit on revoke", "err", err)
+		}
+	}),
+	kgo.OnPartitionsLost(func(ctx context.Context, c *kgo.Client, m map[string][]int32) {
+		slog.Warn("partitions lost (session expired); do not commit", "partitions", m)
+	}),
+)
+```
+
+```python title="Python (confluent-kafka)"
+def on_assign(consumer, partitions):
+    print("assigned", [(p.topic, p.partition) for p in partitions])
+
+def on_revoke(consumer, partitions):
+    # synchronous commit of processed offsets before losing ownership
+    try:
+        consumer.commit(asynchronous=False)
+    except Exception as e:
+        print("commit on revoke failed:", e)
+
+def on_lost(consumer, partitions):
+    print("lost", partitions, "- ownership already gone, do not commit")
+
+consumer.subscribe(["orders.v1"], on_assign=on_assign, on_revoke=on_revoke, on_lost=on_lost)
+```
+
+</CodeTabs>
+
+## Seeking and replay
+
+Consumers can move their position at any time:
+
+- `seek(partition, offset)`, `seekToBeginning`, `seekToEnd`.
+- `offsetsForTimes()` finds the first offset at or after a timestamp, then seek to it: "reprocess everything since 09:00".
+- **Externally stored offsets**: store the offset in the same database transaction as the result of processing, and on assignment seek to the stored offset. This gives exactly-once *effects* without Kafka transactions, because the result and the position commit atomically.
+- **Manual assignment** (`assign()` instead of `subscribe()`): no group, no rebalancing, you choose partitions. Useful for tools, replays and stream processors that manage assignment themselves.
+
+## Processing faster than one record at a time
+
+Parallelism within a group is capped by the partition count, and each partition is processed sequentially by default. Options when processing is slow (HTTP calls, database writes):
+
+1. **More partitions and more consumers.** The simplest option; plan partition counts with growth in mind.
+2. **Batch processing.** Process a poll's worth of records together: one bulk database insert or one batched API call instead of 500.
+3. **Concurrency within a partition by key.** Keep order per key, not per partition: dispatch records to N worker queues by `hash(key) % N`, and commit only the offset below which **every** record has completed. Confluent's **Parallel Consumer** library (Java) implements exactly this, with per-key ordering and safe offset tracking. In Go, a pool of goroutines keyed by hash does the same; in Node.js, kafkajs `partitionsConsumedConcurrently` gives per-partition concurrency.
+4. **Unordered work queues.** If order does not matter, Kafka 4.x share groups (KIP-932) let many consumers share a partition with per-record acknowledgement.
+
+<Callout type="warning" title="The thread pool trap">
+Handing records to a thread pool and immediately polling again, with auto-commit on, commits offsets for records that have not been processed. A crash loses them. If you process asynchronously, track completion per offset and commit only the highest contiguous completed offset per partition.
+</Callout>
+
+### Back-pressure with pause and resume
+
+If a downstream dependency is slow or down, stop fetching instead of buffering unboundedly or exceeding `max.poll.interval.ms`: `pause(partitions)`, keep calling `poll()` (which now returns nothing for paused partitions but keeps the member alive), then `resume()` when ready. kafkajs exposes `pause()`/`resume()` too, and Spring has `container.pause()`.
+
+## Consumer lag
+
+**Lag** = log-end offset − committed offset, per partition. Sum it per group. Watch:
+
+- **Lag trend**, not the absolute value: a steady backlog during bursts is normal; lag that keeps growing means consumers are too slow.
+- **Time lag** (the age of the oldest unprocessed record), which is more meaningful to the business than a record count. Burrow, Kafka Lag Exporter (now community-maintained) and klag compute it; managed services expose it directly.
+- **Per-partition lag skew**: one partition lagging points to a hot key or a stuck consumer.
+
+Scale consumers on lag with KEDA's Kafka scaler (see [Kafka on Kubernetes](/messaging/kafka-on-kubernetes-and-managed-kafka)).
+
+## A production consumer
+
+Manual commits after processing, cooperative rebalancing, static membership, graceful shutdown, poison-record handling hooks, and bounded processing time.
+
+<CodeTabs>
+
+```javascript title="Node.js (kafkajs)"
+const { Kafka, logLevel } = require("kafkajs");
+
+const kafka = new Kafka({ clientId: "billing", brokers: process.env.KAFKA_BROKERS.split(","), logLevel: logLevel.WARN });
+const consumer = kafka.consumer({
+  groupId: "billing",
+  sessionTimeout: 45000,
+  heartbeatInterval: 3000,
+  maxBytesPerPartition: 1048576,
+  retry: { retries: 10 },
+});
+
+async function chargeBatch(orders) { /* idempotent bulk operation keyed by order id */ }
+
+async function main() {
+  await consumer.connect();
+  await consumer.subscribe({ topics: ["orders.v1"], fromBeginning: true });
+
+  await consumer.run({
+    autoCommit: false,
+    partitionsConsumedConcurrently: 3,     // up to 3 partitions processed in parallel
+    eachBatch: async ({ batch, resolveOffset, heartbeat, commitOffsetsIfNecessary, isRunning, isStale }) => {
+      const chunk = [];
+      for (const message of batch.messages) {
+        if (!isRunning() || isStale()) break;  // rebalance or shutdown in progress
+        chunk.push(JSON.parse(message.value.toString()));
+        if (chunk.length === 100) {
+          await chargeBatch(chunk.splice(0));
+          resolveOffset(message.offset);       // marks message.offset + 1 as next to read
+          await heartbeat();
+          await commitOffsetsIfNecessary();
+        }
+      }
+      if (chunk.length) {
+        await chargeBatch(chunk);
+        resolveOffset(batch.messages[batch.messages.length - 1].offset);
+      }
+      await commitOffsetsIfNecessary();
+    },
+  });
+}
+
+const shutdown = async () => { await consumer.disconnect(); process.exit(0); };
+process.on("SIGTERM", shutdown);
+process.on("SIGINT", shutdown);
+main().catch((e) => { console.error(e); process.exit(1); });
+```
+
+```java title="Spring Boot"
+// application.yml
+// spring:
+//   kafka:
+//     consumer:
+//       group-id: billing
+//       auto-offset-reset: earliest
+//       enable-auto-commit: false
+//       max-poll-records: 200
+//       properties:
+//         partition.assignment.strategy: org.apache.kafka.clients.consumer.CooperativeStickyAssignor
+//         group.instance.id: ${HOSTNAME}          # static membership (StatefulSet pod name)
+//         session.timeout.ms: 60000
+//         max.poll.interval.ms: 300000
+//         # On Kafka 4.x brokers and clients you can instead use: group.protocol: consumer
+//     listener:
+//       ack-mode: batch             # commit after the whole poll batch is processed
+//       concurrency: 3
+//       type: batch                 # deliver List<...> to the listener
+
+@Component
+@RequiredArgsConstructor
+@Slf4j
+public class BillingListener {
+  private final BillingService billing;
+
+  @KafkaListener(topics = "orders.v1", groupId = "billing")
+  public void onOrders(List<ConsumerRecord<String, OrderPlaced>> records) {
+    log.debug("processing {} records", records.size());
+    billing.chargeAll(records.stream().map(ConsumerRecord::value).toList()); // idempotent
+    // on success the container commits the batch; on exception the DefaultErrorHandler
+    // retries and eventually sends to a DLT (see the error-handling lesson)
+  }
+}
+
+// Manual acknowledgment variant: ack-mode: manual_immediate
+@KafkaListener(topics = "orders.v1", groupId = "billing-manual")
+public void onOrder(OrderPlaced order, Acknowledgment ack) {
+  billing.charge(order);
+  ack.acknowledge();
+}
+```
+
+```go title="Go (franz-go)"
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"log/slog"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/twmb/franz-go/pkg/kgo"
+)
+
+type Order struct {
+	OrderID string  `json:"orderId"`
+	Total   float64 `json:"total"`
+}
+
+func chargeAll(ctx context.Context, orders []Order) error { return nil } // idempotent
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	cl, err := kgo.NewClient(
+		kgo.SeedBrokers(strings.Split(os.Getenv("KAFKA_BROKERS"), ",")...),
+		kgo.ConsumerGroup("billing"),
+		kgo.ConsumeTopics("orders.v1"),
+		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
+		kgo.InstanceID(os.Getenv("HOSTNAME")),           // static membership
+		kgo.SessionTimeout(60*time.Second),
+		kgo.Balancers(kgo.CooperativeStickyBalancer()),
+		kgo.DisableAutoCommit(),
+		kgo.BlockRebalanceOnPoll(),                      // no rebalance while we process a poll
+		kgo.FetchMaxWait(500*time.Millisecond),
+	)
+	if err != nil {
+		slog.Error("client", "err", err)
+		os.Exit(1)
+	}
+	defer cl.Close()
+
+	for {
+		fetches := cl.PollRecords(ctx, 500)
+		if ctx.Err() != nil || fetches.IsClientClosed() {
+			break
+		}
+		fetches.EachError(func(t string, p int32, err error) { slog.Error("fetch", "topic", t, "p", p, "err", err) })
+
+		var batch []Order
+		fetches.EachRecord(func(r *kgo.Record) {
+			var o Order
+			if err := json.Unmarshal(r.Value, &o); err != nil {
+				slog.Error("poison record, skipping (send to DLT in real code)", "p", r.Partition, "o", r.Offset)
+				return
+			}
+			batch = append(batch, o)
+		})
+
+		pctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+		err := chargeAll(pctx, batch)
+		cancel()
+		if err != nil {
+			slog.Error("batch failed; not committing, will be redelivered", "err", err)
+			cl.AllowRebalance()
+			time.Sleep(time.Second)
+			continue
+		}
+		if err := cl.CommitUncommittedOffsets(ctx); err != nil {
+			slog.Error("commit", "err", err)
+		}
+		cl.AllowRebalance()
+	}
+	// final commit with a fresh context before leaving
+	cctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_ = cl.CommitUncommittedOffsets(cctx)
+}
+```
+
+```python title="Python (confluent-kafka)"
+import json, os, signal, logging
+from confluent_kafka import Consumer, KafkaError
+
+log = logging.getLogger("billing")
+running = True
+def _stop(*_):
+    global running
+    running = False
+signal.signal(signal.SIGTERM, _stop)
+signal.signal(signal.SIGINT, _stop)
+
+consumer = Consumer({
+    "bootstrap.servers": os.environ["KAFKA_BROKERS"],
+    "group.id": "billing",
+    "group.instance.id": os.environ.get("HOSTNAME", "billing-local"),   # static membership
+    "partition.assignment.strategy": "cooperative-sticky",
+    "session.timeout.ms": 60000,
+    "max.poll.interval.ms": 300000,
+    "enable.auto.commit": False,
+    "auto.offset.reset": "earliest",
+    "fetch.min.bytes": 65536,
+})
+
+def charge_all(orders): ...   # idempotent bulk operation
+
+consumer.subscribe(["orders.v1"],
+                   on_revoke=lambda c, ps: c.commit(asynchronous=False) if ps else None)
+
+try:
+    while running:
+        msgs = consumer.consume(num_messages=200, timeout=1.0)
+        if not msgs:
+            continue
+        orders = []
+        for m in msgs:
+            if m.error():
+                if m.error().code() != KafkaError._PARTITION_EOF:
+                    log.error("consumer error: %s", m.error())
+                continue
+            try:
+                orders.append(json.loads(m.value()))
+            except ValueError:
+                log.error("poison record p%s o%s, skipping (send to DLT in real code)", m.partition(), m.offset())
+        charge_all(orders)
+        consumer.commit(asynchronous=False)   # commits positions of everything consumed so far
+finally:
+    consumer.close()
+```
+
+</CodeTabs>
+
+## Common consumer settings at a glance
+
+| Setting | Default | Typical production value |
+|---|---|---|
+| `enable.auto.commit` | true | false (commit after processing) |
+| `auto.offset.reset` | latest | earliest for business consumers |
+| `session.timeout.ms` | 45 s | 45–120 s (cover restart time with static membership) |
+| `heartbeat.interval.ms` | 3 s | ≤ one third of session timeout |
+| `max.poll.interval.ms` | 300 s | Above your worst-case batch processing time |
+| `max.poll.records` | 500 | Lower for slow per-record work |
+| `partition.assignment.strategy` | range, cooperative-sticky (Java 3.x+) | cooperative-sticky, or `group.protocol=consumer` on 4.x |
+| `group.instance.id` | none | Stable pod identity |
+| `isolation.level` | read_uncommitted | read_committed when producers use transactions |
+| `client.rack` | none | The consumer's AZ, for follower fetching |
+
+<KeyPoints>
+- Each partition is consumed by exactly one member of a group; parallelism is capped by the partition count.
+- Call poll() often: exceeding `max.poll.interval.ms` evicts the member and triggers a rebalance.
+- Commit the next offset to read, after processing, for at-least-once; commit on revoke and on shutdown.
+- Use cooperative-sticky (or the KIP-848 protocol on Kafka 4.x) and static membership to make rebalances cheap.
+- `auto.offset.reset=latest` silently skips data for new groups; offsets of idle groups expire after 7 days.
+- Speed up with batching, more partitions, or per-key concurrency with careful offset tracking; never auto-commit with async processing.
+- Monitor lag trend and time lag, per partition.
+</KeyPoints>
+
+<Interview>
+<QA q="What causes frequent rebalances and how do you fix them?" level="medium">
+Common causes are processing that exceeds max.poll.interval.ms (so the member is evicted), missed heartbeats from GC pauses or network issues (session.timeout.ms), rolling deploys restarting pods, and crash loops. Fixes: lower max.poll.records or speed up processing, raise max.poll.interval.ms, use static membership with an adequate session timeout for deploys, switch to cooperative-sticky or the KIP-848 protocol so rebalances are incremental, and fix the crashing pods.
+</QA>
+<QA q="Eager vs cooperative rebalancing?" level="medium">
+In eager rebalancing every member revokes all its partitions and stops processing until the new assignment is distributed. In cooperative rebalancing members keep the partitions they will retain and only revoke those that must move, in a follow-up round, so most processing continues. The KIP-848 protocol goes further: the broker computes assignments and members reconcile incrementally without a group-wide barrier.
+</QA>
+<QA q="How can a consumer lose messages even with at-least-once settings?" level="medium">
+Auto-commit with asynchronous processing commits offsets for records still being processed in other threads; a crash loses them. Other causes: committing before processing, auto.offset.reset=latest for a new group, committed offsets expiring after the group was idle past offsets.retention.minutes, data deleted by retention before a lagging consumer reached it, and catching an exception, logging it and committing anyway.
+</QA>
+<QA q="Processing each record takes 200 ms and you have 12 partitions. How do you scale beyond 12 consumers?" level="hard">
+Options: increase the partition count (it remaps keys, so plan it), batch the work so each record costs less, or process concurrently within a partition while preserving per-key order, dispatching by key hash to workers and committing only the highest contiguous completed offset (Confluent Parallel Consumer does this). If ordering does not matter, Kafka 4.x share groups allow many consumers per partition with per-record acknowledgement.
+</QA>
+<QA q="How would you achieve exactly-once effects when the consumer writes to Postgres?" level="hard">
+Store the consumed offset in the same database transaction as the business write, keyed by topic and partition. On partition assignment, seek to the stored offset instead of using Kafka's committed offset. Either both the write and the offset commit or neither does, so a crash just reprocesses from the stored position with no duplicate effect. Alternatively dedupe with a processed-event-ID table in the same transaction.
+</QA>
+</Interview>

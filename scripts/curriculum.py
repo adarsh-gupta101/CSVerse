@@ -364,15 +364,16 @@ track("linux", "Linux & Shell", "Filesystem and core commands, permissions, pack
   ("Troubleshooting", ["network-troubleshooting", "performance-troubleshooting", "tracing-and-debugging-strace-gdb-and-ebpf", "deploying-a-web-service-on-linux", "linux-interview-questions"]),
 ])
 
-track("containers", "Docker & Kubernetes", "Docker from CLI to container internals and BuildKit, then Kubernetes from core objects to control-plane internals, operators, observability, GitOps, upgrades and a hands-on lab.",
-  "Docker and Kubernetes end to end: the CLI, how containers work (namespaces, cgroups, runc), image internals, BuildKit and real-world Dockerfiles; Kubernetes objects, kubectl mastery, the API server, etcd, scheduler and kubelet, CNI and kube-proxy networking, CRDs and operators, Helm, RBAC, Prometheus observability, GitOps with Argo CD, cluster upgrades and backups, a hands-on lab and a troubleshooting playbook.",
+track("containers", "Docker & Kubernetes", "Docker and Kubernetes from zero: your first container and image, local clusters, YAML and core objects, then internals, scheduling, Gateway API, service mesh, stateful workloads, managed clusters, two hands-on projects and interview and certification prep.",
+  "Docker and Kubernetes end to end, starting from nothing: installing Docker, VMs vs containers, your first image in Node, Python, Go and Spring Boot, the CLI, how containers work (namespaces, cgroups, runc), image internals, BuildKit and real-world Dockerfiles; local clusters with kind, minikube and k3d, YAML, labels and core objects, kubectl mastery, the API server, etcd, scheduler and kubelet, CNI networking, CRDs and operators; requests, limits, affinity and taints, Gateway API, Istio and Linkerd, StatefulSets and databases on Kubernetes, EKS, GKE and AKS, Helm, RBAC, observability, GitOps, upgrades, troubleshooting, a Compose project and a Kubernetes lab, a cheat sheet, a deep interview bank and CKA, CKAD and CKS prep.",
   "container", "#2563eb", "Web & Cloud", 14.2, [
-  ("Docker Essentials", ["docker-cli-in-depth", "dockerfile-best-practices", "docker-compose", "docker-networking-and-volumes", "container-security"]),
+  ("Docker Essentials", ["containers-from-zero", "your-first-docker-image", "docker-cli-in-depth", "dockerfile-best-practices", "docker-compose", "docker-networking-and-volumes", "container-security"]),
   ("Docker Deep Dive", ["containers-from-scratch", "docker-architecture-and-runtimes", "image-internals-and-registries", "buildkit-and-advanced-builds", "dockerizing-real-applications"]),
-  ("Kubernetes Core", ["kubernetes-architecture", "pods-and-workloads", "services-ingress-and-networking", "config-secrets-and-storage", "kubectl-mastery"]),
+  ("Kubernetes Core", ["local-kubernetes-clusters", "kubernetes-yaml-labels-and-objects", "kubernetes-architecture", "pods-and-workloads", "services-ingress-and-networking", "config-secrets-and-storage", "kubectl-mastery"]),
   ("Kubernetes Internals", ["api-server-etcd-and-controllers", "scheduler-and-kubelet-internals", "kubernetes-networking-deep-dive", "crds-and-operators"]),
-  ("Kubernetes in Production", ["helm-and-kustomize", "autoscaling-and-scheduling", "kubernetes-security-and-rbac", "kubernetes-observability", "gitops-and-progressive-delivery", "cluster-operations-and-upgrades", "kubernetes-troubleshooting"]),
-  ("Hands-On", ["kubernetes-hands-on-project"]),
+  ("Kubernetes in Production", ["helm-and-kustomize", "scheduling-and-resource-management", "autoscaling-and-scheduling", "gateway-api", "service-mesh-istio-and-linkerd", "stateful-workloads-on-kubernetes", "kubernetes-security-and-rbac", "kubernetes-observability", "gitops-and-progressive-delivery", "managed-kubernetes-eks-gke-aks", "cluster-operations-and-upgrades", "kubernetes-troubleshooting"]),
+  ("Hands-On", ["docker-hands-on-project", "kubernetes-hands-on-project"]),
+  ("Reference & Interview Prep", ["docker-and-kubernetes-cheat-sheet", "docker-and-kubernetes-interview-questions", "cka-ckad-cks-exam-prep"]),
 ])
 
 track("terraform", "Terraform & Ansible", "Infrastructure as code: Terraform workflow, state, modules, CI pipelines, and Ansible configuration management.",
@@ -469,6 +470,18 @@ track("infra-internals", "Data Systems Internals", "How Redis, Kafka, Postgres, 
   ("Coordination", ["etcd-and-zookeeper-internals"]),
   ("Big Data", ["spark-fundamentals", "data-warehouse-and-lakehouse", "batch-and-stream-pipelines", "clickhouse-and-columnar-olap-engines", "flink-and-stateful-stream-processing", "parquet-and-columnar-file-formats", "iceberg-delta-and-table-formats"]),
   ("Interview Prep", ["data-systems-internals-interview-questions"]),
+])
+
+track("messaging", "Messaging & Event Streaming", "Kafka from zero to production, plus RabbitMQ, SQS/SNS, Pub/Sub, Service Bus and IBM MQ, with Node.js, Spring, Go and Python in every lesson.",
+  "Everything about messaging and event streaming, top to bottom: queues vs logs vs pub/sub, then Kafka from your first topic to brokers, KRaft and replication, producers, consumers, groups and rebalancing, delivery semantics and exactly-once, topic and partition design, retries and dead-letter topics, Schema Registry with Avro and Protobuf, the outbox and inbox patterns, Kafka Streams, Kafka Connect and Debezium CDC, production sizing, configuration and security, monitoring, Strimzi, MSK and Confluent Cloud, troubleshooting and tuning; then RabbitMQ in depth, cloud messaging (SQS, SNS, EventBridge, Google Pub/Sub, Azure Service Bus), IBM MQ and JMS, a multi-language hands-on project and an interview bank. Every example comes in Node.js, Spring Boot, Go and Python.",
+  "route", "#f97316", "Systems", 11.6, [
+  ("Start Here", ["messaging-fundamentals", "kafka-from-zero"]),
+  ("Kafka Core", ["kafka-architecture-brokers-kraft-and-replication", "kafka-producers-in-depth", "kafka-consumers-groups-and-offsets", "kafka-delivery-semantics-and-exactly-once", "kafka-topic-design-partitions-keys-and-retention"]),
+  ("Reliable Pipelines", ["kafka-error-handling-retries-and-dead-letter-topics", "schema-registry-avro-protobuf-and-evolution", "messaging-patterns-outbox-inbox-and-idempotency"]),
+  ("Streams & Integration", ["kafka-streams-and-stream-processing", "kafka-connect-and-cdc-with-debezium"]),
+  ("Kafka in Production", ["kafka-in-production-sizing-config-and-security", "kafka-monitoring-and-observability", "kafka-on-kubernetes-and-managed-kafka", "kafka-troubleshooting-and-performance-tuning"]),
+  ("Other Brokers", ["rabbitmq-in-depth", "cloud-messaging-sqs-sns-pubsub-and-service-bus", "ibm-mq-and-jms"]),
+  ("Hands-On & Interview Prep", ["kafka-hands-on-project", "messaging-and-kafka-interview-questions"]),
 ])
 
 track("architecture", "Software Architecture", "Architecture styles, DDD, microservices, APIs and evolution, explained simply with many real examples.",

@@ -1,0 +1,441 @@
+---
+title: "Messaging Patterns: Outbox, Inbox, Idempotency and More"
+description: "The patterns every event-driven system needs: the dual-write problem, the transactional outbox with a polling relay or CDC (Debezium outbox event router), the inbox pattern and idempotent consumers, deduplication windows, ordering with versions, sagas with choreography and orchestration, request-reply over a broker, claim check, competing consumers, event-carried state transfer, correlation IDs and trace propagation, with full outbox implementations in Node.js, Spring Boot, Go and Python."
+difficulty: advanced
+tags: [outbox pattern, inbox pattern, dual write, idempotency, saga, debezium, request reply, claim check, event driven, tracing]
+---
+
+Brokers give you at-least-once delivery between processes. Turning that into a correct system (orders that are never lost, never double-charged, and eventually consistent across services) is the job of a handful of patterns. They are broker-agnostic: they work with Kafka, RabbitMQ, SQS, Pub/Sub or Service Bus.
+
+## The dual-write problem
+
+A service saves an order and publishes `OrderPlaced`:
+
+```java
+orderRepository.save(order);          // 1. database commit
+kafka.send("orders", order.id, evt);  // 2. publish
+```
+
+Every ordering of these two steps is broken:
+
+- Crash between 1 and 2: the order exists, but the event is never published. Downstream services never learn about it.
+- Publish first, then the database transaction fails: consumers act on an order that does not exist.
+- Publish inside the database transaction: the publish cannot be rolled back if the commit fails, and the broker call holds the transaction open.
+
+There is no distributed transaction between Postgres and Kafka in normal use (XA/2PC is slow, fragile and unsupported by most brokers). The fix is to make the **database the only thing you write to** in the request, and publish from it afterwards.
+
+## The transactional outbox
+
+<BoxDiagram width={900} height={250} nodes={[
+  {id:"svc",label:"Order service",sub:"one DB transaction",x:130,y:120,w:170,tone:"blue"},
+  {id:"db",label:"Postgres",sub:"orders + outbox tables",x:400,y:120,w:180,tone:"slate",shape:"db"},
+  {id:"relay",label:"Relay",sub:"poller or Debezium CDC",x:650,y:120,w:170,tone:"amber"},
+  {id:"k",label:"Kafka",sub:"orders topic",x:840,y:120,w:120,tone:"violet"}
+]} edges={[
+  {from:"svc",to:"db",label:"INSERT order + INSERT outbox"},{from:"db",to:"relay",label:"read new rows"},{from:"relay",to:"k",label:"publish"}
+]} />
+
+1. In the **same local transaction** that changes business data, insert the event into an `outbox` table.
+2. A separate **relay** reads new outbox rows and publishes them to the broker, then marks them as sent (or deletes them).
+3. If the relay crashes after publishing but before marking, it publishes again: the outbox gives **at-least-once** publishing, so consumers must be idempotent (they are anyway).
+
+```sql title="outbox table (PostgreSQL)"
+CREATE TABLE outbox (
+  id             uuid PRIMARY KEY,            -- the event id; consumers dedupe on it
+  aggregate_type text        NOT NULL,        -- 'order'  → topic routing
+  aggregate_id   text        NOT NULL,        -- 'o-42'   → message key (ordering)
+  event_type     text        NOT NULL,        -- 'OrderPlaced'
+  payload        jsonb       NOT NULL,
+  headers        jsonb       NOT NULL DEFAULT '{}',
+  created_at     timestamptz NOT NULL DEFAULT now(),
+  published_at   timestamptz
+);
+CREATE INDEX outbox_unpublished ON outbox (created_at) WHERE published_at IS NULL;
+```
+
+### Relay option A: a polling publisher
+
+Poll for unpublished rows, publish them in order, and mark them published. `FOR UPDATE SKIP LOCKED` lets several relay instances run without publishing the same row twice concurrently.
+
+Trade-offs: simple, works with any database and any broker; adds polling load and latency of the poll interval (100 ms–1 s); ordering per aggregate needs care when several relays run (route by `aggregate_id` or run one active relay with leader election).
+
+### Relay option B: change data capture
+
+Debezium reads the database's transaction log (Postgres WAL, MySQL binlog) and publishes outbox inserts. Its **outbox event router** SMT turns each row into a message on a topic chosen from `aggregate_type`, keyed by `aggregate_id`, with `id` as a header. No polling, low latency, and strict commit order. The cost is running Kafka Connect and Debezium. Details are in [Kafka Connect and CDC](/messaging/kafka-connect-and-cdc-with-debezium).
+
+```json title="Debezium outbox connector (excerpt)"
+{
+  "connector.class": "io.debezium.connector.postgresql.PostgresConnector",
+  "table.include.list": "public.outbox",
+  "transforms": "outbox",
+  "transforms.outbox.type": "io.debezium.transforms.outbox.EventRouter",
+  "transforms.outbox.table.field.event.key": "aggregate_id",
+  "transforms.outbox.route.by.field": "aggregate_type",
+  "transforms.outbox.route.topic.replacement": "${routedByValue}.events",
+  "transforms.outbox.table.fields.additional.placement": "event_type:header:eventType,id:header:eventId"
+}
+```
+
+With CDC you can delete outbox rows immediately after inserting them (in the same transaction): the WAL still records the insert, Debezium publishes it, and the table never grows.
+
+### Implementations
+
+The write path (business change + outbox insert in one transaction) and a polling relay, in four languages.
+
+<CodeTabs>
+
+```javascript title="Node.js (pg + kafkajs)"
+const { Pool } = require("pg");
+const { Kafka } = require("kafkajs");
+const { randomUUID } = require("node:crypto");
+
+const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+const producer = new Kafka({ brokers: process.env.KAFKA_BROKERS.split(",") }).producer({ idempotent: true });
+
+// write path: called by the HTTP handler
+async function placeOrder(order) {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query("INSERT INTO orders(id, customer_id, total, status) VALUES ($1,$2,$3,'PLACED')",
+      [order.id, order.customerId, order.total]);
+    await client.query(
+      `INSERT INTO outbox(id, aggregate_type, aggregate_id, event_type, payload)
+       VALUES ($1, 'order', $2, 'OrderPlaced', $3)`,
+      [randomUUID(), order.id, JSON.stringify(order)]);
+    await client.query("COMMIT");
+  } catch (e) {
+    await client.query("ROLLBACK");
+    throw e;
+  } finally {
+    client.release();
+  }
+}
+
+// relay: runs in a loop in a worker process
+async function relayOnce(batchSize = 200) {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const { rows } = await client.query(
+      `SELECT id, aggregate_type, aggregate_id, event_type, payload
+         FROM outbox WHERE published_at IS NULL
+        ORDER BY created_at LIMIT $1 FOR UPDATE SKIP LOCKED`, [batchSize]);
+    if (rows.length) {
+      await producer.send({
+        topic: "order.events",
+        messages: rows.map((r) => ({
+          key: r.aggregate_id,
+          value: JSON.stringify(r.payload),
+          headers: { "event-id": r.id, "event-type": r.event_type },
+        })),
+      });
+      await client.query("UPDATE outbox SET published_at = now() WHERE id = ANY($1)", [rows.map((r) => r.id)]);
+    }
+    await client.query("COMMIT");
+    return rows.length;
+  } catch (e) {
+    await client.query("ROLLBACK");   // rows stay unpublished and are retried
+    throw e;
+  } finally {
+    client.release();
+  }
+}
+
+async function relayLoop() {
+  await producer.connect();
+  for (;;) {
+    const n = await relayOnce().catch((e) => { console.error(e); return 0; });
+    if (n === 0) await new Promise((r) => setTimeout(r, 250));
+  }
+}
+module.exports = { placeOrder, relayLoop };
+```
+
+```java title="Spring Boot"
+@Entity @Table(name = "outbox")
+@Getter @NoArgsConstructor
+class OutboxEvent {
+  @Id UUID id;
+  String aggregateType, aggregateId, eventType;
+  @JdbcTypeCode(SqlTypes.JSON) String payload;
+  Instant createdAt = Instant.now();
+  Instant publishedAt;
+  OutboxEvent(String type, String aggId, String eventType, String payload) {
+    this.id = UUID.randomUUID(); this.aggregateType = type; this.aggregateId = aggId;
+    this.eventType = eventType; this.payload = payload;
+  }
+  void markPublished() { this.publishedAt = Instant.now(); }
+}
+
+interface OutboxRepository extends JpaRepository<OutboxEvent, UUID> {
+  @Query(value = """
+      SELECT * FROM outbox WHERE published_at IS NULL
+      ORDER BY created_at LIMIT :limit FOR UPDATE SKIP LOCKED""", nativeQuery = true)
+  List<OutboxEvent> lockBatch(int limit);
+}
+
+@Service
+@RequiredArgsConstructor
+class OrderService {
+  private final OrderRepository orders;
+  private final OutboxRepository outbox;
+  private final ObjectMapper json;
+
+  @Transactional   // one local transaction: order + event, or neither
+  public Order place(PlaceOrder cmd) throws JsonProcessingException {
+    Order o = orders.save(Order.placed(cmd));
+    outbox.save(new OutboxEvent("order", o.getId(), "OrderPlaced",
+        json.writeValueAsString(OrderPlaced.from(o))));
+    return o;
+  }
+}
+
+@Component
+@RequiredArgsConstructor
+@Slf4j
+class OutboxRelay {
+  private final OutboxRepository outbox;
+  private final KafkaTemplate<String, String> kafka;
+
+  @Scheduled(fixedDelay = 250)
+  @Transactional
+  public void relay() throws Exception {
+    List<OutboxEvent> batch = outbox.lockBatch(200);
+    if (batch.isEmpty()) return;
+    var futures = batch.stream().map(e -> {
+      var rec = new ProducerRecord<>(e.getAggregateType() + ".events", e.getAggregateId(), e.getPayload());
+      rec.headers().add("event-id", e.getId().toString().getBytes(UTF_8));
+      rec.headers().add("event-type", e.getEventType().getBytes(UTF_8));
+      return kafka.send(rec);
+    }).toList();
+    CompletableFuture.allOf(futures.toArray(CompletableFuture[]::new)).get(30, TimeUnit.SECONDS);
+    batch.forEach(OutboxEvent::markPublished);   // flushed on commit
+  }
+}
+// Spring Modulith's event publication registry and libraries such as namastack-outbox
+// implement the same pattern with less code.
+```
+
+```go title="Go (pgx + franz-go)"
+package outbox
+
+import (
+	"context"
+	"encoding/json"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/twmb/franz-go/pkg/kgo"
+)
+
+type Order struct {
+	ID         string  `json:"id"`
+	CustomerID string  `json:"customerId"`
+	Total      float64 `json:"total"`
+}
+
+func PlaceOrder(ctx context.Context, db *pgxpool.Pool, o Order) error {
+	return pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `INSERT INTO orders(id, customer_id, total, status) VALUES ($1,$2,$3,'PLACED')`,
+			o.ID, o.CustomerID, o.Total); err != nil {
+			return err
+		}
+		payload, _ := json.Marshal(o)
+		_, err := tx.Exec(ctx, `INSERT INTO outbox(id, aggregate_type, aggregate_id, event_type, payload)
+			VALUES ($1,'order',$2,'OrderPlaced',$3)`, uuid.New(), o.ID, payload)
+		return err
+	})
+}
+
+type row struct {
+	ID          uuid.UUID
+	AggType     string
+	AggID       string
+	EventType   string
+	Payload     []byte
+}
+
+func RelayOnce(ctx context.Context, db *pgxpool.Pool, cl *kgo.Client) (int, error) {
+	n := 0
+	err := pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `SELECT id, aggregate_type, aggregate_id, event_type, payload
+			FROM outbox WHERE published_at IS NULL ORDER BY created_at LIMIT 200 FOR UPDATE SKIP LOCKED`)
+		if err != nil {
+			return err
+		}
+		batch, err := pgx.CollectRows(rows, pgx.RowToStructByPos[row])
+		if err != nil || len(batch) == 0 {
+			return err
+		}
+		recs := make([]*kgo.Record, 0, len(batch))
+		ids := make([]uuid.UUID, 0, len(batch))
+		for _, r := range batch {
+			recs = append(recs, &kgo.Record{
+				Topic: r.AggType + ".events", Key: []byte(r.AggID), Value: r.Payload,
+				Headers: []kgo.RecordHeader{{Key: "event-id", Value: []byte(r.ID.String())}, {Key: "event-type", Value: []byte(r.EventType)}},
+			})
+			ids = append(ids, r.ID)
+		}
+		if err := cl.ProduceSync(ctx, recs...).FirstErr(); err != nil {
+			return err // rollback: rows retried next round
+		}
+		_, err = tx.Exec(ctx, `UPDATE outbox SET published_at = now() WHERE id = ANY($1)`, ids)
+		n = len(batch)
+		return err
+	})
+	return n, err
+}
+
+func RelayLoop(ctx context.Context, db *pgxpool.Pool, cl *kgo.Client) {
+	for ctx.Err() == nil {
+		if n, err := RelayOnce(ctx, db, cl); err != nil || n == 0 {
+			time.Sleep(250 * time.Millisecond)
+		}
+	}
+}
+```
+
+```python title="Python (psycopg + confluent-kafka)"
+import json, time, uuid
+import psycopg
+from confluent_kafka import Producer
+
+producer = Producer({"bootstrap.servers": "localhost:19092", "enable.idempotence": True})
+
+def place_order(conn: psycopg.Connection, order: dict) -> None:
+    with conn.transaction():
+        conn.execute("INSERT INTO orders(id, customer_id, total, status) VALUES (%s,%s,%s,'PLACED')",
+                     (order["id"], order["customerId"], order["total"]))
+        conn.execute("""INSERT INTO outbox(id, aggregate_type, aggregate_id, event_type, payload)
+                        VALUES (%s, 'order', %s, 'OrderPlaced', %s)""",
+                     (uuid.uuid4(), order["id"], json.dumps(order)))
+
+def relay_once(conn: psycopg.Connection, batch_size: int = 200) -> int:
+    with conn.transaction():
+        rows = conn.execute("""SELECT id, aggregate_type, aggregate_id, event_type, payload
+                                 FROM outbox WHERE published_at IS NULL
+                                ORDER BY created_at LIMIT %s FOR UPDATE SKIP LOCKED""",
+                            (batch_size,)).fetchall()
+        if not rows:
+            return 0
+        errors = []
+        for (eid, agg_type, agg_id, etype, payload) in rows:
+            producer.produce(f"{agg_type}.events", key=agg_id, value=json.dumps(payload),
+                             headers={"event-id": str(eid), "event-type": etype},
+                             on_delivery=lambda err, msg: errors.append(err) if err else None)
+        producer.flush(30)
+        if errors:
+            raise RuntimeError(f"{len(errors)} outbox events failed to publish")  # rollback, retry later
+        conn.execute("UPDATE outbox SET published_at = now() WHERE id = ANY(%s)", ([r[0] for r in rows],))
+        return len(rows)
+
+def relay_loop(dsn: str) -> None:
+    with psycopg.connect(dsn) as conn:
+        while True:
+            try:
+                n = relay_once(conn)
+            except Exception as e:
+                print("relay error:", e)
+                n = 0
+            if n == 0:
+                time.sleep(0.25)
+```
+
+</CodeTabs>
+
+Housekeeping: delete published rows after a few days (a scheduled job or table partitioning by day), and alert on the age of the oldest unpublished row: it is the outbox's equivalent of consumer lag.
+
+## The inbox pattern (idempotent consumer)
+
+The receiving side mirrors the outbox: record each processed event ID in an `inbox` (or `processed_events`) table **in the same transaction** as the business change. A duplicate delivery hits the primary key and is skipped. Code for all four languages is in [delivery semantics](/messaging/kafka-delivery-semantics-and-exactly-once#the-idempotent-consumer-pattern).
+
+Variations:
+
+- **Store and process later**: the consumer only inserts into the inbox (fast, idempotent), and a worker processes inbox rows. This decouples consumption speed from processing speed and gives a local retry queue.
+- **Natural idempotency**: if the operation is an upsert of the latest state (`SET status = 'SHIPPED' WHERE id = ? AND version < ?`), you may not need an inbox at all.
+- **Dedup windows**: some brokers deduplicate for you within a window: SQS FIFO (5 minutes, by deduplication ID), Azure Service Bus (configurable duplicate detection), and Pub/Sub exactly-once subscriptions. They help but do not replace idempotent consumers, because the window is bounded.
+
+## Ordering with versions
+
+Even with keyed partitions, events can arrive out of order across retries, replays or multiple producers. Give each aggregate a monotonically increasing **version** (or sequence number) and apply updates conditionally:
+
+```sql
+UPDATE customer_view
+   SET email = $2, version = $3
+ WHERE id = $1 AND version < $3;   -- stale or duplicate events change nothing
+```
+
+## Sagas: transactions across services
+
+A business operation spanning services (reserve stock, charge payment, schedule delivery) cannot use one ACID transaction. A **saga** is a sequence of local transactions, each publishing an event or command, with **compensating actions** to undo earlier steps when a later one fails.
+
+| Style | How | Pros | Cons |
+|---|---|---|---|
+| **Choreography** | Each service reacts to events (`OrderPlaced` → inventory reserves → `StockReserved` → payment charges ...) | No central component, loose coupling | Hard to see the whole flow; cyclic dependencies; difficult to change |
+| **Orchestration** | An orchestrator sends commands and tracks state (`ReserveStock`, then `ChargePayment`, on failure `ReleaseStock`) | Explicit flow, easy monitoring and timeouts | A central service; risk of putting too much logic there |
+
+Orchestrators are often built with workflow engines (**Temporal**, **Camunda/Zeebe**, AWS Step Functions) instead of hand-written state machines over Kafka. Each saga step still uses the outbox to publish and the inbox to consume. See [distributed transactions and sagas](/system-design/distributed-transactions-2pc-and-saga) for the design-level treatment.
+
+## Request-reply over a broker
+
+Sometimes a service must ask another and wait, but both are on a broker (legacy integration, IBM MQ, long-running work). The pattern: send a request with a **correlation ID** and a **reply-to** address; the responder publishes the answer to that address with the same correlation ID; the requester matches replies to pending requests.
+
+- RabbitMQ: `reply_to` and `correlation_id` properties, with direct reply-to (`amq.rabbitmq.reply-to`) for low overhead.
+- JMS / IBM MQ: `JMSReplyTo` and `JMSCorrelationID`, often temporary queues.
+- Kafka: Spring's `ReplyingKafkaTemplate` uses a reply topic and `KafkaHeaders.CORRELATION_ID`; each requester instance needs its own reply partition or a filter.
+
+Use it sparingly: it couples services in time like HTTP, with more moving parts. For long-running work, prefer an asynchronous flow where the "reply" is just another event (`ReportGenerated`).
+
+## Other patterns you will meet
+
+| Pattern | What it solves |
+|---|---|
+| **Claim check** | Large payloads: store in object storage, send a reference |
+| **Competing consumers** | Scale work by adding consumers to a queue or group |
+| **Event-carried state transfer** | Consumers keep a local copy of data they need (from fat events) instead of calling the owning service |
+| **Content-based router / message filter** | Route by type or content (RabbitMQ topic exchanges, SNS filter policies, Kafka Streams `branch`) |
+| **Aggregator / splitter** | Combine many messages into one, or split one into many |
+| **Priority queues** | Separate topics or queues per priority (Kafka has no priorities; RabbitMQ and SQS do with limits) |
+| **Delayed delivery** | SQS delay queues, RabbitMQ delayed-message plugin, Service Bus scheduled messages; on Kafka, a delay topic plus pause/resume |
+| **Event sourcing** | The log of events is the source of truth; state is rebuilt by replay ([event sourcing](/architecture/event-driven-architecture-and-event-sourcing)) |
+| **CQRS read models** | Consumers build query-optimized views from events ([CQRS](/architecture/cqrs-and-read-models)) |
+
+Many of these come from *Enterprise Integration Patterns* (Hohpe and Woolf); see [enterprise integration patterns](/architecture/enterprise-integration-patterns).
+
+## Correlation IDs and tracing
+
+Debugging a flow across five services and three topics needs IDs that follow the work:
+
+- **Event ID**: unique per message, used for dedup.
+- **Correlation ID**: the ID of the business transaction (often the original request ID); copied onto every message that results from it.
+- **Causation ID**: the ID of the message that directly caused this one, which gives you the chain.
+- **Trace context**: W3C `traceparent` header. OpenTelemetry instrumentation for Kafka clients (Java agent, `@opentelemetry/instrumentation-kafkajs`, `otelkafka` / franz-go `kotel` for Go, `opentelemetry-instrumentation-confluent-kafka` for Python) injects it on produce and extracts it on consume, so a trace spans producer, broker hop and consumer. See [OpenTelemetry](/cicd-tools/opentelemetry-and-distributed-tracing).
+
+Always copy these headers when a consumer produces new messages, including to retry and dead-letter topics.
+
+<KeyPoints>
+- Writing to a database and a broker separately (dual write) loses or invents events on crashes.
+- The transactional outbox writes events in the same DB transaction; a polling relay or Debezium CDC publishes them at least once.
+- The inbox (processed-event table in the same transaction) makes consumers idempotent; versions make them order-tolerant.
+- Sagas coordinate multi-service workflows with compensations, by choreography or orchestration (often with Temporal or Camunda).
+- Request-reply over a broker uses correlation IDs and reply addresses; prefer asynchronous events for long work.
+- Propagate event, correlation and causation IDs and W3C trace context through every hop.
+</KeyPoints>
+
+<Interview>
+<QA q="What is the dual-write problem and how does the outbox pattern solve it?" level="medium">
+Updating a database and publishing to a broker are two separate operations with no shared transaction, so a crash between them leaves them inconsistent: a saved order with no event, or an event for an order that was rolled back. The outbox pattern writes the event into an outbox table in the same local transaction as the business change; a relay (a poller using FOR UPDATE SKIP LOCKED, or CDC such as Debezium reading the WAL) publishes outbox rows afterwards. Publishing is at-least-once, so consumers deduplicate by event ID.
+</QA>
+<QA q="Polling relay or CDC for the outbox?" level="medium">
+A polling relay is simple, works with any database and broker, and needs no extra infrastructure, but adds poll latency, database load and care with ordering across multiple relay instances. CDC with Debezium reads the transaction log, so it has low latency, strict commit order and no polling load, and lets you delete outbox rows immediately, but requires Kafka Connect, replication slots and their operations. Small teams often start with polling; Kafka-centric platforms prefer CDC.
+</QA>
+<QA q="Choreography vs orchestration for sagas?" level="medium">
+Choreography has services react to each other's events with no central coordinator, which is loosely coupled but makes the overall flow implicit, hard to monitor and hard to change. Orchestration has a coordinator issue commands and track state, making the flow explicit with clear timeouts and compensation, at the cost of a central component. Orchestration, often with a workflow engine like Temporal, is usually preferred for flows with more than three or four steps.
+</QA>
+<QA q="How do you trace a request across Kafka?" level="medium">
+Propagate W3C trace context in message headers: OpenTelemetry Kafka instrumentation injects traceparent on produce and extracts it on consume, creating linked producer and consumer spans. Also carry a correlation ID (business transaction) and causation ID (parent message) in headers, copy them onto every derived message including retries and DLTs, and include them in structured logs.
+</QA>
+</Interview>

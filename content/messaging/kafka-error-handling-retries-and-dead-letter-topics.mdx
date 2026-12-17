@@ -1,0 +1,558 @@
+---
+title: "Error Handling: Retries, Dead-Letter Topics and Poison Messages"
+description: "Production error handling for Kafka consumers: classifying transient, permanent and poison failures, blocking retries with backoff, non-blocking retry topics with delays, dead-letter topics and the headers they need, deserialization errors, ordering trade-offs, pausing on outages with circuit breakers, replaying from the DLT, alerting, and complete implementations with Spring Kafka (DefaultErrorHandler, @RetryableTopic), Node.js, Go and Python."
+difficulty: intermediate
+tags: [kafka, error handling, retry, dead letter topic, dlq, poison message, retryable topic, circuit breaker, spring kafka, backoff]
+---
+
+Sooner or later a consumer meets a record it cannot process: malformed JSON, a reference to a customer that does not exist, a downstream API that is down. What the consumer does next decides whether one bad record stalls a partition for hours, silently disappears, or is set aside safely for a human to fix. This lesson covers the patterns and implements them in four languages.
+
+## Classify the failure first
+
+| Kind | Examples | Right response |
+|---|---|---|
+| **Transient** | Database connection reset, HTTP 503 or 429, timeout, lock conflict | Retry with backoff; it will probably succeed soon |
+| **Outage** | The downstream service is down for 30 minutes | Stop consuming (pause) until it recovers; retrying each record is pointless |
+| **Permanent (business)** | Validation failure, referenced entity missing, invalid state transition | Do not retry; send to a dead-letter topic (DLT) or record a business-level rejection |
+| **Poison (technical)** | Cannot deserialize, schema ID unknown, bug that throws for this payload | Do not retry; DLT immediately with the raw bytes |
+
+The most common mistake is treating everything the same way: either retrying forever (one poison record blocks the partition: every other record behind it waits) or dropping everything after one attempt (transient blips become data loss).
+
+Make the classification explicit in code: throw (or return) distinct error types for retriable and non-retriable failures, and configure the framework to treat them differently.
+
+## Pattern 1: blocking retries
+
+Retry the same record in place, with exponential backoff, a few times, before giving up.
+
+- **Preserves order**: nothing behind the record is processed until it succeeds or is dead-lettered.
+- **Blocks the partition** during retries, so keep the total retry time short (seconds, not minutes).
+- Retrying inside the poll loop for longer than `max.poll.interval.ms` gets the consumer evicted, so frameworks retry by **seeking back** to the failed offset and re-polling (Spring's `DefaultErrorHandler` does this), which keeps the member alive.
+
+Good for short transient failures and for topics where order matters.
+
+## Pattern 2: non-blocking retry topics
+
+Move the failed record to a **retry topic** and continue with the next record. A separate consumer reads the retry topic after a delay and tries again. After the last retry level, the record goes to the **DLT**.
+
+<BoxDiagram width={900} height={240} nodes={[
+  {id:"m",label:"orders",sub:"main consumer",x:120,y:70,w:150,tone:"blue"},
+  {id:"r1",label:"orders-retry-5s",x:340,y:70,w:170,tone:"amber"},
+  {id:"r2",label:"orders-retry-1m",x:560,y:70,w:170,tone:"amber"},
+  {id:"r3",label:"orders-retry-10m",x:780,y:70,w:170,tone:"amber"},
+  {id:"d",label:"orders-dlt",sub:"humans + replay tool",x:560,y:190,w:200,tone:"rose"}
+]} edges={[
+  {from:"m",to:"r1",label:"fail"},{from:"r1",to:"r2",label:"fail"},{from:"r2",to:"r3",label:"fail"},{from:"r3",to:"d",label:"fail"},{from:"m",to:"d",label:"poison",dashed:true}
+]} />
+
+- The main partition keeps flowing; one slow record does not block thousands.
+- **Order is broken**: a retried `OrderUpdated` can be applied after a later one. Use this only when records are independent, or when consumers check versions and ignore stale updates.
+- Kafka has no per-message delay, so the retry consumer implements it: read the record, compare its original timestamp plus the delay with now, and if it is too early, **pause** the partition and resume later (or sleep briefly and seek back). Spring's `@RetryableTopic` does this for you.
+
+Uber popularised this design; Spring Kafka, and libraries for Node and Go, implement it.
+
+## Pattern 3: dead-letter topic
+
+The DLT is where records go when the consumer gives up. Design it so someone can understand and fix each record later:
+
+| Header | Content |
+|---|---|
+| `dlt-original-topic`, `-partition`, `-offset` | Where the record came from |
+| `dlt-original-timestamp` | When it was originally produced |
+| `dlt-exception-class`, `dlt-exception-message`, `dlt-exception-stacktrace` (truncated) | Why it failed |
+| `dlt-consumer-group`, `dlt-service-version` | Which consumer gave up, and which build |
+| `dlt-attempts` | How many attempts were made |
+| Original headers | Copied unchanged (event ID, trace context) |
+
+Keep the **original key and raw value bytes**, even if they could not be deserialized: that is what lets you replay them after a fix. Give the DLT the same partition count as the source (so the original partition can be preserved) and long retention (weeks).
+
+Operate it:
+
+- **Alert** on any DLT write rate above zero for critical topics; a DLT nobody watches is a slower way of dropping data.
+- Build a **replay tool**: select records (by time range, exception type or key), optionally fix them, and re-publish to the original topic (or a dedicated replay topic the consumer also reads).
+- Record a **business outcome** where it matters: a rejected order should also become an `OrderRejected` event or a support ticket, not only a DLT entry.
+
+## Pattern 4: pause on outages
+
+If every record is failing because a dependency is down, retry topics fill with thousands of copies and the DLT floods. Detect the outage (a circuit breaker opens after N consecutive failures) and **pause** the consumer: stop fetching, keep the group membership alive, and resume when a health check or the breaker's half-open probe succeeds. Lag grows during the outage and drains afterwards, and no record is dead-lettered for a problem that was not its fault.
+
+## Deserialization errors
+
+If a value cannot be deserialized, many clients throw **inside `poll()`**, before your code sees the record, and the consumer loops forever on the same offset. Handle it explicitly:
+
+- **Spring**: wrap deserializers in `ErrorHandlingDeserializer`; the failure is passed to the error handler as a `DeserializationException`, with the raw bytes, and goes straight to the DLT.
+- **Node, Go, Python**: these clients hand you raw bytes; deserialize inside your own try/catch and dead-letter on failure.
+- **Schema Registry**: an unknown schema ID or incompatible schema is a poison record, not a transient error.
+
+## Spring Kafka: the complete setup
+
+Spring Kafka has the richest built-in support, so it shows the whole design in configuration.
+
+```java title="Blocking retries + DLT (DefaultErrorHandler)"
+@Configuration
+public class KafkaErrorConfig {
+
+  @Bean
+  DefaultErrorHandler errorHandler(KafkaTemplate<Object, Object> template) {
+    // Publishes to <topic>-dlt by default, same partition, with exception headers
+    var recoverer = new DeadLetterPublishingRecoverer(template,
+        (rec, ex) -> new TopicPartition(rec.topic() + "-dlt", rec.partition()));
+
+    // 4 retries: 1s, 2s, 4s, 8s (in place, by seeking back: order preserved)
+    var backoff = new ExponentialBackOffWithMaxRetries(4);
+    backoff.setInitialInterval(1_000);
+    backoff.setMultiplier(2.0);
+    backoff.setMaxInterval(10_000);
+
+    var handler = new DefaultErrorHandler(recoverer, backoff);
+    // permanent failures skip retries and go straight to the DLT
+    handler.addNotRetryableExceptions(
+        ValidationException.class, DeserializationException.class,
+        MessageConversionException.class, JsonProcessingException.class);
+    handler.setRetryListeners((rec, ex, attempt) ->
+        log.warn("retry {} for {}-{}@{}: {}", attempt, rec.topic(), rec.partition(), rec.offset(), ex.getMessage()));
+    return handler;
+  }
+}
+// Spring Boot applies a single DefaultErrorHandler bean to auto-configured listener containers.
+// application.yml: use ErrorHandlingDeserializer so bad payloads reach the handler
+//   spring.kafka.consumer.value-deserializer: org.springframework.kafka.support.serializer.ErrorHandlingDeserializer
+//   spring.kafka.consumer.properties.spring.deserializer.value.delegate.class: org.springframework.kafka.support.serializer.JsonDeserializer
+```
+
+```java title="Non-blocking retry topics (@RetryableTopic)"
+@Component
+@Slf4j
+public class PaymentListener {
+
+  @RetryableTopic(
+      attempts = "4",                                    // 1 original + 3 retries
+      backoff = @Backoff(delay = 5_000, multiplier = 6.0, maxDelay = 600_000), // 5s, 30s, 3m
+      topicSuffixingStrategy = TopicSuffixingStrategy.SUFFIX_WITH_INDEX_VALUE, // payments-retry-0, -1, -2
+      dltTopicSuffix = "-dlt",
+      exclude = { ValidationException.class, DeserializationException.class },  // straight to DLT
+      autoCreateTopics = "false")                        // create retry topics as code
+  @KafkaListener(topics = "payments", groupId = "payment-processor")
+  public void process(PaymentRequested event) {
+    gateway.charge(event);  // throws TransientGatewayException on 5xx/timeouts
+  }
+
+  @DltHandler
+  public void dlt(PaymentRequested event,
+                  @Header(KafkaHeaders.EXCEPTION_MESSAGE) String error,
+                  @Header(KafkaHeaders.ORIGINAL_OFFSET) long offset) {
+    log.error("payment {} dead-lettered at offset {}: {}", event.paymentId(), offset, error);
+    alerts.raise("payment-dlt", event.paymentId());
+  }
+}
+```
+
+```java title="Pausing on outages (circuit breaker)"
+@Component
+@RequiredArgsConstructor
+public class GatewayHealthWatcher {
+  private final KafkaListenerEndpointRegistry registry;
+  private final CircuitBreakerRegistry breakers; // Resilience4j
+
+  @PostConstruct
+  void wire() {
+    breakers.circuitBreaker("gateway").getEventPublisher().onStateTransition(e -> {
+      var container = registry.getListenerContainer("payment-processor");
+      switch (e.getStateTransition().getToState()) {
+        case OPEN -> container.pause();      // stop fetching; group membership stays alive
+        case HALF_OPEN, CLOSED -> container.resume();
+        default -> { }
+      }
+    });
+  }
+}
+// @KafkaListener(id = "payment-processor", ...) gives the container its registry id.
+```
+
+## The same design in Node.js, Go and Python
+
+These clients do not ship retry-topic frameworks, so you build a small one. The structure is the same in all three: classify the error, retry transient errors a few times in place, then publish to the next retry level or the DLT with headers, then commit.
+
+<CodeTabs>
+
+```javascript title="Node.js (kafkajs)"
+const { Kafka } = require("kafkajs");
+const kafka = new Kafka({ clientId: "payments", brokers: ["localhost:19092"] });
+const producer = kafka.producer({ idempotent: true });
+
+class PermanentError extends Error {}
+const LEVELS = [
+  { topic: "payments-retry-0", delayMs: 5_000 },
+  { topic: "payments-retry-1", delayMs: 60_000 },
+  { topic: "payments-retry-2", delayMs: 600_000 },
+];
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function process(event) { /* call the gateway; throw PermanentError for 4xx validation */ }
+
+// forward to the next retry level, or the DLT
+async function forward(message, srcTopic, partition, err, level) {
+  const next = err instanceof PermanentError ? null : LEVELS[level];
+  const h = message.headers ?? {};
+  await producer.send({
+    topic: next ? next.topic : "payments-dlt",
+    messages: [{
+      key: message.key,
+      value: message.value, // raw bytes, untouched
+      headers: {
+        ...h,
+        "retry-level": String(level + 1),
+        "original-topic": h["original-topic"] ?? srcTopic,
+        "original-partition": h["original-partition"] ?? String(partition),
+        "original-offset": h["original-offset"] ?? message.offset,
+        "not-before": next ? String(Date.now() + next.delayMs) : "0",
+        "exception-class": err.constructor.name,
+        "exception-message": String(err.message).slice(0, 1000),
+      },
+    }],
+  });
+}
+
+async function runConsumer(groupId, topic, level) {
+  const consumer = kafka.consumer({ groupId });
+  await consumer.connect();
+  await consumer.subscribe({ topic, fromBeginning: true });
+  await consumer.run({
+    autoCommit: false,
+    eachMessage: async ({ topic: t, partition, message, pause }) => {
+      const notBefore = Number(message.headers?.["not-before"] ?? 0);
+      const wait = notBefore - Date.now();
+      if (wait > 0) {
+        // too early: pause this partition and come back to the same offset later
+        const resume = pause();
+        setTimeout(resume, Math.min(wait, 60_000));
+        throw new Error("not yet due");  // offset not committed; message is re-delivered after resume
+      }
+      try {
+        let attempt = 0;
+        for (;;) {
+          try { await process(JSON.parse(message.value.toString())); break; }
+          catch (e) {
+            if (e instanceof PermanentError || ++attempt >= 3) throw e;
+            await sleep(200 * 2 ** attempt);          // short blocking retries first
+          }
+        }
+      } catch (err) {
+        await forward(message, t, partition, err, level);
+      }
+      await consumer.commitOffsets([{ topic: t, partition, offset: (BigInt(message.offset) + 1n).toString() }]);
+    },
+  });
+}
+
+async function main() {
+  await producer.connect();
+  await runConsumer("payment-processor", "payments", 0);
+  for (let i = 0; i < LEVELS.length; i++) {
+    await runConsumer(`payment-processor-retry-${i}`, LEVELS[i].topic, i + 1);
+  }
+}
+main().catch(console.error);
+```
+
+```go title="Go (franz-go)"
+package retry
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strconv"
+	"time"
+
+	"github.com/twmb/franz-go/pkg/kgo"
+)
+
+// ErrPermanent marks failures that must not be retried.
+var ErrPermanent = errors.New("permanent")
+
+type Level struct {
+	Topic string
+	Delay time.Duration
+}
+
+var Levels = []Level{{"payments-retry-0", 5 * time.Second}, {"payments-retry-1", time.Minute}, {"payments-retry-2", 10 * time.Minute}}
+
+func header(r *kgo.Record, k string) string {
+	for _, h := range r.Headers {
+		if h.Key == k {
+			return string(h.Value)
+		}
+	}
+	return ""
+}
+
+// Handle processes r with short in-place retries, then forwards on failure.
+func Handle(ctx context.Context, cl *kgo.Client, r *kgo.Record, level int, process func([]byte) error) error {
+	// honour the delay of retry topics
+	if nb, _ := strconv.ParseInt(header(r, "not-before"), 10, 64); nb > 0 {
+		if wait := time.Until(time.UnixMilli(nb)); wait > 0 {
+			select {
+			case <-time.After(wait): // records in a retry topic are in time order, so blocking is fine
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+	}
+
+	var err error
+	for attempt := 0; attempt < 3; attempt++ {
+		if err = process(r.Value); err == nil || errors.Is(err, ErrPermanent) {
+			break
+		}
+		time.Sleep(time.Duration(200<<attempt) * time.Millisecond)
+	}
+	if err == nil {
+		return nil
+	}
+
+	target, notBefore := "payments-dlt", int64(0)
+	if !errors.Is(err, ErrPermanent) && level < len(Levels) {
+		target = Levels[level].Topic
+		notBefore = time.Now().Add(Levels[level].Delay).UnixMilli()
+	}
+	orig := func(k, fallback string) string {
+		if v := header(r, k); v != "" {
+			return v
+		}
+		return fallback
+	}
+	out := &kgo.Record{
+		Topic: target,
+		Key:   r.Key,
+		Value: r.Value,
+		Headers: append(r.Headers,
+			kgo.RecordHeader{Key: "original-topic", Value: []byte(orig("original-topic", r.Topic))},
+			kgo.RecordHeader{Key: "original-partition", Value: []byte(orig("original-partition", fmt.Sprint(r.Partition)))},
+			kgo.RecordHeader{Key: "original-offset", Value: []byte(orig("original-offset", fmt.Sprint(r.Offset)))},
+			kgo.RecordHeader{Key: "not-before", Value: []byte(fmt.Sprint(notBefore))},
+			kgo.RecordHeader{Key: "exception-message", Value: []byte(err.Error())},
+		),
+	}
+	return cl.ProduceSync(ctx, out).FirstErr() // only then commit the source offset
+}
+```
+
+```python title="Python (confluent-kafka)"
+import json, time
+from confluent_kafka import Consumer, Producer, TopicPartition
+
+class PermanentError(Exception):
+    pass
+
+LEVELS = [("payments-retry-0", 5), ("payments-retry-1", 60), ("payments-retry-2", 600)]
+producer = Producer({"bootstrap.servers": "localhost:19092", "enable.idempotence": True})
+
+def headers_dict(msg):
+    return {k: (v.decode() if v else "") for k, v in (msg.headers() or [])}
+
+def forward(msg, err, level):
+    h = headers_dict(msg)
+    permanent = isinstance(err, PermanentError)
+    if not permanent and level < len(LEVELS):
+        topic, delay = LEVELS[level]
+        not_before = int((time.time() + delay) * 1000)
+    else:
+        topic, not_before = "payments-dlt", 0
+    h.setdefault("original-topic", msg.topic())
+    h.setdefault("original-partition", str(msg.partition()))
+    h.setdefault("original-offset", str(msg.offset()))
+    h.update({"not-before": str(not_before), "exception-class": type(err).__name__,
+              "exception-message": str(err)[:1000], "retry-level": str(level + 1)})
+    producer.produce(topic, key=msg.key(), value=msg.value(), headers=h)
+    producer.flush(10)     # make sure it is stored before committing the source offset
+
+def run(group, topic, level, process):
+    c = Consumer({"bootstrap.servers": "localhost:19092", "group.id": group,
+                  "enable.auto.commit": False, "auto.offset.reset": "earliest"})
+    c.subscribe([topic])
+    while True:
+        msg = c.poll(1.0)
+        if msg is None or msg.error():
+            continue
+        nb = int(headers_dict(msg).get("not-before", "0") or 0)
+        wait = nb / 1000 - time.time()
+        if wait > 0:
+            c.pause(c.assignment())
+            end = time.time() + wait
+            while time.time() < end:      # keep polling so the member stays in the group
+                c.poll(min(1.0, end - time.time()))
+            c.resume(c.assignment())
+            c.seek(TopicPartition(msg.topic(), msg.partition(), msg.offset()))
+            continue
+        try:
+            for attempt in range(3):
+                try:
+                    process(json.loads(msg.value()))
+                    break
+                except PermanentError:
+                    raise
+                except Exception:
+                    if attempt == 2:
+                        raise
+                    time.sleep(0.2 * 2 ** attempt)
+        except Exception as err:
+            forward(msg, err, level)
+        c.commit(message=msg, asynchronous=False)
+```
+
+</CodeTabs>
+
+## Replaying from the DLT
+
+Once the bug is fixed or the missing data exists, move dead-lettered records back. A replay tool should filter, preview and re-publish to the **original topic** with a marker header so you can trace replays.
+
+<CodeTabs>
+
+```javascript title="Node.js"
+// node replay.js --since 2026-12-16T00:00:00Z --exception ValidationException
+const since = Date.parse(process.argv[process.argv.indexOf("--since") + 1]);
+const exceptionFilter = process.argv[process.argv.indexOf("--exception") + 1];
+const consumer = kafka.consumer({ groupId: `dlt-replay-${Date.now()}` });
+await consumer.connect();
+await consumer.subscribe({ topic: "payments-dlt", fromBeginning: true });
+await consumer.run({ eachMessage: async ({ message }) => {
+  const h = Object.fromEntries(Object.entries(message.headers).map(([k, v]) => [k, v?.toString()]));
+  if (Number(message.timestamp) < since || !h["exception-class"]?.includes(exceptionFilter)) return;
+  await producer.send({ topic: h["original-topic"], messages: [{
+    key: message.key, value: message.value,
+    headers: { ...message.headers, "replayed-from": "payments-dlt", "replayed-at": new Date().toISOString() },
+  }] });
+} });
+```
+
+```java title="Spring Boot"
+@Service
+@RequiredArgsConstructor
+public class DltReplayer {
+  private final ConsumerFactory<byte[], byte[]> cf;
+  private final KafkaTemplate<byte[], byte[]> template;
+
+  public int replay(String dlt, Instant since, Predicate<ConsumerRecord<byte[], byte[]>> filter) {
+    int n = 0;
+    try (Consumer<byte[], byte[]> c = cf.createConsumer("dlt-replay-" + UUID.randomUUID(), null)) {
+      var parts = c.partitionsFor(dlt).stream().map(p -> new TopicPartition(dlt, p.partition())).toList();
+      c.assign(parts);
+      var start = c.offsetsForTimes(parts.stream().collect(toMap(p -> p, p -> since.toEpochMilli())));
+      start.forEach((tp, o) -> { if (o != null) c.seek(tp, o.offset()); else c.seekToEnd(List.of(tp)); });
+      var end = c.endOffsets(parts);
+      while (parts.stream().anyMatch(tp -> c.position(tp) < end.get(tp))) {
+        for (var rec : c.poll(Duration.ofSeconds(1))) {
+          if (!filter.test(rec)) continue;
+          String original = new String(rec.headers().lastHeader(KafkaHeaders.DLT_ORIGINAL_TOPIC).value());
+          var out = new ProducerRecord<>(original, rec.key(), rec.value());
+          rec.headers().forEach(h -> out.headers().add(h));
+          out.headers().add("replayed-from", dlt.getBytes());
+          template.send(out);
+          n++;
+        }
+      }
+    }
+    template.flush();
+    return n;
+  }
+}
+```
+
+```go title="Go"
+// Read the DLT from a timestamp with direct partition consumption and re-publish.
+func Replay(ctx context.Context, brokers []string, dlt string, since time.Time, keep func(*kgo.Record) bool) error {
+	cl, err := kgo.NewClient(kgo.SeedBrokers(brokers...),
+		kgo.ConsumeTopics(dlt), kgo.ConsumeResetOffset(kgo.NewOffset().AfterMilli(since.UnixMilli())))
+	if err != nil {
+		return err
+	}
+	defer cl.Close()
+	idle := 0
+	for idle < 3 { // stop after a few empty polls
+		pctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		fs := cl.PollFetches(pctx)
+		cancel()
+		if fs.NumRecords() == 0 {
+			idle++
+			continue
+		}
+		idle = 0
+		fs.EachRecord(func(r *kgo.Record) {
+			if !keep(r) {
+				return
+			}
+			out := &kgo.Record{Topic: header(r, "original-topic"), Key: r.Key, Value: r.Value,
+				Headers: append(r.Headers, kgo.RecordHeader{Key: "replayed-from", Value: []byte(dlt)})}
+			cl.Produce(ctx, out, nil)
+		})
+	}
+	return cl.Flush(ctx)
+}
+```
+
+```python title="Python"
+from confluent_kafka import Consumer, Producer, TopicPartition
+
+def replay(dlt: str, since_ms: int, keep) -> int:
+    c = Consumer({"bootstrap.servers": "localhost:19092", "group.id": "dlt-replay-tool",
+                  "enable.auto.commit": False})
+    md = c.list_topics(dlt).topics[dlt]
+    tps = [TopicPartition(dlt, p, since_ms) for p in md.partitions]
+    c.assign(c.offsets_for_times(tps))
+    p = Producer({"bootstrap.servers": "localhost:19092", "enable.idempotence": True})
+    n, empty = 0, 0
+    while empty < 3:
+        m = c.poll(2.0)
+        if m is None:
+            empty += 1
+            continue
+        if m.error() or not keep(m):
+            continue
+        h = {k: v.decode() for k, v in (m.headers() or [])}
+        p.produce(h["original-topic"], key=m.key(), value=m.value(),
+                  headers=(m.headers() or []) + [("replayed-from", dlt.encode())])
+        n += 1
+    p.flush()
+    c.close()
+    return n
+```
+
+</CodeTabs>
+
+<Callout type="tip" title="Make replay safe">
+Replayed records are processed again, so the consumer must be [idempotent](/messaging/kafka-delivery-semantics-and-exactly-once#the-idempotent-consumer-pattern). Keep replays auditable (who replayed what, when) and rate-limited so a replay of 100 000 records does not overwhelm the consumer or its dependencies.
+</Callout>
+
+## Choosing a strategy
+
+| Topic characteristic | Strategy |
+|---|---|
+| Order matters per key (state changes, balances) | Short blocking retries, then DLT. Optionally park **all subsequent records for the same key** until the failed one is resolved (the "sequential DLQ" idea) |
+| Independent records (notifications, enrichment) | Non-blocking retry topics with increasing delays, then DLT |
+| Dependency outage likely (payments, third-party APIs) | Circuit breaker + pause, plus retries for blips |
+| Malformed input possible (external producers) | ErrorHandlingDeserializer or try/catch deserialization → DLT immediately |
+| Must never lose a record | Never `catch { log; commit }`; DLT write must succeed before the commit |
+
+<KeyPoints>
+- Classify failures: transient → retry with backoff; outage → pause; permanent or poison → DLT immediately.
+- Blocking retries preserve order but stall the partition; keep them short and implement them by seeking back.
+- Retry topics with delays keep the main flow moving but break ordering.
+- DLT records need the original key, raw bytes and headers describing source, error and attempts; alert on them and build a replay tool.
+- Handle deserialization failures explicitly or the consumer loops forever.
+- Commit the source offset only after the retry or DLT write is acknowledged, and keep consumers idempotent for replays.
+</KeyPoints>
+
+<Interview>
+<QA q="What is a poison message and how do you handle it in Kafka?" level="easy">
+A record that will always fail to process, such as malformed data, an unknown schema or a payload that triggers a bug. Retrying it forever blocks the partition because Kafka delivers in order. Detect non-retriable failures (deserialization, validation), send the raw record with error headers to a dead-letter topic, commit past it, alert, and replay it after fixing the cause.
+</QA>
+<QA q="Blocking retries vs retry topics: trade-offs?" level="medium">
+Blocking retries keep per-partition order but hold up every record behind the failing one, so they suit short transient failures and order-sensitive topics. Retry topics move the failure aside and continue, giving throughput and isolation, but records can then be processed out of order relative to later ones for the same key, so they suit independent records or consumers that check versions.
+</QA>
+<QA q="A downstream service is down for an hour. What should your consumer do?" level="medium">
+Stop consuming rather than burning through retries and dead-lettering everything: a circuit breaker opens after repeated failures and the consumer pauses its partitions while continuing to poll so it stays in the group. Lag builds up during the outage and drains when the breaker closes. Alert on lag and the open breaker.
+</QA>
+<QA q="How do you implement delayed retries when Kafka has no message delay?" level="hard">
+Store a not-before timestamp in a header when publishing to a retry topic (one topic per delay level). The retry consumer checks it; because records in one retry topic are in time order, if the head record is not due it pauses that partition (keeping the member alive by polling) and seeks back to it, resuming when due. Spring's @RetryableTopic implements exactly this.
+</QA>
+</Interview>
