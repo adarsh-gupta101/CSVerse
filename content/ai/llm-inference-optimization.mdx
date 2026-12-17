@@ -97,6 +97,145 @@ Larger batches raise throughput and lower cost but increase per-user latency. Se
 
 Application-level savings matter too: shorter prompts, routing easy requests to smaller models, caching full responses, limiting output length, and batch APIs for offline jobs.
 
+## Cost optimization in production
+
+The techniques above make a GPU serve more tokens per second. Most teams, though, pay per token through a hosted API, or need to know what each feature costs on their own GPUs. Either way, the bill comes down to a simple formula.
+
+### Cost per request
+
+```text
+cost = input_tokens  × input_price
+     + output_tokens × output_price          (output usually costs 3–5× more per token)
+     − cached_input_tokens × cache_discount  (prompt caching)
+```
+
+A worked example with **illustrative** prices of $3 per million input tokens and $15 per million output tokens:
+
+| Request shape | Input | Output | Cost per request | Per 1M requests |
+|---|---|---|---|---|
+| Support answer with a 6k-token system prompt and docs | 8,000 | 400 | $0.024 + $0.006 = **$0.030** | $30,000 |
+| Same, with the 6k-token prefix cached (assume 90% off cached reads) | 2,000 + 6,000 cached | 400 | $0.006 + $0.0018 + $0.006 = **$0.0138** | $13,800 |
+| Same, routed to a model 5× cheaper for easy questions | 8,000 | 400 | **$0.006** | $6,000 |
+
+For self-hosted models, turn GPU cost into the same unit: `cost per 1M tokens = GPU $/hour ÷ (tokens per second × 3600) × 1,000,000`. A $4/hour GPU sustaining 2,500 output tokens/s across a batch costs about $0.44 per million tokens, but only at that utilisation. Idle GPUs are the biggest hidden cost of self-hosting.
+
+### The levers, roughly in order of effort
+
+1. **Measure first.** Log input, output and cached tokens, model, latency and feature name on every call, and build cost per feature, per customer and per successful task. Usually a few features or prompts account for most of the spend.
+2. **Prompt caching.** Put stable content (system prompt, tool definitions, long documents, few-shot examples) at the start of the prompt and variable content at the end, so providers' prefix caches (or vLLM/SGLang prefix caching on your own GPUs) can reuse it. Cached reads are typically billed at a small fraction of the normal input price.
+3. **Trim input.** Retrieve fewer, better chunks in RAG (rerank, then keep the top few), summarise or truncate long conversation history, remove unused tool definitions, and use compact formats rather than verbose JSON. See [embeddings and RAG](/ai/embeddings-and-rag).
+4. **Cap output.** Set `max_tokens` per feature, ask for concise or structured output, and avoid asking the model to repeat the input. Output tokens are the expensive ones and also drive latency.
+5. **Batch APIs for offline work.** Classification backfills, evaluations, nightly summaries and embedding jobs rarely need answers within seconds; providers' batch endpoints typically discount them heavily (often around 50%) in exchange for completion within hours.
+6. **Response caching.** Cache full answers for identical requests (hash of model, prompt and parameters). Semantic caching (reusing an answer when a new query's embedding is very close to a cached one) saves more but risks wrong answers, so restrict it to FAQ-like traffic and evaluate it.
+7. **Model routing and cascades.** Send easy requests to a small, cheap model and hard ones to a frontier model. A router can be rules (request type, input length), a small classifier, or a **cascade**: try the cheap model first, and escalate if a check fails (a validator, low confidence, failed tool call). Route by measured quality on your own evals, not intuition; see [LLM evals](/ai/llm-evals-and-testing).
+8. **Reasoning and effort budgets.** Models with extended thinking or adjustable effort spend extra output tokens on reasoning. Use lower effort for simple tasks and reserve deep reasoning for requests that need it.
+9. **Fewer calls per task.** Agents can loop many times; cap iterations and tool calls, stop early when the goal is met, and merge chained calls that do not need separate steps. See [building LLM agents](/ai/building-llm-agents).
+10. **Distil or fine-tune.** At high volume, a small fine-tuned model trained on a large model's outputs for one narrow task can match quality at a fraction of the cost, and can be self-hosted with the serving techniques above.
+
+<CodeTabs>
+
+```javascript title="Node.js"
+// Cost accounting plus a simple cascade: cheap model first, escalate on failure.
+const PRICES = { small: { in: 0.25, out: 1.25 }, large: { in: 3, out: 15 } }; // $ per 1M tokens (illustrative)
+
+function costUsd(model, usage) {
+  const p = PRICES[model];
+  return (usage.inputTokens * p.in + usage.outputTokens * p.out) / 1e6;
+}
+
+async function answer(question, callModel, isGoodEnough) {
+  const first = await callModel("small", question, { maxTokens: 300 });
+  let total = costUsd("small", first.usage);
+  if (isGoodEnough(first.text)) return { text: first.text, model: "small", costUsd: total };
+
+  const second = await callModel("large", question, { maxTokens: 600 });
+  total += costUsd("large", second.usage);
+  return { text: second.text, model: "large", costUsd: total };   // log this per feature
+}
+```
+
+```java title="Spring Boot"
+record Usage(long inputTokens, long cachedInputTokens, long outputTokens) {}
+record Price(double inPerM, double cachedInPerM, double outPerM) {}
+
+@Component
+class LlmCostMeter {
+  private final Map<String, Price> prices = Map.of(
+      "small", new Price(0.25, 0.025, 1.25),
+      "large", new Price(3.0, 0.30, 15.0));       // illustrative $ per 1M tokens
+  private final MeterRegistry registry;
+  LlmCostMeter(MeterRegistry registry) { this.registry = registry; }
+
+  double record(String feature, String model, Usage u) {
+    Price p = prices.get(model);
+    double usd = ((u.inputTokens() - u.cachedInputTokens()) * p.inPerM()
+        + u.cachedInputTokens() * p.cachedInPerM() + u.outputTokens() * p.outPerM()) / 1_000_000;
+    registry.counter("llm.cost.usd", "feature", feature, "model", model).increment(usd);
+    registry.counter("llm.tokens.output", "feature", feature, "model", model).increment(u.outputTokens());
+    return usd;
+  }
+}
+```
+
+```go title="Go"
+// Exact-match response cache keyed by a hash of everything that affects the output.
+type Cache interface {
+	Get(ctx context.Context, key string) (string, bool)
+	Set(ctx context.Context, key, val string, ttl time.Duration)
+}
+
+func cacheKey(model, system, prompt string, maxTokens int, temperature float64) string {
+	h := sha256.Sum256([]byte(fmt.Sprintf("%s|%s|%s|%d|%.2f", model, system, prompt, maxTokens, temperature)))
+	return "llm:" + hex.EncodeToString(h[:])
+}
+
+func Cached(ctx context.Context, c Cache, model, system, prompt string,
+	call func(context.Context) (string, error)) (string, error) {
+	key := cacheKey(model, system, prompt, 400, 0)
+	if v, ok := c.Get(ctx, key); ok {
+		return v, nil // zero tokens spent
+	}
+	out, err := call(ctx)
+	if err != nil {
+		return "", err
+	}
+	c.Set(ctx, key, out, 24*time.Hour)
+	return out, nil
+}
+```
+
+```python title="Python"
+# Estimate monthly spend per feature from logged usage and see what each lever saves.
+from dataclasses import dataclass
+
+@dataclass
+class Price:
+    inp: float; cached: float; out: float   # $ per 1M tokens (illustrative)
+
+PRICES = {"small": Price(0.25, 0.025, 1.25), "large": Price(3.0, 0.30, 15.0)}
+
+def monthly_cost(model, requests, inp, out, cached_frac=0.0, batch_discount=0.0):
+    p = PRICES[model]
+    cached = inp * cached_frac
+    per_req = ((inp - cached) * p.inp + cached * p.cached + out * p.out) / 1e6
+    return requests * per_req * (1 - batch_discount)
+
+base   = monthly_cost("large", 3_000_000, 8000, 400)
+cached = monthly_cost("large", 3_000_000, 8000, 400, cached_frac=0.75)
+routed = 0.7 * monthly_cost("small", 3_000_000, 8000, 400, 0.75) + 0.3 * cached
+print(f"baseline ${base:,.0f}  +caching ${cached:,.0f}  +routing 70% small ${routed:,.0f}")
+```
+
+</CodeTabs>
+
+### Guardrails and monitoring
+
+- **Budgets and alerts**: daily spend alerts per environment and feature; per-user and per-tenant token quotas so one customer or a runaway agent loop cannot burn the month's budget.
+- **Unit economics**: track cost per successful task (resolved ticket, accepted suggestion), not just cost per call. A cheaper model that needs three retries is not cheaper.
+- **Quality gates**: every cost change (new model, shorter prompt, routing threshold) goes through the eval suite before rollout, then an A/B comparison in production. See [LLM observability](/ai/llm-observability-and-production-monitoring).
+- **Cache hit rate**: watch prompt-cache and response-cache hit rates; a prompt template change that moves a timestamp to the top of the prompt can quietly destroy prefix caching.
+- **Build vs buy**: self-hosting open-weight models pays off with high, steady utilisation, data-residency needs, or a narrow task a small model handles well; hosted APIs win for spiky traffic, frontier quality and small teams.
+
 <Interview>
 <QA q="Why is LLM decoding memory-bandwidth-bound?" level="medium">
 Each decode step generates one token per sequence, which requires reading every weight from GPU memory but performs only a small matrix-vector computation, so the arithmetic intensity is low and time is dominated by memory reads. Batching many sequences reuses each weight read, improving throughput.

@@ -215,7 +215,7 @@ track("spring", "Spring & Spring Boot", "IoC, DI, Boot auto-configuration, REST 
   ("Data Access", ["spring-jdbc-and-migrations", "jpa-and-hibernate", "spring-data-jpa", "spring-transactions", "spring-caching"]),
   ("Security", ["spring-security-fundamentals", "jwt-and-oauth2"]),
   ("Testing", ["testing-spring-boot"]),
-  ("Production & Microservices", ["actuator-and-observability", "scheduling-and-async", "messaging-with-kafka-and-rabbitmq", "spring-cloud-and-microservices", "deploying-spring-boot"]),
+  ("Production & Microservices", ["actuator-and-observability", "scheduling-and-async", "messaging-with-kafka-and-rabbitmq", "spring-cloud-and-microservices", "spring-cloud-gateway", "deploying-spring-boot"]),
   ("Projects & Interviews", ["build-a-rest-api-with-spring-boot", "spring-interview-questions"]),
 ])
 
@@ -468,7 +468,7 @@ track("infra-internals", "Data Systems Internals", "How Redis, Kafka, Postgres, 
   ("Caching & Messaging", ["redis-internals", "redis-patterns-and-use-cases", "kafka-internals", "kafka-in-practice", "rabbitmq-and-message-brokers", "pulsar-and-nats"]),
   ("Databases", ["postgresql-internals", "postgresql-performance-tuning", "mongodb-internals", "cassandra-and-wide-column-stores", "elasticsearch-internals", "mysql-innodb-internals", "sqlite-internals", "rocksdb-and-lsm-engines", "dynamodb-internals", "vector-database-internals"]),
   ("Coordination", ["etcd-and-zookeeper-internals"]),
-  ("Big Data", ["spark-fundamentals", "data-warehouse-and-lakehouse", "batch-and-stream-pipelines", "clickhouse-and-columnar-olap-engines", "flink-and-stateful-stream-processing", "parquet-and-columnar-file-formats", "iceberg-delta-and-table-formats"]),
+  ("Big Data", ["spark-fundamentals", "data-warehouse-and-lakehouse", "batch-and-stream-pipelines", "clickhouse-and-columnar-olap-engines", "flink-and-stateful-stream-processing", "parquet-and-columnar-file-formats", "iceberg-delta-and-table-formats", "data-governance-lineage-and-catalogs"]),
   ("Interview Prep", ["data-systems-internals-interview-questions"]),
 ])
 
