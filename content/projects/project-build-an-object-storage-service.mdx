@@ -1,0 +1,422 @@
+---
+title: "Project: Build an S3-Style Object Storage Service"
+description: "Build a mini S3 in Go: buckets and keys, a metadata service separated from data nodes, streaming PUT and GET with checksums, content-addressed chunk storage, replication and erasure coding trade-offs, multipart uploads, presigned URLs with HMAC signatures, listing with prefixes and delimiters, garbage collection, consistency, and repair of failed nodes."
+difficulty: advanced
+tags: [project, object storage, s3, go, distributed systems, replication, erasure coding]
+---
+
+Amazon S3 stores hundreds of trillions of objects and has become the default place to put anything big: images, backups, logs, data lakes, ML datasets, container layers. Its API is so dominant that MinIO, Ceph, Cloudflare R2, Backblaze B2 and Google Cloud Storage all speak it.
+
+In this project you will build an object store with the same core ideas: a **metadata service** that knows which bytes make up which object, **data nodes** that store immutable chunks, streaming uploads and downloads with integrity checks, replication across nodes, **multipart uploads** for huge files, **presigned URLs**, prefix listing, garbage collection and background repair. Background: [file systems](/os/file-systems), [hash functions](/cryptography/hash-functions), [replication](/databases/replication), [consistent hashing](/projects/project-build-a-distributed-cache).
+
+## Goals and scope
+
+- API: create bucket, `PUT`/`GET`/`HEAD`/`DELETE` object, list with `prefix` and `delimiter`, multipart upload, presigned URLs.
+- Objects up to many GB, streamed (never fully in memory).
+- Integrity: checksums end to end; detect and repair bit rot.
+- Durability: 3 replicas across nodes (with erasure coding as an extension).
+- Strong read-after-write consistency for a key (S3 has offered this since 2020).
+- Survive the loss of a data node without losing data or availability.
+
+## 1. Why object storage is different
+
+| | File system | Object store |
+| --- | --- | --- |
+| Namespace | Hierarchical directories | Flat: bucket + key (`photos/2026/cat.jpg` is just a string) |
+| Updates | In-place writes, appends | Whole-object replace; objects are immutable |
+| Metadata | inode, POSIX permissions | Content type, user metadata, ETag, version |
+| Access | System calls, local or NFS | HTTP API |
+| Scale | Millions of files per volume | Trillions of objects across data centres |
+
+Immutability is the key simplifier: no partial overwrite means no locking of byte ranges, trivial caching, and simple replication.
+
+## 2. Architecture
+
+<BoxDiagram width={900} height={300} nodes={[{id:"cli",label:"Client",sub:"HTTP, S3-like",x:90,y:150,w:130,tone:"slate"},{id:"gw",label:"API gateway",sub:"auth, streaming",x:290,y:150,w:170,tone:"blue"},{id:"meta",label:"Metadata service",sub:"buckets, keys -> chunks",x:520,y:60,w:200,tone:"violet"},{id:"mdb",label:"Metadata DB",sub:"Postgres / FoundationDB",x:780,y:60,w:180,tone:"amber",shape:"db"},{id:"dn",label:"Data nodes x N",sub:"immutable chunks on disk",x:600,y:230,w:220,tone:"green",shape:"db"}]} edges={[{from:"cli",to:"gw"},{from:"gw",to:"meta",label:"lookup / commit"},{from:"meta",to:"mdb"},{from:"gw",to:"dn",label:"stream chunks"}]} />
+
+The separation of **metadata** (small, transactional, needs strong consistency) from **data** (huge, immutable, needs throughput and durability) is the design every real object store uses. The gateway streams bytes directly between client and data nodes; the metadata service never touches object bytes.
+
+## 3. Data model
+
+```sql title="schema.sql"
+CREATE TABLE buckets (
+  name TEXT PRIMARY KEY, owner TEXT NOT NULL, created_at TIMESTAMPTZ DEFAULT now(),
+  versioning BOOLEAN DEFAULT false
+);
+
+CREATE TABLE objects (
+  bucket TEXT REFERENCES buckets(name),
+  key TEXT NOT NULL,
+  version_id TEXT NOT NULL,
+  is_latest BOOLEAN NOT NULL,
+  size BIGINT NOT NULL,
+  etag TEXT NOT NULL,                 -- hex MD5 or multipart-style etag
+  sha256 TEXT NOT NULL,
+  content_type TEXT,
+  user_meta JSONB DEFAULT '{}',
+  chunks JSONB NOT NULL,              -- [{"id":"sha256...","size":8388608}, ...]
+  deleted BOOLEAN DEFAULT false,      -- delete marker when versioning
+  created_at TIMESTAMPTZ DEFAULT now(),
+  PRIMARY KEY (bucket, key, version_id)
+);
+CREATE UNIQUE INDEX objects_latest ON objects (bucket, key) WHERE is_latest;
+CREATE INDEX objects_list ON objects (bucket, key text_pattern_ops) WHERE is_latest AND NOT deleted;
+
+CREATE TABLE chunks (
+  id TEXT PRIMARY KEY,                -- sha256 of contents
+  size INT NOT NULL,
+  replicas TEXT[] NOT NULL,           -- node ids
+  refcount INT NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ DEFAULT now()
+);
+```
+
+Objects are split into **chunks** of 8 MB. Each chunk is **content-addressed**: its id is the SHA-256 of its bytes. Benefits: free integrity check on every read, natural deduplication (identical chunks stored once), and immutability by construction.
+
+## 4. Data nodes
+
+A data node is a simple HTTP service that stores chunks as files:
+
+```go title="datanode/main.go"
+package main
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+)
+
+var root = os.Getenv("DATA_DIR")
+
+func chunkPath(id string) string {
+	return filepath.Join(root, id[:2], id[2:4], id) // fan out directories
+}
+
+func putChunk(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if len(id) != 64 {
+		http.Error(w, "bad id", 400)
+		return
+	}
+	p := chunkPath(id)
+	if _, err := os.Stat(p); err == nil {
+		w.WriteHeader(http.StatusNoContent) // already have it: idempotent
+		return
+	}
+	os.MkdirAll(filepath.Dir(p), 0o755)
+	tmp, err := os.CreateTemp(filepath.Dir(p), ".tmp-*")
+	if err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	defer os.Remove(tmp.Name())
+	h := sha256.New()
+	if _, err := io.Copy(io.MultiWriter(tmp, h), http.MaxBytesReader(w, r.Body, 16<<20)); err != nil {
+		http.Error(w, err.Error(), 400)
+		return
+	}
+	if hex.EncodeToString(h.Sum(nil)) != id {
+		http.Error(w, "checksum mismatch", 422)
+		return
+	}
+	if err := tmp.Sync(); err != nil { // durable before we acknowledge
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	tmp.Close()
+	if err := os.Rename(tmp.Name(), p); err != nil { // atomic publish
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	if d, err := os.Open(filepath.Dir(p)); err == nil { // fsync directory entry
+		d.Sync()
+		d.Close()
+	}
+	w.WriteHeader(http.StatusCreated)
+}
+
+func getChunk(w http.ResponseWriter, r *http.Request) {
+	http.ServeFile(w, r, chunkPath(r.PathValue("id"))) // supports Range requests
+}
+
+func main() {
+	mux := http.NewServeMux()
+	mux.HandleFunc("PUT /chunks/{id}", putChunk)
+	mux.HandleFunc("GET /chunks/{id}", getChunk)
+	mux.HandleFunc("DELETE /chunks/{id}", func(w http.ResponseWriter, r *http.Request) {
+		os.Remove(chunkPath(r.PathValue("id")))
+	})
+	http.ListenAndServe(os.Getenv("ADDR"), mux)
+}
+```
+
+Write-to-temp, `fsync`, `rename`, `fsync` directory: the standard recipe for a crash-safe atomic file write (see [crash consistency and journaling](/os/crash-consistency-and-journaling)). Production systems pack chunks into large append-only "volume" files instead of one file per chunk (Facebook's Haystack paper), because file systems struggle with billions of small files.
+
+## 5. Placement
+
+Which nodes store a chunk? Options:
+
+- **Metadata-recorded placement**: the metadata service picks nodes (least full, different racks) and records them. Flexible; needs a lookup per chunk (we have it anyway in `chunks.replicas`).
+- **Computed placement**: consistent hashing or CRUSH (Ceph) computes nodes from the chunk id. No lookup, but rebalancing moves data when nodes change.
+
+We'll pick nodes with rendezvous hashing for even spread, filtered by health and free space, and record the result:
+
+```go title="gateway/placement.go"
+func pickNodes(chunkID string, nodes []Node, n int) []Node {
+	type scored struct { node Node; score uint64 }
+	var s []scored
+	for _, nd := range nodes {
+		if !nd.Healthy || nd.FreeBytes < 1<<30 { continue }
+		h := sha256.Sum256([]byte(chunkID + nd.ID))
+		s = append(s, scored{nd, binary.BigEndian.Uint64(h[:8])})
+	}
+	sort.Slice(s, func(i, j int) bool { return s[i].score > s[j].score })
+	out := []Node{}
+	racks := map[string]bool{}
+	for _, x := range s {                 // prefer distinct racks
+		if len(out) == n { break }
+		if racks[x.node.Rack] { continue }
+		racks[x.node.Rack] = true
+		out = append(out, x.node)
+	}
+	for _, x := range s {                 // fill up if not enough racks
+		if len(out) == n { break }
+		if !contains(out, x.node) { out = append(out, x.node) }
+	}
+	return out
+}
+```
+
+## 6. PUT: streaming upload
+
+<Steps>
+
+1. Gateway authenticates the request and checks the bucket exists.
+2. Reads the body in 8 MB pieces; for each piece computes SHA-256, picks 3 nodes and uploads to all in parallel. Requires **at least 2 of 3** acknowledgments (write quorum) before continuing; schedules repair for the third if it failed.
+3. While streaming, computes the whole-object MD5 (ETag) and SHA-256. If the client sent `Content-MD5` or `x-amz-checksum-sha256`, compare at the end.
+4. **Commit** in one metadata transaction: insert the object row, mark previous version not latest, upsert chunk rows and increment refcounts.
+5. Only then return `200 OK` with the ETag.
+
+</Steps>
+
+```go title="gateway/put.go"
+const chunkSize = 8 << 20
+
+func (g *Gateway) PutObject(w http.ResponseWriter, r *http.Request) {
+	bucket, key := r.PathValue("bucket"), r.PathValue("key")
+	md5h, shah := md5.New(), sha256.New()
+	body := io.TeeReader(r.Body, io.MultiWriter(md5h, shah))
+	var chunks []ChunkRef
+	buf := make([]byte, chunkSize)
+	var size int64
+	for {
+		n, err := io.ReadFull(body, buf)
+		if n > 0 {
+			data := buf[:n]
+			sum := sha256.Sum256(data)
+			id := hex.EncodeToString(sum[:])
+			nodes := pickNodes(id, g.cluster.Nodes(), 3)
+			ok := g.uploadQuorum(r.Context(), id, data, nodes, 2)
+			if !ok {
+				http.Error(w, "storage unavailable", 503) // chunks already written become garbage; GC cleans up
+				return
+			}
+			chunks = append(chunks, ChunkRef{ID: id, Size: n, Replicas: nodeIDs(nodes)})
+			size += int64(n)
+		}
+		if err == io.EOF || err == io.ErrUnexpectedEOF { break }
+		if err != nil { http.Error(w, err.Error(), 400); return }
+	}
+	etag := hex.EncodeToString(md5h.Sum(nil))
+	if want := r.Header.Get("Content-MD5"); want != "" && want != base64.StdEncoding.EncodeToString(md5h.Sum(nil)) {
+		http.Error(w, "BadDigest", 400) // no commit: object never becomes visible
+		return
+	}
+	obj := Object{Bucket: bucket, Key: key, Size: size, ETag: etag,
+		SHA256: hex.EncodeToString(shah.Sum(nil)), ContentType: r.Header.Get("Content-Type"),
+		Chunks: chunks, UserMeta: userMeta(r.Header)}
+	if err := g.meta.Commit(r.Context(), obj); err != nil {
+		http.Error(w, err.Error(), 500); return
+	}
+	w.Header().Set("ETag", `"`+etag+`"`)
+}
+```
+
+Note the **ordering**: data first, metadata last. If the gateway crashes mid-upload, there are orphaned chunks but no visible half-written object. A crash between data and commit is safe; the reverse ordering would create objects pointing at missing data. Since a single buffer is reused, the parallel uploads must finish before the next `ReadFull`, which `uploadQuorum` guarantees by waiting.
+
+## 7. GET: streaming download
+
+```go title="gateway/get.go"
+func (g *Gateway) GetObject(w http.ResponseWriter, r *http.Request) {
+	obj, err := g.meta.Latest(r.Context(), r.PathValue("bucket"), r.PathValue("key"))
+	if errors.Is(err, ErrNotFound) || obj.Deleted { http.Error(w, "NoSuchKey", 404); return }
+	if inm := r.Header.Get("If-None-Match"); inm == `"`+obj.ETag+`"` {
+		w.WriteHeader(304); return
+	}
+	w.Header().Set("ETag", `"`+obj.ETag+`"`)
+	w.Header().Set("Content-Type", obj.ContentType)
+	w.Header().Set("Content-Length", strconv.FormatInt(obj.Size, 10))
+	for _, c := range obj.Chunks {
+		data, err := g.fetchChunk(r.Context(), c) // tries replicas in order, verifies sha256
+		if err != nil { panic(http.ErrAbortHandler) } // headers already sent: abort connection
+		w.Write(data)
+	}
+}
+
+func (g *Gateway) fetchChunk(ctx context.Context, c ChunkRef) ([]byte, error) {
+	for _, nodeID := range shuffle(c.Replicas) {
+		data, err := g.client.Get(ctx, nodeID, c.ID)
+		if err != nil { continue }
+		if sum := sha256.Sum256(data); hex.EncodeToString(sum[:]) != c.ID {
+			g.repair.Enqueue(c.ID, nodeID) // bit rot: fix this replica
+			continue
+		}
+		return data, nil
+	}
+	return nil, fmt.Errorf("all replicas failed for %s", c.ID)
+}
+```
+
+Support `Range: bytes=start-end` by computing which chunks overlap and requesting partial ranges from data nodes; video players and parallel downloaders rely on it. Prefetch the next chunk while sending the current one to keep throughput up.
+
+## 8. Listing: prefixes and delimiters
+
+There are no directories, yet consoles show folders. The trick is `ListObjectsV2` with a **delimiter**:
+
+```
+keys: photos/2025/a.jpg, photos/2026/b.jpg, photos/2026/c.jpg, photos/readme.txt
+GET /bucket?prefix=photos/&delimiter=/
+-> Contents:       photos/readme.txt
+-> CommonPrefixes: photos/2025/, photos/2026/
+```
+
+```go
+// keys sorted lexicographically; page through with a continuation token = last key returned
+rows := db.Query(`SELECT key, size, etag, created_at FROM objects
+  WHERE bucket=$1 AND is_latest AND NOT deleted AND key LIKE $2 || '%' AND key > $3
+  ORDER BY key LIMIT $4`, bucket, prefix, startAfter, 1000)
+// for each key: rest := key[len(prefix):]; if i := strings.Index(rest, delim); i >= 0 {
+//   add prefix+rest[:i+1] to CommonPrefixes (dedupe) } else { add to Contents }
+```
+
+(Escape `%` and `_` in the prefix for `LIKE`, or use a range query `key >= prefix AND key < prefix_successor`.) Collapsed common prefixes can make one page skip millions of keys, so a smart implementation jumps directly past a common prefix by seeking to `prefix + "/" + 1`.
+
+## 9. Multipart upload
+
+Uploading 50 GB in one request means one network blip restarts everything. Multipart:
+
+<Steps>
+
+1. `POST /bucket/key?uploads` returns an `uploadId`.
+2. Client uploads parts (5 MB to 5 GB each) **in parallel**, possibly from different machines: `PUT /bucket/key?partNumber=3&uploadId=...`. Each part is chunked and stored like a normal object; part metadata goes into an `upload_parts` table.
+3. Retry failed parts independently.
+4. `POST /bucket/key?uploadId=...` with the list of part numbers and ETags completes it: one transaction creates the object whose chunk list is the concatenation of the parts' chunks.
+5. `DELETE ?uploadId=` aborts; a lifecycle job aborts uploads idle for 7 days.
+
+</Steps>
+
+The multipart ETag is `md5(md5(part1) ‖ md5(part2) ‖ ...)-N`, which is why S3 ETags of big objects end in `-N` and are not the file's MD5.
+
+## 10. Authentication and presigned URLs
+
+S3 uses **Signature Version 4**: an HMAC-SHA256 chain over a canonical form of the request, keyed by a key derived from the secret, date, region and service. A simplified version for our store:
+
+```go title="gateway/presign.go"
+func Presign(secret []byte, method, bucket, key string, expires time.Time) string {
+	exp := strconv.FormatInt(expires.Unix(), 10)
+	msg := method + "\n/" + bucket + "/" + key + "\n" + exp
+	mac := hmac.New(sha256.New, secret)
+	mac.Write([]byte(msg))
+	sig := hex.EncodeToString(mac.Sum(nil))
+	return fmt.Sprintf("/%s/%s?X-Expires=%s&X-Signature=%s", bucket, url.PathEscape(key), exp, sig)
+}
+
+func VerifyPresigned(secret []byte, r *http.Request) bool {
+	exp, _ := strconv.ParseInt(r.URL.Query().Get("X-Expires"), 10, 64)
+	if time.Now().Unix() > exp { return false }
+	msg := r.Method + "\n" + r.URL.Path + "\n" + r.URL.Query().Get("X-Expires")
+	mac := hmac.New(sha256.New, secret)
+	mac.Write([]byte(msg))
+	want, _ := hex.DecodeString(r.URL.Query().Get("X-Signature"))
+	return hmac.Equal(mac.Sum(nil), want) // constant-time compare
+}
+```
+
+Presigned URLs let a browser upload directly to storage without your API server proxying gigabytes, and let you hand out time-limited download links. See [MACs](/cryptography/macs-and-authenticated-encryption).
+
+## 11. Deletes and garbage collection
+
+`DELETE` just updates metadata (or inserts a **delete marker** if versioning is on) and decrements chunk refcounts in the same transaction. Chunks with refcount 0 are not deleted immediately, because a concurrent upload might be about to reference the same content-addressed chunk. A background GC:
+
+1. Finds chunks with `refcount = 0` older than a grace period (say 24 h).
+2. Deletes them from data nodes, then deletes the chunk row.
+3. Separately, **orphan GC** scans each data node's chunk list and deletes chunks unknown to metadata and older than the grace period (leftovers from failed uploads).
+
+The grace period resolves the race between "about to reference" and "about to delete". This pattern (mark, grace period, sweep) appears in Git, container registries and every large storage system.
+
+## 12. Failure handling and repair
+
+| Failure | Detection | Response |
+| --- | --- | --- |
+| Data node down | Heartbeats to metadata service | Reads use other replicas; after a timeout (e.g. 15 min) schedule re-replication of its chunks |
+| Disk returns corrupt data | SHA-256 mismatch on read | Serve from another replica; rewrite bad copy |
+| Silent bit rot on cold data | Background **scrubber** re-reads and verifies every chunk monthly | Repair from good replica |
+| Write quorum met but one replica failed | Upload result | Enqueue repair immediately |
+| Metadata DB failure | Standard DB HA | Synchronous replica, PITR backups |
+
+The repair worker copies a chunk from a healthy replica to a newly chosen node and updates `replicas` atomically. Throttle repair bandwidth so that a node failure does not saturate the network and hurt foreground traffic, but prioritise chunks that have dropped to a single replica.
+
+## 13. Durability maths and erasure coding
+
+With 3 replicas and independent node failure, losing data requires three failures of the same chunk before repair finishes. Repair speed matters as much as replica count.
+
+Replication costs 200% storage overhead. **Erasure coding** splits each chunk into k data shards and m parity shards (Reed-Solomon); any k of the k+m shards reconstruct it.
+
+| Scheme | Overhead | Tolerates | Read cost |
+| --- | --- | --- | --- |
+| 3x replication | 200% | 2 failures | Read 1 copy |
+| RS(6,3) | 50% | 3 failures | Read 6 shards (more network, CPU) |
+| RS(10,4) | 40% | 4 failures | Read 10 shards |
+
+Real systems replicate fresh, hot data and erasure-code cold data in the background. In Go, `github.com/klauspost/reedsolomon` implements the coding.
+
+## 14. Consistency
+
+Our design gives **strong read-after-write** consistency for a key because every GET consults the metadata database, which commits transactionally, and chunks are immutable (a chunk id, once committed, always refers to the same bytes). Listing is also consistent because it reads the same table. The cost: metadata becomes the hot path. Scale it by sharding by `(bucket, key)` hash, using a distributed transactional store (FoundationDB, CockroachDB, Spanner), and caching immutable chunk lists.
+
+## Testing
+
+- Upload random files of sizes 0, 1, 8 MB-1, 8 MB, 8 MB+1 and 1 GB; compare SHA-256 after download.
+- Kill a data node mid-upload and mid-download.
+- Corrupt a chunk file on disk; verify GET still succeeds and repair rewrites it.
+- Run the official AWS CLI against your server for basic compatibility (`aws s3 cp --endpoint-url`).
+- Concurrency: many PUTs to the same key; the final GET returns one complete version, never a mix.
+
+<KeyPoints>
+- Object stores keep a flat namespace of immutable objects, separating a transactional metadata service from data nodes that store chunks.
+- Content-addressed chunks (id = SHA-256) give integrity checks, deduplication and immutability.
+- Write data first with a replica quorum, then commit metadata atomically, so crashes leave only garbage, never broken objects.
+- Multipart uploads, Range reads, prefix/delimiter listing and HMAC-signed presigned URLs are the features that make the S3 API practical.
+- Refcounts plus grace-period GC, scrubbing, and throttled repair keep data durable; erasure coding cuts overhead for cold data.
+</KeyPoints>
+
+<Interview>
+<QA q="Why separate metadata from data in an object store?" level="easy">
+Metadata is small and needs transactions and strong consistency; object data is large, immutable and needs throughput and durability. Separating them lets each scale with appropriate technology and keeps bulk bytes off the metadata path.
+</QA>
+<QA q="In what order should an upload write data and metadata, and why?" level="medium">
+Write and durably replicate the data chunks first, then commit the metadata in a single transaction. A crash before commit leaves unreferenced chunks for garbage collection but never a visible object pointing to missing data.
+</QA>
+<QA q="How do 'folders' work in S3 if the namespace is flat?" level="medium">
+Keys are plain strings; listing with a prefix and a delimiter such as / groups keys sharing the next path segment into CommonPrefixes, which consoles display as folders.
+</QA>
+<QA q="Compare 3x replication with Reed-Solomon (10,4) erasure coding." level="hard">
+Replication costs 200% overhead and tolerates two failures, with cheap reads and fast repair. RS(10,4) costs 40% overhead and tolerates four failures, but reads and repairs require fetching ten shards with more network and CPU. Systems commonly replicate hot data and erasure-code cold data.
+</QA>
+<QA q="Why does garbage collection need a grace period with content-addressed chunks?" level="hard">
+A chunk with refcount zero may be in the process of being re-referenced by a concurrent upload of identical content that has written the chunk but not yet committed metadata. Waiting a grace period before deleting avoids removing data an in-flight commit is about to reference.
+</QA>
+</Interview>

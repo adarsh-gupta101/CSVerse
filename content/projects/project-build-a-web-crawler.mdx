@@ -1,0 +1,462 @@
+---
+title: "Project: Build a Polite, Scalable Web Crawler"
+description: "Build a production-style web crawler in Python: the URL frontier with per-host politeness queues, robots.txt and crawl-delay, async fetching with aiohttp, URL normalisation and deduplication with Bloom filters, link extraction, content hashing and near-duplicate detection with SimHash, persistence and resumability, distributing across workers, and handling traps, redirects and errors."
+difficulty: intermediate
+tags: [project, crawler, python, asyncio, bloom filter, distributed systems, search]
+---
+
+Search engines, SEO tools, price monitors, archive.org and the datasets used to train language models all start with a **crawler**: a program that downloads a page, extracts its links, and repeats. The core loop fits in ten lines. Making it **polite** (not hammering anyone's server), **robust** (surviving infinite calendars, broken HTML and slow hosts) and **scalable** (millions of pages per day) is where the real engineering lives.
+
+In this project you will build a crawler that respects `robots.txt`, keeps per-host rate limits, deduplicates URLs and content, persists its state so it can resume after a crash, and scales from one process to a fleet of workers. It pairs naturally with [build a search engine](/projects/project-search-engine), which indexes what this crawler fetches. Background: [HTTP](/networks/http), [probabilistic structures](/dsa/probabilistic-structures), [hash tables](/dsa/hash-tables).
+
+## Goals and scope
+
+- Crawl from seed URLs, staying within configured domains or crawling broadly.
+- Obey `robots.txt` and `Crawl-delay`; at most one in-flight request per host, with a delay between requests.
+- Async I/O: hundreds of concurrent fetches from one process.
+- Normalise URLs and skip ones already seen (exact set or Bloom filter).
+- Detect duplicate and near-duplicate content.
+- Persist the frontier and seen set; resume after restart.
+- Extract and store page text, title, links and metadata.
+- Stretch: distribute across machines with a shared queue.
+
+Out of scope: JavaScript rendering (mention headless browsers at the end), ranking.
+
+## 1. Architecture
+
+<BoxDiagram width={900} height={300} nodes={[{id:"seed",label:"Seeds",x:80,y:150,w:110,tone:"slate"},{id:"front",label:"URL frontier",sub:"priority + per-host queues",x:270,y:150,w:190,tone:"blue"},{id:"fetch",label:"Fetchers",sub:"async, robots-aware",x:480,y:70,w:170,tone:"green"},{id:"parse",label:"Parser",sub:"links, text, hash",x:680,y:70,w:150,tone:"amber"},{id:"dedup",label:"Dedup",sub:"seen URLs + SimHash",x:480,y:230,w:170,tone:"violet"},{id:"store",label:"Store",sub:"pages, WARC",x:800,y:230,w:130,tone:"cyan",shape:"db"}]} edges={[{from:"seed",to:"front"},{from:"front",to:"fetch"},{from:"fetch",to:"parse"},{from:"parse",to:"dedup",label:"new links"},{from:"dedup",to:"front",label:"unseen"},{from:"parse",to:"store"}]} />
+
+| Component | Responsibility |
+| --- | --- |
+| Frontier | Decide *which* URL to fetch next and *when* (politeness) |
+| Fetcher | Download with timeouts, size limits, redirects |
+| Robots cache | Fetch and cache `robots.txt` per host |
+| Parser | Extract links, title, text, canonical URL |
+| URL dedup | Never enqueue the same normalised URL twice |
+| Content dedup | Skip mirrored and near-identical pages |
+| Storage | Persist pages and crawl state |
+
+## 2. URL normalisation
+
+`http://Example.com:80/a/../b/?utm_source=x&id=3#top` and `http://example.com/b/?id=3` are the same page. Without normalisation your crawler fetches it many times.
+
+```python title="crawler/urls.py"
+from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode, urljoin
+import posixpath
+
+TRACKING = {"utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content",
+            "gclid", "fbclid", "ref"}
+SKIP_EXT = {".jpg", ".jpeg", ".png", ".gif", ".pdf", ".zip", ".mp4", ".css", ".js", ".svg"}
+
+def normalize(url: str, base: str | None = None) -> str | None:
+    if base:
+        url = urljoin(base, url)
+    parts = urlsplit(url)
+    if parts.scheme not in ("http", "https"):
+        return None                                   # mailto:, javascript:, ftp:
+    host = (parts.hostname or "").lower().rstrip(".")
+    if not host:
+        return None
+    port = parts.port
+    netloc = host if port in (None, 80, 443) else f"{host}:{port}"
+    path = posixpath.normpath(parts.path) if parts.path else "/"
+    if parts.path.endswith("/") and path != "/":
+        path += "/"
+    if posixpath.splitext(path)[1].lower() in SKIP_EXT:
+        return None
+    query = urlencode(sorted((k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True)
+                             if k.lower() not in TRACKING))
+    return urlunsplit((parts.scheme, netloc, path, query, ""))   # drop #fragment
+```
+
+Also honour `<link rel="canonical">` when you parse a page: it tells you the site's preferred URL.
+
+## 3. robots.txt
+
+```text
+User-agent: *
+Disallow: /search
+Disallow: /cart
+Crawl-delay: 2
+Sitemap: https://example.com/sitemap.xml
+```
+
+Python's standard library parses it. Cache per host, and treat failures carefully: a 404 means "everything allowed"; a 5xx or timeout should mean "assume disallowed for now" (Google's convention), not "go wild".
+
+```python title="crawler/robots.py"
+import time, urllib.robotparser
+import aiohttp
+
+USER_AGENT = "CSverseBot/1.0 (+https://example.org/bot)"
+
+class RobotsCache:
+    def __init__(self, session: aiohttp.ClientSession, ttl: float = 86400):
+        self.session, self.ttl = session, ttl
+        self.cache: dict[str, tuple[float, urllib.robotparser.RobotFileParser | None]] = {}
+
+    async def get(self, scheme: str, host: str):
+        hit = self.cache.get(host)
+        if hit and time.time() - hit[0] < self.ttl:
+            return hit[1]
+        rp = urllib.robotparser.RobotFileParser()
+        try:
+            async with self.session.get(f"{scheme}://{host}/robots.txt",
+                                        timeout=aiohttp.ClientTimeout(total=10)) as r:
+                if r.status == 200:
+                    rp.parse((await r.text(errors="ignore")).splitlines())
+                elif 400 <= r.status < 500:
+                    rp.parse([])                   # no rules: allow all
+                else:
+                    rp = None                      # server error: disallow for now
+        except Exception:
+            rp = None
+        self.cache[host] = (time.time(), rp)
+        return rp
+
+    async def allowed(self, scheme, host, url) -> tuple[bool, float]:
+        rp = await self.get(scheme, host)
+        if rp is None:
+            return False, 0
+        delay = rp.crawl_delay(USER_AGENT) or 1.0
+        return rp.can_fetch(USER_AGENT, url), float(delay)
+```
+
+Use a descriptive User-Agent with a contact URL. Site owners who can identify you will email you instead of blocking your IP range.
+
+## 4. The frontier: politeness by design
+
+A naive FIFO queue fills up with thousands of links from the same site, and your crawler hammers it. The classic design (from the Mercator crawler) splits the frontier:
+
+- **Front queues** for priority (seed pages, shallow depth, important hosts first).
+- **Back queues**, one per host, each with a "next allowed fetch time".
+- A **heap** of hosts ordered by next allowed time. A worker pops the host whose time has come, takes one URL from its queue, and pushes the host back with `now + delay`.
+
+```python title="crawler/frontier.py"
+import asyncio, heapq, time
+from collections import deque
+from urllib.parse import urlsplit
+
+class Frontier:
+    def __init__(self, default_delay: float = 1.0, max_depth: int = 5):
+        self.host_queues: dict[str, deque[tuple[str, int]]] = {}
+        self.ready: list[tuple[float, str]] = []       # (next_time, host)
+        self.delay: dict[str, float] = {}
+        self.in_heap: set[str] = set()
+        self.default_delay, self.max_depth = default_delay, max_depth
+        self.cond = asyncio.Condition()
+
+    async def add(self, url: str, depth: int):
+        if depth > self.max_depth:
+            return
+        host = urlsplit(url).netloc
+        async with self.cond:
+            self.host_queues.setdefault(host, deque()).append((url, depth))
+            if host not in self.in_heap:
+                heapq.heappush(self.ready, (time.monotonic(), host))
+                self.in_heap.add(host)
+                self.cond.notify()
+
+    async def next(self) -> tuple[str, str, int]:
+        async with self.cond:
+            while True:
+                if not self.ready:
+                    await self.cond.wait()
+                    continue
+                t, host = self.ready[0]
+                wait = t - time.monotonic()
+                if wait > 0:
+                    try:
+                        await asyncio.wait_for(self.cond.wait(), timeout=wait)
+                    except asyncio.TimeoutError:
+                        pass
+                    continue
+                heapq.heappop(self.ready)
+                self.in_heap.discard(host)
+                url, depth = self.host_queues[host].popleft()
+                return host, url, depth
+
+    async def done(self, host: str, delay: float | None = None):
+        """Call after the fetch finishes; schedules the host's next slot."""
+        async with self.cond:
+            if delay is not None:
+                self.delay[host] = delay
+            if self.host_queues.get(host):
+                d = self.delay.get(host, self.default_delay)
+                heapq.heappush(self.ready, (time.monotonic() + d, host))
+                self.in_heap.add(host)
+                self.cond.notify()
+            else:
+                self.host_queues.pop(host, None)
+```
+
+Because a host is removed from the heap while one of its URLs is being fetched and only re-added in `done()`, there is **at most one in-flight request per host** automatically. Adapt the delay: if a host's response time grows, or it returns 429/503, back off (multiply the delay, honour `Retry-After`).
+
+## 5. Deduplicating URLs
+
+A crawler sees each URL many times (every page links to the home page). For a few million URLs a Python `set` is fine. At billions, memory explodes, so use a **Bloom filter**: a bit array plus k hashes, with no false negatives and a tunable false-positive rate. A false positive means you occasionally skip a page you haven't seen, which is acceptable for a crawler.
+
+```python title="crawler/bloom.py"
+import hashlib, math
+
+class BloomFilter:
+    def __init__(self, capacity: int, error_rate: float = 0.001):
+        self.m = math.ceil(-capacity * math.log(error_rate) / (math.log(2) ** 2))
+        self.k = max(1, round(self.m / capacity * math.log(2)))
+        self.bits = bytearray((self.m + 7) // 8)
+
+    def _positions(self, item: str):
+        h = hashlib.blake2b(item.encode(), digest_size=16).digest()
+        h1, h2 = int.from_bytes(h[:8], "little"), int.from_bytes(h[8:], "little")
+        return [(h1 + i * h2) % self.m for i in range(self.k)]   # double hashing
+
+    def add(self, item: str) -> bool:
+        """Add item; return True if it was (probably) already present."""
+        present = True
+        for p in self._positions(item):
+            byte, bit = divmod(p, 8)
+            if not self.bits[byte] & (1 << bit):
+                present = False
+                self.bits[byte] |= 1 << bit
+        return present
+```
+
+100 million URLs at 0.1% false positives needs about 180 MB, versus many GB for a set of strings. In a distributed crawler, store seen-URLs in Redis (`SADD` returns 0 if present, or RedisBloom's `BF.ADD`).
+
+## 6. Fetching
+
+```python title="crawler/fetch.py"
+import aiohttp
+
+MAX_BYTES = 5 * 1024 * 1024
+
+async def fetch(session: aiohttp.ClientSession, url: str):
+    try:
+        async with session.get(url, allow_redirects=True, max_redirects=5,
+                               timeout=aiohttp.ClientTimeout(total=20, sock_connect=5)) as r:
+            ctype = r.headers.get("Content-Type", "")
+            if "text/html" not in ctype:
+                return r.status, str(r.url), None, ctype
+            body = bytearray()
+            async for chunk in r.content.iter_chunked(64 * 1024):
+                body += chunk
+                if len(body) > MAX_BYTES:
+                    break                                # truncate huge pages
+            text = body.decode(r.get_encoding() or "utf-8", errors="replace")
+            return r.status, str(r.url), text, ctype
+    except (aiohttp.ClientError, TimeoutError, UnicodeError) as e:
+        return None, url, None, repr(e)
+```
+
+Points that matter in production: a **total timeout** (slow-loris servers drip bytes forever), a **max size**, checking `Content-Type` before downloading, recording the **final URL after redirects** (and deduplicating that too), using a connection pool with per-host limits (`TCPConnector(limit=500, limit_per_host=2, ttl_dns_cache=300)`), and conditional re-crawls with `If-Modified-Since` / `ETag`.
+
+## 7. Parsing
+
+```python title="crawler/parse.py"
+from selectolax.parser import HTMLParser     # fast; BeautifulSoup also works
+from .urls import normalize
+
+def parse(base_url: str, html: str):
+    tree = HTMLParser(html)
+    robots_meta = (tree.css_first('meta[name="robots"]') or None)
+    directives = robots_meta.attributes.get("content", "").lower() if robots_meta else ""
+    canonical = tree.css_first('link[rel="canonical"]')
+    canon = normalize(canonical.attributes.get("href", ""), base_url) if canonical else None
+    links = []
+    if "nofollow" not in directives:
+        for a in tree.css("a[href]"):
+            if "nofollow" in (a.attributes.get("rel") or ""):
+                continue
+            u = normalize(a.attributes["href"], base_url)
+            if u:
+                links.append(u)
+    for tag in tree.css("script, style, noscript"):
+        tag.decompose()
+    title = tree.css_first("title")
+    text = " ".join(tree.body.text(separator=" ").split()) if tree.body else ""
+    return {
+        "title": title.text(strip=True) if title else "",
+        "text": text,
+        "links": links,
+        "canonical": canon,
+        "index": "noindex" not in directives,
+    }
+```
+
+## 8. Content deduplication with SimHash
+
+Many URLs serve identical or nearly identical content: printer-friendly versions, session ids in URLs, mirrors, pages differing only in a date in the footer. Exact duplicates are easy (SHA-256 of normalised text). **Near-duplicates** need **SimHash**: a 64-bit fingerprint where similar documents have fingerprints differing in few bits.
+
+```python title="crawler/simhash.py"
+import hashlib, re
+
+def simhash(text: str, bits: int = 64) -> int:
+    words = re.findall(r"\w+", text.lower())
+    shingles = [" ".join(words[i:i + 3]) for i in range(max(1, len(words) - 2))]
+    v = [0] * bits
+    for s in shingles:
+        h = int.from_bytes(hashlib.blake2b(s.encode(), digest_size=8).digest(), "big")
+        for i in range(bits):
+            v[i] += 1 if h >> i & 1 else -1
+    return sum(1 << i for i in range(bits) if v[i] > 0)
+
+def hamming(a: int, b: int) -> int:
+    return (a ^ b).bit_count()
+
+# near-duplicate if hamming(simhash(a), simhash(b)) <= 3
+```
+
+Checking a new fingerprint against millions with Hamming distance 3 is done by splitting the 64 bits into blocks and indexing each block (pigeonhole: two fingerprints within distance 3 must agree exactly on at least one of 4 blocks). Google used this at web scale.
+
+## 9. Putting it together
+
+```python title="crawler/main.py"
+import asyncio, json, hashlib, signal
+import aiohttp
+from urllib.parse import urlsplit
+from .frontier import Frontier
+from .robots import RobotsCache, USER_AGENT
+from .fetch import fetch
+from .parse import parse
+from .bloom import BloomFilter
+from .urls import normalize
+
+async def worker(name, frontier, robots, session, seen, out, stats, allowed_domains):
+    while True:
+        host, url, depth = await frontier.next()
+        scheme = urlsplit(url).scheme
+        ok, delay = await robots.allowed(scheme, host, url)
+        if not ok:
+            await frontier.done(host, delay); continue
+        status, final_url, html, info = await fetch(session, url)
+        stats["fetched"] += 1
+        backoff = delay * 4 if status in (429, 503) else delay
+        await frontier.done(host, backoff)
+        if not html or status != 200:
+            continue
+        page = parse(final_url, html)
+        digest = hashlib.sha256(page["text"].encode()).hexdigest()
+        if seen.add("content:" + digest):
+            stats["dup"] += 1; continue
+        if page["index"]:
+            out.write(json.dumps({"url": final_url, "title": page["title"],
+                                  "depth": depth, "text": page["text"][:20000]}) + "\n")
+        for link in page["links"]:
+            if allowed_domains and urlsplit(link).hostname not in allowed_domains:
+                continue
+            if not seen.add(link):
+                await frontier.add(link, depth + 1)
+
+async def main(seeds, concurrency=200, allowed_domains=None):
+    frontier, seen = Frontier(), BloomFilter(10_000_000)
+    stats = {"fetched": 0, "dup": 0}
+    conn = aiohttp.TCPConnector(limit=concurrency, limit_per_host=2, ttl_dns_cache=300)
+    async with aiohttp.ClientSession(connector=conn, headers={"User-Agent": USER_AGENT}) as s:
+        robots = RobotsCache(s)
+        for u in seeds:
+            n = normalize(u)
+            seen.add(n); await frontier.add(n, 0)
+        with open("pages.jsonl", "a") as out:
+            tasks = [asyncio.create_task(worker(i, frontier, robots, s, seen, out, stats,
+                                                allowed_domains)) for i in range(concurrency)]
+            stop = asyncio.Event()
+            asyncio.get_running_loop().add_signal_handler(signal.SIGINT, stop.set)
+            while not stop.is_set():
+                await asyncio.sleep(10)
+                print(stats, "hosts ready:", len(frontier.ready))
+            for t in tasks: t.cancel()
+
+if __name__ == "__main__":
+    asyncio.run(main(["https://en.wikipedia.org/wiki/Web_crawler"],
+                     allowed_domains={"en.wikipedia.org"}))
+```
+
+(`add_signal_handler` is Unix-only; on Windows catch `KeyboardInterrupt` instead.)
+
+## 10. Persistence and resumability
+
+A long crawl will crash, get deployed over, or be paused. Persist:
+
+- **Frontier**: write per-host queues to SQLite or RocksDB, or use a durable queue. On startup, reload.
+- **Seen set**: snapshot the Bloom filter bytes periodically; or store URLs in a key-value store.
+- **Pages**: append-only files; the archival standard is **WARC**, which stores full HTTP requests and responses (use `warcio`).
+
+A simple SQLite schema works up to tens of millions of URLs:
+
+```sql
+CREATE TABLE urls (
+  url TEXT PRIMARY KEY, host TEXT, depth INT,
+  state TEXT CHECK (state IN ('queued','fetching','done','failed')),
+  attempts INT DEFAULT 0, next_fetch_at REAL, last_status INT
+);
+CREATE INDEX urls_ready ON urls(state, next_fetch_at);
+```
+
+On restart, reset `fetching` back to `queued` so in-flight URLs are retried.
+
+## 11. Crawler traps
+
+| Trap | Example | Defence |
+| --- | --- | --- |
+| Infinite calendars | `/calendar?month=2099-12` -> next month forever | Max depth, max pages per host, URL pattern limits |
+| Session ids in URLs | `?sid=abc123` unique per visit | Strip known params; content dedup |
+| Endless path nesting | `/a/b/a/b/a/b/...` from relative links | Max path length and repeated segment detection |
+| Faceted search | `?color=red&size=m&sort=...` combinatorial explosion | Cap query params, prefer sitemaps |
+| Soft 404s | 200 OK "page not found" | Content dedup catches identical error pages |
+| Spider traps on purpose | Honeypot links hidden by CSS | Respect robots.txt; such links are usually disallowed |
+
+Per-host **budgets** (max pages, max time) are the simplest universal safety net.
+
+## 12. Scaling out
+
+<Steps>
+
+1. **Partition by host**: hash the host to a worker (`hash(host) % N`). Each worker owns its hosts' politeness state, so no cross-machine coordination is needed for rate limits.
+2. Workers send discovered links to the owning worker through a queue (Kafka topic partitioned by host hash, or Redis streams). See [build a message queue](/projects/project-build-a-message-queue).
+3. Seen-URL set is sharded the same way, or centralised in Redis.
+4. Use **consistent hashing** so adding workers moves only a fraction of hosts.
+5. Run a shared **DNS cache** (a local resolver like unbound); DNS becomes a bottleneck at thousands of fetches per second.
+6. Store pages in object storage; feed an indexing pipeline asynchronously.
+
+</Steps>
+
+Common Crawl fetches about 3 billion pages per crawl with this kind of design on commodity cloud instances.
+
+## 13. Testing
+
+- Unit tests for `normalize` with a table of tricky URLs (relative paths, `..`, ports, unicode domains via IDNA).
+- A local test site (aiohttp server) with robots.txt rules, redirects, loops, slow endpoints and a calendar trap; assert the crawler terminates, respects rules and never has two concurrent requests to one host.
+- Property test: politeness invariant, recorded timestamps per host always spaced by at least the delay.
+
+## 14. Ethics and law
+
+Obey robots.txt, identify yourself, rate-limit, honour opt-outs, avoid personal data you don't need, and check site terms of service and local law (for example copyright and data protection rules). Do not try to evade blocks or CAPTCHAs.
+
+## Extensions
+
+- Render JavaScript-heavy sites with Playwright in a separate, smaller worker pool.
+- Prioritise by PageRank estimates or freshness (revisit news sites hourly, static pages monthly).
+- Parse sitemaps for efficient discovery.
+- Export to the search engine project and build a mini Google.
+
+<KeyPoints>
+- A crawler is a loop of frontier, fetch, parse and dedup; the hard parts are politeness, traps and scale.
+- Normalise URLs (scheme, host case, ports, dot segments, tracking params, fragments) before deduplicating.
+- Politeness: obey robots.txt, one in-flight request per host, delays with backoff on 429/503, a clear User-Agent.
+- Bloom filters dedupe billions of URLs in little memory; SimHash finds near-duplicate content.
+- Persist frontier and seen state for resumability, cap depth and per-host budgets against traps, and scale by partitioning hosts across workers.
+</KeyPoints>
+
+<Interview>
+<QA q="How do you make a crawler polite?" level="easy">
+Respect robots.txt and Crawl-delay, keep at most one concurrent request per host with a delay between requests, back off on 429 or 503 and honour Retry-After, identify the bot with a User-Agent containing contact information, and cap pages per host.
+</QA>
+<QA q="Why use a Bloom filter for visited URLs and what is the trade-off?" level="medium">
+It stores set membership for billions of URLs in a fraction of the memory of a hash set. The trade-off is false positives: occasionally a never-seen URL is reported as seen and skipped. There are no false negatives, so you never crawl a URL twice because of it.
+</QA>
+<QA q="How would you detect near-duplicate pages?" level="medium">
+Compute SimHash fingerprints over word shingles; similar documents produce fingerprints with small Hamming distance. Index fingerprint blocks so candidates within distance k can be found quickly, and treat matches as duplicates.
+</QA>
+<QA q="Design a crawler that fetches a billion pages a month." level="hard">
+About 400 pages per second. Partition hosts across workers by consistent hashing so each worker owns politeness for its hosts, route discovered links via a partitioned queue like Kafka, shard the seen set, run local DNS caches, store raw pages in WARC files on object storage, persist frontier state in a key-value store, prioritise by importance and freshness, and monitor per-host error rates and traps.
+</QA>
+</Interview>

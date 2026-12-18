@@ -1,0 +1,381 @@
+---
+title: "Project: Build a Log Aggregation Pipeline"
+description: "Build a mini ELK/Loki stack in Go: a tailing agent with checkpoints and file rotation handling, structured log parsing, batching and backpressure, a durable ingestion buffer, an indexer that stores compressed chunks with a label index and bloom filters, a LogQL-style query engine, retention, multi-tenancy, and operating it at scale."
+difficulty: advanced
+tags: [project, logging, observability, go, pipelines, indexing, backpressure]
+---
+
+When a production incident starts, the first question is "what do the logs say?" With 400 services on 2,000 machines, the logs are scattered across ephemeral containers that may already be gone. A **log aggregation pipeline** collects every line from every host, ships it reliably to central storage, indexes it cheaply and answers queries like *"errors from the checkout service in eu-west in the last 15 minutes containing `timeout`"* in seconds.
+
+Elasticsearch/Kibana (ELK), Grafana Loki, Splunk, Datadog and ClickHouse-based stacks solve this with different trade-offs. In this project you will build a working pipeline with the key ideas: an agent that never loses or duplicates lines across restarts, backpressure from end to end, compressed chunk storage with a small label index (the Loki approach), and a query engine. Background: [logging and observability in Node.js](/nodejs/nodejs-logging-and-observability), [build a message queue](/projects/project-build-a-message-queue), [time-series database](/projects/project-build-a-time-series-database).
+
+## Goals and scope
+
+- **Agent** tails files (including rotated ones), parses lines, adds labels (host, service, env), batches and ships over HTTP.
+- At-least-once delivery with checkpointing; no data loss on agent restart.
+- **Ingester** accepts batches, appends to a WAL, builds compressed chunks per stream.
+- **Storage**: chunks in object storage or disk, a label index, bloom filters for fast "contains" filtering.
+- **Query**: label selector + time range + line filters + simple aggregations (`count_over_time`).
+- Retention, per-tenant limits, and backpressure.
+
+## 1. Architecture
+
+<BoxDiagram width={900} height={260} nodes={[{id:"app",label:"Apps",sub:"stdout, files",x:80,y:130,w:110,tone:"slate"},{id:"agent",label:"Agent",sub:"tail, parse, batch",x:240,y:130,w:150,tone:"blue"},{id:"ing",label:"Ingesters",sub:"WAL + chunk builder",x:440,y:130,w:170,tone:"green"},{id:"store",label:"Chunk store",sub:"object storage",x:660,y:60,w:160,tone:"amber",shape:"db"},{id:"idx",label:"Label index",sub:"streams -> chunks",x:660,y:200,w:160,tone:"violet",shape:"db"},{id:"q",label:"Querier",sub:"LogQL-lite",x:840,y:130,w:110,tone:"cyan"}]} edges={[{from:"app",to:"agent"},{from:"agent",to:"ing",label:"HTTP batches"},{from:"ing",to:"store",label:"flush"},{from:"ing",to:"idx"},{from:"q",to:"idx"},{from:"q",to:"store",dashed:true}]} />
+
+### Indexing strategy: the core trade-off
+
+| Approach | What is indexed | Ingest cost | Storage | Query |
+| --- | --- | --- | --- | --- |
+| Full-text (Elasticsearch) | Every token of every line (inverted index) | High CPU, RAM | 1-2x raw | Fast arbitrary search |
+| Label-only (Loki) | Small set of labels per stream; lines compressed, not indexed | Low | ~0.1-0.2x raw | Brute-force scan of selected chunks, parallelised |
+| Columnar (ClickHouse) | Structured fields as columns | Medium | Small | Fast aggregations |
+
+We'll build the label-only design: it is the cheapest to run and teaches the most about storage. Labels must be **low cardinality** (service, env, level, host), never user ids or request ids.
+
+## 2. The log line
+
+Applications should log **structured JSON**:
+
+```json
+{"ts":"2026-12-18T10:02:11.482Z","level":"error","service":"checkout","msg":"payment timeout","order_id":"o_9f2","latency_ms":3021,"trace_id":"4bf92f35"}
+```
+
+The agent turns each line into an entry for a **stream** identified by its label set:
+
+```go title="pkg/model/model.go"
+package model
+
+type Entry struct {
+	TS   int64  `json:"ts"`   // unix nanos
+	Line string `json:"line"` // raw line, kept intact
+}
+
+type Stream struct {
+	Labels  map[string]string `json:"labels"` // {service="checkout", env="prod", level="error"}
+	Entries []Entry           `json:"entries"`
+}
+
+type PushRequest struct {
+	Streams []Stream `json:"streams"`
+}
+```
+
+## 3. The agent: tailing correctly
+
+Tailing sounds trivial (`tail -F`). Doing it reliably means handling:
+
+- **Rotation**: `app.log` is renamed to `app.log.1` and a new `app.log` created. Keep reading the old file to EOF before switching. Identify files by **inode + device**, not name.
+- **Truncation** (`copytruncate`): size shrinks below our offset; restart from 0.
+- **Partial lines**: a write may end mid-line; buffer until `\n`.
+- **Restarts**: persist `(inode, offset)` checkpoints *after* the batch containing those lines is acknowledged.
+
+```go title="agent/tailer.go"
+type Checkpoint struct {
+	Path   string `json:"path"`
+	Inode  uint64 `json:"inode"`
+	Offset int64  `json:"offset"`
+}
+
+type Tailer struct {
+	path   string
+	f      *os.File
+	inode  uint64
+	offset int64
+	rd     *bufio.Reader
+	out    chan<- Line
+}
+
+type Line struct {
+	Text   string
+	Inode  uint64
+	Offset int64 // offset just after this line: safe to checkpoint once acked
+}
+
+func inodeOf(fi os.FileInfo) uint64 { return fi.Sys().(*syscall.Stat_t).Ino }
+
+func (t *Tailer) Run(ctx context.Context, cp *Checkpoint) error {
+	if err := t.open(cp); err != nil { return err }
+	var partial strings.Builder
+	for ctx.Err() == nil {
+		chunk, err := t.rd.ReadString('\n')
+		if len(chunk) > 0 {
+			t.offset += int64(len(chunk))
+			if strings.HasSuffix(chunk, "\n") {
+				partial.WriteString(strings.TrimRight(chunk, "\r\n"))
+				t.out <- Line{Text: partial.String(), Inode: t.inode, Offset: t.offset} // blocks = backpressure
+				partial.Reset()
+			} else {
+				partial.WriteString(chunk)
+			}
+		}
+		if err == io.EOF {
+			if rotated, truncated := t.check(); rotated {
+				t.drainAndReopen() // finish old file, then open new one at offset 0
+			} else if truncated {
+				t.f.Seek(0, io.SeekStart); t.offset = 0; t.rd.Reset(t.f)
+			} else {
+				time.Sleep(200 * time.Millisecond) // or inotify/fsnotify
+			}
+		} else if err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
+}
+
+func (t *Tailer) check() (rotated, truncated bool) {
+	fi, err := os.Stat(t.path)
+	if err != nil { return false, false }       // file missing briefly during rotation
+	if inodeOf(fi) != t.inode { return true, false }
+	return false, fi.Size() < t.offset
+}
+```
+
+On startup, `open` looks up the checkpoint: if the current file at `path` has the same inode, seek to the saved offset; otherwise, the file rotated while we were down, so check rotated siblings for the old inode first. (Linux-specific inode access shown; production agents like Vector and Fluent Bit implement this per OS.)
+
+In Kubernetes, container stdout lands in `/var/log/pods/<ns>_<pod>_<uid>/<container>/0.log`, with labels derivable from the path and the Kubernetes API, so the agent runs as a DaemonSet.
+
+## 4. Agent batching, retries and backpressure
+
+```go title="agent/shipper.go"
+func (s *Shipper) Run(ctx context.Context, in <-chan Line) {
+	batch := map[string]*model.Stream{}
+	var last map[uint64]int64 = map[uint64]int64{} // inode -> offset
+	size, ticker := 0, time.NewTicker(time.Second)
+	flush := func() {
+		if size == 0 { return }
+		req := model.PushRequest{}
+		for _, st := range batch { req.Streams = append(req.Streams, *st) }
+		backoff := 200 * time.Millisecond
+		for {
+			err := s.push(ctx, req)
+			if err == nil { break }
+			if errors.Is(err, errPermanent) { s.dropped.Add(int64(size)); break } // 400: bad data
+			time.Sleep(backoff + jitter(backoff))                                   // 429/5xx: retry
+			backoff = min(backoff*2, 30*time.Second)
+		}
+		s.checkpoints.Save(last) // only after ack: at-least-once
+		batch, size = map[string]*model.Stream{}, 0
+	}
+	for {
+		select {
+		case l := <-in:
+			labels, ts := s.parse(l.Text)
+			key := labelKey(labels)
+			st := batch[key]
+			if st == nil { st = &model.Stream{Labels: labels}; batch[key] = st }
+			st.Entries = append(st.Entries, model.Entry{TS: ts, Line: l.Text})
+			last[l.Inode] = l.Offset
+			if size += len(l.Text); size >= 1<<20 { flush() }   // 1 MB batches
+		case <-ticker.C:
+			flush()                                             // or every second
+		case <-ctx.Done():
+			flush(); return
+		}
+	}
+}
+```
+
+The **backpressure chain**: when ingesters return `429`, the shipper retries with backoff and stops reading the channel; the channel fills; the tailer blocks on send and stops reading the file; the file keeps growing on disk, which is the buffer. Nothing is dropped as long as the log file is not rotated away and deleted before we catch up. Agents also offer an optional disk buffer.
+
+Send batches **gzip/snappy-compressed** (logs compress 5-10x), and cap concurrency per agent. Delivery is **at-least-once**: a crash after the ingester acks but before the checkpoint is saved resends that batch. The ingester can de-duplicate identical `(stream, ts, line)` entries, which is what Loki does.
+
+## 5. The ingester
+
+Ingesters receive pushes, validate them, and append entries to an in-memory **head chunk** per stream. To survive crashes, every push is first appended to a **write-ahead log**.
+
+```go title="ingester/ingester.go"
+type headChunk struct {
+	mint, maxt int64
+	buf        bytes.Buffer // varint(delta ts) + varint(len) + line, appended
+	lastTS     int64
+	n          int
+}
+
+type Ingester struct {
+	mu      sync.Mutex
+	streams map[string]*streamState // key = canonical label string
+	wal     *WAL
+	limits  Limits
+}
+
+func (in *Ingester) Push(tenant string, req model.PushRequest) error {
+	if err := in.limits.Check(tenant, req); err != nil { return err } // -> 429
+	if err := in.wal.Append(tenant, req); err != nil { return err }   // fsync per batch or group commit
+	in.mu.Lock(); defer in.mu.Unlock()
+	for _, st := range req.Streams {
+		key := tenant + "|" + labelKey(st.Labels)
+		s := in.streams[key]
+		if s == nil {
+			if len(in.streams) >= in.limits.MaxStreams(tenant) { return errTooManyStreams }
+			s = newStream(tenant, st.Labels); in.streams[key] = s
+		}
+		for _, e := range st.Entries {
+			if e.TS < s.head.lastTS-int64(time.Hour) { continue }   // too old: reject out-of-order beyond window
+			s.head.append(e)
+			if s.head.buf.Len() >= 1<<20 || s.head.maxt-s.head.mint > int64(2*time.Hour) {
+				in.cut(s) // seal: compress and hand to flusher
+			}
+		}
+	}
+	return nil
+}
+
+func (c *headChunk) append(e model.Entry) {
+	if c.n == 0 { c.mint = e.TS }
+	var tmp [binary.MaxVarintLen64]byte
+	c.buf.Write(tmp[:binary.PutVarint(tmp[:], e.TS-c.lastTS)])
+	c.buf.Write(tmp[:binary.PutUvarint(tmp[:], uint64(len(e.Line)))])
+	c.buf.WriteString(e.Line)
+	c.lastTS, c.maxt = e.TS, e.TS
+	c.n++
+}
+```
+
+Sealed chunks are compressed (zstd or snappy; text logs commonly compress 8-15x), written to object storage under a key like `tenant/2026-12-18/<stream-hash>/<mint>-<maxt>-<checksum>`, and recorded in the index. Once flushed, the WAL segment can be deleted. On restart, the ingester replays the WAL to rebuild head chunks.
+
+For availability, distributors send each push to **3 ingesters** chosen by hashing the stream labels on a ring, and require 2 acks. Duplicate chunks from replicas are deduplicated at query time (or by content hash at flush).
+
+## 6. The index
+
+The index answers: *which chunks belong to streams matching `{service="checkout", level="error"}` overlapping time range T?*
+
+```sql
+CREATE TABLE streams (
+  tenant TEXT, stream_id BIGINT, labels JSONB,
+  PRIMARY KEY (tenant, stream_id)
+);
+CREATE TABLE label_postings (            -- inverted index: label pair -> streams
+  tenant TEXT, name TEXT, value TEXT, stream_id BIGINT,
+  PRIMARY KEY (tenant, name, value, stream_id)
+);
+CREATE TABLE chunks (
+  tenant TEXT, stream_id BIGINT, mint BIGINT, maxt BIGINT,
+  object_key TEXT, bytes INT, bloom BYTEA,
+  PRIMARY KEY (tenant, stream_id, mint)
+);
+```
+
+A query intersects posting lists for each equality matcher (`name=value`), applies regex matchers to remaining candidates, then selects chunks whose `[mint, maxt]` overlaps the range. Because there are only thousands of streams (not billions of lines), the index stays tiny. Loki stores it as per-day files ("TSDB index") in object storage; Postgres is fine for our project.
+
+### Bloom filters for line filters
+
+A query `|= "timeout"` would otherwise decompress every selected chunk. At flush time, tokenise each chunk's lines and build a small **Bloom filter** of tokens (see [probabilistic structures](/dsa/probabilistic-structures)). At query time, skip chunks whose filter says "definitely not present". For needle-in-haystack searches (a trace id) this cuts the data scanned by 90%+.
+
+## 7. The query engine
+
+A tiny LogQL subset:
+
+```
+{service="checkout", env="prod"} |= "timeout" != "retrying" | json | latency_ms > 2000
+count_over_time({service="checkout", level="error"}[5m])
+```
+
+```go title="querier/exec.go"
+type Query struct {
+	Matchers []Matcher
+	Filters  []LineFilter         // |= contains, != not contains, |~ regex
+	Start, End int64
+	Limit    int
+}
+
+func (q *Querier) Select(ctx context.Context, tenant string, qr Query, emit func(map[string]string, model.Entry) bool) error {
+	streams := q.index.Streams(tenant, qr.Matchers)
+	chunks := q.index.Chunks(tenant, streams, qr.Start, qr.End)
+	chunks = filterByBloom(chunks, qr.Filters)
+	// fetch and scan chunks in parallel, merge results by timestamp (k-way merge via heap)
+	results := make(chan chunkResult, 16)
+	sem := make(chan struct{}, 32)
+	var wg sync.WaitGroup
+	for _, c := range chunks {
+		wg.Add(1); sem <- struct{}{}
+		go func(c ChunkRef) {
+			defer wg.Done(); defer func() { <-sem }()
+			data, err := q.store.Get(ctx, c.ObjectKey) // cached in memory/disk LRU
+			if err != nil { results <- chunkResult{err: err}; return }
+			results <- chunkResult{labels: c.Labels, entries: scan(data, qr)}
+		}(c)
+	}
+	go func() { wg.Wait(); close(results) }()
+	return mergeByTime(results, qr.Limit, emit)
+}
+
+func scan(compressed []byte, qr Query) []model.Entry {
+	raw := decompress(compressed)
+	var out []model.Entry
+	iterate(raw, func(ts int64, line string) {
+		if ts < qr.Start || ts >= qr.End { return }
+		for _, f := range qr.Filters { if !f.Match(line) { return } }
+		out = append(out, model.Entry{TS: ts, Line: line})
+	})
+	return out
+}
+```
+
+Metric queries (`count_over_time`, `rate`, `sum by (level)`) bucket matching entries into step intervals and return time series, which is how you graph error rates from logs. Large queries are split by time (e.g. hourly shards) across many querier workers and merged, giving near-linear speedup, which is why brute-force scanning is viable.
+
+Queries must also include recent data still in ingesters' head chunks, so queriers ask ingesters for the last few hours and object storage for older data, deduplicating overlaps.
+
+## 8. Multi-tenancy and limits
+
+A single noisy service logging 50,000 lines per second in a loop can take down the pipeline for everyone. Enforce per-tenant:
+
+| Limit | Example | Response |
+| --- | --- | --- |
+| Ingestion rate | 10 MB/s, burst 20 MB | 429 (agent backs off) |
+| Max line size | 256 KB | Truncate |
+| Max active streams | 10,000 | Reject new streams |
+| Label cardinality | max 15 labels, value length 1 KB | 400 |
+| Query range / bytes scanned | 30 days / 100 GB | 400 with explanation |
+| Query concurrency | 16 | Queue |
+
+Use a token bucket per tenant on distributors (see [API gateway and rate limiter](/projects/project-api-gateway-and-rate-limiter)). The **cardinality limit** is the most important: one engineer adding `user_id` as a label creates millions of streams and millions of tiny chunks.
+
+## 9. Retention and compaction
+
+- Retention per tenant (7 days debug, 90 days audit): a compactor deletes index entries and chunk objects older than the cutoff, or object-storage lifecycle rules delete by prefix date.
+- Compaction merges per-day index files and small chunks for efficient scans.
+- Deletion requests (privacy) are handled by marking ranges deleted in the index and filtering at query time until chunks are rewritten.
+
+## 10. Operating it
+
+Metrics to watch on your own pipeline: agent lag (bytes behind file end), push latency and 429 rate, WAL size, chunks flushed per second, chunk utilisation (target ~1 MB, many tiny chunks mean bad labels), query latency and bytes scanned, object storage request counts and cost.
+
+Security and hygiene: TLS between agents and ingesters, per-tenant auth tokens, **redact secrets and PII at the agent** (regexes for tokens, card numbers, emails) because once logs are centralised they are copied everywhere, and restrict who can query production logs.
+
+## Testing
+
+- Agent: write lines while rotating with `logrotate` in both `create` and `copytruncate` modes, kill and restart the agent at random; assert every line arrives at least once and in order per file.
+- Ingester: kill -9 during pushes, restart, replay WAL; nothing acknowledged is lost.
+- Query: generate known data and assert `count_over_time` exact results; compare bloom-filtered and unfiltered results.
+- Load: 100k lines/s with 1,000 streams; watch memory and flush behaviour.
+
+## Extensions
+
+- OpenTelemetry Logs protocol (OTLP) input, linking logs with traces by `trace_id`.
+- Live tail via WebSockets from ingesters.
+- Pattern detection: cluster lines into templates ("payment timeout for order *") to summarise millions of lines.
+- Alerting rules evaluated on metric queries.
+
+<KeyPoints>
+- A log pipeline has agents (tail, parse, batch, ship), ingesters (WAL, chunk building), storage (chunks plus index) and queriers.
+- Reliable tailing tracks files by inode and offset, handles rotation and truncation, and checkpoints only after the batch is acknowledged (at-least-once).
+- Backpressure flows from ingesters (429) to shippers to tailers, using the log file on disk as the buffer.
+- Label-only indexing keeps a tiny inverted index of low-cardinality labels and stores lines in compressed chunks; bloom filters and parallel scans make line searches fast.
+- Per-tenant rate, stream and cardinality limits plus retention and PII redaction are essential to operate the system safely.
+</KeyPoints>
+
+<Interview>
+<QA q="How does a log agent avoid losing or duplicating lines across restarts and rotations?" level="medium">
+It identifies files by inode rather than name, reads rotated files to EOF before switching, detects truncation, and persists inode and offset checkpoints only after the ingester acknowledges the batch. This gives at-least-once delivery; duplicates after a crash can be removed downstream.
+</QA>
+<QA q="Compare Elasticsearch-style full-text indexing with Loki-style label indexing." level="medium">
+Full-text indexing builds an inverted index over every token, enabling fast arbitrary search at high ingestion CPU, memory and storage cost. Label indexing only indexes stream labels and stores compressed raw lines, making ingestion and storage cheap while relying on parallel brute-force scans, aided by bloom filters, for text search.
+</QA>
+<QA q="Why is high-cardinality labelling dangerous in a log system?" level="medium">
+Each unique label combination creates a stream with its own chunks and index entries. Labels like user_id create millions of tiny streams and chunks, exploding index size, memory and object storage requests and degrading queries. Such values belong in the log line.
+</QA>
+<QA q="How is backpressure implemented end to end?" level="hard">
+Ingesters enforce per-tenant limits and return 429 when overloaded; agents retry with exponential backoff and stop consuming their internal channel; the bounded channel blocks the tailer, which stops reading the file. Logs accumulate in the file on disk (or an optional disk buffer) until the pipeline catches up.
+</QA>
+</Interview>

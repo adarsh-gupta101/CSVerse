@@ -1,0 +1,271 @@
+---
+title: "Background Services and Worker Processes"
+description: "Running work outside the request path in .NET: the Generic Host, IHostedService and BackgroundService, scoped services inside workers, PeriodicTimer and scheduled jobs, queue-backed background processing with channels, graceful shutdown and cancellation, error handling that does not kill the host, Worker Service projects, Hangfire and Quartz.NET, message consumers, and running workers on Kubernetes."
+difficulty: intermediate
+tags: [csharp, backgroundservice, hosted services, worker, scheduling, generic host]
+---
+
+Not every piece of work belongs inside an HTTP request. Sending emails, resizing uploaded images, consuming a Kafka topic, syncing with a partner API every five minutes, cleaning up expired sessions at night: all of these run **in the background**. .NET's **Generic Host** gives you a standard way to run such long-lived work with dependency injection, configuration, logging and graceful shutdown, whether inside an ASP.NET Core app or as a standalone worker process.
+
+## The Generic Host
+
+Every modern .NET app, web or not, runs inside a host that owns DI, configuration, logging and the application lifetime.
+
+```csharp title="Program.cs (Worker Service)"
+var builder = Host.CreateApplicationBuilder(args);
+builder.Services.AddHostedService<OutboxPublisher>();
+builder.Services.AddSingleton<IClock, SystemClock>();
+
+var host = builder.Build();
+await host.RunAsync();     // runs until SIGTERM / Ctrl+C, then shuts down gracefully
+```
+
+Create one with `dotnet new worker -n Shop.Worker`. In a web app, `builder.Services.AddHostedService<T>()` on `WebApplication.CreateBuilder` works exactly the same way; the web server itself is just another hosted service.
+
+## IHostedService and BackgroundService
+
+`IHostedService` has two methods: `StartAsync` (called at startup, should return quickly) and `StopAsync` (called at shutdown). For long-running loops, derive from `BackgroundService` and override `ExecuteAsync`:
+
+```csharp
+public sealed class OutboxPublisher(IServiceScopeFactory scopes, ILogger<OutboxPublisher> log) : BackgroundService
+{
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(2));
+        do
+        {
+            try
+            {
+                await PublishBatchAsync(stoppingToken);
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            {
+                break;                                     // shutting down
+            }
+            catch (Exception ex)
+            {
+                log.LogError(ex, "Outbox publish failed; will retry");   // never let one failure kill the loop
+            }
+        }
+        while (await timer.WaitForNextTickAsync(stoppingToken));
+    }
+
+    private async Task PublishBatchAsync(CancellationToken ct)
+    {
+        await using var scope = scopes.CreateAsyncScope();             // fresh DbContext per iteration
+        var db = scope.ServiceProvider.GetRequiredService<ShopDb>();
+        var bus = scope.ServiceProvider.GetRequiredService<IMessageBus>();
+
+        var pending = await db.Outbox.Where(m => m.SentAt == null).OrderBy(m => m.Id).Take(100).ToListAsync(ct);
+        foreach (var msg in pending)
+        {
+            await bus.PublishAsync(msg.Type, msg.Payload, ct);
+            msg.SentAt = DateTime.UtcNow;
+        }
+        await db.SaveChangesAsync(ct);
+    }
+}
+```
+
+### Three rules every worker must follow
+
+1. **Hosted services are singletons.** Don't inject scoped services such as `DbContext` directly; that creates a captive dependency shared across all iterations (and threads). Create a scope per unit of work with `IServiceScopeFactory`.
+2. **Catch exceptions inside the loop.** Since .NET 6, an unhandled exception in `ExecuteAsync` stops the host by default (`BackgroundServiceExceptionBehavior.StopHost`). That is safer than silently dying, but you usually want to log and continue.
+3. **Honor the stopping token.** Pass it to every async call so shutdown is prompt.
+
+<Callout type="warning" title="Don't block in ExecuteAsync before the first await">
+The host calls `ExecuteAsync` during startup, synchronously until the first `await`. Heavy synchronous work there delays startup of everything else, including the web server. Start with an `await` (or `await Task.Yield()`).
+</Callout>
+
+## PeriodicTimer vs Task.Delay vs System.Threading.Timer
+
+| Option | Behavior |
+|---|---|
+| `PeriodicTimer` | Async, ticks never overlap, cancellation-aware. Preferred. |
+| `await Task.Delay(interval)` in a loop | Simple; interval drifts by the work duration |
+| `System.Threading.Timer` | Callback on thread pool; callbacks can overlap if work is slow |
+
+For testability, inject `TimeProvider` and create timers via `timeProvider.CreateTimer` or `new PeriodicTimer(period, timeProvider)` (.NET 8+); `FakeTimeProvider` then lets tests advance time instantly.
+
+## Queue-backed background work
+
+A common need: an endpoint accepts work and returns 202 Accepted immediately, and a worker does it later. In-process, a [bounded channel](/csharp/channels-and-async-streams-in-csharp) is the right queue:
+
+```csharp
+public sealed class ThumbnailQueue
+{
+    private readonly Channel<Guid> _channel = Channel.CreateBounded<Guid>(new BoundedChannelOptions(500)
+    {
+        FullMode = BoundedChannelFullMode.Wait,
+    });
+    public ValueTask EnqueueAsync(Guid imageId, CancellationToken ct) => _channel.Writer.WriteAsync(imageId, ct);
+    public IAsyncEnumerable<Guid> ReadAllAsync(CancellationToken ct) => _channel.Reader.ReadAllAsync(ct);
+}
+
+public sealed class ThumbnailWorker(ThumbnailQueue queue, IServiceScopeFactory scopes, ILogger<ThumbnailWorker> log) : BackgroundService
+{
+    protected override Task ExecuteAsync(CancellationToken ct) =>
+        Parallel.ForEachAsync(queue.ReadAllAsync(ct), new ParallelOptions { MaxDegreeOfParallelism = 4, CancellationToken = ct },
+            async (id, token) =>
+            {
+                try
+                {
+                    await using var scope = scopes.CreateAsyncScope();
+                    await scope.ServiceProvider.GetRequiredService<IThumbnailer>().CreateAsync(id, token);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    log.LogError(ex, "Thumbnail failed for {ImageId}", id);
+                }
+            });
+}
+
+builder.Services.AddSingleton<ThumbnailQueue>();
+builder.Services.AddHostedService<ThumbnailWorker>();
+
+app.MapPost("/images/{id:guid}/thumbnail", async (Guid id, ThumbnailQueue q, CancellationToken ct) =>
+{
+    await q.EnqueueAsync(id, ct);
+    return Results.Accepted();
+});
+```
+
+The limitation: in-memory queues lose work if the process restarts or crashes. For work that must not be lost, persist it first (a database table, the [outbox pattern](/messaging/messaging-patterns-outbox-inbox-and-idempotency)) or use a broker such as RabbitMQ, Azure Service Bus or SQS.
+
+## Never fire and forget from a request
+
+```csharp
+app.MapPost("/signup", async (User u, IEmailSender email) =>
+{
+    _ = email.SendWelcomeAsync(u);     // BAD
+    return Results.Ok();
+});
+```
+
+Problems: exceptions are unobserved, scoped services (like the `DbContext` used inside) are disposed when the request ends, and shutdown kills the task mid-flight. Enqueue to a worker instead.
+
+## Graceful shutdown
+
+When Kubernetes stops a pod, it sends SIGTERM, waits `terminationGracePeriodSeconds` (default 30 s), then SIGKILL. The host translates SIGTERM into cancelling `stoppingToken` and calling `StopAsync` on each hosted service, in reverse order, within `HostOptions.ShutdownTimeout` (30 s default in .NET 8+).
+
+```csharp
+builder.Services.Configure<HostOptions>(o =>
+{
+    o.ShutdownTimeout = TimeSpan.FromSeconds(25);          // below the pod's grace period
+    o.ServicesStartConcurrently = true;
+    o.ServicesStopConcurrently = true;
+});
+```
+
+Design work units to be short or resumable: finish the current message, don't pick up new ones, commit offsets, and exit. Anything longer than the grace period must be idempotent and retried on the next start. Use `IHostApplicationLifetime` to hook `ApplicationStarted`, `ApplicationStopping` and `ApplicationStopped` events.
+
+## Message consumers
+
+A broker consumer is a natural `BackgroundService`:
+
+```csharp
+public sealed class OrderPlacedConsumer(IConsumer<string, string> consumer, IServiceScopeFactory scopes, ILogger<OrderPlacedConsumer> log)
+    : BackgroundService
+{
+    protected override Task ExecuteAsync(CancellationToken ct) => Task.Run(async () =>   // Confluent's Consume blocks: own thread
+    {
+        consumer.Subscribe("orders.placed");
+        try
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                var result = consumer.Consume(ct);
+                await using var scope = scopes.CreateAsyncScope();
+                await scope.ServiceProvider.GetRequiredService<IOrderProjector>().HandleAsync(result.Message.Value, ct);
+                consumer.Commit(result);                  // commit only after successful processing
+            }
+        }
+        catch (OperationCanceledException) { }
+        finally { consumer.Close(); }                     // leave the group cleanly, triggering a fast rebalance
+    }, ct);
+}
+```
+
+Libraries like MassTransit, Wolverine, NServiceBus and Rebus wrap this with retries, dead-lettering and sagas. The [messaging track](/messaging/kafka-consumers-groups-and-offsets) covers consumer semantics in depth.
+
+## Scheduled jobs: Hangfire and Quartz.NET
+
+`PeriodicTimer` handles "every N seconds in each instance". Real schedulers handle cron expressions, persistence, retries, dashboards, and running a job **once across many instances**.
+
+```csharp
+// Hangfire: persistent jobs in SQL Server/Postgres/Redis, with a dashboard
+builder.Services.AddHangfire(c => c.UsePostgreSqlStorage(o => o.UseNpgsqlConnection(cs)));
+builder.Services.AddHangfireServer();
+
+BackgroundJob.Enqueue<IEmailSender>(s => s.SendWelcomeAsync(userId));                // fire-and-forget, durable
+BackgroundJob.Schedule<IReminder>(r => r.RemindAsync(cartId), TimeSpan.FromHours(24));
+RecurringJob.AddOrUpdate<IReports>("daily-sales", r => r.BuildDailyAsync(), "0 2 * * *");
+```
+
+```csharp
+// Quartz.NET: rich triggers, clustering via a shared database
+builder.Services.AddQuartz(q =>
+{
+    var key = new JobKey("cleanup");
+    q.AddJob<CleanupJob>(key, j => j.DisallowConcurrentExecution());
+    q.AddTrigger(t => t.ForJob(key).WithCronSchedule("0 0/15 * * * ?"));
+});
+builder.Services.AddQuartzHostedService(o => o.WaitForJobsToComplete = true);
+```
+
+| Need | Choose |
+|---|---|
+| Simple polling loop per instance | `BackgroundService` + `PeriodicTimer` |
+| Durable fire-and-forget, delays, dashboard | Hangfire |
+| Complex calendars, clustering | Quartz.NET |
+| Cloud-native, scale to zero | Kubernetes CronJob, Azure Functions timer, AWS EventBridge Scheduler |
+
+### Running once across replicas
+
+If your API runs five replicas, a `BackgroundService` doing nightly cleanup runs five times. Options: a distributed lock (Postgres advisory lock, Redis `SET NX` with expiry, `DistributedLock` library), a scheduler with clustering (Hangfire, Quartz), or move the job to a separate single-replica worker or a Kubernetes CronJob.
+
+```csharp
+await using var handle = await distributedLock.TryAcquireAsync(TimeSpan.Zero, ct);
+if (handle is null) return;          // another instance is running it
+await CleanupAsync(ct);
+```
+
+## Web app or separate worker?
+
+| Host workers inside the API when | Use a separate worker process when |
+|---|---|
+| Work is light and tied to the API | Work is CPU-heavy or slow and would hurt request latency |
+| You want one deployable | You need to scale workers independently (e.g. by queue length with KEDA) |
+| Small team, simple ops | Different failure and deployment cadence |
+
+On Kubernetes, a worker is a Deployment without a Service. Give it liveness (is the loop alive? update a heartbeat timestamp each iteration and check its age) and scale it on queue lag with KEDA. See [logging and observability](/csharp/logging-observability-and-opentelemetry-in-dotnet) for health checks and metrics, which matter even more for workers nobody watches.
+
+<KeyPoints>
+
+- The Generic Host runs hosted services with DI, config, logging and lifetime management.
+- Derive from `BackgroundService`; create a DI scope per unit of work, catch exceptions in the loop and honor the stopping token.
+- Prefer `PeriodicTimer` (with `TimeProvider` for tests) over overlapping timers.
+- Use bounded channels for in-process queues; persist or use a broker when work must survive restarts.
+- Never fire-and-forget from request handlers.
+- Tune shutdown timeouts below the orchestrator's grace period and make work idempotent.
+- For cron schedules and run-once-across-replicas, use Hangfire, Quartz, distributed locks or platform schedulers.
+
+</KeyPoints>
+
+<Interview>
+<QA q="Why can't you inject a DbContext directly into a BackgroundService?" level="medium">
+Hosted services are registered as singletons and live for the app's lifetime, while DbContext is scoped and not thread-safe. Injecting it directly creates a captive dependency: one context that grows its change tracker forever and can be used concurrently. Inject IServiceScopeFactory and create a scope per iteration or message.
+</QA>
+<QA q="What happens if ExecuteAsync throws an unhandled exception?" level="medium">
+Since .NET 6 the default BackgroundServiceExceptionBehavior is StopHost: the exception is logged and the whole host shuts down. Before .NET 6 the service silently stopped while the app kept running. Catch and log inside the loop for recoverable errors.
+</QA>
+<QA q="How does graceful shutdown work for hosted services?" level="medium">
+On SIGTERM or Ctrl+C the host signals ApplicationStopping, cancels each BackgroundService's stopping token and calls StopAsync on hosted services in reverse registration order, waiting up to HostOptions.ShutdownTimeout. Services should stop taking new work, finish or checkpoint in-flight work and exit before the timeout and the orchestrator's kill.
+</QA>
+<QA q="Your recurring job runs on every replica. How do you make it run once?" level="hard">
+Acquire a distributed lock (database advisory lock, Redis lock with expiry) before running, skipping if another instance holds it; or use a clustered scheduler like Quartz with a shared job store or Hangfire, which coordinate through storage; or move the job to a dedicated single-instance worker or a Kubernetes CronJob.
+</QA>
+<QA q="Why is an in-memory channel queue risky for important work?" level="easy">
+Items live only in process memory, so a crash, deploy or scale-down loses anything not yet processed. For work that must happen, persist it first in a database table or a durable message broker and process with at-least-once semantics and idempotent handlers.
+</QA>
+</Interview>

@@ -1,0 +1,274 @@
+---
+title: "Terraform Performance and Large-Scale State"
+description: "Keeping Terraform fast and safe as infrastructure grows: why plans slow down, refresh cost and API rate limits, parallelism, -refresh=false and -target trade-offs, splitting monolithic state by blast radius and change rate, moving resources between states with moved, removed and import blocks, cross-state data sharing, provider plugin caching, large for_each collections, memory and graph size, and organizational patterns for hundreds of root modules."
+difficulty: advanced
+tags: [terraform, performance, state, refactoring, scale, monorepo]
+---
+
+Every Terraform estate starts small and fast. Two years later, `terraform plan` takes 25 minutes, hits API rate limits, shows 40 unrelated changes from drift, and nobody dares to apply because the blast radius is the entire company. This lesson explains *why* Terraform slows down and how to restructure state and workflow so it stays fast and safe at scale. It builds on [state and backends](/terraform/terraform-state-and-backends) and [import, refactoring and state surgery](/terraform/terraform-import-refactoring-and-state-surgery).
+
+## Where the time goes
+
+A `terraform plan` does roughly this:
+
+<Steps>
+
+1. **Init**: download providers and modules (cached after the first run).
+2. **Load and validate** configuration, build the dependency graph.
+3. **Read state** from the backend and acquire the lock.
+4. **Refresh**: for every managed resource, call the provider's Read, which calls cloud APIs. This is usually the dominant cost.
+5. **Evaluate data sources** (more API calls).
+6. **Diff** desired vs refreshed state and render the plan.
+
+</Steps>
+
+| Symptom | Likely cause |
+|---|---|
+| Plan time grows linearly with resource count | Refresh of thousands of resources |
+| Random `Throttling` / `429` / `RateExceeded` errors | Parallel API calls exceeding provider limits |
+| Init takes minutes in CI | No provider cache, many modules from git |
+| High memory, slow graph building | Huge `for_each` maps, deeply nested modules, enormous state |
+| Plans show unrelated changes | Drift and too many owners in one state |
+
+Measure before optimising:
+
+```bash
+TF_LOG=INFO TF_LOG_PATH=./tf.log terraform plan -out=tfplan
+grep -c "Refreshing state" tf.log            # roughly how many resources refresh
+terraform state list | wc -l                  # resources in state
+terraform state list | cut -d. -f1-2 | sort | uniq -c | sort -rn | head   # biggest types
+```
+
+## Quick levers (and their traps)
+
+### Parallelism
+
+Terraform walks the graph with 10 concurrent operations by default.
+
+```bash
+terraform plan -parallelism=30    # faster if the APIs can take it
+terraform apply -parallelism=5    # slower but avoids throttling on fragile APIs
+```
+
+Raising it helps only until you hit provider rate limits; then retries make things slower. Many providers have their own retry and rate settings (for example `max_retries` in the AWS provider, `request_timeout` and batching in the Google provider's `batching` block).
+
+### Skipping refresh
+
+```bash
+terraform plan -refresh=false
+```
+
+Uses state as-is without calling Read. Much faster, but the plan ignores drift and can produce wrong diffs if reality changed. Acceptable for a quick local check of a config change; dangerous as the basis for an apply in production.
+
+### Targeting
+
+```bash
+terraform plan -target=module.cache -target=aws_iam_role.worker
+```
+
+`-target` limits the graph to the named objects and their dependencies. Terraform itself warns that it is for exceptional situations: routine targeting means your state is too big, and it hides the full picture from reviewers. Use it for incident recovery, not as a workflow.
+
+### Refresh-only and drift runs
+
+Separate **drift detection** (`terraform plan -refresh-only` on a schedule) from **change** plans. Teams then fix drift deliberately instead of having it surprise unrelated PRs. See [drift and day-2 operations](/terraform/terraform-drift-and-day-2-operations).
+
+## The real fix: split state
+
+A state file is a unit of **locking**, **blast radius**, **ownership** and **performance**. One state for everything maximises all four problems.
+
+### How to slice
+
+| Split by | Rationale | Example |
+|---|---|---|
+| Environment | Isolation; prod changes never touch dev | `live/prod/...`, `live/dev/...` |
+| Layer / change rate | Foundations change rarely, apps often | network, IAM, data, compute, app |
+| Ownership | Teams own and review their state | `payments/`, `search/` |
+| Blast radius | Critical, hard-to-recreate resources isolated | Databases and KMS keys in their own state |
+| Region / account | Failure and permission boundaries | `prod/eu-central-1/network` |
+
+<BoxDiagram width={900} height={260} nodes={[{id:"mono",label:"Monolith state",sub:"6,000 resources, 25 min plan",x:150,y:130,w:220,tone:"rose"},{id:"net",label:"prod/network",sub:"VPCs, DNS · rare",x:520,y:50,w:200,tone:"blue"},{id:"data",label:"prod/data",sub:"RDS, KMS · protected",x:520,y:120,w:200,tone:"violet"},{id:"plat",label:"prod/platform",sub:"EKS, IAM",x:520,y:190,w:200,tone:"cyan"},{id:"apps",label:"prod/apps/*",sub:"per team · frequent",x:780,y:130,w:180,tone:"green"}]} edges={[{from:"mono",to:"net",label:"split"},{from:"mono",to:"data"},{from:"mono",to:"plat"},{from:"plat",to:"apps",dashed:true}]} />
+
+Rules of thumb: aim for root modules that plan in under 2–3 minutes and contain a few hundred resources at most; a state should be something one team understands and owns; things that change together belong together.
+
+Over-splitting has costs too: more cross-state references, ordering between applies, and more pipelines. Orchestrators like [Terragrunt](/terraform/terragrunt-and-multi-environment-layouts), HCP Terraform Stacks, or Atlantis `depends_on` handle the ordering.
+
+## Moving resources between states
+
+Splitting means moving existing resources without destroying them.
+
+### Option 1: removed + import blocks (declarative, reviewable)
+
+In the **source** root, remove the resource from configuration and add a `removed` block so Terraform forgets it without destroying it:
+
+```hcl title="old root: live/prod/main/removed.tf"
+removed {
+  from = module.database.aws_db_instance.orders
+  lifecycle {
+    destroy = false
+  }
+}
+```
+
+In the **destination** root, add the configuration and an `import` block:
+
+```hcl title="new root: live/prod/data/imports.tf"
+import {
+  to = module.database.aws_db_instance.orders
+  id = "orders-prod"
+}
+```
+
+Plan both: the source should show "will no longer be managed", the destination "will be imported" with no changes. Apply the destination first, then the source. Both changes are visible in code review, which is far safer than CLI surgery.
+
+### Option 2: terraform state mv between files
+
+```bash
+# pull both states locally, move, push back (lock everything first; no one else may run)
+terraform -chdir=live/prod/main state pull > main.tfstate
+terraform -chdir=live/prod/data state pull > data.tfstate
+terraform state mv -state=main.tfstate -state-out=data.tfstate \
+  module.database.aws_db_instance.orders module.database.aws_db_instance.orders
+terraform -chdir=live/prod/data state push data.tfstate
+terraform -chdir=live/prod/main state push main.tfstate
+```
+
+Fast for bulk moves, but error-prone and invisible to review. Back up states first, freeze pipelines, and verify with no-change plans afterwards.
+
+### Within one state: moved blocks
+
+Renames and module restructures inside the same state use `moved`:
+
+```hcl
+moved {
+  from = aws_security_group.web
+  to   = module.web.aws_security_group.this
+}
+
+moved {
+  from = aws_instance.worker[0]
+  to   = aws_instance.worker["eu-central-1a"]
+}
+```
+
+Keep `moved` blocks for a while (published modules: forever) so every consumer's state migrates.
+
+### Bulk import with generated config
+
+When bringing large existing estates under management, `terraform plan -generate-config-out=generated.tf` writes configuration for `import` blocks. Combine with `for_each` on import blocks (Terraform 1.7+) for many resources:
+
+```hcl
+locals {
+  buckets = toset(["logs-prod", "assets-prod", "backups-prod"])
+}
+
+import {
+  for_each = local.buckets
+  to       = aws_s3_bucket.this[each.key]
+  id       = each.key
+}
+
+resource "aws_s3_bucket" "this" {
+  for_each = local.buckets
+  bucket   = each.key
+}
+```
+
+## Sharing data across states
+
+After splitting, roots need each other's outputs (VPC IDs, subnet IDs).
+
+| Method | Pros | Cons |
+|---|---|---|
+| `terraform_remote_state` | Simple | Consumer needs read access to the whole state, including secrets; tight coupling to backend layout |
+| Data sources by tag or name (`aws_vpc` with filters) | Decoupled, least privilege | Requires consistent tagging; one more API call |
+| Parameter store / config service (SSM, Consul, GCS JSON) | Explicit contract | Extra resources to maintain |
+| Orchestrator outputs (Terragrunt `dependency`, Stacks) | Ergonomic | Tied to the tool |
+
+Prefer data sources or an explicit published contract over `terraform_remote_state` for least privilege. More in [data sources and cross-stack references](/terraform/terraform-data-sources-and-cross-stack-references).
+
+## Init and CI speed
+
+```bash title="CI environment"
+export TF_PLUGIN_CACHE_DIR="$HOME/.terraform.d/plugin-cache"
+mkdir -p "$TF_PLUGIN_CACHE_DIR"
+export TF_IN_AUTOMATION=1
+terraform init -input=false -lockfile=readonly
+```
+
+- Cache `TF_PLUGIN_CACHE_DIR` between CI runs (keyed on `.terraform.lock.hcl`); providers like AWS are hundreds of MB.
+- Use a provider **network mirror** or filesystem mirror for air-gapped or rate-limited environments.
+- Prefer registry modules with versions over git sources (git clones of big repos are slow); or vendor modules.
+- Only plan roots affected by a change (path filters, Atlantis `when_modified`, Terragrunt `run-all --queue-include-dir`, or tools like `terramate` with change detection).
+- Run independent roots in parallel jobs.
+
+## Big collections and graph size
+
+- `for_each` over thousands of elements is fine for Terraform but means thousands of API reads per refresh. Consider whether one resource with a list argument exists (for example, a single `aws_route53_records`-style bulk resource, or one IAM policy document rather than hundreds of attachments).
+- Avoid computing huge maps with nested `flatten` and `setproduct` in modules used many times; the expressions are re-evaluated for every instance and graph walks get expensive.
+- Deeply nested modules (modules calling modules calling modules) multiply graph nodes; keep hierarchies shallow.
+- Large data sources that return thousands of items (for example, listing all AMIs) slow every plan; filter tightly.
+- State files over tens of MB are a smell: split.
+
+## Provider-level tuning
+
+```hcl
+provider "aws" {
+  region      = "eu-central-1"
+  max_retries = 25
+  # skip expensive account checks in large CI matrices when safe
+  skip_metadata_api_check = true
+}
+
+provider "google" {
+  project = var.project_id
+  batching {
+    send_after      = "10s"
+    enable_batching = true
+  }
+}
+```
+
+Use **provider aliases** per region or account instead of one root with dozens of provider blocks when possible; each configured provider instance is a separate plugin process consuming memory.
+
+## Organizational patterns at scale
+
+- **Golden module library** with versioned releases, so roots stay thin.
+- **Root module per team per environment per region**, generated from a template.
+- **Change detection** in CI to plan only what changed, and **scheduled full plans** nightly to catch drift and stale roots.
+- **Ownership metadata** (CODEOWNERS per directory).
+- **Dashboards** of plan duration, failure rates and drift count per root.
+- **Deprecate monoliths gradually**: carve out one layer at a time with removed/import blocks, verifying no-change plans at each step.
+
+<Callout type="tip" title="A migration recipe">
+Pick the lowest-risk, most self-contained slice first (for example DNS records). Create the new root, import the slice, verify no-op plans in both roots, merge, repeat. Each step is small, reviewable and reversible. Big-bang state reorganisations over a weekend are how outages happen.
+</Callout>
+
+<KeyPoints>
+
+- Refresh API calls dominate plan time; rate limits and drift grow with state size.
+- Parallelism, -refresh=false and -target are short-term levers with real risks; do not build workflows on them.
+- Split state by environment, layer, ownership and blast radius; aim for small, fast, owned roots.
+- Move resources between states with removed and import blocks (reviewable) or careful state mv.
+- Use moved blocks for refactors within a state and import blocks with for_each and config generation for bulk adoption.
+- Share data across states with data sources or explicit contracts rather than full remote state access.
+- Speed CI with plugin caches, mirrors, change detection and parallel jobs.
+
+</KeyPoints>
+
+<Interview>
+<QA q="Why does terraform plan get slower as infrastructure grows?" level="easy">
+By default plan refreshes every managed resource by calling the provider's read operation against cloud APIs, and evaluates data sources. Time scales with resource count and is bounded by API latency and rate limits, plus graph building costs for large configurations.
+</QA>
+<QA q="What are the risks of terraform plan -refresh=false?" level="medium">
+The plan compares configuration to the last recorded state without checking reality, so it misses drift and may propose wrong changes, for example recreating something already changed outside Terraform or failing during apply. It is fine for quick local feedback but not as the basis for production applies.
+</QA>
+<QA q="How would you split a monolithic Terraform state?" level="hard">
+Decide boundaries by environment, layer and change rate, ownership and blast radius. For each slice create a new root module, move resources using removed blocks with destroy false in the source and import blocks in the destination, verify both roots show no changes, then apply destination first and source second. Replace direct references with data sources or published outputs and add orchestration for ordering. Do it incrementally.
+</QA>
+<QA q="moved vs removed vs import blocks?" level="medium">
+moved renames or relocates a resource address within the same state without destroying it. removed tells Terraform to stop managing a resource, optionally without destroying it, which is used when handing it to another state. import adopts an existing real resource into state at a given address, declaratively and reviewably in plans.
+</QA>
+<QA q="Why is terraform_remote_state not ideal for sharing outputs?" level="medium">
+The consumer needs read access to the producer's entire state, which can include sensitive values, and it couples consumers to the producer's backend configuration. Data source lookups by tags or an explicit published contract like a parameter store provide least privilege and looser coupling.
+</QA>
+</Interview>

@@ -1,0 +1,783 @@
+---
+title: "Terraform GCP Hands-On Project"
+description: "Build a production-style Google Cloud environment end to end with Terraform: bootstrap a state bucket and deployer service account, project and API setup, a custom VPC with Cloud NAT and private services access, Artifact Registry, a private Cloud SQL PostgreSQL instance, Secret Manager, a Cloud Run service with its own service account, a global HTTPS load balancer with Cloud Armor, GitHub Actions with Workload Identity Federation, and teardown."
+difficulty: intermediate
+tags: [terraform, gcp, cloud run, cloud sql, hands-on, project, workload identity federation]
+---
+
+This project mirrors the [AWS hands-on project](/terraform/terraform-aws-hands-on-project) on Google Cloud. You will build a small but production-shaped stack for an `orders` API: private networking, a managed PostgreSQL database, secrets, a Cloud Run service behind a global HTTPS load balancer with a WAF, and a keyless CI pipeline. Along the way you will apply the patterns from [Terraform for Azure and GCP](/terraform/terraform-for-azure-and-gcp), [state and backends](/terraform/terraform-state-and-backends) and [modules](/terraform/terraform-modules-and-workspaces).
+
+Background on the services: [Cloud Run](/gcp/cloud-run-and-serverless), [Cloud SQL](/gcp/cloud-sql-and-alloydb-in-depth), [Cloud Armor](/gcp/cloud-dns-cdn-and-cloud-armor), [Workload Identity Federation](/gcp/workload-identity-federation-and-service-account-security).
+
+## What we will build
+
+<BoxDiagram width={900} height={280} nodes={[{id:"user",label:"Users",x:80,y:140,w:110,tone:"slate"},{id:"lb",label:"Global HTTPS LB",sub:"managed cert + Cloud Armor",x:280,y:140,w:200,tone:"blue"},{id:"run",label:"Cloud Run: orders-api",sub:"own service account",x:520,y:140,w:200,tone:"green"},{id:"sql",label:"Cloud SQL Postgres",sub:"private IP, IAM auth",x:780,y:70,w:190,shape:"db",tone:"violet"},{id:"sm",label:"Secret Manager",x:780,y:150,w:170,tone:"amber"},{id:"ar",label:"Artifact Registry",x:780,y:225,w:170,tone:"cyan"},{id:"gh",label:"GitHub Actions",sub:"WIF, no keys",x:520,y:250,w:180,tone:"slate"}]} edges={[{from:"user",to:"lb"},{from:"lb",to:"run",label:"serverless NEG"},{from:"run",to:"sql",label:"Direct VPC egress"},{from:"run",to:"sm"},{from:"gh",to:"ar",label:"push"},{from:"gh",to:"run",label:"deploy",dashed:true}]} />
+
+## Repository layout
+
+```text
+gcp-orders/
+├── bootstrap/            # one-time: state bucket, deployer SA (local state, then migrated)
+├── modules/
+│   ├── network/
+│   ├── database/
+│   └── service/
+└── envs/
+    └── dev/
+        ├── backend.tf
+        ├── main.tf
+        ├── variables.tf
+        ├── outputs.tf
+        └── terraform.tfvars
+```
+
+## Prerequisites
+
+```bash
+gcloud auth login
+gcloud auth application-default login
+gcloud projects create acme-orders-dev-4821 --name="orders dev"
+gcloud billing projects link acme-orders-dev-4821 --billing-account=0X0X0X-0X0X0X-0X0X0X
+terraform -version   # >= 1.9
+```
+
+## Step 1: bootstrap state and the deployer
+
+```hcl title="bootstrap/main.tf"
+terraform {
+  required_version = ">= 1.9.0"
+  required_providers {
+    google = { source = "hashicorp/google", version = "~> 6.10" }
+  }
+}
+
+variable "project_id" { type = string }
+variable "region" {
+  type    = string
+  default = "europe-west3"
+}
+
+provider "google" {
+  project = var.project_id
+  region  = var.region
+}
+
+resource "google_project_service" "bootstrap" {
+  for_each = toset([
+    "iam.googleapis.com", "iamcredentials.googleapis.com", "sts.googleapis.com",
+    "cloudresourcemanager.googleapis.com", "serviceusage.googleapis.com", "storage.googleapis.com",
+  ])
+  service            = each.value
+  disable_on_destroy = false
+}
+
+resource "google_storage_bucket" "tfstate" {
+  name                        = "${var.project_id}-tfstate"
+  location                    = var.region
+  uniform_bucket_level_access = true
+  public_access_prevention    = "enforced"
+  force_destroy               = false
+  versioning { enabled = true }
+  lifecycle_rule {
+    condition { num_newer_versions = 20 }
+    action { type = "Delete" }
+  }
+}
+
+resource "google_service_account" "deployer" {
+  account_id   = "tf-deployer"
+  display_name = "Terraform deployer"
+}
+
+# demo scope: project-level roles; in real orgs use narrower roles
+resource "google_project_iam_member" "deployer" {
+  for_each = toset([
+    "roles/editor", "roles/resourcemanager.projectIamAdmin", "roles/iam.serviceAccountAdmin",
+    "roles/secretmanager.admin", "roles/run.admin", "roles/iam.workloadIdentityPoolAdmin",
+  ])
+  project = var.project_id
+  role    = each.value
+  member  = "serviceAccount:${google_service_account.deployer.email}"
+}
+
+resource "google_storage_bucket_iam_member" "deployer_state" {
+  bucket = google_storage_bucket.tfstate.name
+  role   = "roles/storage.objectAdmin"
+  member = "serviceAccount:${google_service_account.deployer.email}"
+}
+
+output "state_bucket" { value = google_storage_bucket.tfstate.name }
+output "deployer_email" { value = google_service_account.deployer.email }
+```
+
+```bash
+cd bootstrap
+terraform init && terraform apply -var project_id=acme-orders-dev-4821
+# let yourself impersonate the deployer
+gcloud iam service-accounts add-iam-policy-binding tf-deployer@acme-orders-dev-4821.iam.gserviceaccount.com \
+  --member="user:$(gcloud config get-value account)" --role=roles/iam.serviceAccountTokenCreator
+```
+
+GCS backends lock natively (object generation preconditions), so there is no separate lock table as with S3 and DynamoDB in older setups. Optionally migrate the bootstrap state into the bucket afterwards with a `backend "gcs"` block and `terraform init -migrate-state`.
+
+## Step 2: environment root
+
+```hcl title="envs/dev/backend.tf"
+terraform {
+  required_version = ">= 1.9.0"
+  backend "gcs" {
+    bucket = "acme-orders-dev-4821-tfstate"
+    prefix = "envs/dev"
+    impersonate_service_account = "tf-deployer@acme-orders-dev-4821.iam.gserviceaccount.com"
+  }
+  required_providers {
+    google      = { source = "hashicorp/google", version = "~> 6.10" }
+    google-beta = { source = "hashicorp/google-beta", version = "~> 6.10" }
+    random      = { source = "hashicorp/random", version = "~> 3.6" }
+  }
+}
+
+provider "google" {
+  project                     = var.project_id
+  region                      = var.region
+  impersonate_service_account = "tf-deployer@${var.project_id}.iam.gserviceaccount.com"
+  default_labels = {
+    app        = "orders"
+    env        = var.env
+    managed-by = "terraform"
+  }
+}
+```
+
+```hcl title="envs/dev/variables.tf"
+variable "project_id" { type = string }
+variable "env" { type = string }
+variable "region" {
+  type    = string
+  default = "europe-west3"
+}
+variable "domain" {
+  type        = string
+  description = "Hostname for the public endpoint, e.g. orders-dev.example.com"
+}
+variable "github_repo" {
+  type        = string
+  description = "owner/repo allowed to deploy"
+}
+variable "image" {
+  type        = string
+  description = "Initial container image"
+  default     = "us-docker.pkg.dev/cloudrun/container/hello"
+}
+```
+
+```hcl title="envs/dev/terraform.tfvars"
+project_id  = "acme-orders-dev-4821"
+env         = "dev"
+domain      = "orders-dev.example.com"
+github_repo = "acme/orders"
+```
+
+## Step 3: APIs and the network module
+
+```hcl title="envs/dev/main.tf (part 1)"
+resource "google_project_service" "apis" {
+  for_each = toset([
+    "compute.googleapis.com", "run.googleapis.com", "sqladmin.googleapis.com",
+    "servicenetworking.googleapis.com", "secretmanager.googleapis.com",
+    "artifactregistry.googleapis.com", "certificatemanager.googleapis.com",
+  ])
+  service            = each.value
+  disable_on_destroy = false
+}
+
+module "network" {
+  source     = "../../modules/network"
+  name       = "orders-${var.env}"
+  region     = var.region
+  cidr       = "10.10.0.0/20"
+  depends_on = [google_project_service.apis]
+}
+```
+
+```hcl title="modules/network/main.tf"
+variable "name" { type = string }
+variable "region" { type = string }
+variable "cidr" { type = string }
+
+resource "google_compute_network" "this" {
+  name                    = var.name
+  auto_create_subnetworks = false
+  routing_mode            = "REGIONAL"
+}
+
+resource "google_compute_subnetwork" "app" {
+  name                     = "${var.name}-app"
+  network                  = google_compute_network.this.id
+  region                   = var.region
+  ip_cidr_range            = var.cidr
+  private_ip_google_access = true
+  log_config {
+    aggregation_interval = "INTERVAL_5_SEC"
+    flow_sampling        = 0.5
+  }
+}
+
+resource "google_compute_router" "this" {
+  name    = "${var.name}-router"
+  network = google_compute_network.this.id
+  region  = var.region
+}
+
+resource "google_compute_router_nat" "this" {
+  name                               = "${var.name}-nat"
+  router                             = google_compute_router.this.name
+  region                             = var.region
+  nat_ip_allocate_option             = "AUTO_ONLY"
+  source_subnetwork_ip_ranges_to_nat = "ALL_SUBNETWORKS_ALL_IP_RANGES"
+  enable_dynamic_port_allocation     = true
+  log_config {
+    enable = true
+    filter = "ERRORS_ONLY"
+  }
+}
+
+# private services access for Cloud SQL
+resource "google_compute_global_address" "psa" {
+  name          = "${var.name}-psa"
+  purpose       = "VPC_PEERING"
+  address_type  = "INTERNAL"
+  prefix_length = 20
+  network       = google_compute_network.this.id
+}
+
+resource "google_service_networking_connection" "psa" {
+  network                 = google_compute_network.this.id
+  service                 = "servicenetworking.googleapis.com"
+  reserved_peering_ranges = [google_compute_global_address.psa.name]
+}
+
+output "network_id" { value = google_compute_network.this.id }
+output "subnet_id" { value = google_compute_subnetwork.app.id }
+output "psa_connection" { value = google_service_networking_connection.psa.id }
+```
+
+## Step 4: database module with IAM authentication
+
+```hcl title="modules/database/main.tf"
+variable "name" { type = string }
+variable "region" { type = string }
+variable "network_id" { type = string }
+variable "iam_sa_email" { type = string }
+variable "tier" {
+  type    = string
+  default = "db-custom-1-3840"
+}
+variable "high_availability" {
+  type    = bool
+  default = false
+}
+
+resource "google_sql_database_instance" "this" {
+  name                = var.name
+  region              = var.region
+  database_version    = "POSTGRES_16"
+  deletion_protection = true
+
+  settings {
+    tier              = var.tier
+    edition           = "ENTERPRISE"
+    availability_type = var.high_availability ? "REGIONAL" : "ZONAL"
+    disk_type         = "PD_SSD"
+    disk_size         = 20
+    disk_autoresize   = true
+
+    ip_configuration {
+      ipv4_enabled    = false
+      private_network = var.network_id
+      ssl_mode        = "ENCRYPTED_ONLY"
+    }
+    backup_configuration {
+      enabled                        = true
+      point_in_time_recovery_enabled = true
+      start_time                     = "02:00"
+      backup_retention_settings { retained_backups = 7 }
+    }
+    maintenance_window {
+      day  = 7
+      hour = 3
+    }
+    database_flags {
+      name  = "cloudsql.iam_authentication"
+      value = "on"
+    }
+    insights_config {
+      query_insights_enabled = true
+    }
+  }
+}
+
+resource "google_sql_database" "app" {
+  name     = "orders"
+  instance = google_sql_database_instance.this.name
+}
+
+resource "google_sql_user" "iam_sa" {
+  # Cloud SQL expects the SA email without the .gserviceaccount.com suffix
+  name     = trimsuffix(var.iam_sa_email, ".gserviceaccount.com")
+  instance = google_sql_database_instance.this.name
+  type     = "CLOUD_IAM_SERVICE_ACCOUNT"
+}
+
+output "connection_name" { value = google_sql_database_instance.this.connection_name }
+output "private_ip" { value = google_sql_database_instance.this.private_ip_address }
+output "db_user" { value = google_sql_user.iam_sa.name }
+```
+
+<Callout type="warning" title="Ordering against the peering">
+A private IP can only be allocated after the private services access peering exists. `depends_on` accepts resources and modules, not variables, so the root expresses this with `depends_on = [module.network]` on the module call below.
+</Callout>
+
+```hcl title="envs/dev/main.tf (part 2)"
+resource "google_service_account" "orders" {
+  account_id   = "orders-api-${var.env}"
+  display_name = "orders API runtime (${var.env})"
+}
+
+module "database" {
+  source       = "../../modules/database"
+  name         = "orders-${var.env}"
+  region       = var.region
+  network_id   = module.network.network_id
+  iam_sa_email = google_service_account.orders.email
+  depends_on   = [module.network]
+}
+
+resource "google_project_iam_member" "orders_sql" {
+  for_each = toset(["roles/cloudsql.client", "roles/cloudsql.instanceUser"])
+  project  = var.project_id
+  role     = each.value
+  member   = "serviceAccount:${google_service_account.orders.email}"
+}
+```
+
+No database password exists anywhere: the service authenticates with its IAM identity through the Cloud SQL connector. Database-level grants (`GRANT ... TO "orders-api-dev@acme-orders-dev-4821.iam"`) are applied by a migration job, not Terraform.
+
+## Step 5: secrets and registry
+
+```hcl title="envs/dev/main.tf (part 3)"
+resource "google_artifact_registry_repository" "apps" {
+  repository_id = "apps"
+  location      = var.region
+  format        = "DOCKER"
+  docker_config { immutable_tags = true }
+  cleanup_policies {
+    id     = "keep-recent"
+    action = "KEEP"
+    most_recent_versions { keep_count = 15 }
+  }
+  depends_on = [google_project_service.apis]
+}
+
+# container only; the value is added outside Terraform so it never lands in state
+resource "google_secret_manager_secret" "payment_api_key" {
+  secret_id = "payment-api-key-${var.env}"
+  replication {
+    auto {}
+  }
+  depends_on = [google_project_service.apis]
+}
+
+resource "google_secret_manager_secret_iam_member" "orders_reads_key" {
+  secret_id = google_secret_manager_secret.payment_api_key.id
+  role      = "roles/secretmanager.secretAccessor"
+  member    = "serviceAccount:${google_service_account.orders.email}"
+}
+```
+
+```bash
+printf '%s' "$PAYMENT_API_KEY" | gcloud secrets versions add payment-api-key-dev --data-file=- --project=acme-orders-dev-4821
+```
+
+## Step 6: the Cloud Run service module
+
+```hcl title="modules/service/main.tf"
+variable "name" { type = string }
+variable "region" { type = string }
+variable "image" { type = string }
+variable "service_account" { type = string }
+variable "subnet_id" { type = string }
+variable "env" { type = map(string) }
+variable "secrets" {
+  type    = map(string)      # ENV_NAME => secret id
+  default = {}
+}
+variable "min_instances" {
+  type    = number
+  default = 0
+}
+
+resource "google_cloud_run_v2_service" "this" {
+  name                = var.name
+  location            = var.region
+  ingress             = "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER"
+  deletion_protection = false
+
+  template {
+    service_account = var.service_account
+    scaling {
+      min_instance_count = var.min_instances
+      max_instance_count = 20
+    }
+    vpc_access {
+      egress = "PRIVATE_RANGES_ONLY"
+      network_interfaces { subnetwork = var.subnet_id }
+    }
+    containers {
+      image = var.image
+      resources {
+        limits            = { cpu = "1", memory = "512Mi" }
+        cpu_idle          = true
+        startup_cpu_boost = true
+      }
+      dynamic "env" {
+        for_each = var.env
+        content {
+          name  = env.key
+          value = env.value
+        }
+      }
+      dynamic "env" {
+        for_each = var.secrets
+        content {
+          name = env.key
+          value_source {
+            secret_key_ref {
+              secret  = env.value
+              version = "latest"
+            }
+          }
+        }
+      }
+      startup_probe {
+        http_get { path = "/healthz" }
+        period_seconds    = 3
+        failure_threshold = 10
+      }
+    }
+  }
+
+  lifecycle {
+    # CI deploys new images; Terraform owns everything else
+    ignore_changes = [template[0].containers[0].image, client, client_version]
+  }
+}
+
+output "name" { value = google_cloud_run_v2_service.this.name }
+output "uri" { value = google_cloud_run_v2_service.this.uri }
+```
+
+The `ignore_changes` on image is a deliberate split of ownership: Terraform creates the service and its configuration; the CI pipeline rolls out new images. Without it, every Terraform run would revert to the initial image. (An alternative is passing the image tag as a variable from CI to Terraform.)
+
+```hcl title="envs/dev/main.tf (part 4)"
+module "orders_service" {
+  source          = "../../modules/service"
+  name            = "orders-api"
+  region          = var.region
+  image           = var.image
+  service_account = google_service_account.orders.email
+  subnet_id       = module.network.subnet_id
+  env = {
+    APP_ENV                  = var.env
+    INSTANCE_CONNECTION_NAME = module.database.connection_name
+    DB_USER                  = module.database.db_user
+    DB_NAME                  = "orders"
+  }
+  secrets = {
+    PAYMENT_API_KEY = google_secret_manager_secret.payment_api_key.secret_id
+  }
+  depends_on = [google_secret_manager_secret_iam_member.orders_reads_key]
+}
+
+# the load balancer calls the service; allow unauthenticated through LB-only ingress
+resource "google_cloud_run_v2_service_iam_member" "public" {
+  name     = module.orders_service.name
+  location = var.region
+  role     = "roles/run.invoker"
+  member   = "allUsers"
+}
+```
+
+Granting `allUsers` is safe here only because ingress is restricted to the internal load balancer path: the `run.app` URL rejects direct internet traffic, so every request passes Cloud Armor. If your organization enforces domain-restricted sharing, use IAP on the backend service instead.
+
+## Step 7: global HTTPS load balancer with Cloud Armor
+
+```hcl title="envs/dev/lb.tf"
+resource "google_compute_region_network_endpoint_group" "orders" {
+  name                  = "orders-neg"
+  region                = var.region
+  network_endpoint_type = "SERVERLESS"
+  cloud_run { service = module.orders_service.name }
+}
+
+resource "google_compute_security_policy" "edge" {
+  name = "orders-edge"
+
+  rule {
+    priority    = 1000
+    action      = "deny(403)"
+    description = "OWASP SQLi"
+    match {
+      expr { expression = "evaluatePreconfiguredWaf('sqli-v33-stable', {'sensitivity': 1})" }
+    }
+  }
+  rule {
+    priority    = 1001
+    action      = "deny(403)"
+    description = "OWASP XSS"
+    match {
+      expr { expression = "evaluatePreconfiguredWaf('xss-v33-stable', {'sensitivity': 1})" }
+    }
+  }
+  rule {
+    priority = 2000
+    action   = "throttle"
+    match {
+      versioned_expr = "SRC_IPS_V1"
+      config { src_ip_ranges = ["*"] }
+    }
+    rate_limit_options {
+      conform_action = "allow"
+      exceed_action  = "deny(429)"
+      enforce_on_key = "IP"
+      rate_limit_threshold {
+        count        = 300
+        interval_sec = 60
+      }
+    }
+  }
+  rule {
+    priority = 2147483647
+    action   = "allow"
+    match {
+      versioned_expr = "SRC_IPS_V1"
+      config { src_ip_ranges = ["*"] }
+    }
+  }
+}
+
+resource "google_compute_backend_service" "orders" {
+  name                  = "orders-backend"
+  load_balancing_scheme = "EXTERNAL_MANAGED"
+  protocol              = "HTTPS"
+  security_policy       = google_compute_security_policy.edge.id
+  backend { group = google_compute_region_network_endpoint_group.orders.id }
+  log_config {
+    enable      = true
+    sample_rate = 0.2
+  }
+}
+
+resource "google_compute_url_map" "orders" {
+  name            = "orders-lb"
+  default_service = google_compute_backend_service.orders.id
+}
+
+resource "google_compute_managed_ssl_certificate" "orders" {
+  name = "orders-cert"
+  managed { domains = [var.domain] }
+}
+
+resource "google_compute_target_https_proxy" "orders" {
+  name             = "orders-https"
+  url_map          = google_compute_url_map.orders.id
+  ssl_certificates = [google_compute_managed_ssl_certificate.orders.id]
+}
+
+resource "google_compute_global_address" "orders" {
+  name = "orders-ip"
+}
+
+resource "google_compute_global_forwarding_rule" "https" {
+  name                  = "orders-https"
+  load_balancing_scheme = "EXTERNAL_MANAGED"
+  target                = google_compute_target_https_proxy.orders.id
+  ip_address            = google_compute_global_address.orders.address
+  port_range            = "443"
+}
+
+# HTTP -> HTTPS redirect
+resource "google_compute_url_map" "redirect" {
+  name = "orders-redirect"
+  default_url_redirect {
+    https_redirect = true
+    strip_query    = false
+  }
+}
+
+resource "google_compute_target_http_proxy" "redirect" {
+  name    = "orders-http"
+  url_map = google_compute_url_map.redirect.id
+}
+
+resource "google_compute_global_forwarding_rule" "http" {
+  name                  = "orders-http"
+  load_balancing_scheme = "EXTERNAL_MANAGED"
+  target                = google_compute_target_http_proxy.redirect.id
+  ip_address            = google_compute_global_address.orders.address
+  port_range            = "80"
+}
+```
+
+Point your DNS A record for `var.domain` at the output IP; the managed certificate provisions once DNS resolves (this can take 15–60 minutes).
+
+## Step 8: keyless CI with Workload Identity Federation
+
+```hcl title="envs/dev/ci.tf"
+resource "google_iam_workload_identity_pool" "github" {
+  workload_identity_pool_id = "github"
+  display_name              = "GitHub Actions"
+}
+
+resource "google_iam_workload_identity_pool_provider" "github" {
+  workload_identity_pool_id          = google_iam_workload_identity_pool.github.workload_identity_pool_id
+  workload_identity_pool_provider_id = "github"
+  attribute_mapping = {
+    "google.subject"       = "assertion.sub"
+    "attribute.repository" = "assertion.repository"
+    "attribute.ref"        = "assertion.ref"
+  }
+  attribute_condition = "assertion.repository == '${var.github_repo}' && assertion.ref == 'refs/heads/main'"
+  oidc { issuer_uri = "https://token.actions.githubusercontent.com" }
+}
+
+resource "google_service_account" "ci" {
+  account_id   = "gh-deployer-${var.env}"
+  display_name = "GitHub deployer"
+}
+
+resource "google_service_account_iam_member" "ci_wif" {
+  service_account_id = google_service_account.ci.name
+  role               = "roles/iam.workloadIdentityUser"
+  member             = "principalSet://iam.googleapis.com/${google_iam_workload_identity_pool.github.name}/attribute.repository/${var.github_repo}"
+}
+
+resource "google_artifact_registry_repository_iam_member" "ci_push" {
+  repository = google_artifact_registry_repository.apps.name
+  location   = var.region
+  role       = "roles/artifactregistry.writer"
+  member     = "serviceAccount:${google_service_account.ci.email}"
+}
+
+resource "google_cloud_run_v2_service_iam_member" "ci_deploy" {
+  name     = module.orders_service.name
+  location = var.region
+  role     = "roles/run.developer"
+  member   = "serviceAccount:${google_service_account.ci.email}"
+}
+
+# CI must be able to deploy revisions that run as the orders SA
+resource "google_service_account_iam_member" "ci_actas" {
+  service_account_id = google_service_account.orders.name
+  role               = "roles/iam.serviceAccountUser"
+  member             = "serviceAccount:${google_service_account.ci.email}"
+}
+```
+
+```hcl title="envs/dev/outputs.tf"
+output "lb_ip" { value = google_compute_global_address.orders.address }
+output "service_uri" { value = module.orders_service.uri }
+output "wif_provider" { value = google_iam_workload_identity_pool_provider.github.name }
+output "ci_service_account" { value = google_service_account.ci.email }
+output "registry" { value = "${var.region}-docker.pkg.dev/${var.project_id}/apps" }
+```
+
+```yaml title="orders repo: .github/workflows/deploy.yml"
+name: deploy
+on: { push: { branches: [main] } }
+permissions: { contents: read, id-token: write }
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      IMAGE: europe-west3-docker.pkg.dev/acme-orders-dev-4821/apps/orders-api:${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.WIF_PROVIDER }}
+          service_account: ${{ vars.CI_SERVICE_ACCOUNT }}
+      - uses: google-github-actions/setup-gcloud@v2
+      - run: gcloud auth configure-docker europe-west3-docker.pkg.dev --quiet
+      - run: docker build -t "$IMAGE" . && docker push "$IMAGE"
+      - uses: google-github-actions/deploy-cloudrun@v2
+        with: { service: orders-api, region: europe-west3, image: "${{ env.IMAGE }}" }
+```
+
+## Step 9: apply and verify
+
+```bash
+cd envs/dev
+terraform init
+terraform fmt -recursive && terraform validate
+terraform plan -out=tfplan
+terraform apply tfplan
+
+curl -sI "https://$(terraform output -raw lb_ip)" -H "Host: orders-dev.example.com" -k | head -1
+curl -s "$(terraform output -raw service_uri)"     # should be 404/403: ingress blocks direct access
+```
+
+## Production hardening checklist
+
+| Area | Improve |
+|---|---|
+| IAM | Replace the deployer's Editor with granular roles; separate plan (viewer) and apply identities |
+| Environments | Add `envs/staging` and `envs/prod` roots with HA database, min instances, and their own projects |
+| State | One bucket per environment project, object versioning, restricted IAM |
+| Policy | Run tflint, Trivy or Checkov, and OPA in CI ([testing and policy](/terraform/terraform-testing-security-and-policy)) |
+| Pipeline | Plans on PRs and applies with approval ([Atlantis](/terraform/atlantis-and-terraform-pull-request-automation)) |
+| Observability | Uptime checks, alert policies and SLOs as Terraform resources |
+| Cost | Labels via `default_labels`, budgets with `google_billing_budget` |
+
+## Teardown
+
+```bash
+# deletion_protection must be disabled first for Cloud SQL
+sed -i 's/deletion_protection = true/deletion_protection = false/' ../../modules/database/main.tf
+terraform apply -target=module.database   # push the flag change
+terraform destroy
+# finally the bootstrap (empty the bucket first) or delete the whole project
+gcloud projects delete acme-orders-dev-4821
+```
+
+Deleting the project is the most reliable cleanup on GCP; everything inside goes with it.
+
+<KeyPoints>
+
+- Bootstrap state in a versioned GCS bucket and impersonate a deployer service account instead of using keys.
+- Enable APIs explicitly with disable_on_destroy = false, and pass module dependencies deliberately.
+- Cloud SQL with private IP via private services access and IAM database authentication avoids passwords.
+- Create Secret Manager containers in Terraform but add values outside to keep secrets out of state.
+- Cloud Run with LB-only ingress behind a global HTTPS load balancer and Cloud Armor protects the origin.
+- Split ownership: Terraform manages configuration, CI deploys images, expressed with ignore_changes.
+- Workload Identity Federation with attribute conditions gives GitHub Actions keyless deploys.
+
+</KeyPoints>
+
+<Interview>
+<QA q="Why use ignore_changes on the Cloud Run image?" level="medium">
+Because the CI pipeline deploys new images outside Terraform. Without ignoring the image attribute, each Terraform apply would detect drift and revert the service to the image in the configuration. Ignoring it splits ownership cleanly: Terraform owns infrastructure settings, CI owns the release.
+</QA>
+<QA q="How do you keep secrets out of Terraform state in this project?" level="medium">
+Terraform creates only the Secret Manager secret container and its IAM bindings; secret versions are added through gcloud or another process. The database uses IAM authentication so there is no password at all. Newer Terraform versions can also use write-only arguments and ephemeral resources.
+</QA>
+<QA q="Why can depends_on not reference a variable?" level="hard">
+depends_on expresses dependencies between objects in the graph, so it accepts only resources, data sources and modules. Variables are values, not graph nodes with lifecycle. To express a dependency inside a module, use the variable's value in an attribute so an implicit dependency is created, or declare depends_on on the module call in the caller.
+</QA>
+<QA q="Granting allUsers run.invoker sounds dangerous. When is it acceptable?" level="medium">
+When ingress is restricted to internal and Cloud Load Balancing, direct requests to the run.app URL from the internet are rejected, so traffic must pass through the load balancer and Cloud Armor. The service is intended to be public through that front door. Otherwise use IAP or authenticated invocations.
+</QA>
+<QA q="How would you extend this to staging and production?" level="medium">
+Create separate projects and roots per environment reusing the same modules with different variables, such as high availability, min instances and machine tiers, each with its own state bucket, deployer identities and approval gates. Promote the same image through environments via CI and run plans on pull requests with policy checks.
+</QA>
+</Interview>

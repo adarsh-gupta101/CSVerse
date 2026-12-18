@@ -1,0 +1,354 @@
+---
+title: "Argo Rollouts and Automated Canary Analysis"
+description: "Progressive delivery on Kubernetes with Argo Rollouts and Flagger: why Deployments are not enough, the Rollout resource, canary steps with setWeight and pause, blue-green with preview services, traffic shaping through Istio, NGINX, Gateway API and ALB, AnalysisTemplates backed by Prometheus, Datadog and web checks, automated promotion and rollback, background vs inline analysis, experiments, header-based routing, choosing metrics and thresholds, integrating with Argo CD, Flagger as an alternative, and operational pitfalls."
+difficulty: advanced
+tags: [argo rollouts, canary, blue green, progressive delivery, flagger, analysis template, prometheus, kubernetes, gitops]
+---
+
+A Kubernetes `Deployment` rolling update replaces pods gradually, but it only knows whether new pods are **ready**, not whether they are **correct**. A release that returns 500s for 5% of checkout requests, doubles p99 latency or silently drops events passes every readiness probe. By the time someone notices on a dashboard, every pod runs the bad version.
+
+**Progressive delivery** fixes this by exposing a new version to a small, controlled share of traffic, measuring it against real metrics, and promoting or rolling back **automatically**. **Argo Rollouts** is the most widely used controller for this; **Flagger** is the main alternative. This lesson builds on [deployment strategies](/cicd-tools/deployment-strategies-and-release-engineering) and [feature flags](/cicd-tools/feature-flags-and-progressive-rollouts), and on metrics from [Prometheus](/cicd-tools/prometheus-and-grafana).
+
+## What a Deployment cannot do
+
+| Need | Deployment | Argo Rollouts |
+|---|---|---|
+| Send exactly 5% of traffic to the new version | No (ratio of pods only, coarse) | Yes, via service mesh or ingress weights |
+| Pause and wait for a human or a metric | No | `pause` steps, analysis gates |
+| Automatic rollback on bad metrics | No | AnalysisRuns abort and roll back |
+| Blue-green with preview and instant switch | Manual | Built in |
+| Route by header for internal testers | No | Header-based routes |
+| Compare canary with baseline statistically | No | Experiments, Kayenta integration |
+
+## Installing and first Rollout
+
+```bash
+kubectl create namespace argo-rollouts
+kubectl apply -n argo-rollouts -f https://github.com/argoproj/argo-rollouts/releases/latest/download/install.yaml
+brew install argoproj/tap/kubectl-argo-rollouts
+```
+
+A `Rollout` is a drop-in replacement for a Deployment: the same pod template plus a `strategy`. You can also reference an existing Deployment with `workloadRef` to migrate gradually.
+
+```yaml title="rollout.yaml"
+apiVersion: argoproj.io/v1alpha1
+kind: Rollout
+metadata:
+  name: checkout
+spec:
+  replicas: 10
+  revisionHistoryLimit: 3
+  selector:
+    matchLabels: { app: checkout }
+  template:
+    metadata:
+      labels: { app: checkout }
+    spec:
+      containers:
+        - name: checkout
+          image: registry.example.com/checkout:1.42.0
+          ports: [{ containerPort: 8080 }]
+          readinessProbe: { httpGet: { path: /healthz/ready, port: 8080 } }
+  strategy:
+    canary:
+      canaryService: checkout-canary     # selects only canary pods
+      stableService: checkout-stable     # selects only stable pods
+      trafficRouting:
+        nginx:
+          stableIngress: checkout
+      steps:
+        - setWeight: 5
+        - pause: { duration: 5m }
+        - setWeight: 20
+        - pause: { duration: 10m }
+        - setWeight: 50
+        - pause: {}                      # indefinite: wait for manual promotion
+        - setWeight: 100
+```
+
+Changing the image starts the rollout. The controller creates a new ReplicaSet, labels its pods with a hash, rewrites the selectors of `checkout-canary` and `checkout-stable`, and tells the NGINX ingress controller to send 5% of traffic to the canary service (by creating a canary ingress with `canary-weight`).
+
+```bash
+kubectl argo rollouts set image checkout checkout=registry.example.com/checkout:1.43.0
+kubectl argo rollouts get rollout checkout --watch
+kubectl argo rollouts promote checkout         # continue past a pause
+kubectl argo rollouts abort checkout           # send all traffic back to stable
+kubectl argo rollouts undo checkout            # roll back to the previous revision
+kubectl argo rollouts dashboard                # local UI
+```
+
+<Callout type="insight" title="Traffic weight versus pod ratio">
+Without a traffic router, Rollouts approximates weights by scaling pods: 1 canary pod out of 10 is roughly 10%. With a mesh or ingress integration, traffic weight is independent of pod count, so 1% of traffic can go to one canary pod while 10 stable pods serve the rest. Use `setCanaryScale` to control canary replicas separately.
+</Callout>
+
+## Traffic routers
+
+| Router | How weights are applied |
+|---|---|
+| **Istio** | Modifies `VirtualService` route weights; supports header and mirror routes; see [service mesh](/containers/service-mesh-istio-and-linkerd) |
+| **NGINX Ingress** | Creates a canary Ingress with `nginx.ingress.kubernetes.io/canary-weight` |
+| **AWS Load Balancer Controller** | Weighted target groups on an ALB |
+| **Gateway API** (plugin) | Weights on `HTTPRoute` backendRefs; see [Gateway API](/containers/gateway-api) |
+| **Traefik, Contour, Ambassador, Apisix, SMI, Linkerd (via Gateway API)** | Plugins or native support |
+
+```yaml title="Istio traffic routing with header route"
+strategy:
+  canary:
+    canaryService: checkout-canary
+    stableService: checkout-stable
+    trafficRouting:
+      managedRoutes:
+        - name: internal-testers
+      istio:
+        virtualService:
+          name: checkout
+          routes: [primary]
+    steps:
+      - setHeaderRoute:                  # employees with this header hit the canary first
+          name: internal-testers
+          match:
+            - headerName: x-canary
+              headerValue: { exact: "true" }
+      - pause: { duration: 15m }
+      - setWeight: 5
+      - pause: { duration: 10m }
+      - setWeight: 25
+      - pause: { duration: 10m }
+```
+
+## Analysis: making rollouts automatic
+
+Manual pauses still rely on humans watching graphs. **AnalysisTemplates** define metrics and success conditions; the controller runs them as **AnalysisRuns** and acts on the result.
+
+```yaml title="analysis/success-rate.yaml"
+apiVersion: argoproj.io/v1alpha1
+kind: AnalysisTemplate
+metadata:
+  name: success-rate
+spec:
+  args:
+    - name: service
+    - name: namespace
+  metrics:
+    - name: success-rate
+      interval: 1m
+      count: 5
+      successCondition: len(result) == 0 || result[0] >= 0.99
+      failureLimit: 1
+      provider:
+        prometheus:
+          address: http://prometheus.monitoring:9090
+          query: |
+            sum(rate(http_requests_total{service="{{args.service}}",namespace="{{args.namespace}}",code!~"5.."}[2m]))
+            /
+            sum(rate(http_requests_total{service="{{args.service}}",namespace="{{args.namespace}}"}[2m]))
+    - name: p99-latency
+      interval: 1m
+      count: 5
+      successCondition: len(result) == 0 || result[0] <= 0.4
+      failureLimit: 1
+      provider:
+        prometheus:
+          address: http://prometheus.monitoring:9090
+          query: |
+            histogram_quantile(0.99, sum by (le) (
+              rate(http_request_duration_seconds_bucket{service="{{args.service}}",namespace="{{args.namespace}}"}[2m])))
+```
+
+Fields that matter:
+
+- `interval` and `count`: measure every minute, five times.
+- `successCondition` / `failureCondition`: expressions over `result` (the query output vector).
+- `failureLimit`: how many failed measurements are tolerated before the analysis fails. `inconclusiveLimit` handles neither-success-nor-failure.
+- `consecutiveErrorLimit`: errors talking to the provider (Prometheus down) are separate from failed metrics.
+
+The `len(result) == 0` guard handles a canary with no traffic yet: an empty query result should not fail or pass silently; decide deliberately. A better practice is to add a minimum-traffic metric so the analysis is inconclusive when the sample is too small.
+
+### Wiring analysis into the rollout
+
+```yaml
+strategy:
+  canary:
+    canaryService: checkout-canary
+    stableService: checkout-stable
+    trafficRouting: { nginx: { stableIngress: checkout } }
+    analysis:                              # background analysis: runs throughout
+      templates: [{ templateName: success-rate }]
+      startingStep: 1
+      args:
+        - { name: service, value: checkout-canary }
+        - { name: namespace, valueFrom: { fieldRef: { fieldPath: metadata.namespace } } }
+    steps:
+      - setWeight: 5
+      - pause: { duration: 5m }
+      - setWeight: 25
+      - analysis:                          # inline analysis: a gate at this step
+          templates: [{ templateName: success-rate }]
+          args:
+            - { name: service, value: checkout-canary }
+            - { name: namespace, value: shop }
+      - setWeight: 50
+      - pause: { duration: 10m }
+```
+
+| Mode | Behaviour | Use |
+|---|---|---|
+| **Background** | Runs continuously from `startingStep`; failure aborts the rollout at any time | Guard rails during the whole rollout |
+| **Inline** (step) | Blocks the step until it finishes; success continues, failure aborts | Explicit gates before big weight jumps |
+| **Pre/post promotion** (blue-green) | Runs before or after switching traffic | Smoke tests on the preview, verification after |
+
+When analysis fails, the rollout is **aborted**: traffic returns to stable, canary pods scale down, and the rollout is marked `Degraded`. Argo CD shows it as degraded too; fix forward with a new image or revert in Git.
+
+### Other providers
+
+Analysis supports Prometheus, Datadog, New Relic, Wavefront, CloudWatch, Graphite, InfluxDB, Kayenta, Apache SkyWalking, a generic **web** provider (call any HTTP endpoint and evaluate JSON), and **Job** metrics (run a Kubernetes Job; exit code decides). Jobs are great for smoke and end-to-end tests against the canary service.
+
+```yaml
+metrics:
+  - name: smoke-tests
+    provider:
+      job:
+        spec:
+          backoffLimit: 0
+          template:
+            spec:
+              restartPolicy: Never
+              containers:
+                - name: smoke
+                  image: registry.example.com/checkout-smoke:latest
+                  args: ["--base-url", "http://checkout-canary.shop.svc:8080"]
+```
+
+## Blue-green
+
+```yaml
+strategy:
+  blueGreen:
+    activeService: checkout-active
+    previewService: checkout-preview
+    autoPromotionEnabled: false
+    prePromotionAnalysis:
+      templates: [{ templateName: smoke-tests }]
+    postPromotionAnalysis:
+      templates: [{ templateName: success-rate }]
+      args: [{ name: service, value: checkout-active }, { name: namespace, value: shop }]
+    scaleDownDelaySeconds: 600            # keep old pods for fast rollback
+```
+
+The new version runs at full scale behind `checkout-preview`; tests hit it; promotion switches `checkout-active`'s selector atomically. Keeping the old ReplicaSet for ten minutes allows instant rollback. Blue-green needs double capacity during the rollout and does not limit blast radius as gradually as canary, but suits apps that cannot run two versions on shared traffic.
+
+## Choosing metrics and thresholds
+
+Analysis is only as good as its metrics.
+
+<Steps>
+
+1. **Measure the canary, not the whole service.** Queries must filter to canary pods or the canary service; otherwise 5% bad traffic is diluted into noise. Expose a `version` or `rollouts-pod-template-hash` label in metrics.
+2. **Use user-facing SLIs**: error rate, latency percentiles, and business signals (checkout success, events processed). Align with your [SLOs](/devops/slos-and-error-budgets-in-practice).
+3. **Compare with the baseline** rather than fixed thresholds when traffic varies. A canary error rate of 1.5% may be fine if stable is 1.4% today. Experiments or Kayenta do statistical comparison.
+4. **Require enough traffic.** At 1% weight on a low-traffic service, one error is a 50% failure rate. Hold weights long enough or use a minimum request count.
+5. **Watch saturation and downstream effects**: CPU, memory, connection pools, database errors, consumer lag.
+6. **Tune for false positives.** A rollout that aborts randomly trains people to bypass it. Start with alerts-only analysis (`dryRun` metrics), observe, then enforce.
+
+</Steps>
+
+```yaml title="baseline comparison with an Experiment step"
+steps:
+  - experiment:
+      duration: 15m
+      templates:
+        - { name: baseline, specRef: stable, replicas: 2 }
+        - { name: canary, specRef: canary, replicas: 2 }
+      analyses:
+        - name: compare
+          templateName: compare-error-rates     # queries both by template hash label
+```
+
+Running a fresh baseline alongside the canary (same age, same pod count) avoids biases like warm caches on long-running stable pods.
+
+## Rollouts with Argo CD and GitOps
+
+In GitOps, the image tag change is a Git commit; Argo CD syncs the Rollout; Argo Rollouts performs the progressive release. Argo CD understands Rollout health and shows steps, and its UI has a Rollouts extension for promote and abort.
+
+Caveats:
+
+- If an analysis aborts, Git still says "1.43.0" while the cluster runs 1.42.0: the app is **Degraded**, not out of sync. Revert the commit or push a fix; do not leave it in that state.
+- Manual promotions are cluster actions outside Git; that is acceptable because the desired version is in Git and promotion only controls pace.
+- Use Argo CD sync waves for dependent resources (database migrations before the Rollout); see [zero-downtime migrations](/devops/zero-downtime-deployments-and-database-migrations).
+- Notifications (Argo Rollouts notification engine or Argo CD notifications) to Slack on step changes and aborts.
+
+## Flagger
+
+**Flagger** (a Flux project) offers similar capabilities with a different model: you keep a normal **Deployment** and create a `Canary` resource. Flagger creates a primary copy, routes traffic, runs metric checks and promotes by copying the spec to the primary.
+
+```yaml title="Flagger Canary"
+apiVersion: flagger.app/v1beta1
+kind: Canary
+metadata: { name: checkout, namespace: shop }
+spec:
+  targetRef: { apiVersion: apps/v1, kind: Deployment, name: checkout }
+  service: { port: 8080 }
+  provider: istio
+  analysis:
+    interval: 1m
+    threshold: 3            # failed checks before rollback
+    maxWeight: 50
+    stepWeight: 10
+    metrics:
+      - name: request-success-rate
+        thresholdRange: { min: 99 }
+        interval: 1m
+      - name: request-duration
+        thresholdRange: { max: 400 }
+        interval: 1m
+    webhooks:
+      - name: load-test
+        url: http://flagger-loadtester.test/
+        metadata: { cmd: "hey -z 1m -q 10 -c 2 http://checkout-canary.shop:8080/" }
+```
+
+| Aspect | Argo Rollouts | Flagger |
+|---|---|---|
+| Workload | `Rollout` CRD replaces Deployment (or `workloadRef`) | Plain Deployment plus `Canary` CRD |
+| Steps | Explicit step list | Linear weight increments |
+| Built-in metrics | You write queries | Built-in success rate and latency per mesh |
+| Load generation | Job metrics | Load tester webhook |
+| Ecosystem fit | Argo CD | Flux |
+| UI | Dashboard and Argo CD extension | Grafana dashboards |
+
+## Pitfalls
+
+| Pitfall | Effect | Fix |
+|---|---|---|
+| Metrics not filtered to canary | Bad canary diluted, passes | Filter by canary service or pod hash label |
+| No traffic in canary window | Analysis passes on no data | Minimum traffic metric, synthetic load |
+| Schema-incompatible change | Canary and stable fight over database | Expand-and-contract migrations |
+| Sticky sessions ignored | Users bounce between versions | Session affinity or header-based routing |
+| Long-lived connections (gRPC, WebSockets) | Weights do not shift existing connections | Connection draining, client reconnect, mesh-level L7 balancing |
+| Consumers of queues | Traffic weights do not apply to Kafka consumers | Canary by consumer count, separate consumer group or feature flags |
+| Too many manual pauses | Slow releases, people bypass | Automate with analysis; keep one manual gate at most |
+
+<KeyPoints>
+
+- Readiness probes cannot detect bad releases; progressive delivery shifts traffic gradually and gates on real metrics.
+- Argo Rollouts replaces Deployments with canary or blue-green strategies, using Istio, NGINX, ALB, Gateway API and other routers for precise weights.
+- AnalysisTemplates query Prometheus, Datadog, web endpoints or Jobs; background and inline analysis abort and roll back automatically.
+- Good analysis filters metrics to the canary, uses SLIs, compares with a baseline and requires enough traffic.
+- With Argo CD, Git holds the desired version and Rollouts controls the pace; aborted rollouts show as Degraded until fixed in Git.
+- Flagger provides a similar model for Flux users around plain Deployments.
+
+</KeyPoints>
+
+<Interview>
+
+<QA q="Why is a standard Kubernetes rolling update not enough for safe releases?" level="easy">It only checks that new pods pass readiness probes and replaces old pods at a pace based on pod counts. It cannot send a precise small share of traffic, pause for verification, measure error rates or latency of the new version, or roll back automatically when business metrics degrade.</QA>
+
+<QA q="What is the difference between background and inline analysis in Argo Rollouts?" level="medium">Background analysis runs continuously for the duration of the rollout from a starting step and aborts the rollout whenever it fails. Inline analysis is a step in the canary step list that blocks progress until it completes, acting as a gate before the next weight increase.</QA>
+
+<QA q="Your canary analysis passed but the release still caused errors at 100%. What could have gone wrong?" level="hard">The metric query may not have been filtered to canary pods so errors were diluted; canary traffic may have been too small or unrepresentative (no traffic from certain regions or clients, header routing only); the problem may only appear under load or after caches expire; long-lived connections may have kept traffic on stable; or the failure mode affected a signal not measured, such as downstream consumers or a database migration. Fix by targeting queries, adding minimum traffic and business metrics, baseline comparison and longer holds at meaningful weights.</QA>
+
+<QA q="How does Argo Rollouts achieve 5% traffic with only one canary pod?" level="medium">With a traffic router such as Istio, NGINX ingress or an ALB, the controller sets route weights so 5% of requests go to the canary service and 95% to the stable service, independently of replica counts. Without a router it can only approximate by pod ratios.</QA>
+
+<QA q="How would you canary a Kafka consumer service?" level="hard">Traffic weights do not apply because consumers pull from partitions. Options: run a small number of canary consumer pods in the same group so they receive a proportional share of partitions and compare error and lag metrics by version; use a separate consumer group in shadow mode writing to a test sink; or ship the change dark behind a feature flag enabled for a fraction of keys. Analysis must use consumer metrics like processing errors and lag rather than HTTP rates.</QA>
+
+</Interview>

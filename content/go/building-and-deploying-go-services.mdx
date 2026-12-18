@@ -1,0 +1,344 @@
+---
+title: "Building and Deploying Go Services"
+description: "Taking a Go service from go build to production: build flags, ldflags version stamping and debug.ReadBuildInfo, CGO_ENABLED and static binaries, cross-compilation, reproducible builds with -trimpath, PGO, multi-stage Dockerfiles with distroless and scratch, ko and GoReleaser, configuration from env and flags, graceful shutdown on SIGTERM, health probes, GOMAXPROCS and GOMEMLIMIT in containers, Kubernetes manifests, CI pipelines, and supply-chain security with govulncheck."
+difficulty: intermediate
+tags: [go, deployment, docker, kubernetes, ci, build]
+---
+
+One of Go's biggest practical advantages is deployment: `go build` produces a single static binary with no runtime to install, starting in milliseconds. That makes Go services easy to containerize, small to ship and cheap to run. But "it builds on my laptop" is a long way from a production-grade release. This lesson covers the whole path: build flags, images, configuration, shutdown, container resource limits and CI.
+
+## go build in depth
+
+```bash
+go build -o bin/api ./cmd/api                     # build one main package
+go build ./...                                    # compile everything (check only for libraries)
+go install ./cmd/api                              # build and put in $GOBIN
+go env GOOS GOARCH CGO_ENABLED GOFLAGS            # what you're targeting
+```
+
+Useful flags:
+
+| Flag | Effect |
+|---|---|
+| `-trimpath` | Remove local file paths from the binary (reproducible, no leaked paths) |
+| `-ldflags="-s -w"` | Strip symbol table and DWARF (smaller; harder to debug) |
+| `-ldflags="-X main.version=1.4.0"` | Set a string variable at link time |
+| `-tags prod,timetzdata` | Enable build-tagged files |
+| `-race` | Race detector build (testing/canaries only) |
+| `-pgo=default.pgo` | Profile-guided optimization (default picks up `default.pgo` in the main package dir) |
+| `-buildvcs=true` | Embed VCS info (default in a git checkout) |
+
+## Version information
+
+```go title="cmd/api/version.go"
+package main
+
+import (
+	"runtime/debug"
+)
+
+var version = "dev"   // overridden with -ldflags "-X main.version=..."
+
+func buildInfo() map[string]string {
+	info := map[string]string{"version": version}
+	if bi, ok := debug.ReadBuildInfo(); ok {
+		info["go"] = bi.GoVersion
+		for _, s := range bi.Settings {
+			switch s.Key {
+			case "vcs.revision", "vcs.time", "vcs.modified":
+				info[s.Key] = s.Value
+			}
+		}
+	}
+	return info
+}
+```
+
+```bash
+go build -trimpath -ldflags "-s -w -X main.version=$(git describe --tags --always)" -o bin/api ./cmd/api
+```
+
+Expose it on `/version` and as a metric label so you always know which build is running. `go version -m bin/api` prints module versions and VCS info from any binary, which is invaluable for auditing what's deployed.
+
+## Static binaries and cross-compilation
+
+With `CGO_ENABLED=0`, Go produces a fully static binary using its own pure-Go DNS resolver and no libc dependency. It runs on `scratch`, distroless or any Linux.
+
+```bash
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o bin/api-linux-arm64 ./cmd/api
+GOOS=windows GOARCH=amd64 go build -o bin/api.exe ./cmd/api
+GOOS=darwin GOARCH=arm64 go build -o bin/api-mac ./cmd/api
+go tool dist list                                  # every supported GOOS/GOARCH pair
+```
+
+Cross-compiling is that simple as long as you don't use cgo. With cgo you need a C cross-compiler (see [cgo, unsafe and low-level Go](/go/cgo-unsafe-and-low-level-go)). For ARM servers (AWS Graviton, Ampere) building `arm64` images often cuts compute cost noticeably.
+
+## Profile-guided optimization
+
+PGO feeds a CPU profile from production back into the compiler, which then inlines and optimizes the hot paths more aggressively. Typical gains are 2-14% CPU.
+
+<Steps>
+
+1. Collect a representative CPU profile from production: `curl -o cpu.pprof http://svc:6060/debug/pprof/profile?seconds=30`.
+2. Save it as `cmd/api/default.pgo` and commit it.
+3. Build normally; `go build` uses it automatically (`-pgo=auto`).
+4. Refresh the profile periodically; stale profiles still help but less.
+
+</Steps>
+
+See [performance profiling and optimization](/go/go-performance-profiling-and-optimization) for collecting profiles.
+
+## Container images
+
+A multi-stage Dockerfile builds in a full Go image and copies only the binary into a minimal runtime image:
+
+```dockerfile title="Dockerfile"
+# syntax=docker/dockerfile:1.7
+FROM --platform=$BUILDPLATFORM golang:1.25 AS build
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN --mount=type=cache,target=/go/pkg/mod go mod download
+COPY . .
+ARG TARGETOS TARGETARCH VERSION=dev
+RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
+    go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o /out/api ./cmd/api
+
+FROM gcr.io/distroless/static-debian12:nonroot
+COPY --from=build /out/api /api
+USER nonroot:nonroot
+EXPOSE 8080
+ENTRYPOINT ["/api"]
+```
+
+Key points:
+
+- Copy `go.mod`/`go.sum` and download modules first so dependency layers cache across code changes; BuildKit cache mounts also cache the build cache.
+- `--platform=$BUILDPLATFORM` plus `GOOS/GOARCH` cross-compiles natively instead of emulating, making multi-arch builds fast: `docker buildx build --platform linux/amd64,linux/arm64 -t api:1.4.0 --push .`
+- **distroless/static** contains CA certificates, `/etc/passwd` with a nonroot user and tzdata, but no shell or package manager. The final image is typically 10-25 MB.
+- `FROM scratch` is even smaller, but you must add CA certs (`COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/`), tzdata (or `import _ "time/tzdata"`) and a non-root user yourself.
+
+| Base | Size | Shell | Notes |
+|---|---|---|---|
+| `scratch` | 0 | No | Add certs, tzdata, user manually |
+| `distroless/static` | ~2 MB | No | Recommended default for CGO_ENABLED=0 |
+| `distroless/base` | ~20 MB | No | Includes glibc for cgo binaries |
+| `alpine` | ~8 MB | Yes | musl; handy for debugging |
+
+Debugging a shell-less container: `kubectl debug -it pod/api-xyz --image=busybox --target=api`.
+
+### Building without a Dockerfile
+
+- **ko** builds Go images directly, without Docker, reproducibly and multi-arch: `KO_DOCKER_REPO=ghcr.io/acme ko build ./cmd/api`.
+- **GoReleaser** builds binaries for every platform, archives, checksums, SBOMs, signs artifacts, publishes GitHub releases, Homebrew taps and images from one config; it's the standard for CLI tools (see [building CLI tools](/go/building-cli-tools-in-go)).
+
+## Configuration
+
+Follow twelve-factor: configuration from the environment, with flags for local overrides and defaults in code.
+
+```go title="internal/config/config.go"
+type Config struct {
+	Addr            string
+	DatabaseURL     string
+	ShutdownTimeout time.Duration
+	LogLevel        slog.Level
+}
+
+func Load() (Config, error) {
+	c := Config{
+		Addr:            getenv("ADDR", ":8080"),
+		DatabaseURL:     os.Getenv("DATABASE_URL"),
+		ShutdownTimeout: 20 * time.Second,
+	}
+	if v := os.Getenv("SHUTDOWN_TIMEOUT"); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil { return c, fmt.Errorf("SHUTDOWN_TIMEOUT: %w", err) }
+		c.ShutdownTimeout = d
+	}
+	if err := c.LogLevel.UnmarshalText([]byte(getenv("LOG_LEVEL", "info"))); err != nil {
+		return c, fmt.Errorf("LOG_LEVEL: %w", err)
+	}
+	if c.DatabaseURL == "" {
+		return c, errors.New("DATABASE_URL is required")
+	}
+	return c, nil
+}
+
+func getenv(k, def string) string {
+	if v, ok := os.LookupEnv(k); ok { return v }
+	return def
+}
+```
+
+Validate everything at startup and **fail fast** with a clear message. Libraries like `caarlos0/env` or `kelseyhightower/envconfig` reduce boilerplate with struct tags. Secrets come from the orchestrator (Kubernetes Secrets mounted as env or files, or a secrets manager), never baked into images.
+
+## Graceful shutdown
+
+Kubernetes sends SIGTERM, waits `terminationGracePeriodSeconds` (30 s default), then SIGKILL. A production server must stop accepting new connections, finish in-flight requests, and close resources within that window.
+
+```go title="cmd/api/main.go"
+func main() {
+	cfg, err := config.Load()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: cfg.LogLevel}))
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	db, err := pgxpool.New(ctx, cfg.DatabaseURL)
+	if err != nil { logger.Error("db", "err", err); os.Exit(1) }
+	defer db.Close()
+
+	var ready atomic.Bool
+	srv := &http.Server{
+		Addr:              cfg.Addr,
+		Handler:           routes(db, &ready, logger),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+
+	errCh := make(chan error, 1)
+	go func() { errCh <- srv.ListenAndServe() }()
+	ready.Store(true)
+	logger.Info("listening", "addr", cfg.Addr, "version", version)
+
+	select {
+	case err := <-errCh:
+		logger.Error("server failed", "err", err)
+		os.Exit(1)
+	case <-ctx.Done():
+	}
+
+	logger.Info("shutting down")
+	ready.Store(false)                 // readiness fails: load balancer stops sending traffic
+	time.Sleep(5 * time.Second)        // give endpoints time to propagate the removal
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
+	defer cancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {   // waits for in-flight requests
+		logger.Error("forced shutdown", "err", err)
+	}
+}
+```
+
+`srv.Shutdown` closes listeners, then idle connections, then waits for active requests. The short sleep after failing readiness covers the delay between Kubernetes marking the pod terminating and every load balancer/kube-proxy noticing; without it, some requests hit a closed listener. Keep sleep + shutdown timeout below the grace period. Background workers should watch the same `ctx`.
+
+## Health probes
+
+```go
+mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusOK)                        // liveness: process is alive
+})
+mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), time.Second)
+	defer cancel()
+	if !ready.Load() || db.Ping(ctx) != nil {
+		http.Error(w, "not ready", http.StatusServiceUnavailable)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+})
+```
+
+Liveness must not depend on external systems, or a database blip restarts every pod at once.
+
+## Go in containers: GOMAXPROCS and GOMEMLIMIT
+
+- **GOMAXPROCS**: before Go 1.25, the runtime used the host's CPU count, ignoring the container's CPU limit, so a pod limited to 2 CPUs on a 64-core node ran 64 Ps and got throttled heavily. **Go 1.25 is container-aware**: it reads the cgroup CPU limit and adjusts GOMAXPROCS automatically, updating it if the limit changes. On older versions, use `go.uber.org/automaxprocs`.
+- **GOMEMLIMIT**: a soft memory limit for the GC (Go 1.19). Set it to roughly 80-90% of the container memory limit so the GC works harder before the kernel OOM-kills the process: `GOMEMLIMIT=900MiB` for a 1 GiB limit. See [the runtime scheduler and GC](/go/go-runtime-scheduler-and-gc).
+
+## Kubernetes manifest
+
+```yaml title="deploy.yaml"
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: api }
+spec:
+  replicas: 3
+  selector: { matchLabels: { app: api } }
+  template:
+    metadata: { labels: { app: api } }
+    spec:
+      terminationGracePeriodSeconds: 40
+      securityContext: { runAsNonRoot: true, seccompProfile: { type: RuntimeDefault } }
+      containers:
+        - name: api
+          image: ghcr.io/acme/api:1.4.0
+          ports: [{ containerPort: 8080 }]
+          env:
+            - { name: GOMEMLIMIT, value: "460MiB" }
+            - name: DATABASE_URL
+              valueFrom: { secretKeyRef: { name: api-db, key: url } }
+          resources:
+            requests: { cpu: "250m", memory: "512Mi" }
+            limits: { memory: "512Mi" }
+          readinessProbe: { httpGet: { path: /readyz, port: 8080 }, periodSeconds: 5 }
+          livenessProbe: { httpGet: { path: /healthz, port: 8080 }, periodSeconds: 10, failureThreshold: 3 }
+          securityContext: { readOnlyRootFilesystem: true, allowPrivilegeEscalation: false, capabilities: { drop: [ALL] } }
+```
+
+Go services start in milliseconds, so a `startupProbe` is rarely needed, and horizontal autoscaling reacts quickly.
+
+## CI pipeline
+
+```yaml title=".github/workflows/ci.yml"
+name: ci
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version-file: go.mod }
+      - run: go mod verify
+      - run: test -z "$(gofmt -l .)"
+      - run: go vet ./...
+      - uses: golangci/golangci-lint-action@v6
+      - run: go test -race -coverprofile=cover.out ./...
+      - run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+      - run: CGO_ENABLED=0 go build -trimpath ./cmd/api
+```
+
+### Supply-chain security
+
+- **govulncheck** reports known vulnerabilities only in code paths you actually call, which keeps noise low.
+- `go.sum` and the checksum database (`sum.golang.org`) make module downloads tamper-evident; `go mod verify` checks the cache.
+- Pin the Go toolchain with the `toolchain` directive in `go.mod`; see [modules and dependency management](/go/go-modules-and-dependency-management).
+- Generate SBOMs (GoReleaser, `syft`) and sign images (`cosign`) so deploy pipelines can verify provenance.
+
+<KeyPoints>
+
+- `CGO_ENABLED=0` gives static binaries that cross-compile with just `GOOS`/`GOARCH`.
+- Stamp versions with `-ldflags -X` and read VCS info with `debug.ReadBuildInfo`; use `-trimpath` for reproducibility.
+- PGO with a production CPU profile in `default.pgo` gives free CPU savings.
+- Multi-stage builds onto distroless/static produce tiny, shell-less, non-root images; ko and GoReleaser are alternatives.
+- Load config from the environment, validate at startup and fail fast.
+- On SIGTERM: fail readiness, wait briefly, then `http.Server.Shutdown` within the grace period.
+- Go 1.25 respects container CPU limits; set `GOMEMLIMIT` below the memory limit.
+- CI: gofmt, vet, golangci-lint, `test -race`, govulncheck, then build.
+
+</KeyPoints>
+
+<Interview>
+<QA q="Why are Go binaries easy to deploy in containers?" level="easy">
+With cgo disabled, go build produces a single statically linked executable with no external runtime or libc dependency, so it runs on scratch or distroless images of a few megabytes, starts almost instantly, and cross-compiles for any OS and architecture by setting GOOS and GOARCH.
+</QA>
+<QA q="How do you implement graceful shutdown for a Go HTTP server in Kubernetes?" level="medium">
+Use signal.NotifyContext for SIGTERM. When it fires, mark readiness as failing, wait a few seconds for load balancers to stop routing, then call http.Server.Shutdown with a timeout shorter than the pod grace period so in-flight requests complete, and cancel background workers and close pools.
+</QA>
+<QA q="What problems do GOMAXPROCS and GOMEMLIMIT solve in containers?" level="medium">
+Older Go versions set GOMAXPROCS to the host's core count, ignoring CPU limits and causing CFS throttling; Go 1.25 reads cgroup limits (automaxprocs did this before). GOMEMLIMIT gives the GC a soft memory ceiling so it collects more aggressively as usage approaches the container limit, avoiding OOM kills.
+</QA>
+<QA q="How would you embed the git commit into a Go binary?" level="easy">
+Go embeds VCS revision, time and dirty state automatically when building in a git checkout, readable via debug.ReadBuildInfo. You can also set variables with -ldflags "-X main.version=..." from git describe in CI, and expose both on a version endpoint.
+</QA>
+<QA q="What is PGO and how do you use it in Go?" level="hard">
+Profile-guided optimization uses a CPU profile of representative production load to guide compiler decisions, mainly more aggressive inlining and devirtualization of hot calls. Place the pprof file as default.pgo in the main package directory and go build applies it automatically, typically saving a few to over ten percent CPU.
+</QA>
+</Interview>

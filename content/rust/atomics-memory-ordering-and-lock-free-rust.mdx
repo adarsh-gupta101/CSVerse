@@ -1,0 +1,345 @@
+---
+title: "Atomics, Memory Ordering and Lock-Free Rust"
+description: "Low-level concurrency in Rust: atomic types and their operations, why compilers and CPUs reorder memory accesses, the orderings Relaxed, Acquire, Release, AcqRel and SeqCst with happens-before, compare_exchange loops, building a spinlock and a once-cell, reference counting like Arc, the ABA problem and memory reclamation, false sharing, testing with loom and Miri, and when to reach for crossbeam, parking_lot or a Mutex instead."
+difficulty: advanced
+tags: [rust, atomics, concurrency, memory ordering, lock-free, loom]
+---
+
+`Mutex` and channels cover most concurrent Rust. Underneath them, and underneath `Arc`, `OnceLock` and every async runtime, sit **atomics**: single memory operations that threads can perform without tearing, plus **memory orderings** that say what other memory those operations synchronise. Atomics are how you build fast counters, flags, lock-free queues and your own synchronisation primitives. They are also the easiest place in Rust to write code that compiles, passes tests and is still wrong.
+
+This lesson assumes [Fearless Concurrency](/rust/fearless-concurrency) and [Smart Pointers](/rust/smart-pointers). Some examples use `unsafe`; see [Unsafe Rust and FFI](/rust/unsafe-rust-and-ffi).
+
+## Atomic types
+
+`std::sync::atomic` provides `AtomicBool`, `AtomicUsize`, `AtomicIsize`, `AtomicU8..AtomicU64`, `AtomicI8..AtomicI64` and `AtomicPtr<T>`. They all have interior mutability: operations take `&self`, so you can share them via `&` or `Arc` without a lock.
+
+```rust
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::thread;
+
+fn main() {
+    let hits = Arc::new(AtomicU64::new(0));
+    let handles: Vec<_> = (0..8)
+        .map(|_| {
+            let hits = Arc::clone(&hits);
+            thread::spawn(move || {
+                for _ in 0..100_000 {
+                    hits.fetch_add(1, Ordering::Relaxed);
+                }
+            })
+        })
+        .collect();
+    for h in handles { h.join().unwrap(); }
+    println!("{}", hits.load(Ordering::Relaxed));   // always 800000
+}
+```
+
+Static atomics need no `Arc` at all: `static REQUESTS: AtomicU64 = AtomicU64::new(0);`.
+
+| Operation | Meaning |
+|---|---|
+| `load(ord)` / `store(v, ord)` | read / write |
+| `swap(v, ord)` | write, return old |
+| `fetch_add`, `fetch_sub`, `fetch_and`, `fetch_or`, `fetch_xor`, `fetch_max`, `fetch_min` | read-modify-write, return old |
+| `compare_exchange(current, new, success, failure)` | write `new` only if value equals `current` |
+| `compare_exchange_weak(...)` | may fail spuriously; cheaper in loops on ARM |
+| `fetch_update(set, fetch, f)` | CAS loop applying a closure |
+| `get_mut()` / `into_inner()` | non-atomic access when you have exclusive ownership |
+
+## Why ordering exists
+
+Compilers and CPUs reorder memory operations for speed. Within one thread you can't tell, because the reordering preserves single-threaded behaviour. Across threads, you can:
+
+```rust
+static mut DATA: u64 = 0;
+static READY: AtomicBool = AtomicBool::new(false);
+
+// Thread A                         // Thread B
+// DATA = 42;                       // if READY.load(Relaxed) {
+// READY.store(true, Relaxed);      //     println!("{}", DATA);   // may print 0!
+                                    // }
+```
+
+With `Relaxed`, nothing stops the write to `DATA` becoming visible *after* the write to `READY`, or thread B reading `DATA` early. On x86 this specific case happens to work most of the time; on ARM (phones, Apple Silicon, Graviton servers) it fails. Memory orderings tell the compiler and CPU which reorderings are forbidden.
+
+## The orderings
+
+Rust uses the C++20 memory model.
+
+| Ordering | Guarantee | Typical use |
+|---|---|---|
+| `Relaxed` | the operation itself is atomic; no ordering with other memory | counters, statistics, IDs |
+| `Release` (stores) | all earlier writes in this thread become visible to a thread that `Acquire`-loads this value | publishing data, unlocking |
+| `Acquire` (loads) | later reads in this thread see everything published before the matching `Release` | consuming data, locking |
+| `AcqRel` | both, for read-modify-write ops | lock-free updates that read and publish |
+| `SeqCst` | Acquire/Release plus a single global order of all SeqCst operations | when reasoning needs a total order (rare) |
+
+The core concept is **happens-before**: if thread A does a `Release` store and thread B does an `Acquire` load that reads that value, then everything A did before the store happens-before everything B does after the load.
+
+<BoxDiagram width={900} height={230} nodes={[{id:"a1",label:"A: DATA = 42",x:200,y:60,w:200,tone:"blue"},{id:"a2",label:"A: READY.store(true, Release)",x:200,y:170,w:280,tone:"blue"},{id:"b1",label:"B: READY.load(Acquire) == true",x:680,y:60,w:300,tone:"green"},{id:"b2",label:"B: read DATA -> 42",x:680,y:170,w:220,tone:"green"}]} edges={[{from:"a1",to:"a2",label:"program order"},{from:"a2",to:"b1",label:"synchronizes-with"},{from:"b1",to:"b2",label:"program order"}]} />
+
+The fixed version, with safe Rust:
+
+```rust
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
+use std::thread;
+
+static DATA: AtomicU64 = AtomicU64::new(0);
+static READY: AtomicBool = AtomicBool::new(false);
+
+fn main() {
+    let producer = thread::spawn(|| {
+        DATA.store(42, Relaxed);            // ordinary-ish write
+        READY.store(true, Release);         // publish
+    });
+    let consumer = thread::spawn(|| {
+        while !READY.load(Acquire) {        // wait for publication
+            std::hint::spin_loop();
+        }
+        assert_eq!(DATA.load(Relaxed), 42); // guaranteed
+    });
+    producer.join().unwrap();
+    consumer.join().unwrap();
+}
+```
+
+<Callout type="tip" title="A practical rule">
+Use `Relaxed` for independent counters. Use `Release` on the store that publishes data and `Acquire` on the load that consumes it. Use `AcqRel` for read-modify-write operations that do both. Reach for `SeqCst` only when you can explain why a total order is needed, and don't use it as a "safe default" that hides missing reasoning. Document every non-Relaxed ordering with a comment saying what it pairs with.
+</Callout>
+
+## Compare-and-swap loops
+
+Atomic read-modify-write beyond the built-in `fetch_*` operations uses CAS:
+
+```rust
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Record the maximum latency seen (fetch_max exists, but this shows the pattern).
+fn record_max(max: &AtomicU64, sample: u64) {
+    let mut current = max.load(Ordering::Relaxed);
+    while sample > current {
+        match max.compare_exchange_weak(current, sample, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(actual) => current = actual,   // someone else changed it; retry with fresh value
+        }
+    }
+}
+
+/// Bounded increment: never exceed a limit (e.g. concurrent connection count).
+fn try_acquire(count: &AtomicU64, limit: u64) -> bool {
+    count
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| (c < limit).then_some(c + 1))
+        .is_ok()
+}
+```
+
+Use `compare_exchange_weak` inside loops (spurious failures just retry) and `compare_exchange` for single attempts.
+
+## Building a spinlock
+
+A spinlock shows Acquire/Release in their natural habitat:
+
+```rust
+use std::cell::UnsafeCell;
+use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+pub struct SpinLock<T> {
+    locked: AtomicBool,
+    value: UnsafeCell<T>,
+}
+
+unsafe impl<T: Send> Sync for SpinLock<T> {}   // we provide exclusive access ourselves
+
+impl<T> SpinLock<T> {
+    pub const fn new(value: T) -> Self {
+        Self { locked: AtomicBool::new(false), value: UnsafeCell::new(value) }
+    }
+
+    pub fn lock(&self) -> Guard<'_, T> {
+        while self
+            .locked
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            while self.locked.load(Ordering::Relaxed) {   // spin on a read: less cache traffic
+                std::hint::spin_loop();
+            }
+        }
+        Guard { lock: self }
+    }
+}
+
+pub struct Guard<'a, T> { lock: &'a SpinLock<T> }
+
+impl<T> Deref for Guard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T { unsafe { &*self.lock.value.get() } }      // safe: we hold the lock
+}
+impl<T> DerefMut for Guard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T { unsafe { &mut *self.lock.value.get() } }
+}
+impl<T> Drop for Guard<'_, T> {
+    fn drop(&mut self) { self.lock.locked.store(false, Ordering::Release); }   // publish our writes
+}
+```
+
+Acquire on lock pairs with Release on unlock, so everything written inside one critical section is visible inside the next. The guard plus lifetimes means safe callers can't touch the data without holding the lock.
+
+Don't use spinlocks in normal application code: a thread descheduled while holding one makes everyone else burn CPU. `std::sync::Mutex` (futex-based on Linux, very fast uncontended) or `parking_lot::Mutex` are better almost always. Spinlocks fit kernels, embedded code with interrupts disabled, and extremely short critical sections.
+
+## How Arc counts references
+
+```rust
+// Simplified from std's Arc
+fn clone(&self) -> Self {
+    self.inner().strong.fetch_add(1, Relaxed);   // just a count: no data is published
+    Self { ptr: self.ptr }
+}
+
+fn drop(&mut self) {
+    if self.inner().strong.fetch_sub(1, Release) != 1 {
+        return;
+    }
+    std::sync::atomic::fence(Acquire);           // see all other threads' uses before freeing
+    unsafe { drop_slow(self) }
+}
+```
+
+Incrementing can be `Relaxed` because a thread can only clone an `Arc` it already holds. Decrementing uses `Release` so each thread's use of the data happens-before the final decrement, and the last thread uses an `Acquire` fence before destroying the value. Fences (`std::sync::atomic::fence`) apply an ordering without an atomic access of their own.
+
+## Lazy initialisation
+
+`std::sync::OnceLock` and `LazyLock` (stable since 1.80) cover one-time initialisation correctly:
+
+```rust
+use std::sync::LazyLock;
+use std::collections::HashMap;
+
+static COUNTRY_NAMES: LazyLock<HashMap<&'static str, &'static str>> = LazyLock::new(|| {
+    HashMap::from([("DE", "Germany"), ("FR", "France"), ("JP", "Japan")])
+});
+```
+
+Internally they use Acquire loads on the fast path and Release stores when initialised, so readers always see a fully constructed value.
+
+## Lock-free data structures and their traps
+
+A lock-free stack (Treiber stack) pushes by CAS-ing the head pointer. Popping is where trouble starts:
+
+1. **Memory reclamation**: thread A reads `head`, thread B pops and frees that node, thread A then dereferences freed memory. Garbage-collected languages don't have this problem; Rust does. Solutions: epoch-based reclamation (`crossbeam-epoch`), hazard pointers (`haphazard`), or reference counting.
+2. **ABA**: A reads head = X, gets preempted; B pops X, pops Y, pushes X back. A's CAS from X succeeds even though the stack changed, corrupting it. Tagged pointers (a version counter beside the pointer) or reclamation schemes prevent it.
+
+This is why you should use well-tested crates rather than writing your own:
+
+| Need | Crate |
+|---|---|
+| MPMC channels, deques, epoch reclamation | `crossbeam` |
+| Faster, smaller Mutex/RwLock | `parking_lot` |
+| Concurrent hash map | `dashmap`, `papaya`, `scc` |
+| Atomic `Arc` swapping (config hot reload) | `arc-swap` |
+| Lock-free bounded queue | `crossbeam::queue::ArrayQueue` |
+| Atomic floats and wider types | `atomic_float`, `portable-atomic` |
+
+```rust
+use arc_swap::ArcSwap;
+use std::sync::Arc;
+
+static CONFIG: std::sync::LazyLock<ArcSwap<Config>> =
+    std::sync::LazyLock::new(|| ArcSwap::from_pointee(Config::default()));
+
+fn handle_request() {
+    let cfg = CONFIG.load();          // wait-free read, no lock
+    if cfg.feature_x { /* ... */ }
+}
+
+fn reload(new: Config) { CONFIG.store(Arc::new(new)); }
+# #[derive(Default)] struct Config { feature_x: bool }
+```
+
+## False sharing
+
+CPUs move memory in 64-byte cache lines. Two atomics updated by different threads that sit on the same line force the line to bounce between cores, making "independent" counters slow.
+
+```rust
+use crossbeam_utils::CachePadded;
+use std::sync::atomic::AtomicU64;
+
+struct PerCoreStats {
+    counters: Vec<CachePadded<AtomicU64>>,   // each on its own cache line (128 bytes on some CPUs)
+}
+```
+
+Sharded counters (one per thread, summed on read) avoid contention entirely for write-heavy metrics.
+
+## Testing concurrent code
+
+Normal tests explore a tiny fraction of thread interleavings, and x86 hides many ordering bugs.
+
+- **loom** runs your test under every possible interleaving (within bounds) and models weak memory orderings. Swap `std::sync` for `loom::sync` under `#[cfg(loom)]`:
+
+```rust
+#[cfg(loom)]
+use loom::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(not(loom))]
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+#[cfg(loom)]
+#[test]
+fn publish_is_visible() {
+    loom::model(|| {
+        let data = loom::sync::Arc::new(AtomicU64::new(0));
+        let ready = loom::sync::Arc::new(AtomicBool::new(false));
+        let (d, r) = (data.clone(), ready.clone());
+        let t = loom::thread::spawn(move || { d.store(42, Ordering::Relaxed); r.store(true, Ordering::Release); });
+        if ready.load(Ordering::Acquire) { assert_eq!(data.load(Ordering::Relaxed), 42); }
+        t.join().unwrap();
+    });
+}
+```
+
+Run with `RUSTFLAGS="--cfg loom" cargo test --release`. Change `Release` to `Relaxed` and loom finds the bug.
+
+- **Miri** (`cargo +nightly miri test`) detects data races and undefined behaviour in unsafe code.
+- **ThreadSanitizer** (`-Zsanitizer=thread` on nightly) catches races in larger programs.
+- Run CI on ARM (e.g. `aarch64` runners) as well as x86.
+
+## When to use what
+
+<Steps>
+1. Default to `Mutex`/`RwLock` (std or parking_lot) and channels; they're fast and hard to misuse.
+2. Use atomics with `Relaxed` for counters, gauges, IDs and flags that don't guard other data.
+3. Use `Release`/`Acquire` pairs when an atomic publishes other data; comment what pairs with what.
+4. Use `OnceLock`/`LazyLock` for one-time init and `arc-swap` for read-mostly shared config.
+5. Use crossbeam, dashmap and friends for lock-free structures; don't hand-roll them.
+6. Verify custom synchronisation with loom and Miri, and test on weakly ordered hardware.
+</Steps>
+
+<KeyPoints>
+- Atomics provide tear-free operations through `&self`; they are the base of `Arc`, locks and runtimes.
+- Compilers and CPUs reorder memory; orderings forbid specific reorderings across threads.
+- `Relaxed` for independent counters; `Release` store plus `Acquire` load create happens-before; `AcqRel` for RMW; `SeqCst` for a global order.
+- CAS loops (`compare_exchange_weak`, `fetch_update`) implement arbitrary atomic updates.
+- Lock-free structures face memory reclamation and ABA; use crossbeam, arc-swap and dashmap.
+- Pad hot atomics to avoid false sharing; shard write-heavy counters.
+- Test with loom and Miri, and on ARM, because x86 hides ordering bugs.
+</KeyPoints>
+
+<Interview>
+<QA q="What does Ordering::Relaxed guarantee?" level="easy">
+Only that the operation itself is atomic and that all threads agree on a single modification order for that one variable. It provides no ordering for other memory, so it suits counters and statistics but not flags that publish data.
+</QA>
+<QA q="Explain Acquire and Release." level="medium">
+A Release store makes all of the thread's prior writes visible to any thread that performs an Acquire load reading that stored value. This creates a happens-before relationship: writes before the release are guaranteed visible after the acquire. It is how locks and publication flags work.
+</QA>
+<QA q="Why does Arc::clone use Relaxed but drop uses Release and an Acquire fence?" level="hard">
+Cloning just increments a count from a thread that already owns a reference, so no data needs publishing. On drop, each decrement must be ordered after that thread's uses of the data (Release), and the thread that brings the count to zero needs an Acquire fence so it observes all those uses before freeing the allocation.
+</QA>
+<QA q="What is the ABA problem?" level="hard">
+In a CAS-based structure, a thread reads value A, another thread changes it to B and back to A (e.g. pops and re-pushes a node), and the first thread's CAS succeeds because it sees A, even though the structure changed. It causes corruption in lock-free stacks and queues; tagged pointers or safe memory reclamation prevent it.
+</QA>
+<QA q="How would you test custom lock-free code in Rust?" level="medium">
+Use loom to exhaustively explore thread interleavings and weak memory behaviour in small models, Miri to detect data races and undefined behaviour in unsafe code, ThreadSanitizer for larger programs, and run tests on weakly ordered architectures like ARM, since x86's strong ordering hides bugs.
+</QA>
+</Interview>

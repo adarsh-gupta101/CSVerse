@@ -1,0 +1,415 @@
+---
+title: "Server-Sent Events and Streaming Responses in Node.js"
+description: "Stream data from Node.js servers: chunked HTTP responses, the Server-Sent Events protocol and EventSource, reconnection with Last-Event-ID, heartbeats and proxy buffering, fan-out with Redis pub/sub, streaming LLM tokens, NDJSON and streaming large query results with backpressure, compression pitfalls, Fetch-based stream consumption, and when to choose SSE vs WebSockets vs polling."
+difficulty: intermediate
+tags: [nodejs, sse, streaming, eventsource, real-time, llm, http]
+---
+
+Most HTTP endpoints compute a result and send it all at once. But many features need data to flow **as it happens**: a ChatGPT-style answer appearing token by token, a deploy log scrolling live, a dashboard updating when an order arrives, a CSV export of 5 million rows that should start downloading immediately instead of after 40 seconds of buffering.
+
+Node.js is excellent at this because responses are streams and the event loop handles thousands of open connections cheaply. This lesson covers **Server-Sent Events** (SSE), the simplest way to push events to browsers, and general **streaming responses** (NDJSON, CSV, LLM output), with the production details that trip people up: proxies that buffer, reconnection, backpressure and scaling across instances. See [WebSockets, queues and microservices](/nodejs/nodejs-realtime-queues-and-microservices) for the bidirectional alternative.
+
+## How streaming works over HTTP
+
+An HTTP/1.1 response without `Content-Length` uses **chunked transfer encoding**: the server sends pieces as they're ready and a zero-length chunk to finish. In Node, every `res.write()` sends a chunk; `res.end()` finishes.
+
+```js title="chunks.mjs"
+import http from "node:http";
+
+http.createServer(async (req, res) => {
+  res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
+  for (let i = 1; i <= 5; i++) {
+    res.write(`step ${i} done\n`);
+    await new Promise(r => setTimeout(r, 1000));
+  }
+  res.end("all done\n");
+}).listen(3000);
+```
+
+`curl -N localhost:3000` (`-N` disables curl's buffering) prints one line per second. HTTP/2 and HTTP/3 stream natively with DATA frames; the Node API is the same.
+
+## Server-Sent Events
+
+SSE is a tiny text protocol on top of a streaming response, standardised in HTML, with a built-in browser client, **EventSource**, that reconnects automatically.
+
+### The wire format
+
+```
+Content-Type: text/event-stream
+
+retry: 5000
+
+id: 41
+event: order.created
+data: {"id":"o_9f2","total":49.5}
+
+: this is a comment, used as a heartbeat
+
+data: a message can span
+data: multiple data lines
+
+```
+
+| Field | Meaning |
+| --- | --- |
+| `data:` | Payload; multiple lines are joined with `\n` |
+| `event:` | Event type (default `message`) |
+| `id:` | Event id; the browser sends it back as `Last-Event-ID` on reconnect |
+| `retry:` | Reconnection delay in ms |
+| `: ...` | Comment, ignored by clients |
+
+Each event ends with a **blank line**.
+
+### A basic SSE endpoint
+
+```ts title="src/sse.ts"
+import express from "express";
+const app = express();
+
+app.get("/events", (req, res) => {
+  res.writeHead(200, {
+    "Content-Type": "text/event-stream",
+    "Cache-Control": "no-cache, no-transform",
+    Connection: "keep-alive",
+    "X-Accel-Buffering": "no",           // tell nginx not to buffer
+  });
+  res.flushHeaders();
+  res.write("retry: 3000\n\n");
+
+  let n = 0;
+  const timer = setInterval(() => {
+    n++;
+    res.write(`id: ${n}\nevent: tick\ndata: ${JSON.stringify({ n, at: new Date().toISOString() })}\n\n`);
+  }, 1000);
+
+  req.on("close", () => clearInterval(timer));   // client went away: stop work, avoid leaks
+});
+
+app.listen(3000);
+```
+
+### The browser side
+
+```js
+const es = new EventSource("/events", { withCredentials: true });
+es.addEventListener("tick", e => {
+  const { n } = JSON.parse(e.data);
+  document.querySelector("#count").textContent = n;
+});
+es.onopen = () => console.log("connected");
+es.onerror = () => console.log("disconnected; browser will retry");
+// es.close() to stop for good
+```
+
+EventSource limitations: GET only, no custom headers (so auth is by cookie or query-string token), and text only. When you need headers or POST (common for LLM chat), consume the stream with `fetch` instead (shown later).
+
+## A reusable SSE helper
+
+```ts title="src/lib/sse.ts"
+import type { Request, Response } from "express";
+
+export interface SSEStream {
+  send(event: string, data: unknown, id?: string | number): boolean;
+  comment(text: string): void;
+  close(): void;
+  readonly closed: boolean;
+  signal: AbortSignal;
+}
+
+export function openSSE(req: Request, res: Response, opts: { heartbeatMs?: number } = {}): SSEStream {
+  res.writeHead(200, {
+    "Content-Type": "text/event-stream; charset=utf-8",
+    "Cache-Control": "no-cache, no-transform",
+    Connection: "keep-alive",
+    "X-Accel-Buffering": "no",
+  });
+  res.flushHeaders();
+  req.socket.setNoDelay(true);
+  req.socket.setTimeout(0);                       // don't let idle timeouts kill the stream
+
+  const ac = new AbortController();
+  let closed = false;
+  const hb = setInterval(() => res.write(": hb\n\n"), opts.heartbeatMs ?? 20_000);
+  const cleanup = () => { if (closed) return; closed = true; clearInterval(hb); ac.abort(); };
+  req.on("close", cleanup);
+
+  return {
+    send(event, data, id) {
+      if (closed) return false;
+      const payload = typeof data === "string" ? data : JSON.stringify(data);
+      let frame = "";
+      if (id !== undefined) frame += `id: ${id}\n`;
+      frame += `event: ${event}\n`;
+      for (const line of payload.split("\n")) frame += `data: ${line}\n`;   // newlines must be split
+      return res.write(frame + "\n");             // false => kernel buffer full (slow client)
+    },
+    comment(text) { if (!closed) res.write(`: ${text}\n\n`); },
+    close() { cleanup(); res.end(); },
+    get closed() { return closed; },
+    signal: ac.signal,
+  };
+}
+```
+
+The `signal` lets you cancel upstream work (DB queries, LLM calls) when the user closes the tab, which saves real money with paid APIs.
+
+## Heartbeats and proxies
+
+The biggest SSE pitfall in production: it works on localhost, then events arrive in bursts or the connection drops every 60 seconds once deployed. Causes:
+
+| Problem | Fix |
+| --- | --- |
+| Reverse proxy buffers responses (nginx default) | `X-Accel-Buffering: no` header, or `proxy_buffering off;` for the location |
+| Compression middleware buffers to compress | Exclude `text/event-stream` from `compression()`, or flush after each write |
+| Idle timeout on LB (AWS ALB 60 s, nginx `proxy_read_timeout` 60 s, Cloudflare 100 s) | Send a comment heartbeat every 15-30 s; raise timeouts |
+| Node server timeouts | `server.requestTimeout = 0` for SSE routes, or socket `setTimeout(0)` |
+| Browser limit of 6 connections per domain on HTTP/1.1 | Serve over HTTP/2 (multiplexed) or share one stream across tabs (BroadcastChannel / SharedWorker) |
+
+```nginx
+location /events {
+    proxy_pass http://app;
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+    proxy_buffering off;
+    proxy_read_timeout 1h;
+}
+```
+
+## Reconnection and missed events
+
+When the connection drops, EventSource reconnects after `retry` ms and sends the last received `id` in the `Last-Event-ID` header. If your events have monotonically increasing ids and you keep a short history, you can replay what the client missed:
+
+```ts title="src/routes/orders-stream.ts"
+app.get("/orders/stream", requireAuth, async (req, res) => {
+  const stream = openSSE(req, res);
+  const tenant = req.user.tenantId;
+  const lastId = req.get("Last-Event-ID") ?? (req.query.lastEventId as string | undefined);
+
+  if (lastId) {
+    // Redis Stream keeps recent events; XRANGE with an exclusive start replays the gap
+    const missed = await redis.xrange(`events:${tenant}`, `(${lastId}`, "+", "COUNT", 1000);
+    for (const [id, fields] of missed) stream.send(fields[1], fields[3], id);
+  }
+
+  const unsubscribe = bus.subscribe(tenant, (id, type, data) => stream.send(type, data, id));
+  stream.signal.addEventListener("abort", unsubscribe);
+});
+```
+
+If the gap is too old to replay, send an event telling the client to refetch full state (`event: resync`).
+
+## Scaling across instances
+
+Each SSE connection lives on one Node process. When an order is created on instance A, a client connected to instance B must still get the event. Use pub/sub:
+
+<BoxDiagram width={900} height={240} nodes={[{id:"w",label:"API instance A",sub:"POST /orders",x:130,y:70,w:180,tone:"blue"},{id:"r",label:"Redis",sub:"pub/sub or Streams",x:420,y:120,w:160,tone:"amber",shape:"db"},{id:"b",label:"API instance B",sub:"SSE connections",x:700,y:60,w:180,tone:"green"},{id:"c",label:"API instance C",sub:"SSE connections",x:700,y:180,w:180,tone:"green"}]} edges={[{from:"w",to:"r",label:"XADD / PUBLISH"},{from:"r",to:"b"},{from:"r",to:"c"}]} />
+
+```ts title="src/lib/bus.ts"
+import { Redis } from "ioredis";
+type Handler = (id: string, type: string, data: string) => void;
+
+const pub = new Redis(process.env.REDIS_URL!);
+const sub = new Redis(process.env.REDIS_URL!);
+const handlers = new Map<string, Set<Handler>>();
+
+sub.on("message", (channel, msg) => {
+  const { id, type, data } = JSON.parse(msg);
+  for (const h of handlers.get(channel) ?? []) h(id, type, data);
+});
+
+export const bus = {
+  async publish(tenant: string, type: string, data: unknown) {
+    const payload = JSON.stringify(data);
+    const id = await pub.xadd(`events:${tenant}`, "MAXLEN", "~", "10000", "*", "type", type, "data", payload);
+    await pub.publish(`t:${tenant}`, JSON.stringify({ id, type, data: payload }));
+  },
+  subscribe(tenant: string, h: Handler) {
+    const ch = `t:${tenant}`;
+    if (!handlers.has(ch)) { handlers.set(ch, new Set()); sub.subscribe(ch); }
+    handlers.get(ch)!.add(h);
+    return () => {
+      const set = handlers.get(ch)!; set.delete(h);
+      if (set.size === 0) { handlers.delete(ch); sub.unsubscribe(ch); }
+    };
+  },
+};
+```
+
+One Redis subscription per channel per process (not per connection) keeps Redis load low. A single Node process can typically hold tens of thousands of idle SSE connections; the limits are file descriptors (`ulimit -n`) and memory per socket. During deploys, connections drop and reconnect; spread reconnection with jittered `retry` values to avoid a thundering herd (see [graceful shutdown](/nodejs/nodejs-clustering-scaling-and-graceful-shutdown)).
+
+## Streaming LLM output
+
+The most common SSE use today: stream tokens from a model to the browser as they are generated, so users see a response in 300 ms rather than waiting 15 seconds.
+
+```ts title="src/routes/chat.ts"
+app.post("/api/chat", requireAuth, express.json(), async (req, res) => {
+  const stream = openSSE(req, res);
+  try {
+    const upstream = await fetch(process.env.LLM_URL!, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${process.env.LLM_KEY}` },
+      body: JSON.stringify({ messages: req.body.messages, stream: true }),
+      signal: stream.signal,                         // user closes tab => cancel the paid request
+    });
+    if (!upstream.ok || !upstream.body) throw new Error(`upstream ${upstream.status}`);
+
+    const decoder = new TextDecoderStream();
+    let buffer = "";
+    for await (const chunk of upstream.body.pipeThrough(decoder)) {
+      buffer += chunk;
+      let idx;
+      while ((idx = buffer.indexOf("\n\n")) >= 0) {  // upstream also speaks SSE
+        const frame = buffer.slice(0, idx); buffer = buffer.slice(idx + 2);
+        const data = frame.split("\n").filter(l => l.startsWith("data:")).map(l => l.slice(5).trim()).join("\n");
+        if (!data || data === "[DONE]") continue;
+        const token = JSON.parse(data).delta ?? "";
+        if (token) stream.send("token", { t: token });
+      }
+    }
+    stream.send("done", {});
+  } catch (err: any) {
+    if (err.name !== "AbortError") stream.send("error", { message: "generation failed" });
+  } finally {
+    stream.close();
+  }
+});
+```
+
+### Consuming with fetch in the browser
+
+Because this endpoint is a POST with a JSON body, use `fetch` and parse the stream yourself (or a small library like `eventsource-parser`):
+
+```js
+async function chat(messages, onToken) {
+  const res = await fetch("/api/chat", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ messages }),
+  });
+  const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+  let buf = "";
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buf += value;
+    let i;
+    while ((i = buf.indexOf("\n\n")) >= 0) {
+      const frame = buf.slice(0, i); buf = buf.slice(i + 2);
+      const event = /^event: (.*)$/m.exec(frame)?.[1] ?? "message";
+      const data = frame.split("\n").filter(l => l.startsWith("data: ")).map(l => l.slice(6)).join("\n");
+      if (event === "token") onToken(JSON.parse(data).t);
+    }
+  }
+}
+```
+
+Note the parser handles frames split across network chunks, a classic bug when people assume one chunk equals one event.
+
+## Streaming large results: NDJSON and CSV
+
+For bulk data, stream records as **NDJSON** (one JSON object per line) or CSV directly from a database cursor, with backpressure so a slow client does not make your process buffer gigabytes:
+
+```ts title="src/routes/export.ts"
+import { pipeline } from "node:stream/promises";
+import { Transform } from "node:stream";
+import QueryStream from "pg-query-stream";
+
+app.get("/api/orders/export.ndjson", requireAuth, async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const rows = client.query(new QueryStream(
+      "SELECT id, customer_id, total, created_at FROM orders WHERE tenant_id = $1 ORDER BY id",
+      [req.user.tenantId], { batchSize: 1000 }));
+    res.setHeader("Content-Type", "application/x-ndjson");
+    res.setHeader("Content-Disposition", 'attachment; filename="orders.ndjson"');
+    const toLine = new Transform({
+      objectMode: true,
+      transform(row, _e, cb) { cb(null, JSON.stringify(row) + "\n"); },
+    });
+    await pipeline(rows, toLine, res);   // pauses the DB cursor when the client is slow
+  } catch (err) {
+    if (!res.headersSent) res.status(500).json({ error: "export failed" });
+    else res.destroy(err as Error);       // mid-stream: abort so the client sees a broken download
+  } finally {
+    client.release();
+  }
+});
+```
+
+`pipeline` respects **backpressure**: when `res.write()` returns false because the socket buffer is full, the stream pauses the query cursor. Without it, memory grows unbounded with slow clients. See [async, streams and performance](/nodejs/nodejs-async-streams-and-performance).
+
+### Errors mid-stream
+
+Once headers are sent with `200`, you cannot change the status code. Options: destroy the connection (client sees a truncated response), send a final error record (`{"error": "..."}` line or `event: error`), or include a trailer/checksum. Design clients to detect incomplete streams.
+
+## Compression
+
+Compression middleware buffers output to compress efficiently, which defeats streaming. Either skip it for streaming routes:
+
+```ts
+import compression from "compression";
+app.use(compression({
+  filter: (req, res) => res.getHeader("Content-Type")?.toString().includes("text/event-stream")
+    ? false : compression.filter(req, res),
+}));
+```
+
+or call `res.flush()` (added by the compression middleware) after each event. For large NDJSON downloads, compression is very worthwhile; for SSE with small events, usually not.
+
+## SSE vs WebSockets vs polling
+
+| | Polling | Long polling | SSE | WebSockets |
+| --- | --- | --- | --- | --- |
+| Direction | Client pulls | Client pulls, server holds | Server -> client | Both ways |
+| Protocol | Plain HTTP | Plain HTTP | Plain HTTP | Upgrade to WS protocol |
+| Reconnect / resume | N/A | Manual | Built in (`Last-Event-ID`) | Manual |
+| Proxies, CDNs, auth | Easy | Easy | Easy (cookies, HTTP/2) | Needs upgrade support |
+| Binary | Yes | Yes | No (text) | Yes |
+| Best for | Infrequent updates | Legacy | Notifications, feeds, LLM streaming, progress | Chat, games, collaborative editing |
+
+If the client only needs to *receive* updates, SSE is usually the simpler, more robust choice. Client-to-server messages can go over normal POST requests.
+
+## Testing
+
+```ts title="test/sse.test.ts"
+import { test } from "node:test";
+import assert from "node:assert/strict";
+
+test("streams tick events", async () => {
+  const res = await fetch("http://localhost:3000/events");
+  assert.equal(res.headers.get("content-type"), "text/event-stream");
+  const reader = res.body!.pipeThrough(new TextDecoderStream()).getReader();
+  let text = "";
+  while (!text.includes("event: tick")) text += (await reader.read()).value;
+  assert.match(text, /data: \{"n":1/);
+  await reader.cancel();     // closing must trigger server cleanup: assert timers cleared via metrics
+});
+```
+
+Test reconnection by sending `Last-Event-ID`, test cleanup by checking connection-count gauges after clients disconnect, and load-test with many idle connections (k6 or autocannon) to find descriptor and memory limits.
+
+<KeyPoints>
+- Node responses are streams: res.write sends chunks immediately, enabling progressive output with chunked encoding or HTTP/2 frames.
+- SSE is a simple text/event-stream protocol with event, data, id and retry fields; EventSource reconnects automatically and sends Last-Event-ID for replay.
+- In production, disable proxy buffering and compression for streams, send heartbeats under idle timeouts, and clean up on req close.
+- Fan out events across instances with Redis pub/sub or Streams; keep short history for replay and jitter reconnects.
+- Stream LLM tokens and large exports with cancellation via AbortSignal and backpressure via pipeline; choose SSE for server-to-client updates and WebSockets for bidirectional traffic.
+</KeyPoints>
+
+<Interview>
+<QA q="How does SSE handle reconnection?" level="easy">
+EventSource automatically reconnects after the retry interval and sends the last received event id in the Last-Event-ID header, allowing the server to replay missed events.
+</QA>
+<QA q="Your SSE endpoint works locally but events arrive in bursts in production. Why?" level="medium">
+Something between server and client is buffering: typically nginx proxy buffering or compression middleware. Disable buffering with X-Accel-Buffering: no or proxy_buffering off, exclude event streams from compression, and ensure heartbeats keep connections alive.
+</QA>
+<QA q="How do you deliver an event to SSE clients connected to different server instances?" level="medium">
+Publish events to a shared broker such as Redis pub/sub or Streams; each instance subscribes once per channel and forwards messages to its local connections. Storing recent events in a stream also allows replay on reconnect.
+</QA>
+<QA q="Why is backpressure important when streaming a large export?" level="medium">
+If the client reads slowly and the server keeps writing, data accumulates in memory. Using stream.pipeline lets res.write's false return pause the database cursor until the socket drains, keeping memory bounded.
+</QA>
+<QA q="When would you choose WebSockets over SSE?" level="hard">
+When you need frequent low-latency messages in both directions or binary data, such as chat, multiplayer games or collaborative editing. For server-to-client updates like notifications, progress and LLM token streaming, SSE is simpler, works with standard HTTP infrastructure and has built-in resume.
+</QA>
+</Interview>

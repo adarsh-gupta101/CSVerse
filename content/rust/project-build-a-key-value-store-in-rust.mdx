@@ -1,0 +1,716 @@
+---
+title: "Project: Build a Key-Value Store in Rust"
+description: "A hands-on project building a persistent, networked key-value database in Rust: an append-only log with a Bitcask-style in-memory index, binary record format with CRC checksums, crash recovery, compaction, a thread-safe engine with RwLock, a TCP server with Tokio and a line-based protocol, a client CLI, benchmarks, tests including crash simulation, and the path toward LSM trees and replication."
+difficulty: advanced
+tags: [rust, project, databases, storage engine, tokio, systems programming]
+---
+
+The best way to consolidate Rust is to build something with real constraints: files that can be corrupted, concurrent clients, bytes on a socket, and performance that matters. In this project you'll build **kvs**, a persistent key-value store in the style of Bitcask (the storage engine behind Riak): writes are appended to a log file, an in-memory hash map points to each key's latest value on disk, and a compaction step reclaims space. Then you'll put a Tokio TCP server in front of it.
+
+You'll use ownership, traits, error handling, file I/O, `Arc`/`RwLock`, async networking and testing. Prerequisites: [Error Handling in Rust](/rust/error-handling-in-rust), [Fearless Concurrency](/rust/fearless-concurrency), [Tokio in Practice](/rust/tokio-in-practice). The CLI side mirrors [Project: Build a CLI Tool in Rust](/rust/project-build-a-cli-tool-in-rust).
+
+## Architecture
+
+<BoxDiagram width={900} height={260} nodes={[{id:"cli",label:"kvs-client",sub:"CLI",x:110,y:130,w:150,tone:"blue"},{id:"srv",label:"TCP server",sub:"Tokio, protocol",x:330,y:130,w:170,tone:"violet"},{id:"eng",label:"KvStore engine",sub:"Arc + RwLock",x:560,y:130,w:180,tone:"green"},{id:"idx",label:"Index",sub:"HashMap key -> (offset, len)",x:780,y:60,w:220,tone:"amber"},{id:"log",label:"Log file",sub:"append-only records",x:780,y:200,w:200,tone:"slate",shape:"db"}]} edges={[{from:"cli",to:"srv",label:"GET/SET/DEL"},{from:"srv",to:"eng"},{from:"eng",to:"idx"},{from:"eng",to:"log",label:"append / read at"}]} />
+
+Why this design?
+
+- **Appends are fast**: sequential writes are the fastest thing a disk does, and nothing is overwritten in place, which simplifies crash safety.
+- **Reads are one seek**: the index gives the exact offset of the latest value.
+- **The trade-off**: all keys must fit in memory, and old values accumulate until compaction.
+
+## Project layout
+
+```
+kvs/
+  Cargo.toml
+  src/
+    lib.rs          # pub mod engine, error, protocol
+    error.rs
+    record.rs       # on-disk format
+    engine.rs       # KvStore
+    protocol.rs     # request/response encoding
+    bin/
+      kvs-server.rs
+      kvs-client.rs
+  tests/
+    engine.rs
+  benches/
+    engine.rs
+```
+
+```toml title="Cargo.toml"
+[package]
+name = "kvs"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+thiserror = "2"
+crc32fast = "1"
+tokio = { version = "1", features = ["full"] }
+clap = { version = "4", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = "0.3"
+
+[dev-dependencies]
+tempfile = "3"
+criterion = "0.5"
+rand = "0.8"
+
+[[bench]]
+name = "engine"
+harness = false
+```
+
+## Errors
+
+```rust title="src/error.rs"
+use std::io;
+
+#[derive(Debug, thiserror::Error)]
+pub enum KvError {
+    #[error("I/O error: {0}")]
+    Io(#[from] io::Error),
+    #[error("corrupt record at offset {offset}: {reason}")]
+    Corrupt { offset: u64, reason: &'static str },
+    #[error("key too large ({0} bytes)")]
+    KeyTooLarge(usize),
+    #[error("value too large ({0} bytes)")]
+    ValueTooLarge(usize),
+}
+
+pub type Result<T> = std::result::Result<T, KvError>;
+```
+
+## The record format
+
+Each record on disk:
+
+```
++----------+-----------+-------------+------+-----------+-------------+
+| crc: u32 | kind: u8  | key_len:u32 | val_len: u32     | key | value |
++----------+-----------+-------------+------------------+-----+-------+
+```
+
+- `crc` covers everything after it, detecting torn writes and bit rot.
+- `kind` is `0` for a set and `1` for a delete (a **tombstone**; the log can't erase, so deletes are records too).
+- Lengths are little-endian `u32`.
+
+```rust title="src/record.rs"
+use crate::error::{KvError, Result};
+use std::io::{Read, Write};
+
+pub const HEADER_LEN: usize = 4 + 1 + 4 + 4;
+pub const MAX_KEY: usize = 64 * 1024;
+pub const MAX_VALUE: usize = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind { Set = 0, Delete = 1 }
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Record {
+    pub kind: Kind,
+    pub key: Vec<u8>,
+    pub value: Vec<u8>,
+}
+
+impl Record {
+    pub fn encoded_len(&self) -> usize { HEADER_LEN + self.key.len() + self.value.len() }
+
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        let start = out.len();
+        out.extend_from_slice(&[0; 4]);                         // crc placeholder
+        out.push(self.kind as u8);
+        out.extend_from_slice(&(self.key.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(self.value.len() as u32).to_le_bytes());
+        out.extend_from_slice(&self.key);
+        out.extend_from_slice(&self.value);
+        let crc = crc32fast::hash(&out[start + 4..]);
+        out[start..start + 4].copy_from_slice(&crc.to_le_bytes());
+    }
+
+    /// Reads one record. Ok(None) means clean end of file.
+    pub fn decode<R: Read>(r: &mut R, offset: u64) -> Result<Option<Record>> {
+        let mut header = [0u8; HEADER_LEN];
+        match read_full(r, &mut header)? {
+            0 => return Ok(None),
+            n if n < HEADER_LEN => return Err(KvError::Corrupt { offset, reason: "truncated header" }),
+            _ => {}
+        }
+        let crc = u32::from_le_bytes(header[0..4].try_into().unwrap());
+        let kind = match header[4] {
+            0 => Kind::Set,
+            1 => Kind::Delete,
+            _ => return Err(KvError::Corrupt { offset, reason: "bad kind" }),
+        };
+        let key_len = u32::from_le_bytes(header[5..9].try_into().unwrap()) as usize;
+        let val_len = u32::from_le_bytes(header[9..13].try_into().unwrap()) as usize;
+        if key_len > MAX_KEY || val_len > MAX_VALUE {
+            return Err(KvError::Corrupt { offset, reason: "length out of range" });
+        }
+        let mut body = vec![0u8; key_len + val_len];
+        if read_full(r, &mut body)? < body.len() {
+            return Err(KvError::Corrupt { offset, reason: "truncated body" });
+        }
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(&header[4..]);
+        hasher.update(&body);
+        if hasher.finalize() != crc {
+            return Err(KvError::Corrupt { offset, reason: "checksum mismatch" });
+        }
+        let value = body.split_off(key_len);
+        Ok(Some(Record { kind, key: body, value }))
+    }
+}
+
+/// Like read_exact, but returns how many bytes were read instead of failing at EOF.
+fn read_full<R: Read>(r: &mut R, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match r.read(&mut buf[filled..])? {
+            0 => break,
+            n => filled += n,
+        }
+    }
+    Ok(filled)
+}
+
+pub fn write_record<W: Write>(w: &mut W, rec: &Record) -> std::io::Result<usize> {
+    let mut buf = Vec::with_capacity(rec.encoded_len());
+    rec.encode(&mut buf);
+    w.write_all(&buf)?;
+    Ok(buf.len())
+}
+```
+
+Note the validation of lengths before allocating: a corrupted length field must not make us try to allocate 4 GB.
+
+## The engine
+
+```rust title="src/engine.rs"
+use crate::error::{KvError, Result};
+use crate::record::{self, Kind, Record};
+use std::collections::HashMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
+
+#[derive(Debug, Clone, Copy)]
+struct Location { offset: u64, len: u32 }
+
+struct Inner {
+    index: HashMap<Vec<u8>, Location>,
+    writer: BufWriter<File>,
+    write_pos: u64,
+    stale_bytes: u64,                 // bytes made obsolete by overwrites and deletes
+}
+
+#[derive(Clone)]
+pub struct KvStore {
+    dir: PathBuf,
+    inner: Arc<RwLock<Inner>>,
+    reader: Arc<Mutex<File>>,         // positioned reads; see notes below
+    sync_writes: bool,
+}
+
+const LOG: &str = "data.log";
+const COMPACT_THRESHOLD: u64 = 64 * 1024 * 1024;
+
+impl KvStore {
+    pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
+        let dir = dir.as_ref().to_path_buf();
+        fs::create_dir_all(&dir)?;
+        let path = dir.join(LOG);
+        let file = OpenOptions::new().create(true).read(true).append(true).open(&path)?;
+
+        let (index, valid_len, stale) = Self::recover(&path)?;
+        let actual_len = file.metadata()?.len();
+        if actual_len > valid_len {
+            tracing::warn!(actual_len, valid_len, "truncating torn tail of log");
+            file.set_len(valid_len)?;     // drop a partially written last record
+        }
+
+        Ok(Self {
+            reader: Arc::new(Mutex::new(File::open(&path)?)),
+            inner: Arc::new(RwLock::new(Inner {
+                index,
+                writer: BufWriter::new(file),
+                write_pos: valid_len,
+                stale_bytes: stale,
+            })),
+            dir,
+            sync_writes: true,
+        })
+    }
+
+    /// Replays the log to rebuild the index. Stops at the first corrupt record.
+    fn recover(path: &Path) -> Result<(HashMap<Vec<u8>, Location>, u64, u64)> {
+        let mut index = HashMap::new();
+        let mut reader = BufReader::new(File::open(path)?);
+        let mut offset = 0u64;
+        let mut stale = 0u64;
+        loop {
+            match Record::decode(&mut reader, offset) {
+                Ok(Some(rec)) => {
+                    let len = rec.encoded_len() as u64;
+                    match rec.kind {
+                        Kind::Set => {
+                            if let Some(old) = index.insert(rec.key, Location { offset, len: len as u32 }) {
+                                stale += old.len as u64;
+                            }
+                        }
+                        Kind::Delete => {
+                            if let Some(old) = index.remove(&rec.key) { stale += old.len as u64; }
+                            stale += len;
+                        }
+                    }
+                    offset += len;
+                }
+                Ok(None) => break,
+                Err(KvError::Corrupt { offset: at, reason }) => {
+                    tracing::warn!(at, reason, "stopping recovery at corrupt record");
+                    break;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok((index, offset, stale))
+    }
+
+    pub fn set(&self, key: Vec<u8>, value: Vec<u8>) -> Result<()> {
+        if key.len() > record::MAX_KEY { return Err(KvError::KeyTooLarge(key.len())); }
+        if value.len() > record::MAX_VALUE { return Err(KvError::ValueTooLarge(value.len())); }
+        let rec = Record { kind: Kind::Set, key, value };
+
+        let mut inner = self.inner.write().unwrap();
+        let offset = inner.write_pos;
+        let len = record::write_record(&mut inner.writer, &rec)? as u64;
+        inner.writer.flush()?;
+        if self.sync_writes { inner.writer.get_ref().sync_data()?; }   // durable before acknowledging
+        inner.write_pos += len;
+        if let Some(old) = inner.index.insert(rec.key, Location { offset, len: len as u32 }) {
+            inner.stale_bytes += old.len as u64;
+        }
+        let should_compact = inner.stale_bytes > COMPACT_THRESHOLD;
+        drop(inner);
+        if should_compact { self.compact()?; }
+        Ok(())
+    }
+
+    pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        let loc = match self.inner.read().unwrap().index.get(key) {
+            Some(l) => *l,
+            None => return Ok(None),
+        };
+        let mut file = self.reader.lock().unwrap();
+        file.seek(SeekFrom::Start(loc.offset))?;
+        let mut limited = (&mut *file).take(loc.len as u64);
+        match Record::decode(&mut limited, loc.offset)? {
+            Some(rec) if rec.kind == Kind::Set => Ok(Some(rec.value)),
+            _ => Err(KvError::Corrupt { offset: loc.offset, reason: "index points to non-value" }),
+        }
+    }
+
+    pub fn remove(&self, key: &[u8]) -> Result<bool> {
+        let mut inner = self.inner.write().unwrap();
+        let Some(old) = inner.index.remove(key) else { return Ok(false) };
+        let rec = Record { kind: Kind::Delete, key: key.to_vec(), value: Vec::new() };
+        let len = record::write_record(&mut inner.writer, &rec)? as u64;
+        inner.writer.flush()?;
+        if self.sync_writes { inner.writer.get_ref().sync_data()?; }
+        inner.write_pos += len;
+        inner.stale_bytes += old.len as u64 + len;
+        Ok(true)
+    }
+
+    pub fn len(&self) -> usize { self.inner.read().unwrap().index.len() }
+}
+```
+
+Design notes:
+
+- `KvStore` is `Clone` and cheap to share: the state is behind `Arc`. This is the standard pattern for sharing an engine with many tasks.
+- **Writes** take the `RwLock` write guard: one writer at a time, which keeps offsets consistent.
+- **Reads** only take the read lock to look up the index, then release it before doing I/O. The read file handle sits behind its own `Mutex` because seeking mutates the cursor. On Unix, `std::os::unix::fs::FileExt::read_at` (positioned read, no seek) removes that mutex so reads run fully in parallel; on Windows use `seek_read`.
+- `sync_data()` makes a write durable before we acknowledge it. It's also the most expensive operation here (milliseconds on many disks). Real databases offer group commit (batching several writes per fsync) or a configurable sync interval.
+- Values are re-verified with CRC on every read, catching disk corruption.
+
+## Compaction
+
+Over time the log fills with overwritten values and tombstones. Compaction writes only live records to a new file and atomically swaps it in:
+
+```rust title="src/engine.rs (continued)"
+impl KvStore {
+    pub fn compact(&self) -> Result<()> {
+        let mut inner = self.inner.write().unwrap();       // block writers during compaction (simple version)
+        let tmp_path = self.dir.join("data.log.compact");
+        let mut out = BufWriter::new(File::create(&tmp_path)?);
+        let mut new_index = HashMap::with_capacity(inner.index.len());
+        let mut pos = 0u64;
+
+        {
+            let mut src = self.reader.lock().unwrap();
+            for (key, loc) in inner.index.iter() {
+                src.seek(SeekFrom::Start(loc.offset))?;
+                let mut raw = vec![0u8; loc.len as usize];
+                src.read_exact(&mut raw)?;
+                out.write_all(&raw)?;                      // copy the record bytes verbatim
+                new_index.insert(key.clone(), Location { offset: pos, len: loc.len });
+                pos += loc.len as u64;
+            }
+        }
+        out.flush()?;
+        out.get_ref().sync_all()?;
+        drop(out);
+
+        let log_path = self.dir.join(LOG);
+        fs::rename(&tmp_path, &log_path)?;                 // atomic replace on POSIX filesystems
+        if let Ok(d) = File::open(&self.dir) { let _ = d.sync_all(); }   // persist the rename (directory fsync; Unix)
+
+        let file = OpenOptions::new().read(true).append(true).open(&log_path)?;
+        inner.writer = BufWriter::new(file);
+        inner.write_pos = pos;
+        inner.index = new_index;
+        inner.stale_bytes = 0;
+        *self.reader.lock().unwrap() = File::open(&log_path)?;
+        tracing::info!(live_bytes = pos, "compaction finished");
+        Ok(())
+    }
+}
+```
+
+The crash-safety argument: until the `rename`, the old log is intact and authoritative; if we crash mid-compaction, the temp file is just garbage to delete on startup. After the rename, the new file is complete and fsynced. Real Bitcask avoids blocking writers by splitting the log into segment files: new writes go to a fresh active segment while old, immutable segments are merged in the background.
+
+## The protocol
+
+A simple line-based text protocol, easy to debug with `nc`:
+
+```
+SET <key> <value>\n   ->  OK\n
+GET <key>\n           ->  VALUE <value>\n   or   NIL\n
+DEL <key>\n           ->  OK\n   or   NIL\n
+```
+
+Keys and values here are whitespace-free UTF-8 for simplicity (a production protocol would use length-prefixed binary frames, like Redis's RESP).
+
+```rust title="src/protocol.rs"
+#[derive(Debug, PartialEq)]
+pub enum Request { Get(String), Set(String, String), Del(String) }
+
+pub fn parse(line: &str) -> Result<Request, String> {
+    let mut parts = line.trim_end().splitn(3, ' ');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some("GET"), Some(k), None) => Ok(Request::Get(k.to_string())),
+        (Some("DEL"), Some(k), None) => Ok(Request::Del(k.to_string())),
+        (Some("SET"), Some(k), Some(v)) => Ok(Request::Set(k.to_string(), v.to_string())),
+        _ => Err(format!("bad request: {line:?}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn parses_commands() {
+        assert_eq!(parse("GET a\n"), Ok(Request::Get("a".into())));
+        assert_eq!(parse("SET a hello world"), Ok(Request::Set("a".into(), "hello world".into())));
+        assert!(parse("FLY a").is_err());
+    }
+}
+```
+
+## The server
+
+The engine is synchronous (blocking file I/O), and the server is async. Bridge them with `spawn_blocking` so disk I/O never stalls the Tokio worker threads.
+
+```rust title="src/bin/kvs-server.rs"
+use clap::Parser;
+use kvs::{engine::KvStore, protocol::{self, Request}};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+
+#[derive(Parser)]
+struct Args {
+    #[arg(long, default_value = "127.0.0.1:4000")]
+    addr: String,
+    #[arg(long, default_value = "./kvs-data")]
+    dir: String,
+}
+
+#[tokio::main]
+async fn main() -> anyhow_like::Result<()> {
+    tracing_subscriber::fmt::init();
+    let args = Args::parse();
+    let store = KvStore::open(&args.dir)?;
+    let listener = TcpListener::bind(&args.addr).await?;
+    tracing::info!(addr = %args.addr, keys = store.len(), "kvs listening");
+
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => {
+                let (socket, peer) = accepted?;
+                let store = store.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = handle(socket, store).await {
+                        tracing::warn!(%peer, error = %e, "connection error");
+                    }
+                });
+            }
+            _ = tokio::signal::ctrl_c() => {
+                tracing::info!("shutting down");
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn handle(socket: TcpStream, store: KvStore) -> std::io::Result<()> {
+    let (read_half, mut write_half) = socket.into_split();
+    let mut lines = BufReader::new(read_half).lines();
+
+    while let Some(line) = lines.next_line().await? {
+        if line.len() > 1024 * 1024 {
+            write_half.write_all(b"ERR line too long\n").await?;
+            break;
+        }
+        let reply = match protocol::parse(&line) {
+            Err(e) => format!("ERR {e}\n"),
+            Ok(req) => {
+                let store = store.clone();
+                tokio::task::spawn_blocking(move || execute(&store, req))
+                    .await
+                    .unwrap_or_else(|e| format!("ERR internal: {e}\n"))
+            }
+        };
+        write_half.write_all(reply.as_bytes()).await?;
+    }
+    Ok(())
+}
+
+fn execute(store: &KvStore, req: Request) -> String {
+    let result = match req {
+        Request::Get(k) => store.get(k.as_bytes()).map(|v| match v {
+            Some(v) => format!("VALUE {}\n", String::from_utf8_lossy(&v)),
+            None => "NIL\n".to_string(),
+        }),
+        Request::Set(k, v) => store.set(k.into_bytes(), v.into_bytes()).map(|_| "OK\n".to_string()),
+        Request::Del(k) => store.remove(k.as_bytes()).map(|found| if found { "OK\n" } else { "NIL\n" }.to_string()),
+    };
+    result.unwrap_or_else(|e| format!("ERR {e}\n"))
+}
+
+mod anyhow_like { pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>; }
+```
+
+Try it:
+
+```bash
+cargo run --release --bin kvs-server &
+printf 'SET lang rust\nGET lang\nDEL lang\nGET lang\n' | nc 127.0.0.1 4000
+# OK
+# VALUE rust
+# OK
+# NIL
+```
+
+Protections worth noticing: a maximum line length (otherwise a client sending endless bytes without a newline exhausts memory), per-connection tasks so one slow client doesn't block others, errors reported to the client rather than crashing the server, and graceful shutdown on Ctrl+C.
+
+## The client
+
+```rust title="src/bin/kvs-client.rs"
+use clap::{Parser, Subcommand};
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpStream;
+
+#[derive(Parser)]
+struct Cli {
+    #[arg(long, default_value = "127.0.0.1:4000")]
+    addr: String,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd { Get { key: String }, Set { key: String, value: String }, Del { key: String } }
+
+fn main() -> std::io::Result<()> {
+    let cli = Cli::parse();
+    let mut stream = TcpStream::connect(&cli.addr)?;
+    let line = match &cli.cmd {
+        Cmd::Get { key } => format!("GET {key}\n"),
+        Cmd::Set { key, value } => format!("SET {key} {value}\n"),
+        Cmd::Del { key } => format!("DEL {key}\n"),
+    };
+    stream.write_all(line.as_bytes())?;
+    let mut reply = String::new();
+    BufReader::new(&stream).read_line(&mut reply)?;
+    print!("{reply}");
+    if reply.starts_with("ERR") { std::process::exit(1); }
+    Ok(())
+}
+```
+
+## Tests
+
+```rust title="tests/engine.rs"
+use kvs::engine::KvStore;
+use std::fs::OpenOptions;
+use std::io::Write;
+use tempfile::TempDir;
+
+#[test]
+fn set_get_remove() {
+    let dir = TempDir::new().unwrap();
+    let store = KvStore::open(dir.path()).unwrap();
+    store.set(b"a".to_vec(), b"1".to_vec()).unwrap();
+    store.set(b"a".to_vec(), b"2".to_vec()).unwrap();
+    assert_eq!(store.get(b"a").unwrap(), Some(b"2".to_vec()));
+    assert!(store.remove(b"a").unwrap());
+    assert_eq!(store.get(b"a").unwrap(), None);
+    assert!(!store.remove(b"a").unwrap());
+}
+
+#[test]
+fn survives_restart() {
+    let dir = TempDir::new().unwrap();
+    {
+        let store = KvStore::open(dir.path()).unwrap();
+        for i in 0..1_000 {
+            store.set(format!("k{i}").into_bytes(), format!("v{i}").into_bytes()).unwrap();
+        }
+        store.remove(b"k7").unwrap();
+    }
+    let store = KvStore::open(dir.path()).unwrap();
+    assert_eq!(store.len(), 999);
+    assert_eq!(store.get(b"k500").unwrap(), Some(b"v500".to_vec()));
+    assert_eq!(store.get(b"k7").unwrap(), None);
+}
+
+#[test]
+fn recovers_from_torn_write() {
+    let dir = TempDir::new().unwrap();
+    {
+        let store = KvStore::open(dir.path()).unwrap();
+        store.set(b"good".to_vec(), b"value".to_vec()).unwrap();
+    }
+    // Simulate a crash mid-write: append half a record
+    let mut f = OpenOptions::new().append(true).open(dir.path().join("data.log")).unwrap();
+    f.write_all(&[0xde, 0xad, 0xbe, 0xef, 0x00, 0x05]).unwrap();
+    drop(f);
+
+    let store = KvStore::open(dir.path()).unwrap();
+    assert_eq!(store.get(b"good").unwrap(), Some(b"value".to_vec()));
+    store.set(b"after".to_vec(), b"crash".to_vec()).unwrap();      // log usable after truncation
+    assert_eq!(store.get(b"after").unwrap(), Some(b"crash".to_vec()));
+}
+
+#[test]
+fn compaction_keeps_live_data() {
+    let dir = TempDir::new().unwrap();
+    let store = KvStore::open(dir.path()).unwrap();
+    for round in 0..50 {
+        for k in 0..100 {
+            store.set(format!("k{k}").into_bytes(), format!("r{round}").into_bytes()).unwrap();
+        }
+    }
+    let before = std::fs::metadata(dir.path().join("data.log")).unwrap().len();
+    store.compact().unwrap();
+    let after = std::fs::metadata(dir.path().join("data.log")).unwrap().len();
+    assert!(after < before / 10);
+    assert_eq!(store.get(b"k42").unwrap(), Some(b"r49".to_vec()));
+}
+
+#[test]
+fn concurrent_readers_and_writers() {
+    let dir = TempDir::new().unwrap();
+    let store = KvStore::open(dir.path()).unwrap();
+    std::thread::scope(|s| {
+        for t in 0..4 {
+            let store = store.clone();
+            s.spawn(move || for i in 0..200 {
+                store.set(format!("t{t}-{i}").into_bytes(), vec![t as u8; 32]).unwrap();
+            });
+        }
+        for _ in 0..4 {
+            let store = store.clone();
+            s.spawn(move || for i in 0..200 { let _ = store.get(format!("t0-{i}").as_bytes()).unwrap(); });
+        }
+    });
+    assert_eq!(store.len(), 800);
+}
+```
+
+The torn-write test is the most valuable: crash consistency is the property that separates a database from a file. Property-based tests (`proptest`) comparing the store against a `HashMap` model across random operation sequences, with random restarts, are a great next step.
+
+## Benchmarks
+
+```rust title="benches/engine.rs"
+use criterion::{criterion_group, criterion_main, Criterion};
+use kvs::engine::KvStore;
+
+fn bench(c: &mut Criterion) {
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = KvStore::open(dir.path()).unwrap();
+    for i in 0..10_000 { store.set(format!("key{i}").into_bytes(), vec![b'x'; 100]).unwrap(); }
+
+    c.bench_function("get_hit", |b| {
+        let mut i = 0;
+        b.iter(|| { i = (i + 7) % 10_000; store.get(format!("key{i}").as_bytes()).unwrap() })
+    });
+    c.bench_function("set_fsync", |b| {
+        let mut i = 0;
+        b.iter(|| { i += 1; store.set(format!("new{i}").into_bytes(), vec![b'y'; 100]).unwrap() })
+    });
+}
+
+criterion_group!(benches, bench);
+criterion_main!(benches);
+```
+
+Expect reads in single-digit microseconds (the OS page cache serves them) and fsynced writes limited by the disk's flush latency, from tens of microseconds on NVMe to milliseconds elsewhere. That gap is why group commit matters. See [Performance and Profiling in Rust](/rust/performance-and-profiling-in-rust).
+
+## Where to go next
+
+| Extension | What you learn |
+|---|---|
+| Segmented logs and background merge | non-blocking compaction, file lifecycle |
+| Hint files | fast startup without replaying values |
+| Group commit | batching fsyncs for write throughput |
+| `read_at` positioned reads | lock-free parallel reads |
+| Binary framed protocol (length-prefixed, `tokio_util::codec`) | robust networking, pipelining |
+| TTL and expiry | background tasks, time handling |
+| LSM tree (memtable + SSTables + bloom filters) | how RocksDB, Cassandra and ScyllaDB store data |
+| Raft replication (`openraft`) | consensus and fault tolerance |
+
+The LSM step is the natural continuation: it removes the "all keys in memory" limit by keeping sorted immutable files on disk and merging them, at the cost of more complex reads.
+
+<KeyPoints>
+- A Bitcask-style store appends every write to a log and keeps an in-memory index of key to offset.
+- Records carry lengths, a kind (set or tombstone) and a CRC so corruption and torn writes are detected.
+- Recovery replays the log, stops at the first bad record and truncates the torn tail.
+- `fsync` before acknowledging makes writes durable; it dominates write latency, motivating group commit.
+- Compaction copies live records to a new file, fsyncs it, and atomically renames it over the old log.
+- Share the engine as `Clone` with `Arc<RwLock<...>>`, and call blocking I/O from Tokio via `spawn_blocking`.
+- Test crash scenarios explicitly; cap input sizes in both the file format and the network protocol.
+</KeyPoints>
+
+<Interview>
+<QA q="Why use an append-only log for a key-value store?" level="medium">
+Sequential appends are the fastest disk operation, nothing is overwritten in place so a crash can only damage the tail, and recovery is a simple replay. The costs are stale data that requires compaction and, in Bitcask, an index that must fit in memory.
+</QA>
+<QA q="How do you handle a crash in the middle of writing a record?" level="medium">
+Each record has a length and checksum. On startup, replay the log and stop at the first record that is truncated or fails its CRC, then truncate the file to the last valid offset. Writes are acknowledged only after fsync, so any acknowledged write lies before that point.
+</QA>
+<QA q="How is a delete represented in a log-structured store?" level="easy">
+As a tombstone record appended to the log. Replay removes the key from the index when it sees the tombstone. Compaction drops both the old values and the tombstone once no older data for the key remains.
+</QA>
+<QA q="How do you make compaction crash-safe?" level="hard">
+Write live records to a temporary file, fsync it, then atomically rename it over the old log and fsync the directory. Before the rename the old log is authoritative and the temp file is discardable; after it the new file is complete. Segmented designs compact immutable segments in the background without blocking writers.
+</QA>
+<QA q="Why call spawn_blocking from the Tokio server?" level="medium">
+The engine performs blocking file I/O and fsync. Running it directly on Tokio worker threads would stall every other task scheduled on those threads. spawn_blocking moves it to a dedicated blocking thread pool so the async workers keep serving connections.
+</QA>
+</Interview>

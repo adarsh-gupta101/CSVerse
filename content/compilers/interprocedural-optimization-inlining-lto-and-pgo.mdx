@@ -1,0 +1,219 @@
+---
+title: "Interprocedural Optimization: Inlining, LTO and PGO"
+description: "Optimizing across function boundaries: the call graph, inlining and its cost model, devirtualization, interprocedural constant propagation and function specialisation, dead function elimination, link-time optimization (full LTO vs ThinLTO), profile-guided optimization (instrumentation, sampling with AutoFDO, what profiles change), post-link optimizers like BOLT, and practical build recipes with GCC, Clang, Rust and Go."
+difficulty: advanced
+tags: [compilers, optimization, inlining, lto, pgo, llvm]
+---
+
+Classic optimizations ([IR and optimization](/compilers/intermediate-representation-and-optimization), [SSA and dataflow](/compilers/ssa-and-dataflow-analysis)) work inside one function. But modern programs are made of many small functions, abstractions and libraries, and most optimization opportunities cross function boundaries: a getter that could be a single load, a virtual call whose target is always the same, a parameter that is always the constant 4. **Interprocedural optimization** (IPO) attacks these. This lesson covers the key techniques and the two build-level tools that unlock them in practice: **link-time optimization** and **profile-guided optimization**.
+
+## The call graph
+
+IPO starts with the **call graph**: a node per function, an edge per call site. Direct calls give precise edges; indirect calls (function pointers, virtual methods, closures) need analysis to approximate their possible targets. Functions are processed in **bottom-up** order over the graph's strongly connected components (SCCs): callees before callers, so that when the optimizer visits a caller, its callees are already simplified and their summaries (does it write memory? can it throw? does it return its argument?) are known. Mutually recursive functions form an SCC and are handled together.
+
+LLVM's new pass manager runs its main function simplification pipeline as a **CGSCC pass**: inlining, then function-level cleanup, for each SCC bottom-up. That interleaving matters: after inlining, simplification shrinks the caller, which changes later inlining decisions.
+
+## Inlining
+
+**Inlining** replaces a call with a copy of the callee's body. It is the single most important optimization in modern compilers, mostly not because it removes call overhead (a few cycles) but because it **exposes the callee's body to the caller's context**, enabling everything else: constant propagation of arguments, dead branch elimination, scalar replacement of aggregates, vectorization, and escape analysis.
+
+```c title="before.c"
+static int clamp(int x, int lo, int hi) {
+    if (x < lo) return lo;
+    if (x > hi) return hi;
+    return x;
+}
+int to_byte(int v) { return clamp(v, 0, 255); }
+```
+
+After inlining `clamp` into `to_byte`, the constants `0` and `255` propagate, and the result compiles to a couple of branchless instructions (compare and conditional move). Without inlining, the call can do neither.
+
+### The cost model
+
+Inlining everything would explode code size, hurt instruction caches and slow compilation. Inliners use heuristics:
+
+- **Callee size** estimated in "cost units" after simplification, with bonuses when arguments are constants that will fold branches away (LLVM's `InlineCost` analysis simulates this).
+- **Threshold**: callees below it are inlined (LLVM default about 225 at `-O2`, higher at `-O3`; much lower at `-Os`/`-Oz`).
+- **Always inline**: functions with a single caller (static functions called once: inlining is pure win, the original is deleted), tiny functions, and `always_inline` attributes.
+- **Never inline**: recursion beyond a depth, `noinline`, functions with unusual features (some forms of `setjmp`, variable-length arguments in some compilers).
+- **Hotness**: with profile data, hot call sites get much higher thresholds and cold ones lower (see PGO).
+
+Programmer hints (`inline` in C++ affects linkage, not really inlining; `__attribute__((always_inline))`, `#[inline]`, `#[inline(always)]`, `[[gnu::noinline]]`) override heuristics. In Rust, `#[inline]` also makes a non-generic function's body available to other crates, which is otherwise impossible without LTO.
+
+Inspect decisions with optimization remarks:
+
+```bash
+clang -O2 -Rpass=inline -Rpass-missed=inline -c foo.c
+# remark: 'clamp' inlined into 'to_byte' with (cost=-15, threshold=225)
+```
+
+### Partial inlining and outlining
+
+**Partial inlining** inlines only a function's fast path (an early-exit check) and leaves the slow path as a call. The reverse, **outlining** or **hot/cold splitting**, moves rarely executed code (error handling) out of hot functions so hot code is denser in the instruction cache.
+
+## Devirtualization
+
+Indirect calls block inlining. **Devirtualization** turns them into direct calls when the target can be determined:
+
+- **Local type knowledge**: an object constructed in the same function has a known dynamic type.
+- **Final / sealed classes and methods**: `final` in C++/Java/Kotlin, `sealed` in C#, non-overridden methods.
+- **Whole-program class hierarchy analysis**: with LTO and visibility information (`-fwhole-program-vtables`, `-fvisibility=hidden`), if no class in the program overrides `Shape::area`, every call is direct.
+- **Speculative devirtualization**: guard with a cheap check of the vtable pointer (or type) against the likely target, call it directly (and inline it) on the fast path, fall back to the indirect call otherwise. Profile data identifies the likely target. JITs do this constantly with inline caches ([JIT compilers](/compilers/jit-compilers-in-depth)).
+
+```cpp
+// After speculative devirtualization (conceptually):
+if (shape->vptr == &Circle::vtable) {
+    area = 3.14159 * static_cast<Circle*>(shape)->r * static_cast<Circle*>(shape)->r;  // inlined
+} else {
+    area = shape->area();                                                                // indirect
+}
+```
+
+## Interprocedural constant propagation and specialisation
+
+- **IPSCCP** (interprocedural sparse conditional constant propagation): if every call to a function passes the same constant for a parameter, propagate it into the body. If a function always returns a constant, replace call results.
+- **Function specialisation** (cloning): if some important call sites pass constants (a function pointer comparator, a flag), create a specialised clone for them, leaving the original for other callers. GCC's IPA-CP and LLVM's FunctionSpecialization pass do this.
+- **Argument promotion**: pass a struct field by value instead of a pointer to the struct, when the callee only reads it.
+- **Dead argument elimination** and **return value elimination**: remove parameters never used and returns never read, for internal functions.
+
+## Interprocedural analyses
+
+Many optimizations need facts about callees without inlining them:
+
+- **Function attributes inference**: `readnone`/`readonly` (pure functions, enabling CSE and loop hoisting of calls), `nounwind` (no exceptions, removing landing pads), `noreturn`, `nocapture` (pointer arguments do not escape, enabling alias analysis), `nonnull`, `willreturn`.
+- **Interprocedural alias and escape analysis**: whether pointers can alias across calls; whether an allocation escapes (enabling stack allocation or scalar replacement).
+- **Global variable optimization**: globals written once at initialisation can become constants; globals never read can be deleted; internal globals with known values propagate.
+- **Dead function elimination**: functions unreachable from roots (exported symbols, `main`) are removed.
+
+All of these are limited by **visibility**: an analysis cannot assume anything about a function another translation unit or a shared library might call or override. Making symbols internal (`static`, anonymous namespaces, `-fvisibility=hidden`, Rust's default non-`pub` items) unlocks IPO.
+
+## Link-time optimization
+
+Traditional C/C++ compilation optimizes each `.c` file separately; the linker then just glues machine code together. A function in `util.c` can never be inlined into `main.c`. **LTO** delays optimization until link time, when the whole program is visible.
+
+How it works: with `-flto`, the compiler emits **IR** (LLVM bitcode or GCC GIMPLE) into the object files instead of (or alongside) machine code. The linker, through a plugin, collects the IR of all modules, links it into one module, runs interprocedural optimizations and code generation, and produces the final binary. See [linkers and loaders](/compilers/linkers-loaders-and-object-files).
+
+### Full LTO vs ThinLTO
+
+| | Full (monolithic) LTO | ThinLTO (LLVM) / WHOPR (GCC) |
+|---|---|---|
+| Model | merge all IR into one module and optimize it | per-module summaries; global analysis on summaries; parallel per-module backends that import only needed functions |
+| Optimization quality | best | close to full LTO (most of the gains) |
+| Link time | long, single-threaded, huge memory | parallel, scales to huge programs |
+| Incremental builds | everything reoptimized | cached per module; only affected modules rebuild |
+
+ThinLTO is what Chrome, Android, and most large C++ projects use. Typical gains of LTO: 5 to 15% speed and noticeably smaller binaries (dead code across modules disappears).
+
+```bash
+# Clang / LLVM
+clang -O2 -flto=thin -c a.c b.c
+clang -O2 -flto=thin -fuse-ld=lld a.o b.o -o app
+
+# GCC
+gcc -O2 -flto=auto a.c b.c -o app
+```
+
+```toml title="Cargo.toml"
+[profile.release]
+lto = "thin"          # or "fat" for full LTO
+codegen-units = 1     # fewer partitions: better optimization, slower builds
+```
+
+Pitfalls: build systems must use the LTO-aware `ar` and `nm` (`llvm-ar`, `gcc-ar`) for static libraries; mixing compilers breaks LTO; debugging optimized cross-module code is harder; and undefined behaviour that "worked" before may be exposed by more aggressive optimization.
+
+## Profile-guided optimization
+
+Static heuristics guess which branches are taken and which functions are hot. **PGO** uses measured behaviour instead.
+
+<Steps>
+1. Build an **instrumented** binary that counts edge and function executions (and indirect-call targets, value profiles for common sizes).
+2. Run it on **representative workloads** (benchmarks, recorded production traffic, test suites that resemble real usage).
+3. Merge the raw profiles.
+4. Rebuild with the profile; the compiler annotates the IR with branch weights and call counts.
+</Steps>
+
+```bash
+# Clang instrumentation PGO
+clang -O2 -fprofile-generate=./prof app.c -o app_instr
+./app_instr < typical_input.txt
+llvm-profdata merge -o app.profdata ./prof/*.profraw
+clang -O2 -fprofile-use=app.profdata app.c -o app
+
+# GCC
+gcc -O2 -fprofile-generate app.c -o app_instr && ./app_instr && gcc -O2 -fprofile-use app.c -o app
+
+# Go 1.21+: drop a CPU profile named default.pgo in the main package directory
+go build -pgo=auto ./cmd/server
+```
+
+### What profiles change
+
+- **Inlining**: hot call sites inlined aggressively, cold ones not at all (often the largest win).
+- **Code layout**: basic blocks ordered so the hot path falls through (fewer taken branches, better branch prediction and i-cache use); hot functions grouped together, cold code moved to `.text.unlikely`.
+- **Branch and switch lowering**: likely cases tested first.
+- **Indirect call promotion**: speculative devirtualization to the most common targets.
+- **Register allocation and spill placement**: spills moved into cold paths.
+- **Loop optimizations**: unroll and vectorize hot loops, not cold ones; specialise on common trip counts.
+- **Memory operation specialisation**: `memcpy` calls with a common size get inline fast paths.
+
+Typical speedups are 10 to 30% for large, branchy applications (compilers, browsers, databases, interpreters); CPython, Chrome, Firefox and Clang itself ship PGO builds. Small numeric kernels gain little.
+
+### Sampling-based PGO (AutoFDO)
+
+Instrumentation slows the binary 2 to 5 times and requires a special build and a representative workload. **Sampling PGO** instead collects profiles from **production** using hardware performance counters (Linux `perf` with LBR, last branch records, on Intel; similar on AMD and Arm) on the normal optimized binary, then maps samples back to source lines through debug info (`create_llvm_prof`, `-fprofile-sample-use`). Google's AutoFDO and Meta's datacenter pipelines run continuously this way. Profiles are slightly less precise but always reflect real traffic and are cheap to collect.
+
+### Profile staleness
+
+Code changes between profiling and building; compilers match profiles by function name and a CFG hash (instrumentation) or by line offsets (sampling) and drop or approximate mismatched data. Refresh profiles regularly; check in profiles for reproducible builds.
+
+## Post-link optimization: BOLT and Propeller
+
+Even with PGO, the compiler decides layout before linking. **BOLT** (Meta, now part of LLVM) operates on the final binary: it disassembles it, uses a sampled `perf` profile, and rewrites function and basic block layout for i-cache and iTLB efficiency. Gains of 5 to 15% on top of PGO and LTO are reported for large server binaries (HHVM, MySQL, Clang). Google's **Propeller** achieves similar results through the linker with basic-block sections.
+
+```bash
+perf record -e cycles:u -j any,u -o perf.data -- ./app workload
+perf2bolt -p perf.data -o app.fdata ./app
+llvm-bolt ./app -o app.bolt -data=app.fdata -reorder-blocks=ext-tsp -reorder-functions=hfsort -split-functions
+```
+
+## A practical recipe
+
+For a performance-sensitive C, C++ or Rust release build, in increasing effort:
+
+| Step | Typical gain | Cost |
+|---|---|---|
+| `-O2`/`-O3`, `-march` for the target where acceptable | baseline | none |
+| Internal visibility (`static`, `-fvisibility=hidden`) | enables IPO | code hygiene |
+| ThinLTO | 5 to 15% | longer links |
+| PGO (instrumented or sampled) | 10 to 30% | profiling workflow |
+| BOLT or Propeller | 5 to 15% more | post-link step |
+
+Always measure with realistic benchmarks and multiple runs; some programs regress with aggressive inlining due to i-cache pressure, and profiles from unrepresentative workloads can make code slower for real users.
+
+<KeyPoints>
+- IPO works on the call graph, usually bottom-up over SCCs so callees are optimized first and their summaries are known.
+- Inlining is the key enabler: it exposes callee bodies to constant propagation and other optimizations, guided by a size and benefit cost model.
+- Devirtualization (final types, class hierarchy analysis, speculative guards) turns indirect calls into inlinable direct calls.
+- Interprocedural constant propagation, specialisation, attribute inference and dead code elimination depend on symbol visibility.
+- LTO optimizes across translation units at link time; ThinLTO gives most of the benefit with parallel, incremental builds.
+- PGO uses measured profiles to drive inlining, layout, branch lowering and devirtualization; sampling PGO profiles production.
+- Post-link optimizers like BOLT improve code layout further.
+</KeyPoints>
+
+<Interview>
+<QA q="Why is inlining so important?" level="easy">
+Beyond removing call overhead, inlining places the callee's code in the caller's context, where constant arguments, known types and surrounding code enable constant folding, dead code elimination, scalar replacement, vectorization and further inlining.
+</QA>
+<QA q="What does link-time optimization enable that normal compilation cannot?" level="medium">
+Optimizations across translation units: inlining functions defined in other source files, whole-program dead code removal, interprocedural constant propagation and devirtualization using knowledge of all classes and call sites, because the compiler sees the IR of the entire program at link time.
+</QA>
+<QA q="Full LTO versus ThinLTO?" level="medium">
+Full LTO merges all IR into one module and optimizes it as a whole, giving the best results but slow, memory-hungry, single-threaded links. ThinLTO computes compact summaries, makes global decisions such as which functions to import across modules, then optimizes modules in parallel with caching, achieving most of the benefit with scalable, incremental builds.
+</QA>
+<QA q="How does profile-guided optimization improve performance?" level="medium">
+Measured execution counts tell the compiler which paths and call sites are hot, so it inlines hot calls aggressively, lays out hot blocks contiguously with fall-through, moves cold code away, orders switch cases, promotes common indirect call targets, and focuses loop optimizations where they matter.
+</QA>
+<QA q="What is speculative devirtualization?" level="hard">
+When an indirect or virtual call usually targets one function, the compiler inserts a cheap guard comparing the actual target or vtable with the expected one; on success it calls, and usually inlines, the expected function directly, otherwise it falls back to the indirect call. Profiles or class hierarchy analysis supply the likely target.
+</QA>
+</Interview>

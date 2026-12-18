@@ -227,8 +227,8 @@ track("javascript", "JavaScript & TypeScript", "Closures, prototypes, the event 
   ("Async", ["event-loop", "promises-and-async-await", "async-patterns-concurrency-retries-and-cancellation", "error-handling-and-debugging"]),
   ("Runtime & Ecosystem", ["v8-engine-internals", "memory-management-and-leaks", "modules", "browser-apis-fetch-storage-and-workers", "nodejs-internals", "dom-and-events-in-depth", "testing-javascript-with-vitest"]),
   ("TypeScript", ["typescript-basics", "typescript-advanced-types"]),
-  ("Interview Prep", ["javascript-interview-questions-and-polyfills"]),
   ("Patterns & Practice", ["functional-programming-in-javascript", "javascript-design-patterns"]),
+  ("Interview Prep", ["javascript-interview-questions-and-polyfills"]),
 ])
 
 track("typescript", "TypeScript", "The type system in depth: inference, narrowing, generics, conditional and mapped types, tsconfig and real-world patterns.",
@@ -237,8 +237,8 @@ track("typescript", "TypeScript", "The type system in depth: inference, narrowin
   ("Foundations", ["typescript-why-and-setup", "basic-types-and-inference", "functions-in-typescript", "objects-interfaces-and-type-aliases", "unions-narrowing-and-type-guards", "classes-in-typescript", "enums-literals-and-const-assertions", "typescript-compiler-and-build-tooling", "strict-mode-and-compiler-flags-explained", "symbols-iterators-and-generators-in-typescript", "async-typescript-promises-and-async-iterators", "typescript-and-the-dom"]),
   ("Type-Level Programming", ["generics-in-depth", "keyof-typeof-and-indexed-access-types", "conditional-types-and-infer", "mapped-and-template-literal-types", "utility-types-explained", "variance-assignability-and-soundness", "discriminated-unions-and-state-modeling", "recursive-types-and-json-modeling", "satisfies-and-const-type-parameters", "declaration-merging-and-module-augmentation"]),
   ("TypeScript in Practice", ["tsconfig-modules-and-declaration-files", "runtime-validation-with-zod", "typescript-with-react", "typescript-design-patterns-branded-types-and-builders", "typescript-for-libraries-and-monorepos", "modules-esm-cjs-and-type-only-imports", "writing-declaration-files", "decorators-in-typescript", "error-handling-patterns-and-result-types", "typescript-with-node-and-express", "type-safe-apis-trpc-and-openapi", "testing-typescript-with-vitest"]),
-  ("Practice & Interviews", ["type-level-challenges-workbook", "typescript-interview-questions"]),
   ("Production TypeScript", ["migrating-javascript-to-typescript", "type-checker-performance", "common-typescript-errors-explained", "typescript-best-practices-and-code-review-checklist"]),
+  ("Practice & Interviews", ["type-level-challenges-workbook", "typescript-interview-questions"]),
 ])
 
 track("kotlin", "Kotlin", "Modern, null-safe Kotlin: idioms, sealed types, generics, coroutines and Flow, Android with Compose, Ktor and Multiplatform.",
@@ -247,8 +247,8 @@ track("kotlin", "Kotlin", "Modern, null-safe Kotlin: idioms, sealed types, gener
   ("Language Foundations", ["kotlin-basics-and-syntax", "null-safety-and-the-type-system", "functions-lambdas-and-higher-order-functions", "classes-objects-data-and-sealed-classes", "collections-and-sequences", "generics-variance-and-reified-types", "strings-and-text-in-kotlin", "interfaces-inheritance-and-delegation", "enums-value-classes-and-type-aliases", "exceptions-and-error-handling-in-kotlin", "properties-and-delegated-properties", "operator-overloading-and-conventions", "annotations-and-reflection-in-kotlin", "java-interop-in-kotlin"]),
   ("Concurrency", ["coroutines-fundamentals", "flows-and-channels", "coroutine-cancellation-exceptions-and-supervision", "stateflow-sharedflow-and-reactive-state", "shared-mutable-state-mutex-and-actors", "testing-coroutines-and-flows"]),
   ("Idioms & Platforms", ["extensions-scope-functions-and-dsls", "kotlin-for-android-and-jetpack-compose", "kotlin-on-the-server-ktor-and-spring", "kotlin-multiplatform"]),
-  ("Interview Prep", ["kotlin-interview-questions"]),
   ("Ecosystem & Production", ["gradle-kotlin-dsl-and-builds", "testing-kotlin-junit-kotest-and-mockk", "kotlinx-serialization-and-json", "kotlin-design-patterns-and-idioms", "kotlin-performance-and-jvm-internals"]),
+  ("Interview Prep", ["kotlin-interview-questions"]),
 ])
 
 track("csharp", "C# and .NET", "Modern C# and the .NET runtime: types, records, LINQ, async/await, GC and Span, ASP.NET Core, EF Core and testing.",
@@ -324,10 +324,10 @@ track("angular", "Angular", "Modern Angular: standalone components, signals, DI,
   "triangle", "#dd0031", "Web & Cloud", 18.3, [
   ("Foundations", ["angular-overview-and-cli", "components-templates-and-control-flow", "signals-and-reactivity", "dependency-injection-in-angular", "routing-in-angular", "forms-in-angular", "http-client-and-data-loading"]),
   ("Advanced Angular", ["rxjs-for-angular-developers", "change-detection-zones-and-zoneless", "state-management-ngrx-and-signal-store", "angular-ssr-hydration-and-defer", "testing-angular-applications", "angular-architecture-and-best-practices"]),
-  ("Interview Prep", ["angular-interview-questions"]),
   ("Components in Depth", ["component-communication-inputs-outputs-and-model", "lifecycle-hooks-and-render-callbacks", "content-projection-and-templates", "custom-directives-attribute-and-structural", "pipes-built-in-and-custom", "styling-encapsulation-and-animations"]),
   ("UI, Quality and Security", ["angular-material-and-cdk", "angular-i18n-and-accessibility", "angular-security-xss-and-auth", "angular-error-handling-and-logging"]),
   ("Shipping Angular", ["angular-performance-optimization", "angular-build-deploy-and-environments", "angular-pwa-and-service-workers", "micro-frontends-with-angular", "migrating-to-modern-angular", "project-build-an-angular-dashboard"]),
+  ("Interview Prep", ["angular-interview-questions"]),
 ])
 
 track("frontend-frameworks", "Vue, Svelte & Other Frameworks", "Vue and Nuxt, Svelte and SvelteKit, SolidJS, Astro, htmx, Qwik and web components, compared.",
@@ -337,8 +337,8 @@ track("frontend-frameworks", "Vue, Svelte & Other Frameworks", "Vue and Nuxt, Sv
   ("Vue", ["vue-fundamentals-and-composition-api", "vue-reactivity-in-depth", "vue-router-pinia-and-state", "nuxt-full-stack-vue", "vue-components-props-emits-and-slots", "vue-composables-and-reusable-logic", "vue-forms-and-validation", "vue-typescript-and-tooling", "testing-vue-applications", "vue-performance-and-large-apps", "nuxt-data-fetching-rendering-and-deployment"]),
   ("Svelte & Solid", ["svelte-5-and-runes", "sveltekit-full-stack-svelte", "solidjs-and-fine-grained-reactivity", "svelte-transitions-actions-and-advanced-patterns", "sveltekit-forms-actions-and-auth", "testing-svelte-and-sveltekit", "solidstart-full-stack-solid"]),
   ("Beyond SPAs", ["astro-and-islands-architecture", "htmx-qwik-and-other-approaches", "web-components-and-lit", "astro-content-collections-and-server-rendering", "htmx-hypermedia-apps-in-depth", "alpinejs-lightweight-interactivity", "qwik-and-resumability-in-depth", "preact-and-signals"]),
-  ("Interview Prep", ["frontend-frameworks-interview-questions"]),
   ("Cross-Framework Engineering", ["vite-and-frontend-build-tooling", "micro-frontends-and-module-federation"]),
+  ("Interview Prep", ["frontend-frameworks-interview-questions"]),
 ])
 
 track("nodejs", "Node.js Backend Engineering", "Express APIs, async and streams, databases, real-time, queues, testing and production.",
@@ -456,9 +456,9 @@ track("cpp", "C++", "RAII, move semantics, templates, the STL, concurrency and m
   "braces", "#00599c", "Languages & Runtimes", 16.2, [
   ("Core Language", ["cpp-basics-and-references", "classes-raii-and-rule-of-five", "move-semantics-and-smart-pointers", "templates-and-concepts", "memory-and-object-lifetime", "undefined-behavior-in-cpp", "inheritance-virtual-functions-and-vtables", "operator-overloading-and-value-types", "value-categories-and-perfect-forwarding", "casts-rtti-and-type-conversions"]),
   ("Library & Idioms", ["stl-containers-and-algorithms", "lambdas-and-functional-cpp", "exceptions-and-error-handling", "modern-cpp-features", "strings-and-string-view", "iterators-and-custom-containers", "cpp-io-filesystem-and-chrono", "optional-variant-any-and-expected", "stl-container-internals"]),
-  ("Concurrency & Interviews", ["cpp-concurrency-and-memory-model", "cpp-concurrency-patterns-and-parallel-algorithms", "lock-free-programming-and-atomics", "cpp-for-competitive-programming", "cpp-interview-questions"]),
   ("Advanced & Practical", ["cpp-idioms-crtp-pimpl-and-type-erasure", "cpp-performance-cache-and-optimization", "cpp-build-cmake-testing-and-tooling", "cpp20-ranges-coroutines-and-modules", "compile-time-programming-and-metaprogramming", "custom-allocators-and-memory-pools"]),
   ("Patterns, Networking & Projects", ["design-patterns-in-modern-cpp", "network-programming-with-asio", "cpp23-and-cpp26-whats-new", "project-thread-safe-lru-cache"]),
+  ("Concurrency & Interviews", ["cpp-concurrency-and-memory-model", "cpp-concurrency-patterns-and-parallel-algorithms", "lock-free-programming-and-atomics", "cpp-for-competitive-programming", "cpp-interview-questions"]),
 ])
 
 track("go", "Go", "Simple, fast, concurrent: slices, interfaces, goroutines, channels and the runtime.",
@@ -478,8 +478,8 @@ track("infra-internals", "Data Systems Internals", "How Redis, Kafka, Postgres, 
   ("Databases", ["postgresql-internals", "postgresql-performance-tuning", "mongodb-internals", "cassandra-and-wide-column-stores", "elasticsearch-internals", "mysql-innodb-internals", "sqlite-internals", "rocksdb-and-lsm-engines", "dynamodb-internals", "vector-database-internals", "distributed-sql-cockroachdb-and-spanner-internals", "time-series-databases-prometheus-and-influxdb", "graph-database-internals-neo4j"]),
   ("Coordination", ["etcd-and-zookeeper-internals"]),
   ("Big Data", ["spark-fundamentals", "data-warehouse-and-lakehouse", "batch-and-stream-pipelines", "clickhouse-and-columnar-olap-engines", "flink-and-stateful-stream-processing", "parquet-and-columnar-file-formats", "iceberg-delta-and-table-formats", "data-governance-lineage-and-catalogs"]),
-  ("Interview Prep", ["data-systems-internals-interview-questions"]),
   ("Storage", ["object-storage-and-s3-internals"]),
+  ("Interview Prep", ["data-systems-internals-interview-questions"]),
 ])
 
 track("messaging", "Messaging & Event Streaming", "Kafka from zero to production, plus RabbitMQ, SQS/SNS, Pub/Sub, Service Bus and IBM MQ, with Node.js, Spring, Go and Python in every lesson.",
@@ -510,10 +510,10 @@ track("career", "Career & Interview Toolkit", "Interview strategy, behavioural a
   "The non-coding half of getting hired and growing: a preparation roadmap, behavioural interviews with STAR, rapid-fire CS fundamentals for OS, DBMS, networking and OOP, resumes, negotiation and career growth.",
   "trophy", "#f97316", "Interview Prep", 4.8, [
   ("Strategy & Job Search", ["interview-roadmap-and-strategy", "job-search-and-referrals", "resume-and-portfolio", "internships-and-new-grad-hiring"]),
-  ("Interview Performance", ["how-interviews-are-evaluated", "live-coding-interview-communication", "take-home-assignments-and-pair-programming-rounds", "behavioral-interviews-star", "mock-interviews-and-practice-plan"]),
   ("CS Fundamentals Q&A", ["os-interview-questions", "dbms-and-sql-interview-questions", "networking-interview-questions", "docker-and-kubernetes-interview-questions", "oop-and-core-cs-rapid-fire"]),
   ("Offers & Starting Out", ["compensation-and-equity-explained", "offers-and-negotiation", "first-90-days-at-a-new-job"]),
   ("Growth", ["engineering-career-growth", "performance-reviews-and-promotion-packets", "senior-staff-and-tech-lead-paths", "interviewing-candidates-as-an-engineer", "remote-work-freelancing-and-contracting", "learning-and-staying-current", "open-source-contributions", "rejection-burnout-and-imposter-syndrome", "amazon-leadership-principles-and-values-interviews", "first-principles-and-structured-problem-solving", "stakeholder-management-and-influence", "product-and-business-thinking-for-engineers", "decision-making-under-ambiguity"]),
+  ("Interview Performance", ["how-interviews-are-evaluated", "live-coding-interview-communication", "take-home-assignments-and-pair-programming-rounds", "behavioral-interviews-star", "mock-interviews-and-practice-plan"]),
 ])
 
 track("projects", "Build Real Systems", "Hands-on projects: URL shortener, mini Redis, HTTP server, load balancer, LSM store, shell, interpreter, Git clone and more.",

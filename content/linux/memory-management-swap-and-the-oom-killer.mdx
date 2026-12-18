@@ -1,0 +1,290 @@
+---
+title: "Memory Management, Swap and the OOM Killer"
+description: "How Linux manages memory and what to do when it runs out: virtual memory and paging, RSS vs VSZ vs PSS, reading free and /proc/meminfo correctly (available vs free, page cache, buffers, slab), anonymous vs file-backed memory, overcommit and vm.overcommit_memory, swap and swappiness, zram and zswap, memory pressure and PSI, the OOM killer and oom_score_adj, cgroup v2 memory limits (memory.max, memory.high) and container OOMs, systemd-oomd, huge pages and THP, finding memory leaks, and a troubleshooting playbook."
+difficulty: intermediate
+tags: [memory management, swap, oom killer, page cache, cgroups, rss, overcommit, psi, zram, huge pages]
+---
+
+"The server is out of memory" is one of the most misdiagnosed problems in Linux operations. Someone runs `free`, sees almost no "free" memory, panics and adds RAM, when in fact the kernel was just using spare memory as cache, exactly as designed. Meanwhile real memory problems (a leak, a container hitting its limit, the OOM killer picking off the database) go unexplained. This lesson explains how Linux memory works, how to read the numbers correctly, what swap and the OOM killer actually do, how cgroups and containers change the picture, and how to troubleshoot.
+
+It complements [performance troubleshooting](/linux/performance-troubleshooting), [/proc, /sys and kernel tuning](/linux/proc-sys-and-kernel-tuning) and [namespaces and cgroups](/linux/namespaces-cgroups-and-containers-from-scratch).
+
+## Virtual memory in one page
+
+Every process sees its own **virtual address space**. The kernel maps virtual **pages** (usually 4 KiB) to physical **page frames** on demand, using page tables and the CPU's MMU. Consequences:
+
+- Memory is allocated **lazily**. `malloc(1 GB)` reserves address space; physical pages are assigned only when first touched (a **page fault**).
+- Pages can be **shared**: shared libraries, `fork()`ed processes (copy-on-write) and shared memory map the same physical pages into many processes.
+- Pages can be **evicted**: file-backed pages can be dropped and re-read from disk; anonymous pages can be written to swap.
+
+| Memory type | Backed by | Can be reclaimed by |
+|---|---|---|
+| **File-backed** (page cache, mapped binaries and libraries) | Files on disk | Dropping clean pages, writing back dirty ones |
+| **Anonymous** (heap, stack, `mmap(MAP_ANONYMOUS)`) | Nothing | Only by writing to swap (or killing the process) |
+| **Kernel** (slab caches, page tables, buffers) | Kernel | Some slab is reclaimable (dentries, inodes), some is not |
+| **Shared memory / tmpfs** | RAM (counts as "shared") | Only to swap |
+
+## Per-process memory metrics
+
+```bash
+ps -eo pid,user,rss,vsz,comm --sort=-rss | head
+top            # RES = RSS, VIRT = VSZ, SHR = shared
+smem -tk       # PSS and USS (install smem)
+cat /proc/<pid>/status | grep -E 'VmRSS|VmSwap|RssAnon|RssFile|RssShmem'
+```
+
+| Metric | Meaning | Caveat |
+|---|---|---|
+| **VSZ / VIRT** | Total virtual address space | Almost meaningless; includes reserved but untouched memory |
+| **RSS / RES** | Physical pages currently mapped by the process | Counts shared pages fully in every process, so summing RSS overcounts |
+| **PSS** | RSS with shared pages divided among sharers | Summing PSS gives a fair total |
+| **USS** | Pages unique to the process | Memory freed if the process exits |
+| **RssAnon** | Anonymous resident memory | Usually what a leak grows |
+| **VmSwap** | Pages of this process in swap | Non-zero means pressure happened |
+
+For a detailed map: `pmap -x <pid>` or `/proc/<pid>/smaps_rollup`.
+
+## Reading free and /proc/meminfo
+
+```text
+$ free -h
+               total        used        free      shared  buff/cache   available
+Mem:            31Gi        9.8Gi       420Mi       1.2Gi        21Gi        19Gi
+Swap:          4.0Gi        128Mi       3.9Gi
+```
+
+- **free**: completely unused RAM. On a healthy system it is small, because unused RAM is wasted RAM.
+- **buff/cache**: page cache and buffers, file data cached in RAM. Most of it can be reclaimed instantly when applications need memory.
+- **available**: the kernel's estimate of how much memory can be given to new workloads without swapping, counting free plus reclaimable cache and slab. **This is the number to watch.**
+
+<Callout type="insight" title="Linux ate my RAM (it did not)">
+High buff/cache with plenty of "available" is healthy: the kernel uses idle memory to cache files and speed up I/O, and gives it back on demand. Alert on low **available** memory, rising swap activity and memory pressure, not on low "free".
+</Callout>
+
+Key `/proc/meminfo` fields:
+
+| Field | Meaning |
+|---|---|
+| `MemAvailable` | Estimate used by `free`'s available column |
+| `Cached`, `Buffers` | Page cache, block device buffers |
+| `Active(file)`, `Inactive(file)` | File pages, recently used versus candidates for reclaim |
+| `Active(anon)`, `Inactive(anon)` | Anonymous pages |
+| `Dirty`, `Writeback` | File pages waiting to be or being written to disk |
+| `Shmem` | Shared memory and tmpfs (not reclaimable without swap) |
+| `Slab`, `SReclaimable`, `SUnreclaim` | Kernel object caches |
+| `Committed_AS`, `CommitLimit` | Total memory promised to processes, and the limit under strict overcommit |
+| `HugePages_*`, `AnonHugePages` | Huge page usage |
+
+```bash
+grep -E 'MemTotal|MemAvailable|Cached|Shmem:|SUnreclaim|Committed_AS|Dirty' /proc/meminfo
+vmstat 1          # si/so columns = swap in/out per second; non-zero sustained values = trouble
+sar -B 1          # paging statistics (pgscank, pgsteal, majflt)
+slabtop -o | head # largest kernel caches
+```
+
+A large, growing **SUnreclaim** suggests a kernel or driver leak; a large `Shmem` often comes from tmpfs (`/dev/shm`, `/run`) or databases using shared memory.
+
+## Overcommit
+
+Because allocation is lazy, the kernel lets processes allocate more virtual memory than exists, betting they will not touch it all. Controlled by `vm.overcommit_memory`:
+
+| Value | Policy |
+|---|---|
+| `0` (default) | Heuristic: refuse only obviously excessive allocations |
+| `1` | Always allow; used by some workloads (Redis recommends it for `fork()`-based snapshots) |
+| `2` | Strict: total commit cannot exceed swap plus `overcommit_ratio`% of RAM (or `overcommit_kbytes`); `malloc` fails instead of OOM later |
+
+Overcommit is why the OOM killer exists: when promises exceed reality and processes actually touch their pages, something must give.
+
+## Swap
+
+Swap is disk space where the kernel can move **anonymous** pages that have not been used recently, freeing RAM for active data or cache.
+
+Common myths:
+
+- "Swap is only for when RAM is full." No: the kernel may swap out cold anonymous pages (an idle daemon's heap) even with free memory, to keep useful file cache. That is usually a good trade.
+- "Disable swap for performance." Without swap, cold anonymous memory is pinned in RAM forever, and the only reclaim option under pressure is dropping file cache (thrashing executable pages) and then the OOM killer. A modest swap often makes systems behave **better** under pressure.
+- "Swap usage is bad." **Swap activity** (constant swap in/out, `si`/`so` in vmstat) is bad. Static swap usage of cold pages is fine.
+
+```bash
+swapon --show
+cat /proc/sys/vm/swappiness              # 0-200, default 60
+sudo sysctl vm.swappiness=10             # prefer dropping cache over swapping anon pages
+# create a swap file
+sudo fallocate -l 4G /swapfile && sudo chmod 600 /swapfile
+sudo mkswap /swapfile && sudo swapon /swapfile
+echo '/swapfile none swap defaults 0 0' | sudo tee -a /etc/fstab
+```
+
+`vm.swappiness` sets the relative cost of reclaiming anonymous pages (swap) versus file pages. Lower values favour keeping anonymous memory in RAM. Databases and latency-sensitive services are often run with low swappiness (1 to 10) rather than no swap.
+
+### zram and zswap
+
+- **zram** creates a compressed block device in RAM used as swap. Swapping to compressed memory is far faster than disk and effectively increases capacity (2 to 3x compression is typical). Fedora and many distributions enable it by default (`zram-generator`).
+- **zswap** is a compressed cache in front of a disk swap device: pages are compressed in RAM first and written to disk only when the pool is full.
+
+Both are excellent for desktops, small VMs and edge devices.
+
+### Kubernetes and swap
+
+Kubernetes historically required swap to be disabled on nodes. Since 1.28 (beta in later releases) the `NodeSwap` feature allows `LimitedSwap` for Burstable pods on cgroup v2. Most clusters still run without swap; check your distribution's guidance. See [scheduling and resource management](/containers/scheduling-and-resource-management).
+
+## Memory pressure and PSI
+
+**Pressure Stall Information** (kernel 4.20+) reports how much time tasks spend stalled waiting for memory (also CPU and I/O). It measures the impact of memory shortage better than any usage number.
+
+```text
+$ cat /proc/pressure/memory
+some avg10=2.31 avg60=0.85 avg300=0.22 total=18822344
+full avg10=0.40 avg60=0.12 avg300=0.03 total=2311098
+```
+
+- `some`: share of time at least one task was stalled on memory.
+- `full`: share of time all non-idle tasks were stalled at once, meaning the system did no useful work.
+
+Sustained `some avg10` above a few percent indicates real pressure; non-zero `full` is serious. PSI is available per cgroup too (`memory.pressure`), which is what systemd-oomd and modern container platforms use.
+
+## The OOM killer
+
+When the kernel cannot reclaim enough memory to satisfy an allocation, it invokes the **OOM killer**, which picks a process and kills it with `SIGKILL` to free memory. It chooses by **oom_score**, roughly proportional to the process's memory footprint (RSS plus swap plus page tables), adjusted by `oom_score_adj` (-1000 to 1000).
+
+```bash
+dmesg -T | grep -iE 'out of memory|oom-kill|killed process'
+journalctl -k --since -1d | grep -i oom
+cat /proc/<pid>/oom_score
+cat /proc/<pid>/oom_score_adj
+echo -500 | sudo tee /proc/<pid>/oom_score_adj    # make less likely to be killed
+```
+
+A kernel OOM log shows the triggering allocation, a memory summary, a table of candidate processes with their RSS, and the victim:
+
+```text
+Out of memory: Killed process 23411 (java) total-vm:12582912kB, anon-rss:7340032kB, file-rss:0kB,
+shmem-rss:0kB, UID:1001 pgtables:15000kB oom_score_adj:0
+```
+
+Protect critical processes in their systemd units, and make expendable ones preferred victims:
+
+```ini
+[Service]
+OOMScoreAdjust=-900        # sshd, critical agents
+# or for batch workers:
+# OOMScoreAdjust=500
+```
+
+<Callout type="warning" title="Never protect everything">
+Setting `-1000` (never kill) on many processes leaves the OOM killer no good options and can hang the machine or force a kernel panic (if `vm.panic_on_oom` is set). Protect a few critical system services, and let applications be restarted by their supervisors.
+</Callout>
+
+### Thrashing before OOM
+
+Often the system does not OOM cleanly: it **thrashes**, constantly evicting and re-reading executable pages and swapping, becoming unresponsive for minutes before the kernel's OOM killer finally acts. User-space OOM daemons act earlier, based on pressure:
+
+- **systemd-oomd**: kills the cgroup with the highest pressure or swap usage when PSI thresholds are exceeded (`ManagedOOMMemoryPressure=kill` on slices). Default on Fedora and Ubuntu desktops.
+- **earlyoom**, Facebook's **oomd**: similar ideas.
+
+## cgroup v2 memory limits
+
+Containers and systemd services run in **cgroups**, which can limit memory. When a cgroup exceeds its limit, the kernel reclaims within the cgroup and, failing that, runs the OOM killer **inside that cgroup only**. That is what "OOMKilled" means for a container.
+
+| File | Effect |
+|---|---|
+| `memory.max` | Hard limit; exceeding it triggers reclaim then cgroup OOM kill |
+| `memory.high` | Throttle point: above it the cgroup is aggressively reclaimed and slowed, but not killed |
+| `memory.low` / `memory.min` | Best-effort / guaranteed protection from reclaim by others |
+| `memory.swap.max` | Swap limit |
+| `memory.current`, `memory.stat` | Usage and breakdown (anon, file, kernel, sock, shmem) |
+| `memory.events` | Counters: `high`, `max`, `oom`, `oom_kill` |
+| `memory.pressure` | PSI for the cgroup |
+
+```bash
+systemd-cgls
+systemctl show api -p MemoryCurrent -p MemoryMax
+cat /sys/fs/cgroup/system.slice/api.service/memory.events
+sudo systemctl set-property api.service MemoryHigh=1.5G MemoryMax=2G   # live change
+```
+
+```ini title="unit file"
+[Service]
+MemoryHigh=1.5G
+MemoryMax=2G
+MemorySwapMax=0
+```
+
+### Containers and Kubernetes
+
+- `docker run --memory=512m` sets `memory.max`. When exceeded, the container's process is killed; `docker inspect` shows `OOMKilled: true`.
+- In Kubernetes, the container **limit** becomes `memory.max`; the **request** is used for scheduling and eviction ordering. Exit code 137 with reason `OOMKilled` means the container hit its limit. Separately, the kubelet **evicts** pods when the node runs low on memory, starting with pods exceeding their requests.
+- Page cache counts toward a cgroup's memory, but reclaimable cache is reclaimed before an OOM kill, so a container writing large files is not usually killed for cache alone (though `memory.current` looks high).
+
+<Callout type="tip" title="Runtimes must respect the cgroup limit">
+Older JVMs sized heaps from host RAM and were OOM-killed in containers. Modern JVMs (10+) are container-aware: use `-XX:MaxRAMPercentage=75` rather than a fixed `-Xmx` that ignores the limit, and leave headroom for metaspace, threads, direct buffers and native memory. Node.js (`--max-old-space-size`), Go (`GOMEMLIMIT`) and Python workers need similar care.
+</Callout>
+
+## Huge pages
+
+The CPU caches page-table translations in the TLB. With 4 KiB pages, large-memory workloads suffer TLB misses. **Huge pages** (2 MiB or 1 GiB on x86-64) reduce that overhead.
+
+- **Explicit huge pages** (`vm.nr_hugepages`, `hugetlbfs`): reserved at boot or runtime, used by databases (PostgreSQL `huge_pages=on`, Oracle), DPDK and VMs ([KVM and QEMU](/linux/virtualization-with-kvm-and-qemu)). Reserved memory is unavailable to others.
+- **Transparent Huge Pages (THP)**: the kernel automatically backs suitable anonymous regions with huge pages. Modes `always`, `madvise`, `never` in `/sys/kernel/mm/transparent_hugepage/enabled`. `always` can cause latency spikes from compaction and memory bloat; Redis, MongoDB and some databases recommend `madvise` or `never`.
+
+```bash
+cat /sys/kernel/mm/transparent_hugepage/enabled
+echo madvise | sudo tee /sys/kernel/mm/transparent_hugepage/enabled
+grep -i huge /proc/meminfo
+```
+
+## Finding memory leaks
+
+<Steps>
+
+1. **Confirm growth over time**: graph the process's RSS (or the container's `memory.current` minus cache via `memory.stat` `anon`) across hours or days. A sawtooth that returns to a baseline is normal garbage collection; a rising floor is a leak.
+2. **Identify the kind of memory**: `RssAnon` versus `RssFile` versus `Shmem` in `/proc/<pid>/status`; `pmap -x` to find growing mappings.
+3. **Use language tools**: heap dumps and profilers (`jcmd GC.heap_dump`, Eclipse MAT; Node `--heapsnapshot-signal`, Chrome DevTools; Go `pprof` heap profiles; Python `tracemalloc`, `memray`).
+4. **For native code**: Valgrind massif or memcheck, `heaptrack`, AddressSanitizer in test builds, or eBPF tools like `memleak` from bcc. See [tracing and debugging](/linux/tracing-and-debugging-strace-gdb-and-ebpf).
+5. **Continuous profiling** in production shows allocation trends per function; see [continuous profiling](/cicd-tools/continuous-profiling-and-ebpf-observability).
+6. **Check the kernel side** if no process explains usage: `slabtop` for slab growth, `Shmem` for tmpfs files, and unreclaimable memory from drivers.
+
+</Steps>
+
+Also note that many allocators (glibc malloc) do not always return freed memory to the OS promptly; RSS can stay high after usage drops without being a leak. Tuning `MALLOC_ARENA_MAX` or using jemalloc/tcmalloc helps multi-threaded programs with fragmentation.
+
+## Troubleshooting playbook
+
+| Question | Command |
+|---|---|
+| Is memory actually short? | `free -h` (available), `cat /proc/pressure/memory`, `vmstat 1` (si/so) |
+| Who uses it? | `ps --sort=-rss`, `smem -tk`, `systemd-cgtop -m`, `kubectl top pods` |
+| Was anything OOM-killed? | `dmesg -T \| grep -i oom`, `journalctl -k`, `memory.events`, pod status `OOMKilled` |
+| Is it cache, anon, shmem or kernel? | `/proc/meminfo`, `memory.stat`, `slabtop` |
+| Is a process leaking? | RSS trend, heap profiler, `pmap -x` diff over time |
+| Is the limit too low or usage too high? | Compare `memory.current` peaks with `memory.max`, check runtime heap settings |
+
+Typical fixes: right-size container limits from observed peaks plus headroom, set runtime heap limits relative to the cgroup, add modest swap or zram on VMs, lower swappiness for latency-sensitive hosts, protect critical daemons with `OOMScoreAdjust`, enable systemd-oomd for early, clean kills, and fix leaks with profiling.
+
+<KeyPoints>
+
+- Linux uses virtual memory with lazy allocation, shared and copy-on-write pages; file-backed pages can be dropped, anonymous pages only swapped.
+- RSS overcounts shared memory; use PSS for totals and RssAnon to spot leaks; VSZ is rarely meaningful.
+- Watch `available`, not `free`: buff/cache is reclaimable and healthy.
+- Overcommit lets processes promise more memory than exists; the OOM killer resolves real shortages by killing the highest-scoring process, adjustable with `oom_score_adj`.
+- Modest swap or zram improves behaviour under pressure; swap activity is the problem, not swap usage; tune swappiness.
+- PSI measures memory stalls directly; systemd-oomd uses it to kill early instead of thrashing.
+- cgroup v2 `memory.max` triggers container OOM kills and `memory.high` throttles; size runtime heaps relative to limits.
+- Use huge pages for large databases and VMs, and set THP to `madvise` where advised.
+
+</KeyPoints>
+
+<Interview>
+
+<QA q="free shows only 300 MB free on a 32 GB server. Is it out of memory?" level="easy">Probably not. Linux uses idle memory as page cache, shown in buff/cache, and reclaims it when applications need memory. Look at the available column, which estimates memory usable without swapping, and at swap activity and memory pressure (PSI) before concluding there is a problem.</QA>
+
+<QA q="What is the difference between RSS and PSS?" level="medium">RSS counts all physical pages mapped by a process, including shared pages such as libraries, so summing RSS across processes overcounts. PSS divides each shared page by the number of processes sharing it, so the sum of PSS approximates real total usage.</QA>
+
+<QA q="How does the OOM killer choose a victim, and how can you influence it?" level="medium">It computes an oom_score for each process based mainly on its memory footprint (resident memory, swap and page tables), adjusted by oom_score_adj from -1000 to 1000, and kills the highest score. You influence it via `/proc/pid/oom_score_adj` or `OOMScoreAdjust=` in systemd units, protecting critical daemons and preferring expendable workers.</QA>
+
+<QA q="A Kubernetes pod keeps restarting with exit code 137 and reason OOMKilled. How do you approach it?" level="medium">The container exceeded its memory limit, the cgroup's memory.max, and the kernel killed it. Check memory usage history against the limit, see whether usage grows steadily (leak) or spikes (load), verify runtime heap settings respect the limit (for example `MaxRAMPercentage` for the JVM or `GOMEMLIMIT` for Go) with headroom for native memory, then either fix the leak, tune the runtime or raise the limit based on observed peaks.</QA>
+
+<QA q="Why might disabling swap make a server behave worse under memory pressure?" level="hard">Without swap, anonymous pages can never be moved out of RAM, even if cold. Under pressure the kernel can only reclaim file-backed pages, including executable code, so it thrashes by repeatedly evicting and re-reading binaries, making the system unresponsive before the OOM killer acts. A modest swap or zram lets the kernel move cold anonymous memory out, preserving cache and responsiveness, while PSI-based tools still kill runaway processes early.</QA>
+
+</Interview>

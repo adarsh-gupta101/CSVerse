@@ -1,0 +1,360 @@
+---
+title: "Real-Time Web: WebSockets, Server-Sent Events and Long Polling"
+description: "Pushing live data to browsers: polling and long polling, Server-Sent Events with automatic reconnection, the WebSocket handshake and frames, building servers in Node.js with ws and Socket.IO, authentication, heartbeats and reconnection with backoff, message ordering and resume, scaling with Redis pub/sub and sticky sessions, backpressure, security, WebTransport, and choosing the right technique."
+difficulty: intermediate
+tags: [websockets, server-sent-events, realtime, long-polling, socket-io, nodejs, scaling]
+---
+
+HTTP was designed for request and response: the client asks, the server answers. Chat messages, live sports scores, stock tickers, collaborative cursors, notifications, multiplayer games and streaming LLM output all need the **server to push** data the moment it exists. This lesson covers the techniques for real-time web, how each works on the wire, how to build them reliably, and how to scale them beyond one server. For architecture-level patterns (webhooks, fan-out, pub/sub backbones) see [real-time APIs](/architecture/realtime-apis-websockets-sse-and-webhooks).
+
+## The options
+
+| Technique | Direction | Transport | Best for |
+|---|---|---|---|
+| Short polling | Client pulls on an interval | Plain HTTP | Rarely changing data, simplicity |
+| Long polling | Server holds request until data | Plain HTTP | Fallback when nothing else works |
+| Server-Sent Events (SSE) | Server to client | HTTP response stream | Feeds, notifications, LLM token streaming |
+| WebSockets | Bidirectional | Upgraded TCP connection | Chat, games, collaboration |
+| WebTransport | Bidirectional, multiple streams, datagrams | HTTP/3 (QUIC) | Low-latency media and games |
+
+## Polling and long polling
+
+**Short polling** asks every N seconds: simple, cacheable, works everywhere, but wastes requests when nothing changed and adds up to N seconds of latency.
+
+**Long polling** makes the request, and the server **holds it open** until there is new data (or a timeout, say 30 s), responds, and the client immediately sends the next request.
+
+```javascript title="long-poll-client.js"
+async function poll(cursor = "") {
+  while (true) {
+    try {
+      const res = await fetch(`/api/updates?cursor=${encodeURIComponent(cursor)}`);
+      if (res.status === 200) {
+        const { events, next } = await res.json();
+        events.forEach(render);
+        cursor = next;                      // resume from where we left off
+      }                                     // 204 = timeout with no data: just loop
+    } catch {
+      await new Promise(r => setTimeout(r, 2000));   // network error: back off
+    }
+  }
+}
+```
+
+It delivers near-real-time updates over plain HTTP, but each message costs a full request with headers, and servers must hold many idle connections. Long polling is mostly a fallback today (Socket.IO starts with it before upgrading).
+
+## Server-Sent Events
+
+SSE is a standard for streaming events from server to browser over an ordinary HTTP response that never ends. The format is plain text:
+
+```text
+HTTP/1.1 200 OK
+Content-Type: text/event-stream
+Cache-Control: no-cache
+
+id: 41
+event: price
+data: {"symbol":"ACME","price":101.2}
+
+id: 42
+data: plain message on the default "message" event
+retry: 5000
+
+```
+
+Each event is lines of `field: value` terminated by a blank line. `data` can repeat for multi-line payloads, `event` sets the event type, `id` sets the last event ID, and `retry` tells the client how long to wait before reconnecting. Lines starting with `:` are comments, handy as keep-alive pings.
+
+The browser API is tiny, and **reconnection is automatic**: if the connection drops, `EventSource` reconnects and sends a `Last-Event-ID` header so the server can resume.
+
+```javascript title="client.js"
+const es = new EventSource("/api/stream", { withCredentials: true });
+
+es.addEventListener("price", (e) => {
+  const tick = JSON.parse(e.data);
+  updatePrice(tick.symbol, tick.price);
+});
+es.onmessage = (e) => console.log("default event", e.data);
+es.onerror = () => console.log("connection lost, browser will retry");
+```
+
+```javascript title="server.js (Express)"
+import express from "express";
+const app = express();
+const history = [];                 // in production: a database or stream with offsets
+const clients = new Set();
+
+app.get("/api/stream", (req, res) => {
+  res.set({ "Content-Type": "text/event-stream", "Cache-Control": "no-cache", Connection: "keep-alive" });
+  res.flushHeaders();
+
+  const lastId = Number(req.get("Last-Event-ID") ?? 0);
+  for (const ev of history.filter(e => e.id > lastId)) send(res, ev);   // replay missed events
+
+  clients.add(res);
+  const ping = setInterval(() => res.write(": ping\n\n"), 15000);         // keep proxies from timing out
+  req.on("close", () => { clearInterval(ping); clients.delete(res); });
+});
+
+function send(res, ev) {
+  res.write(`id: ${ev.id}\nevent: ${ev.type}\ndata: ${JSON.stringify(ev.data)}\n\n`);
+}
+
+export function publish(type, data) {
+  const ev = { id: (history.at(-1)?.id ?? 0) + 1, type, data };
+  history.push(ev);
+  for (const res of clients) send(res, ev);
+}
+
+app.listen(3000);
+```
+
+Strengths of SSE: plain HTTP (works through most proxies and with HTTP/2 multiplexing), automatic reconnect and resume, simple to debug with curl, and it fits naturally into existing auth and infrastructure. Limits: server to client only (send client messages with normal `fetch` POSTs), text only, and under HTTP/1.1 browsers allow only ~6 connections per origin across all tabs (not an issue with HTTP/2). The native `EventSource` cannot set custom headers, so authenticate with cookies, or use `fetch` with a streaming reader.
+
+LLM chat UIs stream tokens with SSE, usually over `fetch` with POST so they can send a body:
+
+```javascript title="stream-llm.js"
+const res = await fetch("/api/chat", { method: "POST", body: JSON.stringify({ prompt }), headers: { "Content-Type": "application/json" } });
+const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+let buffer = "";
+while (true) {
+  const { value, done } = await reader.read();
+  if (done) break;
+  buffer += value;
+  const events = buffer.split("\n\n");
+  buffer = events.pop();                       // keep the incomplete tail
+  for (const ev of events) {
+    const data = ev.split("\n").filter(l => l.startsWith("data: ")).map(l => l.slice(6)).join("\n");
+    if (data) appendToken(JSON.parse(data).token);
+  }
+}
+```
+
+## WebSockets
+
+A WebSocket is a full-duplex, message-oriented channel over a single TCP connection. It starts as an HTTP request that asks to **upgrade**:
+
+```http
+GET /ws HTTP/1.1
+Host: chat.example.com
+Upgrade: websocket
+Connection: Upgrade
+Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==
+Sec-WebSocket-Version: 13
+Origin: https://app.example.com
+
+HTTP/1.1 101 Switching Protocols
+Upgrade: websocket
+Connection: Upgrade
+Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=
+```
+
+The server proves it understands WebSockets by hashing the key with a fixed GUID. After the `101`, both sides exchange **frames**: text, binary, ping, pong and close, each with a small 2–14 byte header. Client-to-server frames are masked (to protect naive proxies from cache poisoning). Messages can be split across frames. `wss://` runs over TLS, and you should always use it; besides security, it prevents middleboxes from mangling the traffic.
+
+### Browser client
+
+```javascript
+const ws = new WebSocket("wss://chat.example.com/ws");
+ws.binaryType = "arraybuffer";
+
+ws.addEventListener("open", () => ws.send(JSON.stringify({ type: "join", room: "general" })));
+ws.addEventListener("message", (e) => handle(JSON.parse(e.data)));
+ws.addEventListener("close", (e) => console.log("closed", e.code, e.reason));
+```
+
+Unlike `EventSource`, the browser WebSocket API does **not** reconnect for you, has no message acknowledgements, and exposes no backpressure (beyond reading `bufferedAmount`). Everything above "bytes arrive in order while connected" is your job.
+
+### Node.js server with ws
+
+```javascript title="ws-server.js"
+import { WebSocketServer } from "ws";
+import http from "node:http";
+
+const server = http.createServer();
+const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
+const rooms = new Map();                               // room -> Set<ws>
+
+server.on("upgrade", async (req, socket, head) => {
+  const allowed = ["https://app.example.com"];
+  if (!allowed.includes(req.headers.origin)) return socket.destroy();          // CSWSH protection
+  const user = await authenticate(req);                // cookie or short-lived ticket in the URL
+  if (!user) {
+    socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
+    return socket.destroy();
+  }
+  wss.handleUpgrade(req, socket, head, (ws) => wss.emit("connection", ws, user));
+});
+
+wss.on("connection", (ws, user) => {
+  ws.isAlive = true;
+  ws.on("pong", () => (ws.isAlive = true));
+
+  ws.on("message", (raw) => {
+    let msg;
+    try { msg = JSON.parse(raw); } catch { return ws.close(1003, "invalid json"); }
+    if (msg.type === "join" && typeof msg.room === "string") {
+      if (!canJoin(user, msg.room)) return;            // authorize every action, not just the connection
+      if (!rooms.has(msg.room)) rooms.set(msg.room, new Set());
+      rooms.get(msg.room).add(ws);
+      ws.room = msg.room;
+    } else if (msg.type === "say" && ws.room) {
+      broadcast(ws.room, { type: "said", from: user.name, text: String(msg.text).slice(0, 2000), at: Date.now() });
+    }
+  });
+
+  ws.on("close", () => rooms.get(ws.room)?.delete(ws));
+});
+
+function broadcast(room, payload) {
+  const data = JSON.stringify(payload);
+  for (const client of rooms.get(room) ?? []) {
+    if (client.readyState === client.OPEN && client.bufferedAmount < 1_000_000) client.send(data);
+  }
+}
+
+// Heartbeat: detect dead connections that never sent a close frame
+setInterval(() => {
+  for (const ws of wss.clients) {
+    if (!ws.isAlive) { ws.terminate(); continue; }
+    ws.isAlive = false;
+    ws.ping();
+  }
+}, 30000);
+
+server.listen(8080);
+```
+
+## Making real-time reliable
+
+Connections drop constantly: phones change networks, laptops sleep, load balancers time out idle connections (often 60 s), and deploys restart servers. Production systems need:
+
+### Heartbeats
+
+TCP will not tell you a peer vanished for a long time. Ping regularly (server-side pings as above; or application-level ping messages since browsers cannot send protocol pings), and terminate connections that stop responding. Heartbeats also keep idle connections alive through proxies.
+
+### Reconnection with exponential backoff and jitter
+
+```javascript title="reconnecting-socket.js"
+export function connect(url, onMessage) {
+  let attempt = 0, ws, lastSeq = 0;
+
+  const open = () => {
+    ws = new WebSocket(`${url}?since=${lastSeq}`);     // ask the server to replay what we missed
+    ws.onopen = () => { attempt = 0; };
+    ws.onmessage = (e) => {
+      const msg = JSON.parse(e.data);
+      if (msg.seq <= lastSeq) return;                  // drop duplicates after replay
+      lastSeq = msg.seq;
+      onMessage(msg);
+    };
+    ws.onclose = (e) => {
+      if (e.code === 4001) return;                     // app-defined "auth failed": don't hammer
+      const delay = Math.min(30000, 500 * 2 ** attempt++) * (0.5 + Math.random() / 2);
+      setTimeout(open, delay);
+    };
+  };
+  open();
+  return { send: (m) => ws.readyState === WebSocket.OPEN && ws.send(JSON.stringify(m)) };
+}
+```
+
+Jitter matters: when a server restarts, thousands of clients reconnecting at the same instant (thundering herd) can knock it over again.
+
+### Resume and ordering
+
+Assign each message a **sequence number or offset** per channel and persist recent messages (Redis Streams, Kafka, a database). On reconnect the client sends its last seen offset and the server replays the gap. Client-originated messages should carry a client-generated ID so the server can **deduplicate** retries, and the server should acknowledge them. These are the same delivery semantics problems as in [messaging systems](/messaging/messaging-fundamentals): at-least-once delivery plus idempotency.
+
+### Backpressure
+
+A slow client cannot keep up with a fast stream, and the server's send buffer grows until memory runs out. Watch `bufferedAmount` (browser) or `ws.bufferedAmount` (server), and drop, conflate (send only the latest price per symbol) or disconnect slow consumers.
+
+## Socket.IO and managed services
+
+**Socket.IO** is a library (not a WebSocket implementation) providing rooms, namespaces, acknowledgements, automatic reconnection, buffering while offline, and fallback to long polling. Its protocol is its own, so a Socket.IO client cannot talk to a plain WebSocket server.
+
+```javascript
+// server
+io.on("connection", (socket) => {
+  socket.join(`user:${socket.data.userId}`);
+  socket.on("message:send", async (msg, ack) => {
+    const saved = await saveMessage(msg);
+    io.to(msg.room).emit("message:new", saved);
+    ack({ ok: true, id: saved.id });                  // acknowledgement callback
+  });
+});
+// client
+socket.emit("message:send", { room: "general", text: "hi" }, (res) => console.log(res.id));
+```
+
+Managed services (Ably, Pusher, PubNub, AWS API Gateway WebSockets, Azure Web PubSub, Cloudflare Durable Objects, Supabase Realtime, Firebase) take over connection handling and global fan-out, which is often cheaper than running it yourself.
+
+## Scaling beyond one server
+
+A WebSocket connection is pinned to one server process. With many servers, a message published on server A must reach clients connected to server B.
+
+<BoxDiagram width={900} height={260} nodes={[
+  {id:"c1",label:"Clients",x:90,y:70,w:140,tone:"blue"},
+  {id:"c2",label:"Clients",x:90,y:190,w:140,tone:"blue"},
+  {id:"lb",label:"Load balancer",sub:"L7, long idle timeout",x:280,y:130,w:170,tone:"violet"},
+  {id:"s1",label:"WS server A",x:490,y:70,w:160,tone:"green"},
+  {id:"s2",label:"WS server B",x:490,y:190,w:160,tone:"green"},
+  {id:"bus",label:"Pub/sub bus",sub:"Redis, NATS, Kafka",x:760,y:130,w:190,tone:"amber",shape:"db"}
+]} edges={[
+  {from:"c1",to:"lb"},{from:"c2",to:"lb"},{from:"lb",to:"s1"},{from:"lb",to:"s2"},{from:"s1",to:"bus",label:"publish / subscribe"},{from:"s2",to:"bus"}
+]} />
+
+- **Pub/sub backplane:** each server subscribes to the channels its clients care about; publishers send to the bus. Redis pub/sub (or the Socket.IO Redis adapter) is the common starting point; NATS or Kafka for larger scale and durability (see [Redis patterns](/infra-internals/redis-patterns-and-use-cases)).
+- **Sticky sessions** are required for Socket.IO's long-polling fallback (several HTTP requests must reach the same server) and helpful for SSE resume caches.
+- **Load balancer settings:** support the Upgrade header, raise idle timeouts above your heartbeat interval, and spread connections evenly. Connection counts, not requests per second, are the capacity metric; a tuned Node or Go server holds tens to hundreds of thousands of idle connections (watch file descriptor limits and memory per connection).
+- **Deploys:** draining servers should close connections gracefully with a "reconnect" code, staggered, so clients move to new instances without a herd.
+- **Presence** (who is online) needs a shared store with TTLs, updated by heartbeats, because any single server only sees its own connections.
+
+## Security
+
+- Use `wss://` and `https://` only.
+- **Authenticate the upgrade.** Browsers send cookies with WebSocket handshakes but cannot set custom headers, so use cookies or a short-lived single-use ticket obtained via an authenticated `fetch`. Avoid long-lived tokens in URLs (they end up in logs).
+- **Check the Origin header.** WebSockets are not covered by CORS. Without an Origin check, any website can open a socket to your server with the user's cookies: **cross-site WebSocket hijacking**. SameSite cookies help too.
+- **Authorize every message**, not just the connection: can this user post to this room, read this document?
+- **Validate and limit** payload sizes, message rates and connections per user; treat messages as untrusted input (no `innerHTML` with chat text). See [web security](/web/web-security).
+- Re-check authorization periodically for long-lived connections; a revoked user should not keep receiving data for days.
+
+## WebTransport and the future
+
+**WebTransport** runs over HTTP/3 and QUIC, offering multiple independent streams (no head-of-line blocking between them) and unreliable **datagrams**, which suit games and live media where late data is useless. It is available in Chromium and Firefox, with Safari support arriving; WebSockets remain the default for broad compatibility.
+
+## Choosing
+
+<Steps>
+1. Data changes rarely, or a few seconds of delay is fine: **poll** (with caching and ETags).
+2. Server-to-client updates, notifications, dashboards, LLM streaming: **SSE**. Send client actions as normal HTTP requests.
+3. High-frequency two-way interaction (chat with typing indicators, collaborative editing, games): **WebSockets**, via a library or managed service that handles reconnection and fan-out.
+4. Ultra-low latency with loss tolerance: **WebTransport** or WebRTC data channels.
+</Steps>
+
+<KeyPoints>
+
+- Short polling is simple but wasteful; long polling holds requests open and is mostly a fallback today.
+- SSE streams text events over a normal HTTP response with automatic reconnection and Last-Event-ID resume; ideal for one-way feeds and LLM token streaming.
+- WebSockets upgrade an HTTP request into a bidirectional framed channel; reconnection, acknowledgements and resume are your responsibility.
+- Production real-time needs heartbeats, exponential backoff with jitter, sequence numbers for replay and dedupe, and backpressure handling.
+- Scale with a pub/sub backplane, connection-aware load balancing with long idle timeouts, graceful draining and shared presence state.
+- Secure with wss, authenticated upgrades, Origin checks against cross-site WebSocket hijacking, per-message authorization and rate limits.
+- WebTransport over HTTP/3 adds multiplexed streams and datagrams for low-latency use cases.
+
+</KeyPoints>
+
+<Interview>
+<QA q="When would you choose SSE over WebSockets?" level="easy">
+When updates flow only from server to client, such as notifications, live dashboards or streaming LLM output. SSE is plain HTTP, works with existing proxies, auth and HTTP/2, and reconnects automatically with resume via Last-Event-ID. Client actions can go through normal HTTP requests. WebSockets are better for frequent two-way messaging.
+</QA>
+<QA q="How does a WebSocket connection get established?" level="medium">
+The client sends an HTTP GET with Upgrade: websocket, Connection: Upgrade and a random Sec-WebSocket-Key. The server replies 101 Switching Protocols with Sec-WebSocket-Accept, a hash of the key and a fixed GUID. After that the TCP connection carries WebSocket frames in both directions, over TLS for wss.
+</QA>
+<QA q="How do you scale WebSockets across many servers?" level="hard">
+Each connection lives on one server, so servers share messages via a pub/sub backplane such as Redis, NATS or Kafka, subscribing to channels their clients need. Load balancers must support upgrades and long idle timeouts; sticky sessions are needed for long-polling fallbacks. Track presence in a shared store, monitor connection counts and memory, and drain connections gracefully during deploys with jittered client reconnects.
+</QA>
+<QA q="What is cross-site WebSocket hijacking and how do you prevent it?" level="medium">
+WebSocket handshakes are not subject to CORS, and browsers attach cookies, so a malicious site can open a socket to your server as the logged-in user and read responses. Prevent it by validating the Origin header on upgrade, using SameSite cookies, or authenticating with a short-lived ticket obtained via an authenticated request.
+</QA>
+<QA q="How do you avoid losing messages when a client reconnects?" level="hard">
+Give messages per-channel sequence numbers and persist recent history. On reconnect the client sends its last seen sequence and the server replays everything after it; the client drops duplicates by sequence. Client-sent messages carry unique IDs so retries are deduplicated, and the server acknowledges them. This gives at-least-once delivery with idempotent processing.
+</QA>
+</Interview>

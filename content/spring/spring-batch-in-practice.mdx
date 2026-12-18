@@ -1,0 +1,417 @@
+---
+title: "Spring Batch in Practice"
+description: "Reliable batch processing with Spring Batch 5: jobs, steps and the JobRepository, chunk-oriented reading, processing and writing, readers and writers for files and databases, job parameters and restartability, skip, retry and fault tolerance, listeners, tasklets, partitioning and multi-threaded steps for scale, scheduling and launching jobs, testing, and production practices."
+difficulty: intermediate
+tags: [spring-batch, batch-processing, etl, chunk-processing, spring-boot, jobs]
+---
+
+Not everything happens in a request. Every night, businesses import supplier price files, reconcile payments against bank statements, generate invoices, recalculate loyalty points, export data to warehouses and purge old records. These jobs process millions of records, must not corrupt data when they fail halfway, and must be restartable from where they stopped. Writing that with a `for` loop and `@Scheduled` (see [scheduling and async](/spring/scheduling-and-async)) works until the first crash at record 3,400,000.
+
+**Spring Batch** is the standard Java framework for this: it gives you chunked transactions, restart metadata, skip and retry policies, and scaling options, so you write only the business logic. This lesson uses Spring Batch 5 with Spring Boot 3.
+
+## The domain model
+
+<BoxDiagram width={900} height={260} nodes={[
+  {id:"launcher",label:"JobLauncher",sub:"starts with parameters",x:120,y:70,w:180,tone:"blue"},
+  {id:"job",label:"Job",sub:"importPricesJob",x:360,y:70,w:180,tone:"violet"},
+  {id:"s1",label:"Step 1: validate file",sub:"tasklet",x:620,y:40,w:200,tone:"green"},
+  {id:"s2",label:"Step 2: load prices",sub:"chunk: read/process/write",x:620,y:130,w:220,tone:"green"},
+  {id:"repo",label:"JobRepository",sub:"BATCH_* tables",x:360,y:210,w:200,tone:"amber",shape:"db"}
+]} edges={[
+  {from:"launcher",to:"job"},{from:"job",to:"s1"},{from:"job",to:"s2"},{from:"job",to:"repo",label:"status, counts, restart data",dashed:true}
+]} />
+
+- A **Job** is a whole batch process made of ordered **Steps**.
+- A **JobInstance** is a logical run, identified by the job name plus its **identifying JobParameters** (for example `file=prices-2026-12-18.csv`).
+- A **JobExecution** is one attempt to run an instance. A failed instance can have several executions; a completed instance cannot be run again with the same parameters.
+- A **StepExecution** records each step's status, read/write/skip counts, and its **ExecutionContext**, a small key-value map persisted at every commit, which is how restart knows where to resume.
+- The **JobRepository** persists all of this in `BATCH_JOB_INSTANCE`, `BATCH_JOB_EXECUTION`, `BATCH_STEP_EXECUTION` and related tables. Spring Boot creates them from the bundled schema when `spring.batch.jdbc.initialize-schema=always` (use Flyway/Liquibase in production; see [JDBC and migrations](/spring/spring-jdbc-and-migrations)).
+
+## Setup
+
+```xml title="pom.xml"
+<dependency>
+  <groupId>org.springframework.boot</groupId>
+  <artifactId>spring-boot-starter-batch</artifactId>
+</dependency>
+<dependency>
+  <groupId>org.postgresql</groupId>
+  <artifactId>postgresql</artifactId>
+</dependency>
+```
+
+```yaml title="application.yml"
+spring:
+  batch:
+    job:
+      enabled: false          # don't auto-run every job on startup; we'll launch explicitly
+    jdbc:
+      initialize-schema: never # schema managed by Flyway
+```
+
+In Spring Batch 5 with Boot 3, do **not** add `@EnableBatchProcessing`; it switches off Boot's auto-configuration. Boot provides the `JobRepository`, `JobLauncher` and transaction manager for you. Builders now take the `JobRepository` and `PlatformTransactionManager` explicitly (the old `JobBuilderFactory`/`StepBuilderFactory` were removed).
+
+## Chunk-oriented processing
+
+The heart of Spring Batch. A chunk step repeats:
+
+<Steps>
+1. Read items one by one with an `ItemReader` until it has `chunkSize` items (or input ends).
+2. Pass each through an `ItemProcessor` (transform, validate, enrich; return `null` to filter out an item).
+3. Hand the whole list to an `ItemWriter` in one call (batch insert).
+4. **Commit the transaction**, and save the reader's position in the ExecutionContext.
+</Steps>
+
+If anything fails in a chunk, that chunk's transaction rolls back, and on restart processing resumes after the last committed chunk. Chunk size trades throughput (fewer commits) against rework on failure and memory; 100 to 1,000 is typical.
+
+### A complete job: import a CSV of prices
+
+```java title="PriceRecord.java"
+public record PriceRecord(String sku, String currency, String amount, String validFrom) {}
+
+public record Price(String sku, String currency, BigDecimal amount, LocalDate validFrom) {}
+```
+
+```java title="ImportPricesJobConfig.java"
+@Configuration
+public class ImportPricesJobConfig {
+
+    @Bean
+    @StepScope                                    // created per step execution, can read job parameters
+    public FlatFileItemReader<PriceRecord> priceReader(
+            @Value("#{jobParameters['file']}") String file) {
+        return new FlatFileItemReaderBuilder<PriceRecord>()
+                .name("priceReader")              // name is the key for saving restart state
+                .resource(new FileSystemResource(file))
+                .linesToSkip(1)                   // header
+                .delimited()
+                .names("sku", "currency", "amount", "validFrom")
+                .targetType(PriceRecord.class)
+                .build();
+    }
+
+    @Bean
+    public ItemProcessor<PriceRecord, Price> priceProcessor() {
+        return rec -> {
+            if (rec.sku() == null || rec.sku().isBlank()) {
+                throw new ValidationException("missing sku");
+            }
+            BigDecimal amount = new BigDecimal(rec.amount());
+            if (amount.signum() <= 0) return null;          // filter: skip silently, counted as filtered
+            return new Price(rec.sku().trim().toUpperCase(), rec.currency(), amount, LocalDate.parse(rec.validFrom()));
+        };
+    }
+
+    @Bean
+    public JdbcBatchItemWriter<Price> priceWriter(DataSource dataSource) {
+        return new JdbcBatchItemWriterBuilder<Price>()
+                .dataSource(dataSource)
+                .sql("""
+                     INSERT INTO prices (sku, currency, amount, valid_from)
+                     VALUES (:sku, :currency, :amount, :validFrom)
+                     ON CONFLICT (sku, currency, valid_from) DO UPDATE SET amount = EXCLUDED.amount
+                     """)                                   // idempotent upsert: safe on rerun
+                .beanMapped()
+                .build();
+    }
+
+    @Bean
+    public Step loadPricesStep(JobRepository jobRepository, PlatformTransactionManager tx,
+                               FlatFileItemReader<PriceRecord> priceReader,
+                               ItemProcessor<PriceRecord, Price> priceProcessor,
+                               JdbcBatchItemWriter<Price> priceWriter) {
+        return new StepBuilder("loadPrices", jobRepository)
+                .<PriceRecord, Price>chunk(500, tx)
+                .reader(priceReader)
+                .processor(priceProcessor)
+                .writer(priceWriter)
+                .faultTolerant()
+                .skip(ValidationException.class)
+                .skip(FlatFileParseException.class)
+                .skipLimit(100)                           // fail the step if more than 100 bad lines
+                .retry(TransientDataAccessException.class)
+                .retryLimit(3)
+                .listener(new BadRecordListener())
+                .build();
+    }
+
+    @Bean
+    public Job importPricesJob(JobRepository jobRepository, Step validateFileStep, Step loadPricesStep) {
+        return new JobBuilder("importPrices", jobRepository)
+                .start(validateFileStep)
+                .next(loadPricesStep)
+                .build();
+    }
+}
+```
+
+Key details:
+
+- `@StepScope` beans are proxies created when the step runs, which allows late binding of `jobParameters` and gives each execution a fresh, stateful reader.
+- The reader's `name` matters: `FlatFileItemReader` stores `priceReader.read.count` in the ExecutionContext, and on restart it skips that many lines.
+- The writer is **idempotent** (upsert), so reprocessing a chunk after a crash between write and commit metadata cannot double-insert. Design every writer this way.
+
+## Readers and writers
+
+Spring Batch ships many implementations:
+
+| Source / target | Reader | Writer |
+|---|---|---|
+| CSV / fixed-width files | `FlatFileItemReader` | `FlatFileItemWriter` |
+| JSON / XML | `JsonItemReader`, `StaxEventItemReader` | `JsonFileItemWriter`, `StaxEventItemWriter` |
+| JDBC | `JdbcCursorItemReader`, `JdbcPagingItemReader` | `JdbcBatchItemWriter` |
+| JPA | `JpaPagingItemReader`, `JpaCursorItemReader` | `JpaItemWriter` |
+| MongoDB | `MongoPagingItemReader` | `MongoItemWriter` |
+| Kafka | `KafkaItemReader` | `KafkaItemWriter` |
+| Many files | `MultiResourceItemReader` | `MultiResourceItemWriter` |
+| Combine | `CompositeItemProcessor` | `CompositeItemWriter`, `ClassifierCompositeItemWriter` |
+
+### Cursor vs paging readers
+
+- **Cursor readers** stream rows over one open database cursor: fastest, but hold a connection and a long-running read for the whole step, and are not thread-safe.
+- **Paging readers** run a query per page (`LIMIT/OFFSET` or keyset with `sortKey`). They are restartable by page and usable in multi-threaded steps, but the sort key must be **unique and stable**, otherwise items are skipped or duplicated between pages.
+
+```java
+@Bean
+@StepScope
+public JdbcPagingItemReader<Order> unpaidOrdersReader(DataSource ds,
+        @Value("#{jobParameters['cutoff']}") LocalDate cutoff) {
+    return new JdbcPagingItemReaderBuilder<Order>()
+            .name("unpaidOrdersReader")
+            .dataSource(ds)
+            .selectClause("SELECT id, customer_id, total, created_at")
+            .fromClause("FROM orders")
+            .whereClause("WHERE status = 'UNPAID' AND created_at < :cutoff")
+            .parameterValues(Map.of("cutoff", cutoff))
+            .sortKeys(Map.of("id", Order.ASCENDING))          // unique key for stable paging
+            .pageSize(1000)
+            .rowMapper(new DataClassRowMapper<>(Order.class))
+            .build();
+}
+```
+
+Avoid reading with JPA and modifying the same entities in big chunks without care; the persistence context grows with every chunk item, and `JpaItemWriter` merges each entity. For bulk loads JDBC batch writes are usually several times faster (see [JPA and Hibernate](/spring/jpa-and-hibernate)).
+
+## Tasklets
+
+Not every step processes items. A **tasklet** step runs a single unit of work in a transaction: validate that a file exists and has the right checksum, call a stored procedure, delete temp files, move the input file to an archive folder.
+
+```java
+@Bean
+public Step validateFileStep(JobRepository repo, PlatformTransactionManager tx) {
+    return new StepBuilder("validateFile", repo)
+            .tasklet((contribution, chunkContext) -> {
+                String file = (String) chunkContext.getStepContext().getJobParameters().get("file");
+                Path path = Path.of(file);
+                if (!Files.isReadable(path) || Files.size(path) == 0) {
+                    throw new IllegalStateException("Input file missing or empty: " + file);
+                }
+                return RepeatStatus.FINISHED;
+            }, tx)
+            .build();
+}
+```
+
+## Fault tolerance: skip, retry, restart
+
+Three different tools for three different failure types:
+
+| Failure | Tool | Example |
+|---|---|---|
+| A bad record that will never succeed | **Skip** | Malformed CSV line, failed validation |
+| A transient error that may succeed if repeated | **Retry** | Deadlock, timeout, 503 from an API |
+| A crash or systemic failure | **Restart** | Server died, DB down for an hour |
+
+When a write fails in a fault-tolerant chunk, Spring Batch rolls back and then **scans** the chunk, re-processing items one at a time in separate transactions to find the culprit, skip it, and commit the rest. That is why processors should be idempotent and side-effect free (no sending emails in a processor).
+
+Record what was skipped, so someone can fix the data:
+
+```java
+public class BadRecordListener implements SkipListener<PriceRecord, Price> {
+    private static final Logger log = LoggerFactory.getLogger(BadRecordListener.class);
+
+    @Override public void onSkipInRead(Throwable t) {
+        if (t instanceof FlatFileParseException e) {
+            log.warn("Unparseable line {}: {}", e.getLineNumber(), e.getInput());
+        }
+    }
+    @Override public void onSkipInProcess(PriceRecord item, Throwable t) {
+        log.warn("Invalid record {}: {}", item, t.getMessage());   // or insert into a rejects table
+    }
+    @Override public void onSkipInWrite(Price item, Throwable t) {
+        log.error("Could not write {}", item, t);
+    }
+}
+```
+
+**Restart** happens automatically when you launch a failed JobInstance again with the same identifying parameters: completed steps are skipped (unless `allowStartIfComplete(true)`), and the failed step resumes from its saved ExecutionContext. If a JVM is killed, the execution stays `STARTED` in the repository; mark it `FAILED` (via `JobOperator` or SQL) before restarting.
+
+## Launching jobs
+
+Each run needs unique identifying parameters, or Spring Batch will say the instance is already complete.
+
+```java title="PriceImportScheduler.java"
+@Component
+@RequiredArgsConstructor
+public class PriceImportScheduler {
+    private final JobLauncher jobLauncher;
+    private final Job importPricesJob;
+
+    @Scheduled(cron = "0 0 2 * * *", zone = "Europe/London")
+    public void runNightly() throws Exception {
+        String file = "/data/inbound/prices-" + LocalDate.now() + ".csv";
+        JobParameters params = new JobParametersBuilder()
+                .addString("file", file)                                // identifying
+                .addLocalDateTime("launchedAt", LocalDateTime.now(), false) // non-identifying
+                .toJobParameters();
+        JobExecution exec = jobLauncher.run(importPricesJob, params);
+        log.info("Job {} finished with {}", exec.getJobId(), exec.getStatus());
+    }
+}
+```
+
+Options for triggering:
+
+- `@Scheduled` inside a long-running app (guard with ShedLock if several instances run, so the job starts once).
+- A REST endpoint for operators (protected!) using an async `TaskExecutorJobLauncher` so the request returns immediately.
+- **Run-and-exit containers**: package the job as a Boot app with `spring.batch.job.name=importPrices`, run as a Kubernetes `CronJob`; the process exits with a status code reflecting the job result. This is the common cloud-native approach, giving resource isolation per run.
+- Enterprise schedulers (Control-M, Airflow) calling the container.
+
+`JobOperator` and `JobExplorer` let you query, stop and restart executions programmatically, which is useful for an admin UI.
+
+## Scaling
+
+Start single-threaded; it is often enough (hundreds of thousands of records per minute with JDBC batch writes). When it is not:
+
+| Technique | How | Caveats |
+|---|---|---|
+| Multi-threaded step | `.taskExecutor(executor)` on a chunk step; chunks processed in parallel threads | Reader must be thread-safe (paging readers, or `SynchronizedItemStreamReader`); restart state is unreliable, set `saveState(false)` |
+| Parallel steps | `split(...)` independent flows | Only for independent work |
+| Partitioning | A manager step splits data into ranges (ID ranges, files) and runs a worker step per partition, locally or remotely | Each partition has its own restartable StepExecution: the recommended way to scale |
+| Remote chunking | Manager reads, workers process and write via messaging | When processing is the bottleneck |
+| `AsyncItemProcessor` | Process items in a thread pool, writer awaits futures | When processing calls slow external services |
+
+```java title="Partitioning by ID range"
+@Bean
+public Step partitionedLoad(JobRepository repo, Step workerStep, TaskExecutor batchExecutor,
+                            JdbcTemplate jdbc) {
+    Partitioner byIdRange = gridSize -> {
+        long min = jdbc.queryForObject("SELECT min(id) FROM staging_orders", Long.class);
+        long max = jdbc.queryForObject("SELECT max(id) FROM staging_orders", Long.class);
+        long size = (max - min) / gridSize + 1;
+        Map<String, ExecutionContext> parts = new HashMap<>();
+        for (int i = 0; i < gridSize; i++) {
+            ExecutionContext ctx = new ExecutionContext();
+            ctx.putLong("minId", min + i * size);
+            ctx.putLong("maxId", Math.min(max, min + (i + 1) * size - 1));
+            parts.put("partition" + i, ctx);
+        }
+        return parts;
+    };
+    return new StepBuilder("partitionedLoad", repo)
+            .partitioner("workerStep", byIdRange)
+            .step(workerStep)
+            .gridSize(8)
+            .taskExecutor(batchExecutor)
+            .build();
+}
+// The worker's @StepScope reader uses #{stepExecutionContext['minId']} and ['maxId'].
+```
+
+Size the connection pool for the parallelism (each thread holds a connection during its chunk), and watch the database, which is usually the real bottleneck.
+
+## Flows and decisions
+
+Jobs can branch on step outcomes:
+
+```java
+new JobBuilder("monthEnd", repo)
+    .start(extractStep)
+    .on("FAILED").to(notifyFailureStep)
+    .from(extractStep).on("*").to(reconcileStep)
+    .next(reportStep)
+    .end()
+    .build();
+```
+
+Custom exit statuses from a `StepExecutionListener` (for example `"NO_DATA"`) let you skip remaining steps when there is nothing to do.
+
+## Testing
+
+`spring-batch-test` provides `JobLauncherTestUtils` and `JobRepositoryTestUtils`. Test the processor as a plain unit, and the job end-to-end against a real database with [Testcontainers](/spring/testcontainers-and-integration-testing-in-spring).
+
+```java title="ImportPricesJobTest.java"
+@SpringBatchTest
+@SpringBootTest
+@Testcontainers
+class ImportPricesJobTest {
+
+    @Container @ServiceConnection
+    static PostgreSQLContainer<?> postgres = new PostgreSQLContainer<>("postgres:16-alpine");
+
+    @Autowired JobLauncherTestUtils jobLauncherTestUtils;
+    @Autowired JdbcTemplate jdbc;
+
+    @Test
+    void importsValidRowsAndSkipsBadOnes(@TempDir Path dir) throws Exception {
+        Path csv = dir.resolve("prices.csv");
+        Files.writeString(csv, """
+            sku,currency,amount,validFrom
+            abc-1,EUR,10.50,2026-12-18
+            ,EUR,3.00,2026-12-18
+            abc-2,EUR,7.25,2026-12-18
+            """);
+
+        JobExecution exec = jobLauncherTestUtils.launchJob(new JobParametersBuilder()
+                .addString("file", csv.toString()).toJobParameters());
+
+        assertThat(exec.getStatus()).isEqualTo(BatchStatus.COMPLETED);
+        StepExecution load = exec.getStepExecutions().stream()
+                .filter(s -> s.getStepName().equals("loadPrices")).findFirst().orElseThrow();
+        assertThat(load.getWriteCount()).isEqualTo(2);
+        assertThat(load.getProcessSkipCount()).isEqualTo(1);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM prices", Integer.class)).isEqualTo(2);
+    }
+}
+```
+
+## Production checklist
+
+- **Idempotent writers** (upserts, natural keys) so reruns are safe.
+- **Monitor** job duration, read/write/skip counts and failures; Spring Batch 5 publishes Micrometer metrics (`spring.batch.job`, `spring.batch.step`) and observations (see [Actuator and observability](/spring/actuator-and-observability)). Alert when a nightly job did not run, not just when it failed.
+- **Clean up metadata** tables periodically; they grow with every execution.
+- **Keep the ExecutionContext small**; it is serialized and written at every commit.
+- **Handle input files atomically**: producers should write to a temp name and rename; move processed files to an archive.
+- **Prevent concurrent runs** of the same job (the repository rejects concurrent executions of the same instance, but different parameters can still overlap; use ShedLock or a scheduler that enforces it).
+- Consider whether you need Spring Batch at all: for a stream of events, a [Kafka consumer](/spring/messaging-with-kafka-and-rabbitmq) or a dataflow tool like Spark (see [batch and stream pipelines](/infra-internals/batch-and-stream-pipelines)) may fit better. Spring Batch shines for transactional, record-oriented business batches in the JVM.
+
+<KeyPoints>
+
+- Jobs contain steps; JobInstances are identified by job name plus identifying parameters; executions and their contexts live in the JobRepository.
+- Chunk steps read and process items one at a time, write them in batches, and commit per chunk, saving reader state for restart.
+- In Spring Batch 5 with Boot 3, skip @EnableBatchProcessing and build jobs and steps with JobBuilder and StepBuilder plus the JobRepository and transaction manager.
+- Use @StepScope for beans needing job parameters; name readers so their state is saved; make writers idempotent.
+- Skip bad records, retry transient errors, and restart failed instances with the same parameters; log skipped items via listeners.
+- Launch with unique identifying parameters via schedulers, endpoints or run-and-exit containers such as Kubernetes CronJobs.
+- Scale with partitioning first; multi-threaded steps need thread-safe readers and lose reliable restart.
+- Test end to end with JobLauncherTestUtils against a real database, and monitor jobs with Micrometer.
+
+</KeyPoints>
+
+<Interview>
+<QA q="What is chunk-oriented processing in Spring Batch?" level="easy">
+A step reads items one by one, optionally processes each, collects them until the chunk size is reached, then writes the whole chunk in one call and commits the transaction. Reader state is saved in the step's ExecutionContext at each commit, so a failed step can resume after the last committed chunk.
+</QA>
+<QA q="How does Spring Batch restart a failed job?" level="medium">
+Launch the same job with the same identifying parameters, which identifies the same JobInstance. A new JobExecution starts; completed steps are skipped and the failed step resumes using its persisted ExecutionContext, for example a reader's line count or last page. Writers should be idempotent because the last uncommitted chunk is reprocessed.
+</QA>
+<QA q="When do you use skip versus retry?" level="medium">
+Skip is for deterministic failures of a single item that will never succeed, such as malformed or invalid records, up to a skip limit, ideally logging them for correction. Retry is for transient failures like deadlocks, timeouts or temporary service errors where repeating the operation may succeed. Systemic failures are handled by failing the job and restarting later.
+</QA>
+<QA q="How would you scale a Spring Batch job processing 50 million rows?" level="hard">
+Partition the data, for example by ID ranges or files, and run a worker step per partition in parallel locally or across remote workers; each partition has its own restartable step execution. Use paging readers with unique sort keys and JDBC batch writers, tune chunk size and connection pool size to the parallelism, and make sure the database can handle the load. Multi-threaded steps are simpler but lose reliable restart.
+</QA>
+<QA q="Why is @StepScope used on readers?" level="medium">
+It creates the bean lazily per step execution, which allows injecting late-bound values like job parameters or step execution context values with SpEL, and gives each execution or partition its own stateful reader instance instead of a shared singleton.
+</QA>
+</Interview>

@@ -1,0 +1,650 @@
+---
+title: "Project: A Production REST API with Postgres in Go"
+description: "Build a complete task-management REST API in Go end to end: project layout, net/http routing with Go 1.22 patterns, JSON handling and validation, pgx connection pools, SQL migrations with goose, sqlc for type-safe queries, a repository and service layer, transactions, pagination, error mapping to HTTP status codes, middleware for logging, request IDs, recovery and auth, integration tests with Testcontainers, Docker Compose and deployment."
+difficulty: intermediate
+tags: [go, project, rest api, postgres, pgx, sqlc]
+---
+
+Time to put the track together. In this project you'll build **Taskly**, a small but production-shaped REST API for projects and tasks, using only the standard library router, `pgx` for Postgres, `goose` for migrations and `sqlc` to generate type-safe query code. Along the way you'll apply lessons from [web services](/go/go-web-services), [databases and service architecture](/go/go-databases-grpc-and-service-architecture), [errors](/go/errors-defer-and-panic), [testing](/go/testing-in-depth-in-go) and [deployment](/go/building-and-deploying-go-services).
+
+## What we're building
+
+| Method | Path | Description |
+|---|---|---|
+| `POST` | `/v1/projects` | Create a project |
+| `GET` | `/v1/projects/{id}` | Get a project |
+| `POST` | `/v1/projects/{id}/tasks` | Add a task |
+| `GET` | `/v1/projects/{id}/tasks?status=open&limit=20&after=...` | List tasks with filtering and keyset pagination |
+| `PATCH` | `/v1/tasks/{id}` | Update title, status or due date |
+| `DELETE` | `/v1/tasks/{id}` | Delete a task |
+| `GET` | `/healthz`, `/readyz` | Probes |
+
+<BoxDiagram width={900} height={220} nodes={[
+{id:"http",label:"HTTP handlers",sub:"decode, validate, encode",x:120,y:110,w:180,tone:"blue"},
+{id:"svc",label:"Service",sub:"business rules, tx",x:360,y:110,w:160,tone:"violet"},
+{id:"repo",label:"Store (sqlc)",sub:"typed queries",x:590,y:110,w:160,tone:"green"},
+{id:"db",label:"Postgres",x:800,y:110,w:120,shape:"db",tone:"amber"}
+]} edges={[{from:"http",to:"svc"},{from:"svc",to:"repo"},{from:"repo",to:"db",label:"pgx pool"}]} />
+
+## Project layout
+
+```text
+taskly/
+├── cmd/api/main.go              # wiring, config, server lifecycle
+├── internal/
+│   ├── httpapi/                 # handlers, middleware, JSON helpers, errors
+│   ├── task/                    # domain types + service
+│   └── store/                   # sqlc-generated code + queries
+├── db/
+│   ├── migrations/              # goose SQL migrations
+│   └── queries/                 # SQL for sqlc
+├── sqlc.yaml
+├── compose.yaml
+└── go.mod
+```
+
+This follows [project structure and idioms](/go/go-project-structure-and-idioms): `internal/` packages organized by responsibility, one `cmd/` per binary.
+
+```bash
+go mod init github.com/acme/taskly
+go get github.com/jackc/pgx/v5 github.com/pressly/goose/v3
+go install github.com/sqlc-dev/sqlc/cmd/sqlc@latest
+```
+
+## Schema and migrations
+
+```sql title="db/migrations/00001_init.sql"
+-- +goose Up
+CREATE TABLE projects (
+    id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    owner_id    text NOT NULL,
+    name        text NOT NULL CHECK (length(name) BETWEEN 1 AND 100),
+    created_at  timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TYPE task_status AS ENUM ('open', 'in_progress', 'done');
+
+CREATE TABLE tasks (
+    id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    project_id  uuid NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    title       text NOT NULL CHECK (length(title) BETWEEN 1 AND 200),
+    status      task_status NOT NULL DEFAULT 'open',
+    due_at      timestamptz,
+    created_at  timestamptz NOT NULL DEFAULT now(),
+    updated_at  timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX tasks_project_created_idx ON tasks (project_id, created_at, id);
+
+-- +goose Down
+DROP TABLE tasks;
+DROP TYPE task_status;
+DROP TABLE projects;
+```
+
+The composite index `(project_id, created_at, id)` serves the list query and its keyset pagination. Constraints in the database are the last line of defense even when the API validates.
+
+We embed migrations in the binary and run them at startup (or as a separate job in larger setups):
+
+```go title="db/embed.go"
+package db
+
+import "embed"
+
+//go:embed migrations/*.sql
+var Migrations embed.FS
+```
+
+## Type-safe queries with sqlc
+
+sqlc reads your SQL and generates Go structs and methods, so you write real SQL and get compile-time checking of columns and types.
+
+```yaml title="sqlc.yaml"
+version: "2"
+sql:
+  - engine: postgresql
+    schema: db/migrations
+    queries: db/queries
+    gen:
+      go:
+        package: store
+        out: internal/store
+        sql_package: pgx/v5
+        emit_pointers_for_null_types: true
+        overrides:
+          - db_type: uuid
+            go_type: github.com/google/uuid.UUID
+```
+
+```sql title="db/queries/tasks.sql"
+-- name: CreateProject :one
+INSERT INTO projects (owner_id, name) VALUES ($1, $2) RETURNING *;
+
+-- name: GetProject :one
+SELECT * FROM projects WHERE id = $1 AND owner_id = $2;
+
+-- name: CreateTask :one
+INSERT INTO tasks (project_id, title, due_at) VALUES ($1, $2, $3) RETURNING *;
+
+-- name: ListTasks :many
+SELECT * FROM tasks
+WHERE project_id = sqlc.arg(project_id)
+  AND (sqlc.narg(status)::task_status IS NULL OR status = sqlc.narg(status))
+  AND (created_at, id) > (sqlc.arg(after_created)::timestamptz, sqlc.arg(after_id)::uuid)
+ORDER BY created_at, id
+LIMIT sqlc.arg(page_size);
+
+-- name: GetTaskForOwner :one
+SELECT t.* FROM tasks t JOIN projects p ON p.id = t.project_id
+WHERE t.id = $1 AND p.owner_id = $2;
+
+-- name: UpdateTask :one
+UPDATE tasks SET
+    title = coalesce(sqlc.narg(title), title),
+    status = coalesce(sqlc.narg(status)::task_status, status),
+    due_at = CASE WHEN sqlc.arg(set_due)::bool THEN sqlc.narg(due_at) ELSE due_at END,
+    updated_at = now()
+WHERE id = sqlc.arg(id)
+RETURNING *;
+
+-- name: DeleteTask :execrows
+DELETE FROM tasks t USING projects p
+WHERE t.id = $1 AND p.id = t.project_id AND p.owner_id = $2;
+```
+
+Run `sqlc generate` and you get `store.Queries` with methods like `ListTasks(ctx, store.ListTasksParams{...}) ([]store.Task, error)`. Ownership checks live in the SQL (`owner_id = $2`), so one user can never touch another's data even if a handler forgets.
+
+## Domain and service layer
+
+```go title="internal/task/service.go"
+package task
+
+var (
+	ErrNotFound   = errors.New("not found")
+	ErrValidation = errors.New("validation failed")
+)
+
+type ValidationError struct{ Fields map[string]string }
+
+func (e *ValidationError) Error() string { return fmt.Sprintf("validation failed: %v", e.Fields) }
+func (e *ValidationError) Unwrap() error { return ErrValidation }
+
+type Service struct {
+	pool *pgxpool.Pool
+	q    *store.Queries
+	now  func() time.Time
+}
+
+func NewService(pool *pgxpool.Pool) *Service {
+	return &Service{pool: pool, q: store.New(pool), now: time.Now}
+}
+
+type NewTask struct {
+	Title string     `json:"title"`
+	DueAt *time.Time `json:"due_at"`
+}
+
+func (n NewTask) validate(now time.Time) error {
+	f := map[string]string{}
+	if t := strings.TrimSpace(n.Title); t == "" || len(t) > 200 {
+		f["title"] = "must be 1-200 characters"
+	}
+	if n.DueAt != nil && n.DueAt.Before(now) {
+		f["due_at"] = "must be in the future"
+	}
+	if len(f) > 0 {
+		return &ValidationError{Fields: f}
+	}
+	return nil
+}
+
+func (s *Service) AddTask(ctx context.Context, owner string, projectID uuid.UUID, in NewTask) (store.Task, error) {
+	if err := in.validate(s.now()); err != nil {
+		return store.Task{}, err
+	}
+	var created store.Task
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {   // commit on nil, rollback on error
+		q := s.q.WithTx(tx)
+		if _, err := q.GetProject(ctx, store.GetProjectParams{ID: projectID, OwnerID: owner}); err != nil {
+			return mapNotFound(err)
+		}
+		var err error
+		created, err = q.CreateTask(ctx, store.CreateTaskParams{
+			ProjectID: projectID, Title: strings.TrimSpace(in.Title), DueAt: in.DueAt,
+		})
+		return err
+	})
+	return created, err
+}
+
+func (s *Service) ListTasks(ctx context.Context, owner string, projectID uuid.UUID, status *store.TaskStatus, cur Cursor, limit int32) ([]store.Task, *Cursor, error) {
+	if _, err := s.q.GetProject(ctx, store.GetProjectParams{ID: projectID, OwnerID: owner}); err != nil {
+		return nil, nil, mapNotFound(err)
+	}
+	rows, err := s.q.ListTasks(ctx, store.ListTasksParams{
+		ProjectID: projectID, Status: status,
+		AfterCreated: cur.CreatedAt, AfterID: cur.ID, PageSize: limit + 1,   // fetch one extra to know if there's more
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("list tasks: %w", err)
+	}
+	if int32(len(rows)) <= limit {
+		return rows, nil, nil
+	}
+	rows = rows[:limit]
+	last := rows[len(rows)-1]
+	return rows, &Cursor{CreatedAt: last.CreatedAt, ID: last.ID}, nil
+}
+
+func mapNotFound(err error) error {
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
+	}
+	return err
+}
+```
+
+Errors are wrapped with `%w` so the HTTP layer can classify them with `errors.Is`/`errors.As`. `now` is a field so tests can control time (see [time, timers and scheduling](/go/time-timers-and-scheduling-in-go)).
+
+### Keyset pagination
+
+Offset pagination (`OFFSET 10000`) gets slower the deeper you go and skips or duplicates rows when data changes. **Keyset** (cursor) pagination continues from the last seen `(created_at, id)`, using the index directly. The cursor is opaque to clients:
+
+```go title="internal/task/cursor.go"
+type Cursor struct {
+	CreatedAt time.Time `json:"c"`
+	ID        uuid.UUID `json:"i"`
+}
+
+func (c Cursor) Encode() string {
+	b, _ := json.Marshal(c)
+	return base64.RawURLEncoding.EncodeToString(b)
+}
+
+func DecodeCursor(s string) (Cursor, error) {
+	if s == "" {
+		return Cursor{}, nil    // zero time and zero UUID sort before everything
+	}
+	b, err := base64.RawURLEncoding.DecodeString(s)
+	if err != nil { return Cursor{}, &ValidationError{Fields: map[string]string{"after": "invalid cursor"}} }
+	var c Cursor
+	if err := json.Unmarshal(b, &c); err != nil { return Cursor{}, &ValidationError{Fields: map[string]string{"after": "invalid cursor"}} }
+	return c, nil
+}
+```
+
+## HTTP layer
+
+### JSON helpers and error mapping
+
+```go title="internal/httpapi/json.go"
+func decode[T any](w http.ResponseWriter, r *http.Request) (T, error) {
+	var v T
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)          // 1 MiB cap
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&v); err != nil {
+		return v, &task.ValidationError{Fields: map[string]string{"body": err.Error()}}
+	}
+	return v, nil
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+type problem struct {
+	Type   string            `json:"type"`
+	Title  string            `json:"title"`
+	Status int               `json:"status"`
+	Errors map[string]string `json:"errors,omitempty"`
+}
+
+func (a *API) fail(w http.ResponseWriter, r *http.Request, err error) {
+	var ve *task.ValidationError
+	switch {
+	case errors.As(err, &ve):
+		writeJSON(w, http.StatusUnprocessableEntity, problem{"validation", "Invalid request", 422, ve.Fields})
+	case errors.Is(err, task.ErrNotFound):
+		writeJSON(w, http.StatusNotFound, problem{"not-found", "Not found", 404, nil})
+	case errors.Is(err, context.Canceled):
+		// client went away; nothing useful to send
+	default:
+		a.log.ErrorContext(r.Context(), "unhandled error", "err", err, "path", r.URL.Path)
+		writeJSON(w, http.StatusInternalServerError, problem{"internal", "Internal error", 500, nil})
+	}
+}
+```
+
+Internal errors are logged with detail and returned as a generic 500, so database messages never leak to clients.
+
+### Routes and handlers
+
+Go 1.22's `ServeMux` supports methods and path parameters, so no third-party router is needed:
+
+```go title="internal/httpapi/routes.go"
+type API struct {
+	svc *task.Service
+	log *slog.Logger
+}
+
+func New(svc *task.Service, log *slog.Logger) *API { return &API{svc: svc, log: log} }
+
+func (a *API) Routes() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v1/projects", a.createProject)
+	mux.HandleFunc("GET /v1/projects/{id}", a.getProject)
+	mux.HandleFunc("POST /v1/projects/{id}/tasks", a.addTask)
+	mux.HandleFunc("GET /v1/projects/{id}/tasks", a.listTasks)
+	mux.HandleFunc("PATCH /v1/tasks/{id}", a.updateTask)
+	mux.HandleFunc("DELETE /v1/tasks/{id}", a.deleteTask)
+
+	var h http.Handler = mux
+	h = authenticate(h)
+	h = logRequests(a.log, h)
+	h = requestID(h)
+	h = recoverPanics(a.log, h)
+	return h
+}
+
+func (a *API) addTask(w http.ResponseWriter, r *http.Request) {
+	projectID, err := uuid.Parse(r.PathValue("id"))
+	if err != nil {
+		a.fail(w, r, task.ErrNotFound)
+		return
+	}
+	in, err := decode[task.NewTask](w, r)
+	if err != nil {
+		a.fail(w, r, err)
+		return
+	}
+	t, err := a.svc.AddTask(r.Context(), userID(r.Context()), projectID, in)
+	if err != nil {
+		a.fail(w, r, err)
+		return
+	}
+	w.Header().Set("Location", "/v1/tasks/"+t.ID.String())
+	writeJSON(w, http.StatusCreated, t)
+}
+
+func (a *API) listTasks(w http.ResponseWriter, r *http.Request) {
+	projectID, err := uuid.Parse(r.PathValue("id"))
+	if err != nil { a.fail(w, r, task.ErrNotFound); return }
+
+	q := r.URL.Query()
+	limit := int32(20)
+	if v := q.Get("limit"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > 100 {
+			a.fail(w, r, &task.ValidationError{Fields: map[string]string{"limit": "1-100"}})
+			return
+		}
+		limit = int32(n)
+	}
+	var status *store.TaskStatus
+	if v := q.Get("status"); v != "" {
+		s := store.TaskStatus(v)
+		if !s.Valid() { a.fail(w, r, &task.ValidationError{Fields: map[string]string{"status": "open|in_progress|done"}}); return }
+		status = &s
+	}
+	cur, err := task.DecodeCursor(q.Get("after"))
+	if err != nil { a.fail(w, r, err); return }
+
+	items, next, err := a.svc.ListTasks(r.Context(), userID(r.Context()), projectID, status, cur, limit)
+	if err != nil { a.fail(w, r, err); return }
+
+	resp := map[string]any{"items": items}
+	if next != nil {
+		resp["next"] = next.Encode()
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+```
+
+(`Valid()` is generated by sqlc for enum types when `emit_enum_valid_method: true` is set.)
+
+### Middleware
+
+```go title="internal/httpapi/middleware.go"
+type ctxKey int
+
+const (
+	keyRequestID ctxKey = iota
+	keyUser
+)
+
+func requestID(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id := r.Header.Get("X-Request-ID")
+		if id == "" {
+			id = uuid.NewString()
+		}
+		w.Header().Set("X-Request-ID", id)
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), keyRequestID, id)))
+	})
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (s *statusRecorder) WriteHeader(code int) { s.status = code; s.ResponseWriter.WriteHeader(code) }
+
+func logRequests(log *slog.Logger, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(rec, r)
+		log.InfoContext(r.Context(), "request",
+			"method", r.Method, "path", r.URL.Path, "status", rec.status,
+			"duration_ms", time.Since(start).Milliseconds(),
+			"request_id", r.Context().Value(keyRequestID))
+	})
+}
+
+func recoverPanics(log *slog.Logger, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if v := recover(); v != nil {
+				if v == http.ErrAbortHandler { panic(v) }
+				log.Error("panic", "value", v, "stack", string(debug.Stack()))
+				http.Error(w, "internal error", http.StatusInternalServerError)
+			}
+		}()
+		next.ServeHTTP(w, r)
+	})
+}
+
+// authenticate is a placeholder: validate a JWT from your identity provider here
+// and store the subject claim in the context.
+func authenticate(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" || r.URL.Path == "/readyz" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		sub, err := verifyBearer(r.Header.Get("Authorization"))
+		if err != nil {
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), keyUser, sub)))
+	})
+}
+
+func userID(ctx context.Context) string { s, _ := ctx.Value(keyUser).(string); return s }
+```
+
+## Wiring it together
+
+```go title="cmd/api/main.go"
+func main() {
+	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	cfg, err := pgxpool.ParseConfig(os.Getenv("DATABASE_URL"))
+	if err != nil { log.Error("config", "err", err); os.Exit(1) }
+	cfg.MaxConns = 20
+	cfg.MaxConnIdleTime = 5 * time.Minute
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil { log.Error("db", "err", err); os.Exit(1) }
+	defer pool.Close()
+
+	if err := migrate(ctx, pool); err != nil { log.Error("migrate", "err", err); os.Exit(1) }
+
+	api := httpapi.New(task.NewService(pool), log)
+	srv := &http.Server{Addr: ":8080", Handler: api.Routes(), ReadHeaderTimeout: 5 * time.Second}
+
+	go func() {
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Error("listen", "err", err); stop()
+		}
+	}()
+	<-ctx.Done()
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	_ = srv.Shutdown(shutdownCtx)
+}
+
+func migrate(ctx context.Context, pool *pgxpool.Pool) error {
+	goose.SetBaseFS(db.Migrations)
+	if err := goose.SetDialect("postgres"); err != nil { return err }
+	sqlDB := stdlib.OpenDBFromPool(pool)
+	defer sqlDB.Close()
+	return goose.UpContext(ctx, sqlDB, "migrations")
+}
+```
+
+(The [deployment lesson](/go/building-and-deploying-go-services) expands the shutdown sequence with readiness draining.)
+
+Pool sizing: total connections across all replicas must stay below Postgres' `max_connections`; with many replicas put PgBouncer in front.
+
+## Running locally
+
+```yaml title="compose.yaml"
+services:
+  db:
+    image: postgres:17-alpine
+    environment: { POSTGRES_PASSWORD: dev, POSTGRES_DB: taskly }
+    ports: ["5432:5432"]
+    healthcheck: { test: ["CMD", "pg_isready", "-U", "postgres"], interval: 2s }
+  api:
+    build: .
+    environment: { DATABASE_URL: "postgres://postgres:dev@db:5432/taskly?sslmode=disable" }
+    ports: ["8080:8080"]
+    depends_on: { db: { condition: service_healthy } }
+```
+
+```bash
+docker compose up --build
+curl -s -X POST localhost:8080/v1/projects -H "Authorization: Bearer dev" -d '{"name":"Launch"}'
+curl -s "localhost:8080/v1/projects/<id>/tasks?status=open&limit=10" -H "Authorization: Bearer dev"
+```
+
+## Integration tests with Testcontainers
+
+Test through HTTP against a real Postgres, so SQL, migrations, JSON and error mapping are all exercised:
+
+```go title="internal/httpapi/api_test.go"
+func setup(t *testing.T) http.Handler {
+	t.Helper()
+	ctx := context.Background()
+	pg, err := postgres.Run(ctx, "postgres:17-alpine",
+		postgres.WithDatabase("taskly"), postgres.BasicWaitStrategies())
+	if err != nil { t.Fatal(err) }
+	t.Cleanup(func() { _ = pg.Terminate(ctx) })
+
+	dsn, _ := pg.ConnectionString(ctx, "sslmode=disable")
+	pool, err := pgxpool.New(ctx, dsn)
+	if err != nil { t.Fatal(err) }
+	t.Cleanup(pool.Close)
+	if err := migrate(ctx, pool); err != nil { t.Fatal(err) }
+
+	return New(task.NewService(pool), slog.New(slog.DiscardHandler)).Routes()
+}
+
+func TestTasksLifecycle(t *testing.T) {
+	h := setup(t)
+
+	rec := do(t, h, "POST", "/v1/projects", `{"name":"Launch"}`)
+	if rec.Code != http.StatusCreated { t.Fatalf("create project: %d %s", rec.Code, rec.Body) }
+	var p struct{ ID string `json:"id"` }
+	_ = json.Unmarshal(rec.Body.Bytes(), &p)
+
+	for i := range 3 {
+		rec = do(t, h, "POST", "/v1/projects/"+p.ID+"/tasks", fmt.Sprintf(`{"title":"task %d"}`, i))
+		if rec.Code != http.StatusCreated { t.Fatalf("add task: %d", rec.Code) }
+	}
+
+	rec = do(t, h, "GET", "/v1/projects/"+p.ID+"/tasks?limit=2", "")
+	var page struct {
+		Items []map[string]any `json:"items"`
+		Next  string           `json:"next"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &page)
+	if len(page.Items) != 2 || page.Next == "" { t.Fatalf("page 1: %+v", page) }
+
+	rec = do(t, h, "POST", "/v1/projects/"+p.ID+"/tasks", `{"title":""}`)
+	if rec.Code != http.StatusUnprocessableEntity { t.Fatalf("validation: %d", rec.Code) }
+}
+
+func do(t *testing.T, h http.Handler, method, path, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer test-user")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+```
+
+Use a package-level container shared via `TestMain` when the suite grows, truncating tables between tests to keep it fast. Add an authorization test: a second user must get 404 for the first user's project.
+
+## Extensions to try
+
+<Steps>
+
+1. Add OpenTelemetry tracing and metrics middleware ([observability](/go/observability-in-go)).
+2. Add optimistic concurrency with an `updated_at` or `version` check and `If-Match` headers.
+3. Publish `task.completed` events with the transactional outbox pattern.
+4. Add per-user rate limiting with `x/time/rate`.
+5. Generate an OpenAPI spec and a typed client.
+6. Load test with k6 and profile with pprof; check the list query with `EXPLAIN ANALYZE`.
+
+</Steps>
+
+<KeyPoints>
+
+- Layer the service: HTTP handlers (decode, validate, encode), a service (rules, transactions), and a sqlc-generated store.
+- sqlc gives type-safe Go from real SQL; goose migrations are embedded and versioned.
+- Put ownership checks in SQL so authorization can't be forgotten in a handler.
+- Use `pgx.BeginFunc` for transactions and wrap errors with `%w`; map them to HTTP codes in one place.
+- Keyset pagination with an opaque cursor is fast and stable; fetch limit+1 to detect more pages.
+- Go 1.22 `ServeMux` handles methods and path params; compose middleware for request IDs, logging, recovery and auth.
+- Integration-test through HTTP against real Postgres with Testcontainers.
+
+</KeyPoints>
+
+<Interview>
+<QA q="Why use sqlc instead of an ORM like GORM?" level="medium">
+sqlc lets you write plain SQL and generates type-safe Go code at build time, so queries are checked against the schema, there is no reflection at runtime, and you keep full control over performance and Postgres features. ORMs hide SQL, can generate inefficient queries and fail at runtime. The trade-off is that dynamic queries need more work with sqlc.
+</QA>
+<QA q="Why is keyset pagination preferred over OFFSET?" level="medium">
+OFFSET makes the database scan and discard all skipped rows, so deep pages get slower, and inserts or deletes between requests shift rows, causing duplicates or gaps. Keyset pagination filters by the last seen sort key using an index, giving constant-time pages that remain stable as data changes.
+</QA>
+<QA q="How do you prevent one user from reading another user's tasks?" level="medium">
+Authenticate every request, carry the user ID in the context, and enforce ownership in every query, for example joining tasks to projects with owner_id equal to the caller. Return 404 rather than 403 for other users' resources to avoid revealing existence, and test this explicitly.
+</QA>
+<QA q="How do you map domain errors to HTTP responses cleanly in Go?" level="easy">
+Define sentinel errors and typed errors in the domain (ErrNotFound, ValidationError), wrap lower-level errors with %w, and have a single helper in the HTTP layer that uses errors.Is and errors.As to choose the status code and body, logging and hiding details for unexpected errors.
+</QA>
+<QA q="How do you size a pgx connection pool?" level="hard">
+Start from the database's capacity: total connections across all replicas must stay below max_connections, leaving headroom for admin and migrations. More connections than CPU cores times a small factor rarely helps throughput and increases contention. Set MaxConns per replica accordingly, use idle timeouts, monitor pool wait time, and use PgBouncer when replicas are many.
+</QA>
+</Interview>

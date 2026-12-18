@@ -1,0 +1,379 @@
+---
+title: "Rate Limiting and API Protection in Node.js"
+description: "Protect Node.js APIs from abuse and overload: fixed window, sliding window and token bucket algorithms, implementing them in memory and atomically in Redis with Lua, express-rate-limit and @fastify/rate-limit, choosing keys (IP, user, API key) behind proxies, standard RateLimit headers and 429 responses, login brute-force protection, request size and timeout limits, load shedding, and layering with gateways and CDNs."
+difficulty: intermediate
+tags: [nodejs, rate limiting, redis, security, express, api, token bucket]
+---
+
+Every public API eventually meets a client that sends too much: a buggy retry loop, a scraper, a credential-stuffing botnet, or a single enterprise customer whose batch job floods you at midnight. Without limits, one actor can exhaust your database connections and take the service down for everyone.
+
+**Rate limiting** caps how many requests a client can make in a time period. Done well, it protects availability, controls costs (LLM and SMS calls are expensive), slows brute-force attacks and enforces pricing tiers. This lesson covers the algorithms, correct distributed implementations with Redis, the Node.js libraries, and the surrounding protections an API needs. Related: [authentication and security](/nodejs/nodejs-authentication-and-security), [the API gateway project](/projects/project-api-gateway-and-rate-limiter).
+
+## Where to limit
+
+Rate limiting works best in layers:
+
+| Layer | Example | Good at |
+| --- | --- | --- |
+| CDN / WAF | Cloudflare, AWS WAF | Volumetric attacks, bots, per-IP floods before they reach you |
+| API gateway / ingress | NGINX `limit_req`, Kong, Envoy | Coarse per-route and per-key limits |
+| **Application** | Express/Fastify middleware | Business-aware limits: per user, per plan, per expensive operation |
+| Downstream | Connection pools, queue concurrency | Protecting databases and third-party APIs |
+
+The application layer is the only one that knows *who* the user is and *how expensive* an operation is, so that's where this lesson focuses.
+
+## The algorithms
+
+### Fixed window counter
+
+Count requests per key in the current window (`user:42:2026-12-18T10:05`). Reset when the window changes.
+
+- Simple: one counter per key with an expiry.
+- Flaw: **boundary bursts**. A limit of 100/minute allows 100 requests at 10:05:59 and another 100 at 10:06:00, so 200 in two seconds.
+
+### Sliding window log
+
+Store a timestamp per request; count those in the last 60 seconds. Exact, but memory grows with the limit (10,000/hour means storing 10,000 timestamps per client).
+
+### Sliding window counter
+
+Approximate the sliding window using two fixed windows weighted by overlap:
+
+```
+estimate = current_count + previous_count * (1 - elapsed_fraction_of_current_window)
+```
+
+At 15 seconds into the minute with 40 requests last minute and 30 so far: `30 + 40 * 0.75 = 60`. Cheap (two counters) and smooth. Cloudflare reported this approximation within 0.003% of exact across billions of requests.
+
+### Token bucket
+
+A bucket holds up to `capacity` tokens and refills at `rate` tokens per second. Each request takes one token (or more for expensive calls); if empty, reject.
+
+- Allows **bursts** up to capacity while enforcing a long-run average.
+- Needs only two values per key: tokens and last refill time.
+- Natural **cost-based** limiting: an export endpoint can cost 10 tokens.
+
+Used by AWS, Stripe and most gateways. **Leaky bucket** is its mirror: requests enter a queue drained at a constant rate, smoothing traffic but adding latency.
+
+| Algorithm | Memory per key | Bursts | Accuracy | Typical use |
+| --- | --- | --- | --- | --- |
+| Fixed window | 1 counter | 2x at boundary | Low | Simple quotas (daily limits) |
+| Sliding log | O(limit) | None | Exact | Low limits, e.g. 5 logins/15 min |
+| Sliding counter | 2 counters | Smoothed | Very good | General API limits |
+| Token bucket | 2 values | Controlled | Good | APIs with bursty clients, cost-based |
+
+## In-memory token bucket
+
+Fine for a single process or for per-instance protection:
+
+```ts title="src/limit/tokenBucket.ts"
+interface Bucket { tokens: number; last: number; }
+
+export class TokenBucketLimiter {
+  private buckets = new Map<string, Bucket>();
+  constructor(private capacity: number, private refillPerSec: number) {
+    setInterval(() => this.sweep(), 60_000).unref();      // evict idle keys: avoid memory leak
+  }
+
+  take(key: string, cost = 1, now = Date.now()) {
+    const b = this.buckets.get(key) ?? { tokens: this.capacity, last: now };
+    b.tokens = Math.min(this.capacity, b.tokens + ((now - b.last) / 1000) * this.refillPerSec);
+    b.last = now;
+    const allowed = b.tokens >= cost;
+    if (allowed) b.tokens -= cost;
+    this.buckets.set(key, b);
+    const retryAfterMs = allowed ? 0 : Math.ceil(((cost - b.tokens) / this.refillPerSec) * 1000);
+    return { allowed, remaining: Math.floor(b.tokens), retryAfterMs };
+  }
+
+  private sweep() {
+    const cutoff = Date.now() - (this.capacity / this.refillPerSec) * 1000;
+    for (const [k, b] of this.buckets) if (b.last < cutoff) this.buckets.delete(k);  // full again
+  }
+}
+```
+
+The problem: with 10 instances behind a load balancer, each enforces its own limit, so the effective limit is 10x and varies with autoscaling. For real limits, state must be shared.
+
+## Distributed limiting with Redis
+
+The naive approach has a race:
+
+```ts
+// WRONG: two instances can both read 99 and both allow
+const count = Number(await redis.get(key));
+if (count < 100) await redis.incr(key);
+```
+
+### Fixed window, atomically
+
+`INCR` is atomic; set the expiry on first increment:
+
+```ts
+const window = Math.floor(Date.now() / 60_000);
+const key = `rl:${userId}:${window}`;
+const [count] = (await redis.multi().incr(key).expire(key, 60, "NX").exec()) as [number, unknown][] as any;
+```
+
+(`EXPIRE ... NX` needs Redis 7+.) Good enough for coarse quotas.
+
+### Token bucket in Lua
+
+A Lua script runs atomically inside Redis, so read-modify-write is safe across all app instances:
+
+```lua title="token_bucket.lua"
+-- KEYS[1] = bucket key
+-- ARGV: capacity, refill_per_ms, now_ms, cost
+local capacity = tonumber(ARGV[1])
+local rate     = tonumber(ARGV[2])
+local now      = tonumber(ARGV[3])
+local cost     = tonumber(ARGV[4])
+
+local data   = redis.call("HMGET", KEYS[1], "tokens", "ts")
+local tokens = tonumber(data[1]) or capacity
+local ts     = tonumber(data[2]) or now
+
+tokens = math.min(capacity, tokens + math.max(0, now - ts) * rate)
+local allowed = 0
+if tokens >= cost then
+  tokens = tokens - cost
+  allowed = 1
+end
+redis.call("HSET", KEYS[1], "tokens", tokens, "ts", now)
+redis.call("PEXPIRE", KEYS[1], math.ceil(capacity / rate) + 1000)
+local retry = 0
+if allowed == 0 then retry = math.ceil((cost - tokens) / rate) end
+return { allowed, math.floor(tokens), retry }
+```
+
+```ts title="src/limit/redisLimiter.ts"
+import { Redis } from "ioredis";
+import { readFileSync } from "node:fs";
+
+const redis = new Redis(process.env.REDIS_URL!, { enableOfflineQueue: false, maxRetriesPerRequest: 1 });
+redis.defineCommand("tokenBucket", { numberOfKeys: 1, lua: readFileSync(new URL("./token_bucket.lua", import.meta.url), "utf8") });
+
+export interface Limit { capacity: number; perSecond: number; }
+
+export async function take(key: string, limit: Limit, cost = 1) {
+  const [allowed, remaining, retryMs] = await (redis as any).tokenBucket(
+    `rl:{${key}}`, limit.capacity, limit.perSecond / 1000, Date.now(), cost);
+  return { allowed: allowed === 1, remaining, retryAfterMs: retryMs as number };
+}
+```
+
+Details that matter:
+
+- **Clock**: we pass the app server's `Date.now()`. With clock skew between instances, buckets drift slightly. For strictness use Redis's own clock (`redis.call("TIME")`) inside the script.
+- **Cluster**: the `{key}` hash tag keeps all of a client's keys in one slot.
+- **Latency**: one round trip (~0.3 ms in the same zone) per request. Use pipelining or local pre-checks for very hot paths.
+- **Expiry** cleans up idle clients automatically.
+
+### When Redis is down
+
+Decide deliberately:
+
+- **Fail open** (allow requests): availability first. Typical for general API limits.
+- **Fail closed** (reject): for limits protecting something critical or expensive, such as login attempts or SMS sending.
+
+```ts
+async function safeTake(key: string, limit: Limit, failOpen = true) {
+  try { return await take(key, limit); }
+  catch (err) {
+    logger.warn({ err }, "rate limiter unavailable");
+    return { allowed: failOpen, remaining: 0, retryAfterMs: 1000 };
+  }
+}
+```
+
+A local in-memory limiter as fallback keeps some protection during a Redis outage.
+
+## Middleware and responses
+
+```ts title="src/middleware/rateLimit.ts"
+import type { Request, Response, NextFunction } from "express";
+import { take, type Limit } from "../limit/redisLimiter.js";
+
+const PLANS: Record<string, Limit> = {
+  anonymous: { capacity: 30, perSecond: 0.5 },     // 30/min
+  free:      { capacity: 60, perSecond: 1 },
+  pro:       { capacity: 600, perSecond: 10 },
+};
+
+export function rateLimit(opts: { cost?: (req: Request) => number; scope?: string } = {}) {
+  return async (req: Request, res: Response, next: NextFunction) => {
+    const id = req.user?.id ?? req.apiKey?.id ?? `ip:${req.ip}`;
+    const plan = req.user?.plan ?? (req.apiKey ? "free" : "anonymous");
+    const limit = PLANS[plan];
+    const key = `${opts.scope ?? "global"}:${id}`;
+    const r = await take(key, limit, opts.cost?.(req) ?? 1).catch(() => ({ allowed: true, remaining: limit.capacity, retryAfterMs: 0 }));
+
+    res.setHeader("RateLimit-Policy", `${limit.capacity};w=${Math.round(limit.capacity / limit.perSecond)}`);
+    res.setHeader("RateLimit", `limit=${limit.capacity}, remaining=${Math.max(0, r.remaining)}, reset=${Math.ceil(r.retryAfterMs / 1000)}`);
+
+    if (!r.allowed) {
+      res.setHeader("Retry-After", Math.ceil(r.retryAfterMs / 1000));
+      return res.status(429).json({
+        error: { code: "rate_limited", message: "Too many requests, slow down.", retryAfterSeconds: Math.ceil(r.retryAfterMs / 1000) },
+      });
+    }
+    next();
+  };
+}
+
+// usage
+app.use("/api", rateLimit());
+app.post("/api/reports/export", rateLimit({ scope: "export", cost: () => 10 }), exportHandler);
+```
+
+Return **429 Too Many Requests** with `Retry-After`. The IETF `RateLimit` / `RateLimit-Policy` headers (draft standard; many APIs still use `X-RateLimit-Limit/Remaining/Reset`) let well-behaved clients pace themselves. Document your limits.
+
+### Libraries
+
+You don't have to write everything yourself:
+
+```ts
+import { rateLimit } from "express-rate-limit";
+import { RedisStore } from "rate-limit-redis";
+
+app.use(rateLimit({
+  windowMs: 60_000,
+  limit: (req) => (req.user?.plan === "pro" ? 600 : 60),
+  keyGenerator: (req) => req.user?.id ?? req.ip!,
+  standardHeaders: "draft-7",
+  legacyHeaders: false,
+  store: new RedisStore({ sendCommand: (...args: string[]) => redisClient.sendCommand(args) }),
+}));
+```
+
+Fastify has `@fastify/rate-limit`; NestJS has `@nestjs/throttler`; `rate-limiter-flexible` supports many backends and algorithms, including penalties and blocking.
+
+## Choosing the key
+
+| Key | Pros | Cons |
+| --- | --- | --- |
+| IP address | Works for anonymous traffic | NAT/corporate proxies share IPs; attackers rotate IPs; IPv6 gives each user billions |
+| User id | Fair per account | Only after authentication |
+| API key | Per integration, ties to billing | Leaked keys |
+| Composite | `user + route`, `ip + username` | More keys to store |
+
+### Getting the real client IP
+
+Behind a load balancer, `req.socket.remoteAddress` is the proxy's address. Express reads `X-Forwarded-For` only if you configure **trust proxy** correctly:
+
+```ts
+app.set("trust proxy", 1);         // exactly one trusted hop (your load balancer)
+// NOT `true`: then any client can send X-Forwarded-For: 1.2.3.4 and choose its own key
+```
+
+For IPv6, limit by **/64 prefix** rather than full address, since a single customer is typically allocated a /64 or larger.
+
+## Protecting logins
+
+Credential stuffing tries leaked username/password pairs across many accounts from many IPs. Layer limits:
+
+```ts
+app.post("/login", async (req, res) => {
+  const { email, password } = req.body;
+  const ipKey = `login:ip:${req.ip}`;
+  const acctKey = `login:acct:${email.toLowerCase()}`;
+  const [ip, acct] = await Promise.all([
+    take(ipKey, { capacity: 20, perSecond: 20 / 600 }),          // 20 per 10 min per IP
+    take(acctKey, { capacity: 5, perSecond: 5 / 900 }),           // 5 per 15 min per account
+  ]);
+  if (!ip.allowed || !acct.allowed) {
+    return res.status(429).json({ error: "Too many attempts. Try again later." });
+  }
+  const user = await verifyPassword(email, password);              // constant-time, same path if no user
+  if (!user) return res.status(401).json({ error: "Invalid email or password" });
+  res.json({ token: await issueSession(user) });
+});
+```
+
+Also: count only **failed** attempts per account (reset on success), use CAPTCHA or proof-of-work after a few failures rather than hard-locking (lockout lets attackers lock out victims), check passwords against breached lists, and offer MFA. See [account takeover protection](/security/account-takeover-passwords-mfa-and-credential-attacks).
+
+## Beyond request counts
+
+Rate limits are one part of API protection. Other limits every Node.js service needs:
+
+| Protection | How in Node.js |
+| --- | --- |
+| Body size | `express.json({ limit: "100kb" })`; Fastify `bodyLimit` |
+| Upload size and count | multer/busboy `limits: { fileSize, files }` |
+| Request timeout | `server.requestTimeout`, `server.headersTimeout`; per-handler `AbortSignal.timeout` |
+| Slowloris | Node's `headersTimeout` (default 60 s), plus a reverse proxy |
+| Query complexity | GraphQL depth/cost limits ([GraphQL APIs](/nodejs/graphql-apis-with-nodejs)) |
+| Pagination caps | Max `limit=100` regardless of what the client asks |
+| Regex DoS | Avoid catastrophic patterns on user input; bound input length |
+| JSON nesting / huge arrays | Validate with schemas ([API design and validation](/nodejs/nodejs-api-design-and-validation)) |
+| Concurrency per user | Semaphore: at most 3 concurrent exports per account |
+
+## Load shedding: protecting yourself
+
+Per-client limits do not help when *total* traffic exceeds capacity. **Load shedding** rejects early when the process itself is overloaded, which keeps latency sane for the requests you do accept:
+
+```ts
+import { monitorEventLoopDelay } from "node:perf_hooks";
+
+const h = monitorEventLoopDelay({ resolution: 20 });
+h.enable();
+let inFlight = 0;
+const MAX_IN_FLIGHT = 500;
+
+app.use((req, res, next) => {
+  const lagMs = h.percentile(99) / 1e6;
+  if (inFlight >= MAX_IN_FLIGHT || lagMs > 200) {
+    res.setHeader("Retry-After", "1");
+    return res.status(503).json({ error: "Server busy" });
+  }
+  inFlight++;
+  res.on("close", () => inFlight--);
+  next();
+});
+setInterval(() => h.reset(), 5000).unref();
+```
+
+The `under-pressure` plugin does this for Fastify. Event loop lag is the best overload signal in Node (see [the event loop in depth](/nodejs/nodejs-event-loop-in-depth)). Prioritise: shed anonymous and batch traffic before paying customers and health checks.
+
+## Being a good client
+
+Your services call other APIs too:
+
+- Respect `429` and `Retry-After`; retry with exponential backoff and jitter.
+- Limit your own outbound concurrency (`p-limit`, Bottleneck) to stay under partner quotas.
+- Use a shared token bucket across your instances for a third-party quota.
+
+See [HTTP clients and networking](/nodejs/nodejs-http-clients-and-networking) and [error handling and resilience](/nodejs/nodejs-error-handling-and-resilience).
+
+## Testing and observability
+
+- Unit-test algorithms with an injectable clock (`now` parameter) rather than sleeping.
+- Integration-test against a real Redis (Testcontainers) with concurrent requests to verify atomicity: fire 200 parallel requests at a limit of 100 and assert exactly 100 succeed.
+- Metrics: allowed vs limited per route and plan, limiter latency, limiter errors (fail-open events), top limited keys.
+- Alert on sudden spikes in 429s: either an attack or a customer integration broken by a deploy.
+
+<KeyPoints>
+- Layer protection: CDN/WAF for floods, gateway for coarse limits, application for user-, plan- and cost-aware limits.
+- Fixed windows allow boundary bursts; sliding window counters and token buckets give smooth limits with constant memory per key.
+- Distributed limits need shared atomic state: Redis INCR or a Lua token bucket; decide fail-open or fail-closed for Redis outages.
+- Key by user or API key when possible; configure trust proxy precisely for IP keys and group IPv6 by prefix; layer per-IP and per-account login limits.
+- Combine rate limits with body size limits, timeouts, pagination caps and event-loop-based load shedding; return 429 with Retry-After and RateLimit headers.
+</KeyPoints>
+
+<Interview>
+<QA q="What is the boundary problem with fixed window rate limiting?" level="easy">
+Counters reset at window edges, so a client can send the full limit at the end of one window and again at the start of the next, doubling the rate briefly. Sliding windows or token buckets avoid this.
+</QA>
+<QA q="How does a token bucket work?" level="easy">
+A bucket holds up to a capacity of tokens and refills at a fixed rate. Each request consumes tokens; if not enough remain, the request is rejected. It permits bursts up to capacity while enforcing the average rate.
+</QA>
+<QA q="Why can't you implement a distributed rate limiter with GET then INCR in Redis?" level="medium">
+Two instances can read the same count concurrently, both decide the request is allowed and both increment, exceeding the limit. The check and update must be atomic, using INCR's return value, MULTI, or a Lua script.
+</QA>
+<QA q="Why is app.set('trust proxy', true) dangerous for rate limiting?" level="medium">
+Express will take the client IP from the leftmost X-Forwarded-For value, which any client can set. Attackers can then spoof a different IP per request to evade IP-based limits. Trust only the known number of proxy hops.
+</QA>
+<QA q="What is the difference between rate limiting and load shedding?" level="hard">
+Rate limiting enforces fairness per client regardless of server state. Load shedding protects the server when total load exceeds capacity, rejecting requests based on signals like in-flight count or event loop lag, ideally prioritising important traffic, so accepted requests keep acceptable latency.
+</QA>
+</Interview>

@@ -1,0 +1,287 @@
+---
+title: "The Go Memory Model and sync/atomic"
+description: "What Go guarantees when goroutines share memory: data races and why they are undefined behavior, the happens-before relation, synchronization via channels, mutexes, WaitGroup and Once, the typed atomics in sync/atomic (Int64, Bool, Pointer, Value), compare-and-swap loops, lock-free patterns, false sharing, the race detector, and when atomics are and are not the right tool."
+difficulty: advanced
+tags: [go, memory model, atomics, concurrency, race detector, happens-before]
+---
+
+Go makes it easy to start goroutines, and just as easy to have two of them touch the same variable. The **Go memory model** is the short specification that tells you when a write in one goroutine is guaranteed to be visible to a read in another. Most of the time you don't need to think about it, because channels and mutexes do the right thing. But when you reach for `sync/atomic`, write a lock-free cache, or debug a heisenbug that only appears on ARM servers, you need to know the rules. This lesson builds on [goroutines and channels](/go/goroutines-and-channels) and [sync and context](/go/sync-and-context).
+
+## Why visibility isn't automatic
+
+```go
+var ready bool
+var data int
+
+func producer() {
+	data = 42
+	ready = true
+}
+
+func consumer() {
+	for !ready { }   // may spin forever
+	fmt.Println(data) // may print 0
+}
+```
+
+Two things can go wrong. The compiler may hoist the read of `ready` out of the loop (it sees no writes in this goroutine), so the loop never ends. And the compiler or CPU may reorder `data = 42` and `ready = true`, so the consumer sees `ready` but stale `data`. Nothing here is a Go bug: without synchronization there is no ordering guarantee.
+
+## Data races
+
+A **data race** is two goroutines accessing the same memory location concurrently, where at least one access is a write and they're not ordered by synchronization. Go's memory model is "DRF-SC": **data-race-free programs behave as if sequentially consistent**. Programs with races get much weaker guarantees: you may observe torn values for multi-word types (an interface, slice or string header half-updated), which can crash the runtime or corrupt memory.
+
+```go
+var cfg *Config   // replaced by a reloader goroutine
+// Reading cfg.Timeout while another goroutine assigns cfg is a race.
+
+var s []int       // a slice header is 3 words: pointer, len, cap
+// A racy read can see a new pointer with an old length: out-of-bounds access.
+```
+
+The rule of thumb from the spec: *"If you must read the rest of this document to understand the behavior of your program, you are being too clever. Don't be clever."*
+
+## Happens-before
+
+The memory model defines a partial order, **happens-before**. If write W happens before read R, R is guaranteed to see W (or a later write). Within a goroutine, statements happen in program order. Across goroutines, only synchronization creates edges:
+
+| Synchronization | Guarantee |
+|---|---|
+| `go f()` | The `go` statement happens before `f` starts |
+| Channel send | A send happens before the corresponding receive completes |
+| Channel close | Close happens before a receive that returns because the channel is closed |
+| Unbuffered receive | The receive happens before the send completes |
+| Buffered channel of capacity C | The k-th receive happens before the (k+C)-th send completes (semaphores) |
+| `sync.Mutex` | Unlock n happens before Lock n+1 returns |
+| `sync.Once` | The single `f()` call happens before any `Do` returns |
+| `sync.WaitGroup` | `Done` happens before the `Wait` it unblocks returns |
+| `sync/atomic` | Atomic operations are sequentially consistent; a write observed by an atomic read happens before that read |
+
+Fixing the earlier example with a channel:
+
+```go
+func main() {
+	var data int
+	done := make(chan struct{})
+
+	go func() {
+		data = 42
+		close(done)       // close happens before the receive below returns
+	}()
+
+	<-done
+	fmt.Println(data)     // guaranteed 42
+}
+```
+
+Note what does **not** synchronize: goroutine exit (nothing guarantees another goroutine sees its writes unless you wait on something), `time.Sleep`, and plain reads and writes of `bool` flags.
+
+## The race detector
+
+Go ships a dynamic race detector based on ThreadSanitizer:
+
+```bash
+go test -race ./...
+go run -race .
+go build -race -o app-race .
+```
+
+It instruments memory accesses and reports races that actually occur during the run, with both stacks:
+
+```text
+WARNING: DATA RACE
+Write at 0x00c0000b4010 by goroutine 7:
+  main.producer()  main.go:9
+Previous read at 0x00c0000b4010 by goroutine 6:
+  main.consumer()  main.go:14
+```
+
+It has no false positives but can only find races your tests exercise. Run `-race` in CI on every test run, and consider a canary instance built with `-race` under real traffic (it costs roughly 5-10x CPU and memory).
+
+## sync/atomic
+
+Atomics are single-variable operations that are indivisible and synchronizing. Since Go 1.19, prefer the **typed** atomics, which prevent accidental non-atomic access and handle 64-bit alignment on 32-bit platforms:
+
+```go
+import "sync/atomic"
+
+type Server struct {
+	requests  atomic.Int64
+	inflight  atomic.Int32
+	draining  atomic.Bool
+	config    atomic.Pointer[Config]
+}
+
+func (s *Server) Handle(w http.ResponseWriter, r *http.Request) {
+	if s.draining.Load() {
+		http.Error(w, "draining", http.StatusServiceUnavailable)
+		return
+	}
+	s.requests.Add(1)
+	s.inflight.Add(1)
+	defer s.inflight.Add(-1)
+
+	cfg := s.config.Load()          // consistent snapshot, never torn
+	ctx, cancel := context.WithTimeout(r.Context(), cfg.Timeout)
+	defer cancel()
+	_ = ctx
+}
+
+func (s *Server) Reload(c *Config) { s.config.Store(c) }
+```
+
+| Type | Operations |
+|---|---|
+| `atomic.Int32/Int64/Uint32/Uint64/Uintptr` | `Load`, `Store`, `Add`, `Swap`, `CompareAndSwap`, `And`, `Or` (1.23) |
+| `atomic.Bool` | `Load`, `Store`, `Swap`, `CompareAndSwap` |
+| `atomic.Pointer[T]` | Type-safe pointer `Load/Store/Swap/CompareAndSwap` |
+| `atomic.Value` | Any value, but all stores must have the same concrete type |
+
+### Copy-on-write configuration
+
+`atomic.Pointer` makes a classic pattern trivial: readers load an immutable snapshot with no locks, and a writer builds a new snapshot and swaps it in.
+
+```go
+type Routes struct{ table map[string]string }   // never mutated after publication
+
+var routes atomic.Pointer[Routes]
+
+func lookup(host string) string { return routes.Load().table[host] }   // lock-free reads
+
+func update(host, backend string) {
+	for {
+		old := routes.Load()
+		next := &Routes{table: maps.Clone(old.table)}
+		next.table[host] = backend
+		if routes.CompareAndSwap(old, next) {   // retry if another writer won
+			return
+		}
+	}
+}
+```
+
+The crucial rule: **never mutate an object after publishing it** through the pointer. Readers have no lock to protect them.
+
+### Compare-and-swap loops
+
+CAS is the building block for lock-free updates beyond simple addition:
+
+```go
+// Track the maximum latency observed, lock-free.
+var maxLatency atomic.Int64
+
+func observe(d time.Duration) {
+	n := int64(d)
+	for {
+		cur := maxLatency.Load()
+		if n <= cur || maxLatency.CompareAndSwap(cur, n) {
+			return
+		}
+	}
+}
+```
+
+Under heavy contention CAS loops spin and can be slower than a mutex. Lock-free does not mean fast.
+
+## Atomics vs mutexes vs channels
+
+| Situation | Use |
+|---|---|
+| One counter, flag or pointer | Atomic |
+| Several fields that must change together (invariants) | `sync.Mutex` |
+| Read-mostly map | `sync.RWMutex`, `sync.Map`, or copy-on-write `atomic.Pointer` |
+| Handing work or ownership between goroutines | Channels |
+| Waiting for completion | `WaitGroup`, `errgroup` |
+
+A common bug is combining two atomics and assuming they form a consistent pair:
+
+```go
+// BROKEN: hits and total are each atomic, but a reader can see hits updated and total not yet.
+hits.Add(1); total.Add(1)
+ratio := float64(hits.Load()) / float64(total.Load())   // can exceed 1.0
+```
+
+Use a mutex around both, or pack them into one immutable struct behind an `atomic.Pointer`.
+
+## Performance: contention and false sharing
+
+An atomic increment costs a few nanoseconds uncontended, but when many cores hammer the same cache line, the line bounces between cores and throughput collapses. Two mitigations:
+
+**Sharding**: give each worker its own counter and sum on read.
+
+```go
+type ShardedCounter struct {
+	shards [64]struct {
+		n atomic.Int64
+		_ [56]byte          // pad to 64 bytes: one cache line per shard
+	}
+}
+
+func (c *ShardedCounter) Add(shard int) { c.shards[shard&63].n.Add(1) }
+
+func (c *ShardedCounter) Sum() (total int64) {
+	for i := range c.shards {
+		total += c.shards[i].n.Load()
+	}
+	return
+}
+```
+
+**Padding** avoids **false sharing**: two unrelated atomics on the same 64-byte cache line contend even though they're logically independent. Measure with benchmarks run in parallel (`b.RunParallel`) before adding padding; see [performance and profiling](/go/go-performance-profiling-and-optimization).
+
+## Patterns that are safe without explicit sync
+
+- **Initialization before goroutines start**: values written before `go f()` are visible inside `f`.
+- **Package `init`**: completes before `main` starts.
+- **`sync.Once` / `sync.OnceValue`**: lazy initialization visible to all callers.
+- **Immutable data** published through a channel, mutex or atomic: once published and never modified, any goroutine can read it.
+
+```go
+var loadConfig = sync.OnceValue(func() *Config {
+	c, err := readConfig("config.yaml")
+	if err != nil { panic(err) }
+	return c
+})
+```
+
+## Common mistakes
+
+<Steps>
+
+1. Using a plain `bool` as a stop flag between goroutines. Use `atomic.Bool`, a closed channel, or `context`.
+2. Mixing atomic and non-atomic access to the same variable. Typed atomics make this impossible.
+3. Copying a struct that contains atomics or mutexes (`go vet` copylocks catches it).
+4. Mutating data after publishing it via `atomic.Pointer`.
+5. Assuming two atomics are updated together.
+6. Testing concurrency without `-race`.
+
+</Steps>
+
+<KeyPoints>
+
+- Without synchronization, Go guarantees nothing about visibility or ordering between goroutines.
+- Data-race-free programs behave sequentially consistently; racy programs can see torn multi-word values.
+- Happens-before edges come from goroutine start, channels, mutexes, Once, WaitGroup and atomics.
+- Run `go test -race` in CI; it finds races that your tests exercise with no false positives.
+- Prefer typed atomics (`atomic.Int64`, `atomic.Bool`, `atomic.Pointer[T]`) for single values.
+- Copy-on-write with `atomic.Pointer` gives lock-free reads of immutable snapshots.
+- Use mutexes for multi-field invariants; shard and pad hot counters to avoid contention.
+
+</KeyPoints>
+
+<Interview>
+<QA q="What is a data race in Go and why is it dangerous?" level="easy">
+Two goroutines access the same memory concurrently, at least one writes, and no synchronization orders them. The result is undefined: reads may see stale or torn values, and for multi-word values like slices, strings and interfaces this can lead to crashes or memory corruption.
+</QA>
+<QA q="What does happens-before mean in the Go memory model?" level="medium">
+It is a partial order on memory operations. If a write happens before a read, the read is guaranteed to observe that write or a later one. Within a goroutine program order applies; across goroutines, edges are created only by synchronization such as channel operations, mutex unlock and lock, Once, WaitGroup and atomic operations.
+</QA>
+<QA q="When would you use atomic.Pointer instead of a RWMutex?" level="medium">
+For read-heavy data that changes rarely, such as configuration or routing tables. Readers load an immutable snapshot with no locking or contention, and writers build a new copy and swap it atomically. It requires that published snapshots are never mutated.
+</QA>
+<QA q="Is a single atomic increment always faster than a mutex?" level="hard">
+Uncontended, yes. But under heavy contention from many cores the cache line holding the variable ping-pongs between cores, and CAS loops spin, so throughput can collapse. Sharded counters with cache-line padding, or batching updates per goroutine, scale much better.
+</QA>
+<QA q="Why can't you rely on time.Sleep to order goroutines?" level="easy">
+Sleep creates no happens-before relationship. Scheduling delays, GC pauses or a loaded machine can make the other goroutine run later, and even if it ran earlier there's no guarantee its writes are visible without synchronization.
+</QA>
+</Interview>

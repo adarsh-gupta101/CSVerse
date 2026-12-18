@@ -1,0 +1,295 @@
+---
+title: "Compiler Diagnostics and Error Recovery"
+description: "How compilers report errors that help instead of frustrate: source locations and spans, diagnostic structure (severity, codes, labels, notes, fix-its), rendering snippets like rustc and Clang, error recovery in lexers and parsers (panic mode, synchronisation tokens, phrase-level repair, error productions), avoiding cascading errors with poison types, recovery in recursive descent and LR parsers, typo suggestions with edit distance, warnings and lints, and machine-readable output for IDEs."
+difficulty: intermediate
+tags: [compilers, diagnostics, error recovery, parsing, developer experience]
+---
+
+Programmers spend far more time looking at compiler errors than at compiler output. A compiler that says `syntax error` at line 1 and stops is technically correct and practically hostile. Rust, Elm and modern Clang showed that diagnostics are a feature that shapes how people feel about a language. This lesson covers the two halves of the problem: **reporting** errors clearly and **recovering** from them so the compiler can keep going and report more, without drowning the user in nonsense. It builds on [lexical analysis](/compilers/lexical-analysis), [parsing](/compilers/parsing) and [semantic analysis](/compilers/semantic-analysis).
+
+## What a good diagnostic looks like
+
+Compare:
+
+```
+error: syntax error
+```
+
+with what rustc prints:
+
+```
+error[E0308]: mismatched types
+ --> src/main.rs:4:18
+  |
+4 |     let n: i32 = "five";
+  |            ---   ^^^^^^ expected `i32`, found `&str`
+  |            |
+  |            expected due to this
+  |
+help: consider parsing the string
+  |
+4 |     let n: i32 = "five".parse().unwrap();
+  |                        ++++++++++++++++++
+```
+
+The anatomy of a good diagnostic:
+
+| Part | Purpose |
+|---|---|
+| Severity | error, warning, note, help |
+| Code | stable identifier (`E0308`) linking to long-form docs and enabling suppression |
+| Message | what is wrong, in the user's terms, not the compiler's internals |
+| Primary span | exactly where the problem is |
+| Secondary labels | related locations and why they matter ("expected due to this") |
+| Notes | background, such as where a type was inferred |
+| Suggestions (fix-its) | concrete edits, machine-applicable when confident |
+
+Writing guidelines followed by teams like rustc's and Elm's:
+
+- Say what the compiler **expected** and what it **found**.
+- Use the user's vocabulary: show types as written in source, not internal mangled forms.
+- Point at the most specific span; not the whole function.
+- Offer a fix when there is a likely one; mark suggestions as "maybe incorrect" when unsure.
+- One root cause, one error: never print 50 errors caused by a single typo.
+
+## Source locations and spans
+
+Every token and AST node needs a **span**: a byte offset range into a source file. Store compact offsets (a file ID plus start and end as `u32`), not line/column pairs; compute line and column lazily when rendering, using a table of line-start offsets and binary search.
+
+```rust title="span.rs"
+#[derive(Clone, Copy, Debug)]
+pub struct Span { pub file: u32, pub lo: u32, pub hi: u32 }
+
+pub struct SourceFile { pub name: String, pub src: String, line_starts: Vec<u32> }
+
+impl SourceFile {
+    pub fn new(name: String, src: String) -> Self {
+        let mut line_starts = vec![0];
+        for (i, b) in src.bytes().enumerate() {
+            if b == b'\n' { line_starts.push(i as u32 + 1); }
+        }
+        Self { name, src, line_starts }
+    }
+    /// 1-based line and column (column in characters, not bytes).
+    pub fn line_col(&self, offset: u32) -> (usize, usize) {
+        let line = match self.line_starts.binary_search(&offset) {
+            Ok(l) => l, Err(l) => l - 1,
+        };
+        let start = self.line_starts[line] as usize;
+        let col = self.src[start..offset as usize].chars().count();
+        (line + 1, col + 1)
+    }
+}
+```
+
+Details that matter in production: tabs (render width), Unicode (count characters or grapheme clusters, not bytes; wide CJK characters take two columns), CRLF line endings, and spans for code produced by **macro expansion**, which should point both at the macro call site and the definition ([macros](/compilers/macros-and-metaprogramming)).
+
+## A diagnostics engine
+
+Do not `println!` errors from all over the compiler. Collect structured diagnostics in a central **diagnostics engine** that handles rendering, counting, deduplication, sorting and output formats.
+
+```rust title="diag.rs"
+pub enum Level { Error, Warning, Note, Help }
+
+pub struct Label { pub span: Span, pub message: String, pub primary: bool }
+
+pub struct Suggestion { pub span: Span, pub replacement: String, pub message: String }
+
+pub struct Diagnostic {
+    pub level: Level,
+    pub code: Option<&'static str>,
+    pub message: String,
+    pub labels: Vec<Label>,
+    pub notes: Vec<String>,
+    pub suggestions: Vec<Suggestion>,
+}
+
+pub struct DiagCtxt { pub diags: Vec<Diagnostic>, pub error_count: usize }
+
+impl DiagCtxt {
+    pub fn emit(&mut self, d: Diagnostic) {
+        if matches!(d.level, Level::Error) { self.error_count += 1; }
+        self.diags.push(d);
+    }
+    pub fn has_errors(&self) -> bool { self.error_count > 0 }
+}
+```
+
+Libraries such as **codespan-reporting**, **ariadne** and **miette** (Rust) render exactly this structure into the familiar annotated snippets, with colours and Unicode box drawing. Clang's `DiagnosticsEngine` and GCC's diagnostic framework are the C++ equivalents.
+
+## Lexer error recovery
+
+Lexer errors are local: an invalid character, an unterminated string, a malformed number. Recover by producing an **error token** covering the bad input, reporting it, and continuing at the next character (or, for an unterminated string, at the end of the line). The parser can then treat the error token as a valid expression so one bad character does not derail parsing.
+
+```rust
+'"' => {
+    let start = self.pos;
+    while let Some(c) = self.peek() {
+        if c == '"' || c == '\n' { break; }
+        self.bump();
+    }
+    if self.peek() == Some('"') { self.bump(); Token::Str(..) }
+    else {
+        self.diag.error(span(start, self.pos), "unterminated string literal")
+            .help("add a closing `\"`");
+        Token::Error                     // keep going from the newline
+    }
+}
+```
+
+## Parser error recovery
+
+When the parser sees an unexpected token, it must report the error, then get back into a state where it can parse the rest of the file sensibly. Strategies, from crude to refined:
+
+### Panic mode
+
+Discard tokens until a **synchronisation token** is found (a `;`, `}` or a keyword that starts a declaration like `fn`, `class`, `let`), pop back to a rule that can continue from there, and resume. Simple and robust; the default in most hand-written parsers.
+
+```ts title="recover.ts"
+private synchronize() {
+  this.advance();
+  while (!this.isAtEnd()) {
+    if (this.previous().type === "SEMICOLON") return;
+    switch (this.peek().type) {
+      case "CLASS": case "FUN": case "VAR": case "FOR":
+      case "IF": case "WHILE": case "RETURN":
+        return;
+    }
+    this.advance();
+  }
+}
+
+private declaration(): Stmt | null {
+  try {
+    if (this.match("VAR")) return this.varDeclaration();
+    return this.statement();
+  } catch (e) {
+    if (e instanceof ParseError) { this.synchronize(); return null; }
+    throw e;
+  }
+}
+```
+
+This is the approach from [building a tree-walking interpreter](/compilers/build-a-tree-walking-interpreter).
+
+### Phrase-level recovery
+
+Make a small local repair and continue: insert a missing `;` or `)`, delete an unexpected token, replace `=` with `==` in a condition. Combine it with a suggestion: "expected `;`, found `let`; help: add `;` here". The repair must be conservative: if it guesses wrong, it causes follow-on errors. A common heuristic for a missing semicolon is to point at the **end of the previous line**, where the user forgot it, not at the next token where the parser noticed.
+
+### Error productions
+
+Add grammar rules for common mistakes so the parser recognises them and gives a precise message: `if x { } else if { }`, using `=>` instead of `->`, C-style `for (;;)` in a language without it, `===` in a language with only `==`. rustc has hundreds of these targeted diagnostics; they are where great error messages come from.
+
+### Recovery in LR parsers
+
+LR parsers ([LR parsing](/compilers/lr-parsing-and-parser-generators)) recover with the special **error token** in yacc/bison: a rule like `stmt: error ';'` means "on error, pop states until one can shift `error`, then discard input until `;`". More sophisticated algorithms (Burke-Fisher, the CPCT+ algorithm in grmtools) search for minimal insert/delete repair sequences automatically. Tree-sitter, used in editors, does error recovery that always produces a tree with `ERROR` and `MISSING` nodes, because editors parse incomplete code constantly.
+
+### Recovery inside delimiters
+
+Balanced delimiters are the best synchronisation points. If an error happens inside `( ... )` or `{ ... }`, skip to the matching closing delimiter (tracking nesting) and continue after it. The broken function body becomes an error node, but the next function parses cleanly.
+
+## Avoiding cascading errors
+
+The worst diagnostic experience is one mistake producing dozens of errors. Techniques:
+
+- **Error nodes in the AST**: a failed expression becomes `Expr::Error`, which later phases accept silently.
+- **Poison / error types**: if an expression's type cannot be determined, give it a special `{error}` type that unifies with everything and suppresses further errors. Type checking `x + 1` where `x` is undefined reports "undefined variable `x`" once, not also "cannot add `{unknown}` and `int`".
+
+```rust
+fn check_binary(&mut self, l: Ty, r: Ty, span: Span) -> Ty {
+    if l.is_error() || r.is_error() { return Ty::Error; }   // already reported
+    if l != r {
+        self.diag.error(span, format!("cannot add `{l}` and `{r}`"));
+        return Ty::Error;
+    }
+    l
+}
+```
+
+- **Report undefined names once** per scope, and declare the name as an error binding so later uses are quiet.
+- **Stop phases at sensible points**: do not run borrow checking on code that failed type checking; do not run codegen if any error was reported.
+- **Limit output**: `-ferror-limit=20` in Clang; sort diagnostics by location; deduplicate identical messages.
+
+## Suggestions: "did you mean?"
+
+When a name is not found, suggest similar names in scope using **edit distance** (Levenshtein or Damerau-Levenshtein, which counts transpositions):
+
+```rust title="suggest.rs"
+fn levenshtein(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut cur = vec![i + 1; b.len() + 1];
+        for (j, &cb) in b.iter().enumerate() {
+            let cost = if ca == cb { 0 } else { 1 };
+            cur[j + 1] = (prev[j + 1] + 1).min(cur[j] + 1).min(prev[j] + cost);
+        }
+        prev = cur;
+    }
+    prev[b.len()]
+}
+
+fn suggest<'a>(name: &str, candidates: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    let max = (name.len() / 3).max(1);                     // scale threshold with length
+    candidates
+        .map(|c| (levenshtein(name, c), c))
+        .filter(|(d, _)| *d <= max)
+        .min_by_key(|(d, _)| *d)
+        .map(|(_, c)| c)
+}
+```
+
+Other valuable suggestions: missing imports ("`HashMap` is defined in `std::collections`; help: add `use`"), wrong method names on a type, misspelled keywords, missing `await`, borrowing (`&x`) when a reference is expected, and fields that exist under a different name.
+
+## Warnings and lints
+
+Warnings flag legal but suspicious code: unused variables, unreachable code, implicit fallthrough, shadowing, sign-compare. Good practice:
+
+- Group warnings into named categories that can be enabled, disabled or promoted to errors (`-Wall -Werror`, `#[deny(unused)]`, `// eslint-disable-next-line`).
+- Keep false positives near zero, or users learn to ignore warnings.
+- Put heavier, opinionated checks in a separate **linter** (Clippy, clang-tidy, ESLint) that can evolve faster than the compiler.
+- Offer a convention for intentional cases (prefix unused variables with `_`).
+
+## Machine-readable output and IDEs
+
+Humans read rendered text; tools need structure. Compilers offer JSON or SARIF output (`rustc --error-format=json`, `clang -fdiagnostics-format=sarif`, `tsc --pretty false`), with spans, codes and suggestions as structured edits. **Language servers** turn diagnostics into editor squiggles and **quick fixes** (code actions applying the suggestions), and run the compiler incrementally on every keystroke, which makes error recovery even more important: code in an editor is broken most of the time. See [language servers and tooling](/compilers/language-servers-and-compiler-tooling).
+
+## Testing diagnostics
+
+Diagnostics regress easily. Use **snapshot tests**: a directory of source files with expected output, compared on every change (rustc's UI tests, LLVM's `FileCheck` with `// CHECK:` and `-verify` in Clang, which checks `// expected-error {{...}}` annotations inline):
+
+```c
+int main() {
+    int x = "hello"; // expected-error {{incompatible pointer to integer conversion}}
+}
+```
+
+Review diagnostic changes like UX changes, and treat confusing error reports from users as bugs. See also [compiler testing](/compilers/compiler-testing-and-fuzzing).
+
+<KeyPoints>
+- A good diagnostic has a severity, a stable code, a clear expected/found message, precise spans with labels, notes and suggestions.
+- Store byte-offset spans; compute line and column lazily; handle Unicode, tabs and macro expansions.
+- Centralise diagnostics in an engine that renders, counts, deduplicates and emits machine-readable formats.
+- Recover from parse errors with panic mode and synchronisation tokens, phrase-level repairs, error productions and delimiter skipping.
+- Prevent cascades with error AST nodes and poison types that suppress follow-on errors.
+- Suggest fixes using edit distance, scope knowledge and targeted heuristics.
+- Snapshot-test diagnostics and expose them to IDEs as squiggles and quick fixes.
+</KeyPoints>
+
+<Interview>
+<QA q="What is panic-mode error recovery?" level="easy">
+After a syntax error, the parser discards tokens until it reaches a synchronisation token such as a semicolon, closing brace or a keyword that starts a declaration, unwinds to a rule that can continue from there, and resumes parsing so it can report further independent errors.
+</QA>
+<QA q="How do compilers avoid reporting many errors from one mistake?" level="medium">
+By inserting error nodes in the AST, assigning a poison error type that is compatible with everything and silences further checks, recording undefined names so they are reported once, stopping later phases when earlier ones failed, and limiting or deduplicating output.
+</QA>
+<QA q="Why store spans as byte offsets instead of line and column?" level="medium">
+Offsets are compact, cheap to compare and combine, and independent of rendering concerns. Line and column depend on line endings, tabs and Unicode width and are only needed when displaying, so they are computed lazily from a line-start table with binary search.
+</QA>
+<QA q="Where should a missing-semicolon error point?" level="medium">
+At the end of the previous token or line, where the semicolon belongs, rather than at the next token where the parser noticed the problem, which may be on a different line and confuse the user. A suggestion inserting the semicolon there is ideal.
+</QA>
+<QA q="Why is error recovery especially important for language servers?" level="hard">
+Code in an editor is incomplete most of the time. The language server must still parse and type check the rest of the file to provide completions, navigation and accurate diagnostics, so the parser must always produce a usable tree and errors must stay localised.
+</QA>
+</Interview>

@@ -1,0 +1,316 @@
+---
+title: "gRPC and SignalR in .NET"
+description: "Beyond REST in ASP.NET Core: gRPC with Protocol Buffers (proto contracts, code generation, unary and streaming calls, deadlines, cancellation, status codes, interceptors, client factory, gRPC-Web and JSON transcoding, versioning rules) and SignalR for real-time push (hubs, strongly typed clients, groups, authentication, scale-out with Redis or Azure SignalR, transports and reconnection), plus how to choose between REST, gRPC, SignalR and SSE."
+difficulty: advanced
+tags: [csharp, grpc, protobuf, signalr, realtime, websockets]
+---
+
+REST with JSON is the default for public APIs, but two other communication styles are first-class in ASP.NET Core. **gRPC** gives fast, strongly typed, contract-first calls between services, including streaming. **SignalR** gives real-time, bidirectional messaging between servers and browsers or apps. This lesson covers both in production depth. For the architectural trade-offs across languages, see [gRPC and Protobuf](/architecture/grpc-and-protobuf) and [real-time APIs](/architecture/realtime-apis-websockets-sse-and-webhooks).
+
+## gRPC in a nutshell
+
+gRPC runs over HTTP/2, serializes messages with **Protocol Buffers** (compact binary), and generates client and server code from a `.proto` contract. Benefits over JSON REST: smaller payloads, faster serialization, multiplexed connections, built-in streaming, deadlines, and compile-time contracts across languages.
+
+### The contract
+
+```protobuf title="Protos/inventory.proto"
+syntax = "proto3";
+option csharp_namespace = "Shop.Inventory.V1";
+package shop.inventory.v1;
+
+import "google/protobuf/timestamp.proto";
+
+service Inventory {
+  rpc GetStock (GetStockRequest) returns (StockReply);                         // unary
+  rpc WatchStock (WatchStockRequest) returns (stream StockReply);              // server streaming
+  rpc ImportStock (stream StockLevel) returns (ImportSummary);                 // client streaming
+  rpc Reserve (stream ReserveCommand) returns (stream ReserveResult);          // bidirectional
+}
+
+message GetStockRequest { string sku = 1; }
+message WatchStockRequest { repeated string skus = 1; }
+message StockLevel { string sku = 1; int32 quantity = 2; }
+message StockReply {
+  string sku = 1;
+  int32 available = 2;
+  google.protobuf.Timestamp updated_at = 3;
+}
+message ImportSummary { int32 imported = 1; int32 rejected = 2; }
+message ReserveCommand { string order_id = 1; string sku = 2; int32 quantity = 3; }
+message ReserveResult { string order_id = 1; bool ok = 2; string reason = 3; }
+```
+
+Reference it from the project; `Grpc.Tools` generates C# at build time:
+
+```xml
+<ItemGroup>
+  <Protobuf Include="Protos\inventory.proto" GrpcServices="Server" />   <!-- "Client" in the caller project -->
+  <PackageReference Include="Grpc.AspNetCore" Version="2.*" />
+</ItemGroup>
+```
+
+### The server
+
+```csharp
+public sealed class InventoryService(IStockStore store, IStockEvents events, ILogger<InventoryService> log)
+    : Inventory.InventoryBase
+{
+    public override async Task<StockReply> GetStock(GetStockRequest request, ServerCallContext context)
+    {
+        var level = await store.FindAsync(request.Sku, context.CancellationToken)
+            ?? throw new RpcException(new Status(StatusCode.NotFound, $"SKU {request.Sku} not found"));
+        return new StockReply { Sku = level.Sku, Available = level.Available, UpdatedAt = Timestamp.FromDateTime(level.UpdatedAt) };
+    }
+
+    public override async Task WatchStock(WatchStockRequest request, IServerStreamWriter<StockReply> stream, ServerCallContext context)
+    {
+        await foreach (var change in events.SubscribeAsync(request.Skus, context.CancellationToken))
+            await stream.WriteAsync(new StockReply { Sku = change.Sku, Available = change.Available }, context.CancellationToken);
+    }
+
+    public override async Task<ImportSummary> ImportStock(IAsyncStreamReader<StockLevel> requests, ServerCallContext context)
+    {
+        int ok = 0, bad = 0;
+        await foreach (var level in requests.ReadAllAsync(context.CancellationToken))
+        {
+            if (level.Quantity < 0) { bad++; continue; }
+            await store.SetAsync(level.Sku, level.Quantity, context.CancellationToken);
+            ok++;
+        }
+        return new ImportSummary { Imported = ok, Rejected = bad };
+    }
+}
+
+builder.Services.AddGrpc(o => { o.EnableDetailedErrors = builder.Environment.IsDevelopment(); o.Interceptors.Add<LoggingInterceptor>(); });
+app.MapGrpcService<InventoryService>();
+```
+
+Streams are just [async streams](/csharp/channels-and-async-streams-in-csharp): `IAsyncStreamReader` and `IServerStreamWriter`.
+
+### The client
+
+```csharp
+builder.Services.AddGrpcClient<Inventory.InventoryClient>(o => o.Address = new Uri("https://inventory.internal"))
+    .AddStandardResilienceHandler();
+
+public sealed class CheckoutService(Inventory.InventoryClient inventory)
+{
+    public async Task<int> AvailableAsync(string sku, CancellationToken ct)
+    {
+        try
+        {
+            var reply = await inventory.GetStockAsync(new GetStockRequest { Sku = sku },
+                deadline: DateTime.UtcNow.AddSeconds(2), cancellationToken: ct);
+            return reply.Available;
+        }
+        catch (RpcException ex) when (ex.StatusCode == StatusCode.NotFound) { return 0; }
+    }
+
+    public async Task WatchAsync(IEnumerable<string> skus, CancellationToken ct)
+    {
+        using var call = inventory.WatchStock(new WatchStockRequest { Skus = { skus } }, cancellationToken: ct);
+        await foreach (var update in call.ResponseStream.ReadAllAsync(ct))
+            Console.WriteLine($"{update.Sku}: {update.Available}");
+    }
+}
+```
+
+The client factory manages channels (connections) like [IHttpClientFactory](/csharp/http-clients-and-resilience-in-dotnet). Create channels once and reuse them; they're expensive and multiplex many calls.
+
+### Deadlines, cancellation and status codes
+
+Always set a **deadline**. It travels with the call (`grpc-timeout` header), so the server's `context.CancellationToken` fires when it expires; with `EnableCallContextPropagation()` on the client factory, downstream calls inherit the remaining time automatically.
+
+| Status | Meaning | Retry? |
+|---|---|---|
+| `OK` | Success | - |
+| `InvalidArgument`, `FailedPrecondition` | Client error | No |
+| `NotFound`, `AlreadyExists`, `PermissionDenied`, `Unauthenticated` | As named | No |
+| `DeadlineExceeded` | Took too long | Maybe (if idempotent) |
+| `Unavailable` | Transient: server down, connection reset | Yes, with backoff |
+| `ResourceExhausted` | Rate limited | Yes, later |
+| `Internal`, `Unknown` | Server bug | Usually no |
+
+Rich error details can be attached with `Google.Rpc.Status` (the `Grpc.StatusProto` package) for field-level validation errors.
+
+### Interceptors
+
+Interceptors are gRPC's middleware, for logging, metrics, auth propagation or exception mapping:
+
+```csharp
+public sealed class LoggingInterceptor(ILogger<LoggingInterceptor> log) : Interceptor
+{
+    public override async Task<TResponse> UnaryServerHandler<TRequest, TResponse>(
+        TRequest request, ServerCallContext context, UnaryServerMethod<TRequest, TResponse> continuation)
+    {
+        var sw = Stopwatch.StartNew();
+        try { return await continuation(request, context); }
+        catch (Exception ex) when (ex is not RpcException)
+        {
+            log.LogError(ex, "Unhandled error in {Method}", context.Method);
+            throw new RpcException(new Status(StatusCode.Internal, "internal error"));
+        }
+        finally { log.LogInformation("{Method} took {Elapsed} ms", context.Method, sw.ElapsedMilliseconds); }
+    }
+}
+```
+
+Authentication uses the normal ASP.NET Core stack: `[Authorize]` on the service or method, and a bearer token in metadata (see [authentication and authorization](/csharp/aspnet-core-authentication-and-authorization)).
+
+### Evolving contracts safely
+
+Protobuf is designed for backward and forward compatibility if you follow the rules:
+
+- **Never change or reuse a field number.** Numbers, not names, are on the wire.
+- Adding fields is safe; old clients ignore unknown fields, new clients see defaults.
+- Removing a field: mark it `reserved 4; reserved "old_name";`.
+- Don't change field types (except some compatible integer widenings).
+- Breaking changes go in a new package version (`shop.inventory.v2`) served side by side.
+- Lint and detect breaking changes in CI with `buf`.
+
+### gRPC from browsers and REST clients
+
+Browsers can't speak raw gRPC (no HTTP/2 trailer access). Options:
+
+- **gRPC-Web**: `app.UseGrpcWeb(); app.MapGrpcService<InventoryService>().EnableGrpcWeb();` with a JS client.
+- **JSON transcoding**: annotate methods with `google.api.http` options and the same service also serves REST/JSON, with OpenAPI generation.
+
+```protobuf
+rpc GetStock (GetStockRequest) returns (StockReply) {
+  option (google.api.http) = { get: "/v1/stock/{sku}" };
+}
+```
+
+```csharp
+builder.Services.AddGrpc().AddJsonTranscoding();
+```
+
+### Operational notes
+
+- HTTP/2 needs TLS in most setups (or `h2c` explicitly configured inside a cluster).
+- Load balancing: HTTP/2 keeps one long-lived connection, so L4 load balancers pin all calls to one pod. Use an L7 proxy or service mesh (Envoy, Linkerd), or client-side load balancing (`dns:///` addresses with `LoadBalancingConfigs`).
+- Keep messages small (default max 4 MB); stream large datasets.
+- Health checks: `Grpc.AspNetCore.HealthChecks` implements the standard `grpc.health.v1` protocol Kubernetes probes understand.
+
+## SignalR: real-time push
+
+SignalR lets servers call client methods and vice versa over a persistent connection. It negotiates the best transport (WebSockets, then Server-Sent Events, then long polling), handles reconnection, and offers groups for broadcasting.
+
+### A hub
+
+```csharp
+public interface IOrderClient
+{
+    Task OrderStatusChanged(Guid orderId, string status);
+    Task StockLow(string sku, int remaining);
+}
+
+[Authorize]
+public sealed class OrdersHub(ILogger<OrdersHub> log) : Hub<IOrderClient>
+{
+    public override async Task OnConnectedAsync()
+    {
+        var userId = Context.UserIdentifier!;                       // from the "sub" / NameIdentifier claim
+        if (Context.User!.IsInRole("staff"))
+            await Groups.AddToGroupAsync(Context.ConnectionId, "staff");
+        log.LogInformation("User {UserId} connected", userId);
+        await base.OnConnectedAsync();
+    }
+
+    public async Task Follow(Guid orderId)                         // callable from the client
+    {
+        // authorize ownership here before joining
+        await Groups.AddToGroupAsync(Context.ConnectionId, $"order:{orderId}");
+    }
+}
+
+builder.Services.AddSignalR();
+app.MapHub<OrdersHub>("/hubs/orders");
+```
+
+Strongly typed hubs (`Hub<IOrderClient>`) replace stringly typed `Clients.All.SendAsync("OrderStatusChanged", ...)` with compile-checked calls.
+
+### Pushing from anywhere
+
+Hubs are transient, created per call. To push from services, background workers or message consumers, inject `IHubContext`:
+
+```csharp
+public sealed class OrderStatusNotifier(IHubContext<OrdersHub, IOrderClient> hub)
+{
+    public Task NotifyAsync(Order order) => Task.WhenAll(
+        hub.Clients.User(order.CustomerId.ToString()).OrderStatusChanged(order.Id, order.Status),
+        hub.Clients.Group($"order:{order.Id}").OrderStatusChanged(order.Id, order.Status));
+}
+```
+
+Target options: `All`, `Caller`, `Others`, `Client(connectionId)`, `User(userId)` (all of a user's connections and devices), `Group(name)`.
+
+### The client
+
+```typescript title="orders.ts"
+import * as signalR from "@microsoft/signalr";
+
+const connection = new signalR.HubConnectionBuilder()
+  .withUrl("/hubs/orders", { accessTokenFactory: () => getAccessToken() })
+  .withAutomaticReconnect([0, 2000, 10000, 30000])
+  .build();
+
+connection.on("OrderStatusChanged", (orderId: string, status: string) => updateBadge(orderId, status));
+connection.onreconnected(() => connection.invoke("Follow", currentOrderId));   // groups are lost on reconnect
+
+await connection.start();
+await connection.invoke("Follow", currentOrderId);
+```
+
+.NET clients use `Microsoft.AspNetCore.SignalR.Client` with the same API. WebSockets in browsers can't send headers, so the token is passed in the `access_token` query string; configure the JWT handler to read it for hub paths only.
+
+### Scaling SignalR
+
+Each connection lives on one server. With several instances, a message sent on server A must reach clients connected to B. Options:
+
+| Approach | How |
+|---|---|
+| Redis backplane | `AddSignalR().AddStackExchangeRedis(cs)`: servers publish to each other via Redis pub/sub |
+| Azure SignalR Service | Managed service holds all client connections; your servers just send |
+| Sticky sessions | Required for non-WebSocket transports and with the Redis backplane |
+
+Also plan for connection limits (file descriptors, memory per connection) and for the fact that **SignalR delivery is not guaranteed**: if a client is disconnected, messages sent meanwhile are lost. Treat pushes as notifications and let clients re-fetch state on reconnect.
+
+## Choosing a style
+
+| Need | Choose |
+|---|---|
+| Public API, broad client support, caching | REST + JSON ([web APIs](/csharp/aspnet-core-web-apis)) |
+| Internal service-to-service, low latency, typed contracts, streaming | gRPC |
+| Server to browser push, two-way interaction, groups | SignalR |
+| Simple one-way server push to browsers | Server-Sent Events |
+| Durable async integration between services | Message broker |
+
+<KeyPoints>
+
+- gRPC is contract-first RPC over HTTP/2 with Protobuf: fast, typed, with unary and three streaming modes.
+- Always set deadlines; map errors to gRPC status codes; use interceptors for cross-cutting concerns.
+- Evolve protos by adding fields, never reusing numbers; reserve removed fields; version packages for breaking changes.
+- gRPC-Web and JSON transcoding expose services to browsers and REST clients; HTTP/2 needs L7 load balancing.
+- SignalR hubs push to users, groups or connections; use `IHubContext` from outside hubs and strongly typed clients.
+- Scale SignalR with Redis or Azure SignalR; delivery is best-effort, so clients must resync on reconnect.
+
+</KeyPoints>
+
+<Interview>
+<QA q="Why is gRPC faster than REST with JSON?" level="medium">
+Protobuf is a compact binary format that is faster to serialize and smaller than JSON text, HTTP/2 multiplexes many calls over one connection with header compression, and generated code avoids reflection-based mapping. The contract also removes ad hoc parsing and validation of shapes.
+</QA>
+<QA q="How do you evolve a protobuf message without breaking clients?" level="medium">
+Only add new fields with new numbers, never change a field's number or type, and when removing a field mark its number and name as reserved so they're never reused. Old readers ignore unknown fields and new readers see defaults for missing ones. Breaking changes go in a new versioned package.
+</QA>
+<QA q="Why can gRPC load balancing be uneven in Kubernetes?" level="hard">
+gRPC keeps a long-lived HTTP/2 connection and multiplexes all calls over it. A Kubernetes Service does L4 balancing per connection, so each client sticks to one pod. Use an L7 proxy or service mesh that balances per request, or client-side load balancing against a headless service.
+</QA>
+<QA q="How do you send a SignalR message from a background service?" level="easy">
+Inject IHubContext of the hub (optionally the strongly typed client interface) and call Clients.User, Group or All on it. Hub instances are transient and only exist during a client invocation, so they can't be held or used outside.
+</QA>
+<QA q="What are the pitfalls of running SignalR on multiple servers?" level="hard">
+Connections are bound to one server, so broadcasts must be relayed via a backplane like Redis or offloaded to Azure SignalR Service; negotiation and non-WebSocket transports need sticky sessions; group membership is per connection and lost on reconnect; and messages to disconnected clients are dropped, so clients must re-sync state.
+</QA>
+</Interview>

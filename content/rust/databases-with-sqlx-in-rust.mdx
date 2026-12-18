@@ -1,0 +1,427 @@
+---
+title: "Databases with SQLx in Rust"
+description: "Talking to SQL databases from async Rust: SQLx's compile-time checked queries with query! and query_as!, offline mode for CI, connection pools and tuning, mapping rows with FromRow, transactions and isolation, migrations, handling NULL, enums, JSON and timestamps, dynamic queries with QueryBuilder, error handling and unique violations, testing with sqlx::test, and comparisons with Diesel and SeaORM."
+difficulty: intermediate
+tags: [rust, sqlx, postgres, databases, async, migrations]
+---
+
+Most backend services are, at heart, a database with an API in front. In Rust, **SQLx** is the most popular way to talk to PostgreSQL, MySQL and SQLite: you write plain SQL, and SQLx checks it against your real database schema **at compile time**, so a typo in a column name or a type mismatch is a build error rather than a 500 in production. This lesson covers SQLx end to end: queries, pools, transactions, migrations, types, testing and the production details.
+
+It builds on [Async Rust](/rust/async-rust), [Tokio in Practice](/rust/tokio-in-practice) and [Error Handling in Rust](/rust/error-handling-in-rust). For the web layer, see [Web Services with Axum](/rust/web-services-with-axum).
+
+## Setup
+
+```toml title="Cargo.toml"
+[dependencies]
+sqlx = { version = "0.8", features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "chrono", "json", "migrate"] }
+tokio = { version = "1", features = ["full"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+```
+
+```bash
+cargo install sqlx-cli --no-default-features --features rustls,postgres
+export DATABASE_URL=postgres://app:secret@localhost:5432/shop
+sqlx database create
+sqlx migrate add create_orders
+```
+
+## Migrations
+
+```sql title="migrations/20260101120000_create_orders.sql"
+CREATE TYPE order_status AS ENUM ('pending', 'paid', 'shipped', 'cancelled');
+
+CREATE TABLE customers (
+    id          UUID PRIMARY KEY,
+    email       TEXT NOT NULL UNIQUE,
+    name        TEXT NOT NULL,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE orders (
+    id           UUID PRIMARY KEY,
+    customer_id  UUID NOT NULL REFERENCES customers(id),
+    status       order_status NOT NULL DEFAULT 'pending',
+    total_cents  BIGINT NOT NULL CHECK (total_cents >= 0),
+    notes        TEXT,
+    metadata     JSONB NOT NULL DEFAULT '{}',
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX orders_customer_created_idx ON orders (customer_id, created_at DESC);
+```
+
+Run them from the CLI (`sqlx migrate run`) or embed them in the binary so the service migrates itself at startup:
+
+```rust
+sqlx::migrate!("./migrations").run(&pool).await?;
+```
+
+`migrate!` embeds the SQL files at compile time and records applied versions in a `_sqlx_migrations` table, with checksums so edited migrations are detected. Never edit an applied migration; add a new one. With several replicas starting at once, SQLx takes an advisory lock so only one runs migrations.
+
+## Connection pools
+
+Opening a database connection costs a TCP handshake, TLS and authentication, often several milliseconds. A pool keeps connections open and lends them out.
+
+```rust
+use sqlx::postgres::PgPoolOptions;
+use std::time::Duration;
+
+let pool = PgPoolOptions::new()
+    .max_connections(20)
+    .min_connections(2)
+    .acquire_timeout(Duration::from_secs(3))       // fail fast instead of queueing forever
+    .idle_timeout(Duration::from_secs(600))
+    .max_lifetime(Duration::from_secs(1800))       // recycle, e.g. after DB failover
+    .connect(&std::env::var("DATABASE_URL")?)
+    .await?;
+```
+
+`PgPool` is cheap to clone (an `Arc` inside); create one at startup and share it, for example in Axum state. Sizing: total connections across all replicas must stay below the database's `max_connections`. A few connections per CPU core of the database is usually optimal; more connections often reduce throughput through contention. With many service replicas, put PgBouncer in front (SQLx supports it; disable statement caching if PgBouncer runs in transaction mode).
+
+## Queries: runtime and compile-time checked
+
+### Runtime-checked
+
+```rust
+let count: i64 = sqlx::query_scalar("SELECT count(*) FROM orders WHERE status = $1")
+    .bind("paid")
+    .fetch_one(&pool)
+    .await?;
+```
+
+Always use bind parameters (`$1`, `$2` for Postgres; `?` for MySQL and SQLite). Never format user input into SQL strings; binding prevents SQL injection and enables prepared statement caching.
+
+### Compile-time checked with query! and query_as!
+
+```rust
+use uuid::Uuid;
+use chrono::{DateTime, Utc};
+
+#[derive(Debug, serde::Serialize)]
+pub struct Order {
+    pub id: Uuid,
+    pub customer_id: Uuid,
+    pub total_cents: i64,
+    pub notes: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+pub async fn recent_orders(pool: &sqlx::PgPool, customer: Uuid, limit: i64) -> sqlx::Result<Vec<Order>> {
+    sqlx::query_as!(
+        Order,
+        r#"
+        SELECT id, customer_id, total_cents, notes, created_at
+        FROM orders
+        WHERE customer_id = $1
+        ORDER BY created_at DESC
+        LIMIT $2
+        "#,
+        customer,
+        limit
+    )
+    .fetch_all(pool)
+    .await
+}
+```
+
+At compile time, the macro connects to `DATABASE_URL`, asks Postgres to prepare the statement, and checks:
+
+- the SQL parses and every table and column exists;
+- parameter types match (`$1` is `UUID`, so `customer` must be `Uuid`);
+- output column types match the struct fields, and **nullable columns map to `Option<T>`**.
+
+If you rename a column in a migration and forget the query, the build fails. That's the key selling point of SQLx.
+
+| Fetch method | Returns |
+|---|---|
+| `fetch_one` | exactly one row, error if none |
+| `fetch_optional` | `Option<row>` |
+| `fetch_all` | `Vec<row>` |
+| `fetch` | a `Stream` of rows, for large result sets |
+| `execute` | `QueryResult` with `rows_affected()` |
+
+### Nullability overrides
+
+Postgres can't always infer nullability (e.g. expressions, left joins). Override in the column alias:
+
+```rust
+sqlx::query!(
+    r#"
+    SELECT c.id, c.email, count(o.id) AS "order_count!", max(o.created_at) AS "last_order?"
+    FROM customers c LEFT JOIN orders o ON o.customer_id = c.id
+    GROUP BY c.id
+    "#
+)
+```
+
+`"name!"` forces non-null, `"name?"` forces nullable, and `"name: Type"` overrides the Rust type (for example `"status: OrderStatus"`).
+
+### Offline mode for CI
+
+Compile-time checking needs a database during the build. For CI and Docker builds without one, prepare query metadata ahead of time:
+
+```bash
+cargo sqlx prepare            # writes .sqlx/ query metadata files; commit them
+SQLX_OFFLINE=true cargo build # builds without a database, using .sqlx/
+cargo sqlx prepare --check    # in CI: fail if metadata is stale
+```
+
+## Mapping rows with FromRow
+
+For runtime queries, derive `FromRow`:
+
+```rust
+#[derive(Debug, sqlx::FromRow)]
+pub struct Customer {
+    pub id: Uuid,
+    pub email: String,
+    pub name: String,
+    #[sqlx(rename = "created_at")]
+    pub joined: DateTime<Utc>,
+}
+
+let customers: Vec<Customer> = sqlx::query_as("SELECT id, email, name, created_at FROM customers ORDER BY name")
+    .fetch_all(&pool)
+    .await?;
+```
+
+## Types
+
+| Postgres | Rust |
+|---|---|
+| `BIGINT`, `INT`, `SMALLINT` | `i64`, `i32`, `i16` (no unsigned types in Postgres) |
+| `TEXT`, `VARCHAR` | `String`, `&str` |
+| `BOOLEAN` | `bool` |
+| `UUID` | `uuid::Uuid` |
+| `TIMESTAMPTZ` | `chrono::DateTime<Utc>` or `time::OffsetDateTime` |
+| `NUMERIC` | `rust_decimal::Decimal` or `bigdecimal::BigDecimal` |
+| `JSONB` | `serde_json::Value` or `sqlx::types::Json<T>` |
+| `BYTEA` | `Vec<u8>` |
+| `TEXT[]` | `Vec<String>` |
+| nullable column | `Option<T>` |
+
+Custom enums map to Postgres enum types:
+
+```rust
+#[derive(Debug, Clone, Copy, sqlx::Type, serde::Serialize)]
+#[sqlx(type_name = "order_status", rename_all = "lowercase")]
+pub enum OrderStatus { Pending, Paid, Shipped, Cancelled }
+```
+
+Typed JSON:
+
+```rust
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct OrderMeta { pub source: String, pub coupon: Option<String> }
+
+let meta: sqlx::types::Json<OrderMeta> = sqlx::query_scalar("SELECT metadata FROM orders WHERE id = $1")
+    .bind(order_id)
+    .fetch_one(&pool)
+    .await?;
+```
+
+Store money as integer cents (`BIGINT`) or `NUMERIC`, never floating point.
+
+## Transactions
+
+```rust
+pub async fn place_order(pool: &PgPool, customer: Uuid, total_cents: i64) -> Result<Uuid, AppError> {
+    let mut tx = pool.begin().await?;
+
+    let order_id = Uuid::new_v4();
+    sqlx::query!(
+        "INSERT INTO orders (id, customer_id, total_cents) VALUES ($1, $2, $3)",
+        order_id, customer, total_cents
+    )
+    .execute(&mut *tx)
+    .await?;
+
+    let updated = sqlx::query!(
+        "UPDATE wallets SET balance_cents = balance_cents - $1 WHERE customer_id = $2 AND balance_cents >= $1",
+        total_cents, customer
+    )
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+
+    if updated == 0 {
+        return Err(AppError::InsufficientFunds);      // tx dropped here -> automatic ROLLBACK
+    }
+
+    tx.commit().await?;
+    Ok(order_id)
+}
+```
+
+A `Transaction` rolls back when dropped without `commit()`, so `?` early returns are safe. The conditional `UPDATE ... WHERE balance_cents >= $1` makes the balance check atomic, avoiding a read-then-write race.
+
+To write functions usable both inside and outside transactions, accept a generic executor:
+
+```rust
+pub async fn insert_audit<'e, E>(exec: E, action: &str) -> sqlx::Result<()>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    sqlx::query!("INSERT INTO audit_log (action) VALUES ($1)", action).execute(exec).await?;
+    Ok(())
+}
+
+insert_audit(&pool, "login").await?;        // with the pool
+insert_audit(&mut *tx, "refund").await?;    // inside a transaction
+```
+
+For concurrency-sensitive logic, use `SELECT ... FOR UPDATE` row locks or `SERIALIZABLE` isolation with retries on serialization failures (`SQLSTATE 40001`).
+
+## Dynamic queries with QueryBuilder
+
+Search endpoints with optional filters can't be one static query. `QueryBuilder` builds SQL safely with bound parameters:
+
+```rust
+use sqlx::{Postgres, QueryBuilder};
+
+pub struct OrderFilter { pub status: Option<OrderStatus>, pub min_total: Option<i64>, pub limit: i64 }
+
+pub async fn search(pool: &PgPool, f: &OrderFilter) -> sqlx::Result<Vec<OrderRow>> {
+    let mut qb: QueryBuilder<Postgres> = QueryBuilder::new("SELECT id, status, total_cents FROM orders WHERE 1=1");
+    if let Some(s) = f.status {
+        qb.push(" AND status = ").push_bind(s);
+    }
+    if let Some(min) = f.min_total {
+        qb.push(" AND total_cents >= ").push_bind(min);
+    }
+    qb.push(" ORDER BY created_at DESC LIMIT ").push_bind(f.limit);
+    qb.build_query_as::<OrderRow>().fetch_all(pool).await
+}
+# #[derive(sqlx::FromRow)] pub struct OrderRow { id: Uuid, status: OrderStatus, total_cents: i64 }
+```
+
+Dynamic queries aren't compile-time checked, so cover them with tests. Bulk inserts use `push_values`:
+
+```rust
+let mut qb = QueryBuilder::new("INSERT INTO events (id, kind) ");
+qb.push_values(events.iter(), |mut b, e| { b.push_bind(e.id).push_bind(&e.kind); });
+qb.build().execute(&pool).await?;
+```
+
+For very large loads, Postgres `COPY` (`PgConnection::copy_in_raw`) is much faster.
+
+## Streaming large results
+
+```rust
+use futures::TryStreamExt;
+
+let mut rows = sqlx::query_as::<_, Order>("SELECT * FROM orders WHERE created_at > $1")
+    .bind(since)
+    .fetch(&pool);
+
+while let Some(order) = rows.try_next().await? {
+    export(&order)?;        // constant memory regardless of row count
+}
+```
+
+## Error handling
+
+```rust
+#[derive(Debug, thiserror::Error)]
+pub enum AppError {
+    #[error("not found")]
+    NotFound,
+    #[error("email already registered")]
+    EmailTaken,
+    #[error("insufficient funds")]
+    InsufficientFunds,
+    #[error(transparent)]
+    Db(#[from] sqlx::Error),
+}
+
+pub async fn create_customer(pool: &PgPool, email: &str, name: &str) -> Result<Uuid, AppError> {
+    let id = Uuid::new_v4();
+    let res = sqlx::query!("INSERT INTO customers (id, email, name) VALUES ($1, $2, $3)", id, email, name)
+        .execute(pool)
+        .await;
+
+    match res {
+        Ok(_) => Ok(id),
+        Err(sqlx::Error::Database(db)) if db.is_unique_violation() => Err(AppError::EmailTaken),
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub async fn get_customer(pool: &PgPool, id: Uuid) -> Result<Customer, AppError> {
+    sqlx::query_as("SELECT id, email, name, created_at FROM customers WHERE id = $1")
+        .bind(id)
+        .fetch_optional(pool)
+        .await?
+        .ok_or(AppError::NotFound)
+}
+```
+
+Rely on database constraints (unique, foreign key, check) as the final source of truth, and translate their violations into domain errors. A check-then-insert in application code races; the constraint doesn't.
+
+## Testing
+
+`#[sqlx::test]` creates a fresh database per test, runs migrations, and passes in a pool:
+
+```rust
+#[sqlx::test]
+async fn rejects_duplicate_email(pool: PgPool) {
+    create_customer(&pool, "ada@example.com", "Ada").await.unwrap();
+    let err = create_customer(&pool, "ada@example.com", "Ada 2").await.unwrap_err();
+    assert!(matches!(err, AppError::EmailTaken));
+}
+
+#[sqlx::test(fixtures("customers", "orders"))]      // loads tests/fixtures/customers.sql etc.
+async fn lists_recent_orders(pool: PgPool) {
+    let orders = recent_orders(&pool, FIXTURE_CUSTOMER, 10).await.unwrap();
+    assert_eq!(orders.len(), 3);
+}
+```
+
+Tests run in parallel against isolated databases, using `DATABASE_URL` as the server. In CI, run Postgres as a service container (or use the `testcontainers` crate).
+
+## Observability
+
+SQLx logs every statement through `tracing` at debug level and warns about slow queries (configurable with `ConnectOptions::log_slow_statements`). Instrument repository functions with `#[tracing::instrument(skip(pool))]` and watch pool metrics (`pool.size()`, `pool.num_idle()`); a pool constantly at its maximum with acquire timeouts means slow queries or an undersized pool.
+
+## SQLx vs Diesel vs SeaORM
+
+| | SQLx | Diesel | SeaORM |
+|---|---|---|---|
+| Style | raw SQL, checked against live DB | type-safe query builder DSL | ActiveRecord-style ORM |
+| Checking | compile time via DB connection | compile time via generated schema | mostly runtime |
+| Async | native | `diesel-async` crate | native (built on SQLx) |
+| Dynamic queries | `QueryBuilder`, unchecked | excellent, still typed | good |
+| Learning curve | low if you know SQL | steeper, complex type errors | moderate |
+
+Choose SQLx if your team is comfortable with SQL and wants checked queries with minimal abstraction. Choose Diesel for heavily dynamic, composable queries with full type safety. SeaORM suits teams wanting a conventional ORM with relations and migrations in Rust.
+
+<KeyPoints>
+- SQLx runs plain SQL with async drivers for Postgres, MySQL and SQLite.
+- `query!` and `query_as!` validate SQL, parameter types and output nullability against the real schema at compile time; `cargo sqlx prepare` enables offline builds.
+- Create one `PgPool` at startup, size it to the database's capacity, and set acquire timeouts.
+- Embed migrations with `migrate!`; never edit applied migrations.
+- Transactions roll back on drop; accept `PgExecutor` to share code between pool and transaction.
+- Use `QueryBuilder` for dynamic filters and bulk inserts, streams for large results.
+- Map constraint violations to domain errors, and test with `#[sqlx::test]` against real databases.
+</KeyPoints>
+
+<Interview>
+<QA q="How does SQLx check queries at compile time?" level="medium">
+The query! macros connect to the database named in DATABASE_URL during compilation and ask it to prepare the statement, obtaining parameter and result column types and nullability. The macro then generates code with matching Rust types, so invalid SQL, unknown columns or type mismatches fail the build. Offline mode uses cached metadata in .sqlx/.
+</QA>
+<QA q="What happens if you return early from a function holding an uncommitted SQLx transaction?" level="easy">
+The Transaction value is dropped, and its Drop implementation issues a rollback, so partial changes are discarded. You must call commit() explicitly to persist changes.
+</QA>
+<QA q="How do you size a database connection pool?" level="medium">
+Start from what the database can handle: a small multiple of its CPU cores is usually optimal, and total connections across all service replicas must stay below max_connections. Too many connections cause contention and lower throughput. Use acquire timeouts, monitor pool saturation, and add PgBouncer when replicas multiply.
+</QA>
+<QA q="Why rely on a unique constraint instead of checking for an existing email first?" level="medium">
+A check-then-insert has a race: two concurrent requests can both see no existing row and both insert. A unique constraint is enforced atomically by the database; you catch the unique violation error and map it to a domain error like EmailTaken.
+</QA>
+<QA q="When would you choose Diesel over SQLx?" level="hard">
+When queries are highly dynamic and composable and you want them fully type-checked without a live database at build time. Diesel's DSL builds queries from a generated schema with compile-time guarantees, at the cost of a steeper learning curve and complex type errors; SQLx is simpler when queries are mostly static SQL.
+</QA>
+</Interview>

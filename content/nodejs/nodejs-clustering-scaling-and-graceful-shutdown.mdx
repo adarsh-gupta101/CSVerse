@@ -1,0 +1,307 @@
+---
+title: "Scaling Node.js: Clustering, Statelessness and Graceful Shutdown"
+description: "How to use every CPU core and many machines with Node.js: the single-threaded model and its limits, the cluster module and PM2, why containers usually run one process per pod, designing stateless services, sticky sessions for WebSockets, health checks (liveness vs readiness), graceful shutdown on SIGTERM with connection draining, keep-alive timeouts behind load balancers, and zero-downtime deploys."
+difficulty: intermediate
+tags: [nodejs, scaling, cluster, pm2, graceful shutdown, kubernetes, health checks]
+---
+
+A Node.js process runs your JavaScript on **one thread**. On a 16-core server, a single `node server.js` uses one core for your code while the other fifteen sit mostly idle. And when you deploy a new version, the old process is killed, maybe in the middle of a payment request.
+
+This lesson covers both halves of running Node at scale: **scaling out** (multiple processes per machine, many machines behind a load balancer, stateless design) and **shutting down well** (draining connections so deploys and autoscaling never drop requests). Prerequisites: [the event loop](/nodejs/nodejs-event-loop-in-depth), [worker threads and child processes](/nodejs/nodejs-worker-threads-and-child-processes).
+
+## The single-thread reality
+
+Node handles thousands of concurrent connections on one thread because I/O is asynchronous. The thread is only busy while running JavaScript: parsing JSON, rendering templates, validating input, hashing. Throughput of one process is therefore bounded by **CPU time per request**:
+
+```
+max requests/sec per process ≈ 1000 ms / CPU-ms per request
+2 ms of JS per request  ->  ~500 req/s per process, regardless of I/O concurrency
+```
+
+To go beyond that you need more processes (or worker threads for specific CPU-heavy tasks). Before scaling out, profile: a 30% CPU win from removing a synchronous `JSON.stringify` of a huge object is cheaper than more servers (see [debugging and profiling](/nodejs/nodejs-debugging-profiling-and-memory-leaks)).
+
+| Tool | Shares memory? | Use for |
+| --- | --- | --- |
+| **cluster / multiple processes** | No | Scaling an HTTP server across cores |
+| **worker_threads** | Can share `SharedArrayBuffer` | CPU-heavy tasks inside one service (image resize, PDF parsing) |
+| **More machines / pods** | No | Scaling beyond one host, redundancy |
+
+## The cluster module
+
+`node:cluster` forks worker processes that share the same server port. The primary process accepts connections and hands them to workers (round-robin by default on Linux and macOS).
+
+```js title="cluster.mjs"
+import cluster from "node:cluster";
+import { availableParallelism } from "node:os";
+import process from "node:process";
+
+if (cluster.isPrimary) {
+  const n = Number(process.env.WEB_CONCURRENCY) || availableParallelism();
+  console.log(`primary ${process.pid} starting ${n} workers`);
+  for (let i = 0; i < n; i++) cluster.fork();
+
+  cluster.on("exit", (worker, code, signal) => {
+    if (worker.exitedAfterDisconnect) return;            // intentional shutdown
+    console.error(`worker ${worker.process.pid} died (${signal ?? code}); restarting`);
+    setTimeout(() => cluster.fork(), 1000);              // avoid tight crash loops
+  });
+
+  process.on("SIGTERM", () => {
+    for (const w of Object.values(cluster.workers ?? {})) w?.disconnect();   // graceful per worker
+  });
+} else {
+  await import("./server.mjs");                           // each worker runs the app
+}
+```
+
+Important consequences:
+
+- Workers are **separate processes**: in-memory caches, rate-limit counters and WebSocket connections are *per worker*. Anything shared must live in Redis or a database.
+- Memory multiplies: 8 workers x 300 MB each = 2.4 GB.
+- A crash kills one worker, not the service; the primary restarts it.
+
+### PM2
+
+**PM2** is a process manager that wraps cluster mode with restarts, log management and zero-downtime reloads:
+
+```js title="ecosystem.config.cjs"
+module.exports = {
+  apps: [{
+    name: "api",
+    script: "dist/server.js",
+    instances: "max",
+    exec_mode: "cluster",
+    max_memory_restart: "512M",
+    kill_timeout: 15000,           // time allowed for graceful shutdown
+    wait_ready: true,              // wait for process.send('ready')
+    listen_timeout: 10000,
+    env: { NODE_ENV: "production" },
+  }],
+};
+```
+
+```bash
+pm2 start ecosystem.config.cjs
+pm2 reload api        # restart workers one by one: zero downtime
+pm2 monit
+```
+
+Good on VMs and bare metal.
+
+## In containers: one process per container
+
+On Kubernetes or ECS, the usual pattern is **not** to use cluster. Instead run one Node process per container and scale with replicas:
+
+- The orchestrator already restarts crashed containers and spreads load.
+- CPU requests/limits map cleanly to one process; a cluster of 8 inside a container limited to 1 CPU just thrashes.
+- Metrics, logs and memory limits are per process: simpler to reason about and OOM-kill correctly.
+- Rolling updates and health checks work at the pod level.
+
+Give each pod about 1 CPU and scale replicas horizontally (HPA on CPU or request rate). Use cluster inside a container only when you deliberately allocate several CPUs to a pod. See [Docker and Kubernetes deployment](/nodejs/nodejs-docker-and-kubernetes-deployment).
+
+## Designing stateless services
+
+Horizontal scaling only works if **any instance can serve any request**. Move state out of the process:
+
+| State | Wrong place | Right place |
+| --- | --- | --- |
+| Sessions | In-memory `express-session` MemoryStore | Redis store, or stateless JWT ([authentication](/nodejs/nodejs-authentication-and-security)) |
+| Uploaded files | Local disk | Object storage (S3), presigned uploads |
+| Cache | Per-process `Map` only | Redis; in-process LRU only as a small L1 with short TTL |
+| Rate limits | In memory | Redis ([rate limiting](/nodejs/nodejs-rate-limiting-and-api-protection)) |
+| Scheduled jobs | `setInterval` in every instance (runs N times!) | Job queue / single scheduler with locks ([caching, jobs and uploads](/nodejs/nodejs-caching-jobs-and-file-uploads)) |
+| WebSocket membership | Local map of sockets | Redis adapter / pub-sub to broadcast across instances |
+
+The scheduled-jobs row bites everyone once: scale to 4 replicas and your "send daily digest" `cron` sends four emails.
+
+### Sticky sessions for WebSockets
+
+WebSocket and Socket.IO long-polling fallback need a client to keep talking to the same instance during a connection. Options: configure the load balancer for sticky sessions (cookie or IP hash), use pure WebSocket transport so each connection is naturally pinned, and broadcast via a Redis adapter (`@socket.io/redis-adapter`) so events reach sockets on other instances. See [real-time, queues and microservices](/nodejs/nodejs-realtime-queues-and-microservices).
+
+## Health checks
+
+Load balancers and orchestrators need to know whether an instance should receive traffic. Two different questions:
+
+| Probe | Question | On failure | Should check |
+| --- | --- | --- | --- |
+| **Liveness** | Is the process hopelessly stuck? | Restart the container | Event loop responsive. NOT the database |
+| **Readiness** | Should this instance get traffic right now? | Remove from load balancer (no restart) | Started up, not shutting down, critical deps reachable |
+| **Startup** | Has it finished booting? | Keep waiting, then restart | Migrations/warm-up done |
+
+```ts title="src/health.ts"
+let ready = false;
+let shuttingDown = false;
+export const setReady = (v: boolean) => { ready = v; };
+export const markShuttingDown = () => { shuttingDown = true; };
+
+app.get("/livez", (_req, res) => res.status(200).send("ok"));   // if this can't answer, loop is blocked
+
+app.get("/readyz", async (_req, res) => {
+  if (!ready || shuttingDown) return res.status(503).send("not ready");
+  try {
+    await Promise.race([pool.query("SELECT 1"), new Promise((_, r) => setTimeout(() => r(new Error("timeout")), 1000))]);
+    res.status(200).send("ready");
+  } catch {
+    res.status(503).send("db unavailable");
+  }
+});
+```
+
+Classic mistake: checking the database in the **liveness** probe. When the database has a blip, every pod fails liveness, Kubernetes restarts them all at once, and a 10-second database hiccup becomes a full outage with a thundering herd of reconnecting pods.
+
+## Graceful shutdown
+
+When Kubernetes, ECS, PM2 or systemd stop a process, they send **SIGTERM**, wait a grace period (Kubernetes default 30 s), then send **SIGKILL**. If your process exits immediately on SIGTERM (the default for Node with no handler), in-flight requests are cut off: half-written responses, interrupted transactions, lost jobs.
+
+A graceful shutdown:
+
+<Steps>
+
+1. Receive SIGTERM. Mark not-ready so `/readyz` returns 503.
+2. Keep serving for a few seconds while the load balancer notices and stops sending new requests (endpoint propagation is not instant).
+3. Stop accepting new connections: `server.close()`.
+4. Close idle keep-alive connections and let in-flight requests finish (with a deadline).
+5. Stop consumers (queues, cron), finish current jobs or return them to the queue.
+6. Close resources: database pools, Redis, message broker connections, flush logs and traces.
+7. Exit with code 0. If the deadline passes, log what was still running and exit 1.
+
+</Steps>
+
+```ts title="src/server.ts"
+import http from "node:http";
+import { setTimeout as sleep } from "node:timers/promises";
+import { app } from "./app.js";
+import { setReady, markShuttingDown } from "./health.js";
+import { pool } from "./db.js";
+import { redis } from "./redis.js";
+import { worker } from "./queue.js";
+import { logger } from "./logger.js";
+
+const server = http.createServer(app);
+
+// Keep-alive must outlive the load balancer's idle timeout (ALB: 60 s) to avoid 502s
+server.keepAliveTimeout = 65_000;
+server.headersTimeout = 66_000;
+
+server.listen(Number(process.env.PORT ?? 3000), () => {
+  setReady(true);
+  logger.info("listening");
+  process.send?.("ready");                       // PM2 wait_ready
+});
+
+let stopping = false;
+async function shutdown(signal: string) {
+  if (stopping) return;
+  stopping = true;
+  logger.info({ signal }, "shutdown started");
+  markShuttingDown();
+
+  const deadline = setTimeout(() => {
+    logger.error("shutdown deadline exceeded, forcing exit");
+    process.exit(1);
+  }, 25_000);
+  deadline.unref();
+
+  await sleep(Number(process.env.SHUTDOWN_DELAY_MS ?? 5000));   // let LB deregister us
+
+  await new Promise<void>((resolve) => {
+    server.close(() => resolve());               // resolves when all connections have ended
+    server.closeIdleConnections();               // Node 18.2+: drop idle keep-alive sockets now
+  });
+
+  await worker.close();                          // BullMQ: waits for active jobs to finish
+  await Promise.allSettled([pool.end(), redis.quit()]);
+  logger.info("shutdown complete");
+  await new Promise(r => logger.flush ? logger.flush(r) : r(undefined));
+  process.exit(0);
+}
+
+process.on("SIGTERM", () => void shutdown("SIGTERM"));
+process.on("SIGINT", () => void shutdown("SIGINT"));
+```
+
+### Details that matter
+
+**Keep-alive connections.** `server.close()` stops accepting new connections but waits for existing ones, and a keep-alive connection can stay open indefinitely. Node 19+ closes idle keep-alive connections on `server.close()` automatically; `closeIdleConnections()` makes it explicit, and `closeAllConnections()` is the last resort at the deadline. For in-flight requests on a keep-alive connection, Node sends `Connection: close` in the response so the client doesn't reuse it.
+
+**Load balancer keep-alive race.** If Node's `keepAliveTimeout` (default 5 s) is shorter than the load balancer's idle timeout (AWS ALB 60 s), Node may close a connection exactly as the LB sends a new request on it, producing sporadic **502** errors. Set Node's keep-alive higher than the LB's.
+
+**The pre-stop delay.** In Kubernetes, the pod is removed from Service endpoints *at the same time* SIGTERM is sent, and kube-proxies, ingress controllers and cloud LBs take a few seconds to catch up. Requests keep arriving during that window. Either sleep in the app (as above) or add a `preStop` hook:
+
+```yaml
+lifecycle:
+  preStop:
+    exec: { command: ["sleep", "5"] }
+terminationGracePeriodSeconds: 40     # > preStop + app shutdown deadline
+```
+
+**Signals in containers.** Your Node process must actually *receive* SIGTERM:
+
+- Use exec form in Dockerfiles: `CMD ["node", "dist/server.js"]`. Shell form (`CMD node dist/server.js`) runs `/bin/sh -c`, which may not forward signals.
+- `npm start` as the entrypoint can swallow signals; run `node` directly.
+- Node as PID 1 does not reap zombie children; if you spawn processes, use `tini` (`docker run --init`).
+
+**Long-lived connections.** SSE and WebSocket connections never "finish". On shutdown, send a close/reconnect hint (WebSocket close code 1001 "going away", or end SSE streams), and clients reconnect to other instances. Stagger with jitter to avoid a reconnect storm (see [SSE and streaming](/nodejs/nodejs-server-sent-events-and-streaming-responses)).
+
+**Background jobs.** Stop pulling new jobs; let current ones finish within the deadline. Jobs must be **idempotent** anyway, since a SIGKILL or crash can always interrupt them; the queue will redeliver.
+
+**Unhandled errors.** On `uncaughtException`, the process is in an unknown state: log, attempt the same graceful shutdown with a short deadline, and exit non-zero so the supervisor restarts it. Do not keep serving. See [error handling and resilience](/nodejs/nodejs-error-handling-and-resilience).
+
+## Zero-downtime deploys
+
+With stateless instances, health checks and graceful shutdown in place, rolling deploys just work:
+
+| Platform | Mechanism |
+| --- | --- |
+| Kubernetes | Rolling update with `maxUnavailable: 0`, `maxSurge: 25%`, readiness gating |
+| PM2 | `pm2 reload` restarts workers one at a time, waiting for `ready` |
+| ECS / cloud LBs | Deregistration delay drains connections before stopping tasks |
+| Blue-green | Start full new fleet, switch LB, keep old for rollback |
+
+Database migrations must be backward compatible with the previous version running alongside the new one (expand, migrate, contract); see [zero-downtime deployments and migrations](/devops/zero-downtime-deployments-and-database-migrations).
+
+## Verifying it works
+
+Never assume graceful shutdown works; test it:
+
+```bash
+# terminal 1: constant load
+npx autocannon -c 50 -d 60 http://localhost:3000/api/orders
+# terminal 2: during the load, send SIGTERM and start a replacement
+kill -TERM <pid>
+```
+
+The test passes with **zero non-2xx responses and zero connection errors**. In Kubernetes, run a load test while doing `kubectl rollout restart deployment/api` and check error rates on the ingress.
+
+## Autoscaling signals
+
+- **CPU** works well for Node since one process saturates one core.
+- **Event loop lag** and **request latency** are better signals of user pain.
+- **Queue depth** for workers (KEDA scales on BullMQ/Kafka backlog).
+- Scale out early: new pods take time to start, pull images and warm caches.
+
+<KeyPoints>
+- One Node process runs JavaScript on one core; throughput is bounded by CPU time per request, so scale with multiple processes.
+- cluster and PM2 fork workers sharing a port on VMs; in containers, run one process per pod and scale replicas.
+- Horizontal scaling requires stateless instances: sessions, caches, rate limits, files and scheduled jobs belong in shared systems.
+- Liveness checks only process health; readiness checks traffic-worthiness including dependencies; never check the database in liveness.
+- Graceful shutdown on SIGTERM: fail readiness, wait for LB deregistration, close the server and idle keep-alives, drain jobs, close pools, exit before SIGKILL; set keepAliveTimeout above the LB idle timeout.
+</KeyPoints>
+
+<Interview>
+<QA q="How do you make a Node.js server use all CPU cores?" level="easy">
+Run multiple processes: the cluster module or PM2 cluster mode forks workers sharing a port on one machine, while in containers you run one process per container and scale replicas. Worker threads help for specific CPU-bound tasks within a process.
+</QA>
+<QA q="What is the difference between liveness and readiness probes?" level="medium">
+Liveness asks whether the process is broken and should be restarted, so it should only verify the process responds. Readiness asks whether the instance should receive traffic, failing during startup, shutdown or dependency outages, which removes it from load balancing without restarting it.
+</QA>
+<QA q="Walk through a graceful shutdown of a Node.js API on Kubernetes." level="medium">
+On SIGTERM, mark readiness as failing, wait a few seconds for endpoints and load balancers to stop routing, call server.close and close idle keep-alive connections, let in-flight requests finish, stop queue consumers and finish jobs, close database and Redis connections, flush logs, and exit before terminationGracePeriodSeconds expires.
+</QA>
+<QA q="Why might you see random 502 errors from an AWS ALB in front of Node?" level="hard">
+Node's default keepAliveTimeout of 5 seconds is shorter than the ALB's 60-second idle timeout, so Node can close a connection just as the ALB reuses it. Set server.keepAliveTimeout above the ALB idle timeout and headersTimeout slightly higher.
+</QA>
+<QA q="You scaled a service to 4 replicas and users get duplicate daily emails. Why and how do you fix it?" level="medium">
+The schedule runs via setInterval or node-cron inside every instance, so it executes four times. Move scheduling to a single scheduler or job queue with repeatable jobs and distributed locks, and make jobs idempotent.
+</QA>
+</Interview>
