@@ -1,0 +1,392 @@
+---
+title: "Testing Event-Driven Systems"
+description: "A practical testing strategy for producers and consumers: the test pyramid for messaging, unit-testing handlers with no broker, in-memory and embedded brokers, Testcontainers for Kafka, RabbitMQ and LocalStack, asserting asynchronous outcomes with polling instead of sleeps, testing idempotency, retries, DLQs and rebalances, consumer-driven contract testing with Pact for messages, schema compatibility checks in CI, and end-to-end tests, with Node.js, Spring Boot, Go and Python examples."
+difficulty: intermediate
+tags: [testing, testcontainers, kafka testing, contract testing, pact, embedded kafka, localstack, awaitility, integration tests]
+---
+
+Event-driven code is famously hard to test. Work happens on another thread, in another process, at some later time. A test that publishes a message and immediately checks the database fails randomly; a test that sleeps for five seconds is slow and still flaky. Teams then give up and rely on staging, where bugs are expensive.
+
+It does not have to be like this. With the right structure (handlers as plain functions), the right tools (Testcontainers, contract tests, schema checks) and one discipline (**poll for outcomes, never sleep**), event-driven systems can be tested as confidently as a REST API. This lesson builds that strategy layer by layer.
+
+## The messaging test pyramid
+
+| Layer | What it proves | Broker? | Speed | Share |
+|---|---|---|---|---|
+| **Unit tests of handlers** | Business logic given a message | No | Milliseconds | Most |
+| **Serialization and schema tests** | Messages encode, decode and stay compatible | Registry or files | Fast | Every schema |
+| **Contract tests** | Producer and consumer agree on message shape | No (Pact broker) | Fast | Each pair |
+| **Integration tests with a real broker** | Config, offsets, acks, retries, DLQs, transactions | Testcontainers | Seconds | Key flows |
+| **End-to-end tests** | Several services wired together | Full env | Minutes | Very few |
+
+The biggest lever is the bottom layer. If your handler mixes Kafka client calls with business logic, you can only test it with Kafka. Separate them.
+
+## Design for testability: thin adapters, pure handlers
+
+Structure every consumer as three parts: a **transport adapter** (Kafka listener, SQS poller), a **decoder** (bytes to typed message), and a **handler** (typed message plus dependencies to side effects). Producers likewise call a small `EventPublisher` interface rather than the Kafka client directly.
+
+```ts title="orders/handler.ts"
+export interface OrderPlaced { eventId: string; orderId: string; totalMinor: number; currency: string }
+
+export interface Deps {
+  inbox: { seen(id: string): Promise<boolean>; mark(id: string): Promise<void> };
+  invoices: { create(orderId: string, totalMinor: number, currency: string): Promise<void> };
+  publish: (topic: string, key: string, event: object) => Promise<void>;
+}
+
+export async function handleOrderPlaced(e: OrderPlaced, d: Deps) {
+  if (await d.inbox.seen(e.eventId)) return;          // idempotent
+  if (e.totalMinor <= 0) throw new Error("invalid total");
+  await d.invoices.create(e.orderId, e.totalMinor, e.currency);
+  await d.publish("billing.invoice.events.v1", e.orderId, { type: "InvoiceCreated", orderId: e.orderId });
+  await d.inbox.mark(e.eventId);
+}
+```
+
+Now the logic is testable with fakes and no broker:
+
+```ts title="orders/handler.test.ts"
+import { test, expect, vi } from "vitest";
+import { handleOrderPlaced } from "./handler";
+
+function fakes() {
+  const seen = new Set<string>();
+  return {
+    inbox: { seen: async (id: string) => seen.has(id), mark: async (id: string) => void seen.add(id) },
+    invoices: { create: vi.fn(async () => {}) },
+    publish: vi.fn(async () => {}),
+  };
+}
+
+test("creates one invoice even when the event is delivered twice", async () => {
+  const d = fakes();
+  const e = { eventId: "e1", orderId: "o1", totalMinor: 4599, currency: "EUR" };
+  await handleOrderPlaced(e, d);
+  await handleOrderPlaced(e, d);
+  expect(d.invoices.create).toHaveBeenCalledTimes(1);
+  expect(d.publish).toHaveBeenCalledWith("billing.invoice.events.v1", "o1", expect.objectContaining({ type: "InvoiceCreated" }));
+});
+```
+
+<Callout type="tip" title="Test duplicates and reordering at the unit level">
+Every handler should have a "delivered twice" test, and stateful handlers a "delivered out of order" test. These are the two properties brokers do not guarantee, and they are cheapest to verify here. See [ordering and concurrent consumers](/messaging/message-ordering-and-concurrent-consumers).
+</Callout>
+
+## In-memory and embedded brokers
+
+Between fakes and real brokers sit in-process options:
+
+| Tool | Language | Notes |
+|---|---|---|
+| `spring-kafka-test` `@EmbeddedKafka` | Java | Real Kafka broker in the JVM; fast startup, but shares the test JVM |
+| Spring Cloud Stream test binder | Java | In-memory binder, no broker at all |
+| `MockProducer` / `MockConsumer` | Java | Kafka client mocks for adapter logic |
+| `kfake` (franz-go) | Go | In-process fake Kafka cluster that speaks the protocol |
+| `TopologyTestDriver` | Java | Tests [Kafka Streams](/messaging/kafka-streams-and-stream-processing) topologies without a broker |
+
+`TopologyTestDriver` deserves special mention: it runs a Streams topology synchronously, lets you pipe records in, advance wall-clock and stream time, and read outputs, which makes windowing logic deterministic.
+
+```java title="TopologyTestDriver"
+try (var driver = new TopologyTestDriver(buildTopology(), props)) {
+  var in = driver.createInputTopic("payments", new StringSerializer(), new LongSerializer());
+  var out = driver.createOutputTopic("payments-per-minute", new StringDeserializer(), new LongDeserializer());
+  Instant t0 = Instant.parse("2026-12-18T10:00:00Z");
+  in.pipeInput("cus_1", 100L, t0);
+  in.pipeInput("cus_1", 250L, t0.plusSeconds(30));
+  in.pipeInput("cus_1", 75L, t0.plusSeconds(70));   // next window
+  assertThat(out.readKeyValuesToList()).contains(KeyValue.pair("cus_1", 350L));
+}
+```
+
+## Testcontainers: real brokers in tests
+
+**Testcontainers** starts real broker images in Docker for the duration of a test run. It is the standard for messaging integration tests because it tests the actual client configuration: serializers, acks, offsets, transactions, consumer group behaviour.
+
+<CodeTabs>
+
+```java title="Spring Boot"
+@SpringBootTest
+@Testcontainers
+class InvoiceFlowIT {
+  @Container @ServiceConnection
+  static KafkaContainer kafka = new KafkaContainer(DockerImageName.parse("apache/kafka:3.9.0"));
+
+  @Container @ServiceConnection
+  static PostgreSQLContainer<?> pg = new PostgreSQLContainer<>("postgres:17");
+
+  @Autowired KafkaTemplate<String, String> kafkaTemplate;
+  @Autowired InvoiceRepository invoices;
+
+  @Test
+  void orderPlacedCreatesInvoice() {
+    kafkaTemplate.send("orders.order.events.v1", "o1",
+        """
+        {"eventId":"e1","orderId":"o1","totalMinor":4599,"currency":"EUR"}""");
+
+    await().atMost(Duration.ofSeconds(10)).untilAsserted(() ->
+        assertThat(invoices.findByOrderId("o1")).isPresent());
+  }
+}
+```
+
+```ts title="Node.js"
+import { KafkaContainer, StartedKafkaContainer } from "@testcontainers/kafka";
+import { Kafka } from "kafkajs";
+import { beforeAll, afterAll, test, expect } from "vitest";
+import { startConsumer } from "../src/consumer";
+import { waitFor } from "./wait-for";
+
+let container: StartedKafkaContainer;
+let brokers: string[];
+
+beforeAll(async () => {
+  container = await new KafkaContainer("confluentinc/cp-kafka:7.7.1").withKraft().start();
+  brokers = [`${container.getHost()}:${container.getMappedPort(9093)}`];
+}, 120_000);
+afterAll(async () => container?.stop());
+
+test("order placed produces an invoice", async () => {
+  const store = new Map<string, unknown>();
+  const stop = await startConsumer({ brokers, groupId: "t1", saveInvoice: async (i) => void store.set(i.orderId, i) });
+
+  const producer = new Kafka({ brokers }).producer();
+  await producer.connect();
+  await producer.send({ topic: "orders.order.events.v1",
+    messages: [{ key: "o1", value: JSON.stringify({ eventId: "e1", orderId: "o1", totalMinor: 4599, currency: "EUR" }) }] });
+
+  await waitFor(() => expect(store.has("o1")).toBe(true), { timeoutMs: 15_000 });
+  await producer.disconnect();
+  await stop();
+});
+```
+
+```go title="Go"
+package billing_test
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	"github.com/testcontainers/testcontainers-go/modules/kafka"
+	"github.com/twmb/franz-go/pkg/kgo"
+)
+
+func TestOrderPlacedCreatesInvoice(t *testing.T) {
+	ctx := context.Background()
+	kc, err := kafka.Run(ctx, "confluentinc/confluent-local:7.7.1")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = kc.Terminate(ctx) })
+	brokers, err := kc.Brokers(ctx)
+	require.NoError(t, err)
+
+	store := NewMemStore()
+	go RunConsumer(ctx, brokers, "t1", store)
+
+	cl, _ := kgo.NewClient(kgo.SeedBrokers(brokers...), kgo.AllowAutoTopicCreation())
+	defer cl.Close()
+	require.NoError(t, cl.ProduceSync(ctx, &kgo.Record{Topic: "orders.order.events.v1", Key: []byte("o1"),
+		Value: []byte(`{"eventId":"e1","orderId":"o1","totalMinor":4599,"currency":"EUR"}`)}).FirstErr())
+
+	require.Eventually(t, func() bool { return store.Has("o1") }, 15*time.Second, 100*time.Millisecond)
+}
+```
+
+```python title="Python"
+# pip install testcontainers[kafka] confluent-kafka pytest
+import json, time
+import pytest
+from testcontainers.kafka import KafkaContainer
+from confluent_kafka import Producer
+from billing.consumer import run_once
+
+@pytest.fixture(scope="module")
+def kafka():
+    with KafkaContainer("confluentinc/cp-kafka:7.7.1").with_kraft() as k:
+        yield k.get_bootstrap_server()
+
+def eventually(assertion, timeout=15.0, interval=0.1):
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            return assertion()
+        except AssertionError:
+            if time.monotonic() > deadline:
+                raise
+            time.sleep(interval)
+
+def test_order_placed_creates_invoice(kafka):
+    store = {}
+    p = Producer({"bootstrap.servers": kafka})
+    p.produce("orders.order.events.v1", key="o1",
+              value=json.dumps({"eventId": "e1", "orderId": "o1", "totalMinor": 4599, "currency": "EUR"}))
+    p.flush()
+
+    def check():
+        run_once(kafka, group_id="t1", store=store)   # polls a batch and handles it
+        assert "o1" in store
+    eventually(check)
+```
+
+</CodeTabs>
+
+Spring Boot's `@ServiceConnection` wires container addresses into `spring.kafka.bootstrap-servers` and the datasource automatically. Other useful containers: `RabbitMQContainer`, `LocalStackContainer` for SQS, SNS and EventBridge, the Pub/Sub emulator (`gcr.io/google.com/cloudsdktool/google-cloud-cli:emulators`), and the Azure Service Bus emulator.
+
+### Making container tests fast
+
+- **Reuse one container per test run** (static fields, module fixtures, or Testcontainers' reuse mode locally), and isolate tests with **unique topic names and group ids** instead of new brokers.
+- Use small images (`apache/kafka`, `confluent-local`) and KRaft mode; no ZooKeeper.
+- Set `auto.offset.reset=earliest` in tests so a consumer that joins after the producer still sees the message.
+- Lower `session.timeout.ms` and `group.initial.rebalance.delay.ms=0` to cut rebalance waits.
+
+## Asserting asynchronous outcomes
+
+The single most important rule: **never `sleep` a fixed time and then assert**. Poll until the condition is true or a timeout elapses.
+
+| Language | Tool |
+|---|---|
+| Java | Awaitility `await().atMost(...).untilAsserted(...)` |
+| Go | `require.Eventually`, `assert.EventuallyWithT` |
+| Node.js | a small `waitFor` helper, `vi.waitFor` in Vitest |
+| Python | a retry loop, `tenacity`, or `pytest-timeout` plus polling |
+
+```ts title="test/wait-for.ts"
+export async function waitFor(assertion: () => void | Promise<void>, { timeoutMs = 10_000, intervalMs = 100 } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    try { return await assertion(); }
+    catch (err) {
+      if (Date.now() > deadline) throw err;
+      await new Promise((r) => setTimeout(r, intervalMs));
+    }
+  }
+}
+```
+
+Asserting that something **did not** happen is harder: you cannot prove absence by polling. Use a **marker message**: after the message that should be ignored, publish a second message that should be processed, wait for that one, and then assert the first had no effect. Since a partition is ordered, the marker proves the first was consumed.
+
+## Testing failure paths
+
+Happy paths are the easy part. The bugs live in failure handling; test each path explicitly against a real broker:
+
+<Steps>
+
+1. **Poison message to DLQ.** Publish an undecodable message; assert it appears on the DLQ topic with error headers, and that the next good message is still processed. See [retries and DLTs](/messaging/kafka-error-handling-retries-and-dead-letter-topics).
+2. **Transient failure then success.** Make the dependency fail N times (a fake that throws, or Toxiproxy between the app and Postgres); assert eventual single processing.
+3. **Crash before commit.** Kill the consumer after the side effect but before the offset commit; start a new one; assert the side effect happened exactly once thanks to idempotency.
+4. **Rebalance during processing.** Start two consumers in the same group, add a third mid-run, and assert no lost or doubly applied messages.
+5. **Broker unavailability.** Pause the container (`container.pause()` / `docker pause`) and resume; assert the producer retries and the app recovers without restart.
+6. **Outbox relay.** Write business data plus outbox row in a transaction, roll back, and assert nothing was published.
+
+</Steps>
+
+**Toxiproxy** (with its Testcontainers module) injects latency, bandwidth limits and connection resets between your app and the broker or database, which is the best way to reproduce timeouts deterministically.
+
+## Contract testing for messages
+
+Integration tests run one service against a real broker. They do not prove that **your producer's messages match what other teams' consumers expect**. Shared schemas help, but only cover structure. **Consumer-driven contract testing** with Pact covers what each consumer actually uses.
+
+How it works for messages:
+
+1. The **consumer** test describes the message it expects (fields and matchers) and runs its handler against an example generated from that description. Pact records this as a contract (a pact file) and publishes it to a Pact Broker.
+2. The **producer** verification test fetches contracts, calls the producer's real message-building function for each described message, and checks the output satisfies the matchers.
+3. `can-i-deploy` in CI checks the matrix: is this producer version verified against the consumer versions in production?
+
+```ts title="consumer.pact.test.ts (Pact JS v13)"
+import { MessageConsumerPact, MatchersV3, asynchronousBodyHandler } from "@pact-foundation/pact";
+const { like, integer, string } = MatchersV3;
+
+const pact = new MessageConsumerPact({ consumer: "billing", provider: "orders", dir: "./pacts" });
+
+it("handles OrderPlaced", () =>
+  pact
+    .expectsToReceive("an order placed event")
+    .withContent({ eventId: string("e1"), orderId: string("o1"), totalMinor: integer(4599), currency: like("EUR") })
+    .withMetadata({ "content-type": "application/json" })
+    .verify(asynchronousBodyHandler(async (body) => handleOrderPlaced(body, fakes()))));
+```
+
+```java title="Producer verification (Spring, Pact JVM)"
+@Provider("orders")
+@PactBroker
+class OrdersMessageProviderTest {
+  @TestTemplate @ExtendWith(PactVerificationInvocationContextProvider.class)
+  void verify(PactVerificationContext ctx) { ctx.verifyInteraction(); }
+
+  @BeforeEach void before(PactVerificationContext ctx) { ctx.setTarget(new MessageTestTarget()); }
+
+  @PactVerifyProvider("an order placed event")
+  MessageAndMetadata orderPlaced() throws Exception {
+    byte[] body = new ObjectMapper().writeValueAsBytes(OrderEvents.placed(sampleOrder()));
+    return new MessageAndMetadata(body, Map.of("content-type", "application/json"));
+  }
+}
+```
+
+<Callout type="insight" title="Schemas and contracts are complementary">
+A schema registry with compatibility checks guarantees the producer never makes a structurally breaking change. Contract tests catch semantic and usage problems: a consumer depends on `currency` always being present even though the schema makes it optional, or expects `status` to be one of three values. Use both.
+</Callout>
+
+## Schema compatibility in CI
+
+Make incompatible schema changes fail the pull request, not production. With Confluent Schema Registry:
+
+```yaml title=".github/workflows/schemas.yml"
+- name: Check schema compatibility
+  run: |
+    for f in schemas/*.avsc; do
+      subject="$(basename "$f" .avsc)-value"
+      payload=$(jq -Rs '{schema: .}' < "$f")
+      result=$(curl -s -u "$SR_KEY:$SR_SECRET" -H "Content-Type: application/vnd.schemaregistry.v1+json" \
+        -d "$payload" "$SR_URL/compatibility/subjects/$subject/versions/latest")
+      echo "$subject: $result"
+      echo "$result" | jq -e '.is_compatible == true' > /dev/null
+    done
+```
+
+The Maven and Gradle Schema Registry plugins provide a `test-compatibility` goal. For Protobuf without a registry, `buf breaking --against '.git#branch=main'` does the same. See [Schema Registry](/messaging/schema-registry-avro-protobuf-and-evolution) and [AsyncAPI](/messaging/asyncapi-and-event-catalogs) for describing whole channels.
+
+## End-to-end tests and production checks
+
+Keep end-to-end tests few, focused on critical journeys (place order, invoice created, email sent), and run them against an ephemeral environment, see [preview environments](/cicd-tools/testing-in-pipelines-and-preview-environments). Make them robust:
+
+- Tag test data with a unique **correlation id** and assert by searching for it, so parallel runs do not collide.
+- Expose a test-only read API or query the read model, rather than reading other services' databases.
+- In production, run **synthetic transactions** that flow through the pipeline continuously and alert if they do not arrive within an SLO, which catches broken consumers that tests missed. Combine with [consumer lag monitoring](/messaging/kafka-monitoring-and-observability).
+
+## Common anti-patterns
+
+| Anti-pattern | Problem | Better |
+|---|---|---|
+| `Thread.sleep(5000)` then assert | Slow and flaky | Poll with a timeout |
+| One broker container per test | Minutes of startup | One per run, unique topics and groups |
+| Shared topics and group ids across tests | Tests read each other's messages | Random suffixes |
+| Only testing via end-to-end | Slow feedback, hard to debug | Push logic down to unit tests |
+| Mocking the Kafka client everywhere | Tests pass, config wrong in prod | Testcontainers for adapters |
+| Ignoring DLQ and retry paths | Failure handling breaks in incidents | Explicit failure tests |
+
+<KeyPoints>
+
+- Separate transport adapters from pure handlers so most logic is unit-tested without a broker.
+- Test duplicates and reordering in handler unit tests; brokers do not guarantee against them.
+- Use Testcontainers for real Kafka, RabbitMQ, LocalStack and emulators; reuse containers and isolate with unique topics and groups.
+- Never sleep and assert; poll with Awaitility, `require.Eventually` or a `waitFor` helper, and prove absence with marker messages.
+- Explicitly test poison messages, transient failures, crashes before commit, rebalances and broker outages, using Toxiproxy where useful.
+- Combine schema compatibility checks in CI with Pact message contracts and `can-i-deploy`.
+
+</KeyPoints>
+
+<Interview>
+
+<QA q="Why are fixed sleeps bad in asynchronous tests and what do you use instead?" level="easy">A sleep is either too short (flaky on a slow CI machine) or too long (slow suite), usually both. Instead poll for the expected outcome until a timeout, with tools like Awaitility, `require.Eventually` or a small `waitFor` helper, so the test finishes as soon as the condition holds.</QA>
+
+<QA q="How do you test that a consumer ignores a message?" level="medium">You cannot prove absence by waiting. Publish the message that should be ignored, then a marker message on the same partition that should be processed. Wait until the marker's effect is visible; because the partition is ordered, the first message has been consumed, and you can assert it caused no change.</QA>
+
+<QA q="What do contract tests add on top of a schema registry?" level="medium">The registry guarantees structural compatibility between schema versions. Consumer-driven contracts capture what each consumer actually relies on, such as optional fields it treats as required or specific enum values, and verify the producer's real message-building code against those expectations; `can-i-deploy` then gates releases on verified version pairs.</QA>
+
+<QA q="How would you test exactly-once processing in a consumer that writes to a database?" level="hard">Use Testcontainers for Kafka and Postgres. Inject a crash after the database write but before the offset commit (for example a hook that throws or kills the consumer), restart a consumer in the same group, and assert the row exists once. Also test duplicate delivery directly at unit level. The guarantee comes from idempotent writes or an inbox table keyed by event id, which the test verifies.</QA>
+
+<QA q="Your messaging integration suite takes 20 minutes. How do you speed it up?" level="medium">Start broker containers once per run rather than per test, use KRaft-based small images, isolate tests via unique topic and group names so they can run in parallel, lower rebalance and session timeouts, set earliest offset reset, move logic tests down to unit level with pure handlers, and keep only critical flows as integration tests.</QA>
+
+</Interview>

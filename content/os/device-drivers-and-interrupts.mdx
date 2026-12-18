@@ -1,0 +1,272 @@
+---
+title: "Device Drivers and Interrupts"
+description: "How the kernel talks to hardware: memory-mapped I/O and port I/O, polling vs interrupts, IRQ handling with top halves and bottom halves (softirqs, tasklets, workqueues, threaded IRQs), MSI-X and IRQ affinity, DMA and the IOMMU, the Linux device model, writing a character device and kernel module, NAPI networking and blk-mq, and user-space drivers with VFIO and DPDK."
+difficulty: advanced
+tags: [device drivers, interrupts, dma, kernel modules, iommu, linux kernel, irq]
+---
+
+An operating system is mostly drivers. In the Linux source tree, `drivers/` is about two thirds of all code. Every keystroke, network packet, disk block and GPU frame passes through a driver that translates between the kernel's generic interfaces ("read 4 KB at block 812") and one specific chip's registers and quirks.
+
+This lesson explains the mechanisms drivers use (registers, interrupts, DMA), how Linux structures interrupt handling to keep the system responsive, and walks through a small working kernel module. It builds on [I/O systems and disks](/os/io-systems-and-disks) and [system calls](/os/system-calls-and-kernel).
+
+## Talking to a device: registers
+
+A device exposes **registers**: control (start, reset), status (busy, error), and data. The CPU reaches them in two ways.
+
+| Method | How | Where |
+| --- | --- | --- |
+| **Port I/O** | Special instructions `in`/`out` on a separate 64 K address space | Legacy x86 (serial ports, PS/2) |
+| **Memory-mapped I/O (MMIO)** | Registers appear at physical addresses; normal loads/stores | Everything modern: PCIe BARs, ARM SoCs |
+
+MMIO looks like memory but is not. Reads can have side effects (reading a status register may clear it), and the compiler or CPU must not cache, reorder or merge accesses. Linux drivers therefore use accessors with the right barriers rather than plain pointers:
+
+```c
+void __iomem *regs = pci_iomap(pdev, 0, 0);   /* map BAR 0 */
+u32 status = readl(regs + STATUS_REG);
+writel(CMD_START, regs + CMD_REG);
+```
+
+PCIe devices advertise their register windows in **BARs** (base address registers) in their configuration space; `lspci -vv` shows them.
+
+## Polling vs interrupts
+
+How does the driver know the device has finished?
+
+- **Polling**: loop reading a status register. Lowest latency, but burns a CPU while waiting.
+- **Interrupts**: the device raises a signal; the CPU stops what it is doing, saves state and jumps to a handler. Efficient when events are infrequent.
+
+At very high event rates interrupts become a problem: each costs a few microseconds of context saving and cache pollution, and at millions of packets per second the CPU does nothing but take interrupts ("receive livelock"). The best systems switch adaptively: interrupt when idle, poll when busy. That's NAPI (below), and io_uring's `SQPOLL`, and NVMe polled queues.
+
+## The interrupt path
+
+<BoxDiagram width={900} height={240} nodes={[{id:"dev",label:"Device",sub:"raises MSI-X",x:100,y:120,w:140,tone:"slate"},{id:"apic",label:"Interrupt controller",sub:"APIC / GIC",x:290,y:120,w:170,tone:"blue"},{id:"cpu",label:"CPU",sub:"IDT vector -> entry",x:480,y:120,w:150,tone:"violet"},{id:"top",label:"Top half",sub:"ack, schedule work",x:680,y:60,w:160,tone:"amber"},{id:"bot",label:"Bottom half",sub:"softirq / thread",x:680,y:190,w:160,tone:"green"}]} edges={[{from:"dev",to:"apic"},{from:"apic",to:"cpu"},{from:"cpu",to:"top"},{from:"top",to:"bot",label:"defer",dashed:true}]} />
+
+<Steps>
+
+1. The device signals an interrupt. Legacy devices toggle a pin; PCIe devices send **MSI/MSI-X**: a memory write to a special address that the interrupt controller turns into an interrupt for a chosen CPU and vector.
+2. The interrupt controller (x86 local APIC, ARM GIC) delivers a vector number to a CPU.
+3. The CPU finishes the current instruction, switches to kernel stack, saves registers, and jumps through the **IDT** (interrupt descriptor table) to the kernel's entry code.
+4. The kernel looks up the IRQ descriptor and calls each registered handler.
+5. The handler acknowledges the device, then returns; the CPU restores state and resumes the interrupted code (possibly rescheduling first).
+
+</Steps>
+
+```bash
+$ cat /proc/interrupts | head -5
+            CPU0       CPU1       CPU2       CPU3
+  0:          18          0          0          0  IO-APIC   2-edge   timer
+ 24:     8812031          0          0          0  PCI-MSIX  nvme0q1
+ 25:           0    7710022          0          0  PCI-MSIX  nvme0q2
+ 40:    52113908          0          0          0  PCI-MSIX  eth0-rx-0
+```
+
+## Top halves and bottom halves
+
+While a hard interrupt handler runs, that interrupt line (and on some paths all interrupts on that CPU) is masked. It cannot sleep, cannot take a mutex, and must not run long, or other interrupts are delayed and the system feels janky. So handling is split:
+
+- **Top half** (the hard IRQ handler): read status, acknowledge, grab urgent data, schedule the rest. Microseconds.
+- **Bottom half**: the heavy lifting, run later with interrupts enabled.
+
+| Mechanism | Context | Can sleep? | Use |
+| --- | --- | --- | --- |
+| **softirq** | Interrupt context, per-CPU, fixed set (NET_RX, BLOCK, TIMER, RCU...) | No | Very high rate subsystems (networking) |
+| **tasklet** | Built on softirq, serialised per tasklet | No | Legacy drivers; deprecated in new code |
+| **workqueue** | Kernel thread (`kworker`) | Yes | General deferred work |
+| **threaded IRQ** | Dedicated kernel thread per handler | Yes | Most new drivers; can be prioritised (PREEMPT_RT) |
+
+```c
+ret = request_threaded_irq(irq, mydev_hardirq, mydev_thread_fn,
+                           IRQF_ONESHOT, "mydev", priv);
+
+static irqreturn_t mydev_hardirq(int irq, void *data) {
+    struct mydev *priv = data;
+    u32 st = readl(priv->regs + IRQ_STATUS);
+    if (!st) return IRQ_NONE;              /* shared line, not ours */
+    writel(st, priv->regs + IRQ_ACK);
+    priv->pending |= st;
+    return IRQ_WAKE_THREAD;                /* run mydev_thread_fn in a kthread */
+}
+```
+
+When softirqs pile up, they move to the per-CPU `ksoftirqd` thread so they don't starve user space. High `%si` in `top` or `mpstat` means lots of softirq time, usually networking.
+
+## IRQ affinity and multi-queue devices
+
+Modern NICs and NVMe drives have **many queues**, each with its own MSI-X vector. Spreading vectors across CPUs parallelises I/O and keeps completions near the submitting CPU's cache.
+
+```bash
+cat /proc/irq/40/smp_affinity_list           # which CPUs may handle IRQ 40
+echo 4 > /proc/irq/40/smp_affinity_list      # pin it to CPU 4
+systemctl status irqbalance                  # daemon that spreads IRQs automatically
+ethtool -L eth0 combined 16                  # number of NIC queues
+```
+
+For latency-critical apps, steer interrupts *away* from cores running your application threads (see [multicore and NUMA](/os/multicore-numa-and-scheduler-internals)), and keep a NIC's interrupts on its own NUMA node.
+
+## DMA: moving data without the CPU
+
+Copying a 1 MB disk block register by register would waste the CPU. With **Direct Memory Access**, the driver gives the device the physical (bus) addresses of memory buffers, and the device reads or writes RAM directly, raising an interrupt when done.
+
+Most devices use **descriptor rings**: a circular array in memory, each entry pointing to a buffer. The driver fills descriptors and bumps a "tail" register (a doorbell); the device consumes them and updates a "head". NVMe submission/completion queues and NIC RX/TX rings all look like this.
+
+```c
+dma_addr_t dma;
+void *buf = dma_alloc_coherent(&pdev->dev, SZ_64K, &dma, GFP_KERNEL);
+desc->addr = cpu_to_le64(dma);     /* device sees bus address */
+desc->len  = cpu_to_le32(SZ_64K);
+wmb();                              /* descriptor visible before doorbell */
+writel(tail, priv->regs + TX_TAIL);
+```
+
+DMA complications:
+
+- **Cache coherence**: on some architectures the device does not snoop CPU caches; streaming DMA APIs (`dma_map_single`, `dma_sync_*`) flush or invalidate as needed.
+- **Address limits**: old devices can address only 32 bits; bounce buffers copy data below 4 GB.
+- **Scatter-gather**: a buffer scattered across physical pages is described as a list of segments.
+
+### The IOMMU
+
+A device that can DMA anywhere can read your kernel's secrets or overwrite page tables. Malicious Thunderbolt devices did exactly that. The **IOMMU** (Intel VT-d, AMD-Vi, ARM SMMU) gives devices their own page tables: each device sees I/O virtual addresses that map only to buffers the driver explicitly allowed. It also enables safe device passthrough to VMs (see [virtualization and containers](/os/virtualization-and-containers)).
+
+## The Linux device model
+
+Linux organises drivers around **buses**, **devices** and **drivers**:
+
+- A bus driver (PCI, USB, platform, I2C) discovers devices and their IDs.
+- Device drivers declare the IDs they support.
+- The core **matches** them and calls the driver's `probe()`; on removal, `remove()`.
+- Everything appears in **sysfs** (`/sys/bus/pci/devices/...`), and **udev** in user space reacts to hotplug events, loads modules and creates `/dev` nodes.
+
+```c
+static const struct pci_device_id mydev_ids[] = {
+    { PCI_DEVICE(0x1234, 0xabcd) }, { 0 }
+};
+MODULE_DEVICE_TABLE(pci, mydev_ids);   /* lets udev autoload the module */
+
+static struct pci_driver mydev_driver = {
+    .name = "mydev", .id_table = mydev_ids,
+    .probe = mydev_probe, .remove = mydev_remove,
+};
+module_pci_driver(mydev_driver);
+```
+
+Device classes expose standard interfaces upward: block devices plug into the block layer (**blk-mq**, with per-CPU software queues mapped to hardware queues), network drivers into the netdev stack, input devices into evdev, GPUs into DRM.
+
+## A minimal character device
+
+Character devices are byte streams accessed via `open/read/write/ioctl` on `/dev` files. This complete module creates `/dev/hello`, which returns a greeting and counts writes:
+
+```c title="hello.c"
+#include <linux/module.h>
+#include <linux/miscdevice.h>
+#include <linux/fs.h>
+#include <linux/uaccess.h>
+#include <linux/atomic.h>
+
+static atomic_t writes = ATOMIC_INIT(0);
+
+static ssize_t hello_read(struct file *f, char __user *buf, size_t len, loff_t *off)
+{
+    char msg[64];
+    int n = scnprintf(msg, sizeof(msg), "hello! writes so far: %d\n", atomic_read(&writes));
+    return simple_read_from_buffer(buf, len, off, msg, n);
+}
+
+static ssize_t hello_write(struct file *f, const char __user *buf, size_t len, loff_t *off)
+{
+    atomic_inc(&writes);
+    return len;                       /* pretend we consumed everything */
+}
+
+static const struct file_operations hello_fops = {
+    .owner = THIS_MODULE,
+    .read  = hello_read,
+    .write = hello_write,
+};
+
+static struct miscdevice hello_dev = {
+    .minor = MISC_DYNAMIC_MINOR,
+    .name  = "hello",
+    .fops  = &hello_fops,
+    .mode  = 0666,
+};
+
+module_misc_device(hello_dev);
+MODULE_LICENSE("GPL");
+MODULE_DESCRIPTION("Tiny demo character device");
+```
+
+```makefile title="Makefile"
+obj-m += hello.o
+all:
+	make -C /lib/modules/$(shell uname -r)/build M=$(PWD) modules
+```
+
+```bash
+make && sudo insmod hello.ko
+cat /dev/hello                 # hello! writes so far: 0
+echo hi > /dev/hello && cat /dev/hello
+sudo rmmod hello; dmesg | tail
+```
+
+Key rules visible here: never dereference user pointers directly (use `copy_to_user` / `simple_read_from_buffer`, since the user page might be unmapped or malicious), protect shared state for concurrent callers, and clean up everything on unload. With Secure Boot lockdown, modules must be signed.
+
+Linux now also accepts drivers written in **Rust** (Apple AGX GPU, NVMe and network PHY drivers), whose type system prevents many use-after-free and data-race bugs common in C drivers.
+
+## Networking: NAPI
+
+Network drivers combine interrupts and polling with **NAPI**:
+
+1. First packet arrives: interrupt fires; the handler **disables further RX interrupts** for that queue and schedules a NAPI poll (NET_RX softirq).
+2. The poll function processes up to a **budget** of packets (e.g. 64) from the RX ring, building `sk_buff`s and passing them up the stack (with GRO merging).
+3. If the ring is drained, re-enable interrupts. If not, stay in polling mode.
+
+Under load the system polls efficiently; when idle it sleeps on interrupts. Interrupt **coalescing** (`ethtool -C eth0 rx-usecs 50`) trades latency for fewer interrupts.
+
+## Drivers in user space
+
+Sometimes the kernel is in the way:
+
+| Approach | What it does | Used by |
+| --- | --- | --- |
+| **UIO / VFIO** | Map device registers and set up IOMMU-protected DMA into a user process | DPDK, SPDK, VM passthrough |
+| **DPDK** | User-space NIC drivers polling rings on dedicated cores, no syscalls or interrupts | Telecom, load balancers, firewalls at 100+ Gbps |
+| **SPDK** | Same idea for NVMe | Storage appliances |
+| **AF_XDP / XDP** | eBPF hooks in the driver for early packet processing with zero-copy sockets | DDoS mitigation (see [Linux networking and eBPF](/networks/linux-networking-stack-ebpf-and-kernel-bypass)) |
+| **FUSE**, **libusb** | File systems and USB devices handled in user space | sshfs, hardware tools |
+
+Microkernels take this to its conclusion: all drivers run as user processes (see [kernel architectures](/os/kernel-architectures-monolithic-micro-and-unikernels)).
+
+## Debugging drivers
+
+- `dmesg -w`, `journalctl -k`: driver logs and errors.
+- `lspci -k`, `lsusb -t`, `lsmod`, `modinfo`: which driver is bound.
+- `/sys/kernel/debug/` (debugfs), `ftrace` function graphs, `trace-cmd`.
+- Lockdep, KASAN, KCSAN kernel configs catch locking errors, memory errors and races.
+- A kernel **oops** prints a call trace; `decode_stacktrace.sh` maps addresses to source lines.
+
+<KeyPoints>
+- Drivers program device registers via MMIO (or legacy port I/O) using accessors that prevent caching and reordering.
+- Interrupts avoid busy polling but cost per event; NAPI and polled queues switch to polling under load.
+- Hard IRQ handlers (top halves) must be tiny; heavy work moves to softirqs, workqueues or threaded IRQs.
+- DMA lets devices move data via descriptor rings; the IOMMU restricts what memory each device can touch.
+- Linux matches drivers to devices through buses and probe(); character devices expose file_operations; user-space drivers (VFIO, DPDK) bypass the kernel for extreme throughput.
+</KeyPoints>
+
+<Interview>
+<QA q="Why are interrupt handlers split into top and bottom halves?" level="medium">
+The top half runs with that interrupt masked and cannot sleep, so it must be fast to keep latency low for other interrupts. It acknowledges the device and defers the longer processing to a bottom half such as a softirq, workqueue or threaded IRQ that runs with interrupts enabled.
+</QA>
+<QA q="What is DMA and why is an IOMMU important?" level="medium">
+DMA lets a device read or write system memory directly without the CPU copying data. Without an IOMMU a buggy or malicious device can access any physical memory; the IOMMU translates device addresses through per-device page tables so it can only reach permitted buffers.
+</QA>
+<QA q="How does NAPI avoid receive livelock?" level="hard">
+On the first packet it disables RX interrupts and schedules a poll that processes packets in budgeted batches from the ring. It stays in polling mode while traffic continues and re-enables interrupts only when the ring is empty, so per-packet interrupt overhead disappears under load.
+</QA>
+<QA q="Why can't a driver just dereference a user-space pointer passed to write()?" level="medium">
+The pointer may be invalid, unmapped, point into kernel memory, or change under concurrent access. copy_from_user and copy_to_user validate the range and handle page faults safely, preventing crashes and privilege escalation.
+</QA>
+<QA q="When would you use a user-space driver like DPDK?" level="hard">
+When packet rates are so high that interrupts, syscalls and kernel stack overhead dominate, such as 100 Gbps load balancers or telecom functions. DPDK maps the NIC via VFIO, polls rings on dedicated cores and processes packets entirely in user space, trading CPU cores and kernel features for throughput and predictable latency.
+</QA>
+</Interview>

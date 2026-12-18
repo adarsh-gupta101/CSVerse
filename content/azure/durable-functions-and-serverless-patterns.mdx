@@ -1,0 +1,239 @@
+---
+title: "Durable Functions and Serverless Patterns"
+description: "Stateful serverless workflows on Azure: Functions hosting plans including Flex Consumption, triggers and bindings recap, Durable Functions orchestrators, activities and entities, the replay model and its determinism rules, function chaining, fan-out/fan-in, async HTTP APIs, human interaction and timers, sagas with compensation, eternal orchestrations, storage providers, versioning, Logic Apps comparison and production pitfalls."
+difficulty: advanced
+tags: [azure, azure functions, durable functions, serverless, workflows, saga]
+---
+
+Plain [Azure Functions](/azure/app-service-and-azure-functions) are stateless: a trigger fires, code runs, it ends. Real business processes are not like that. An order must be reserved, charged, shipped and confirmed; a document needs approval within three days; a batch job fans out to a thousand workers and waits for all of them. Building this with queues, status tables and timers by hand is error-prone.
+
+**Durable Functions** is an extension that lets you write those long-running, stateful workflows as ordinary code. The framework checkpoints progress, survives restarts and scales out. This lesson explains how it works under the hood, the core patterns, and the rules that bite people in production.
+
+## Hosting recap
+
+| Plan | Scale | Cold start | Notes |
+|---|---|---|---|
+| **Flex Consumption** | Event-driven, per-function scaling, to zero | Reduced with always-ready instances | Recommended serverless plan, VNet integration |
+| Consumption (legacy) | To zero | Yes | 10 minute timeout, being superseded |
+| Premium (Elastic Premium) | Pre-warmed instances | None | VNet, longer runs, predictable latency |
+| Dedicated (App Service plan) | Manual/autoscale | None | Reuse existing plan capacity |
+| Container Apps | KEDA-based | Configurable | Functions in containers with other apps |
+
+## The three building blocks
+
+| Function type | Role | Rules |
+|---|---|---|
+| **Client** | Starts, queries, signals or terminates orchestrations (from an HTTP, queue or timer trigger) | Normal function with a durable client binding |
+| **Orchestrator** | Defines the workflow: calls activities, waits for events and timers | Must be **deterministic**; no I/O |
+| **Activity** | Does the actual work: database calls, HTTP calls, sending email | Can do anything; at-least-once execution |
+| **Entity** | Small stateful object addressed by ID (a counter, a cart) | Operations processed one at a time |
+
+## How replay works
+
+An orchestrator does not stay in memory while it waits. Each time it awaits an activity, the framework records the scheduling in a **history** (in Azure Storage tables and queues by default) and unloads the orchestrator. When the activity completes, the orchestrator **re-runs from the beginning**, and each `await` that already has a result in the history returns instantly. Execution resumes at the first unfinished step.
+
+That is the whole trick, and it explains every rule:
+
+<Callout type="warning" title="Orchestrator code must be deterministic">
+Because the orchestrator replays many times, it must make the same decisions every time. Do not use `DateTime.Now`, `Guid.NewGuid()`, random numbers, environment reads, or direct I/O (HTTP, database) inside it. Use `context.CurrentUtcDateTime`, `context.NewGuid()`, and move all I/O into activities. Do not use non-durable async APIs like `Task.Delay` or threads; use durable timers.
+</Callout>
+
+## Pattern 1: function chaining
+
+```python title="function_app.py"
+import azure.functions as func
+import azure.durable_functions as df
+
+app = df.DFApp(http_auth_level=func.AuthLevel.FUNCTION)
+
+@app.route(route="orders")
+@app.durable_client_input(client_name="client")
+async def start_order(req: func.HttpRequest, client) -> func.HttpResponse:
+    order = req.get_json()
+    instance_id = await client.start_new("process_order", client_input=order)
+    return client.create_check_status_response(req, instance_id)
+
+@app.orchestration_trigger(context_name="context")
+def process_order(context: df.DurableOrchestrationContext):
+    order = context.get_input()
+    reservation = yield context.call_activity("reserve_stock", order)
+    payment = yield context.call_activity("charge_card", order)
+    yield context.call_activity("create_shipment", {"order": order, "reservation": reservation})
+    yield context.call_activity("send_confirmation", order)
+    return {"status": "completed", "paymentId": payment["id"]}
+
+@app.activity_trigger(input_name="order")
+def reserve_stock(order: dict) -> dict:
+    # real I/O happens here
+    return {"reservationId": f"r-{order['id']}"}
+```
+
+`create_check_status_response` returns `202 Accepted` with URLs to poll status, raise events or terminate: the **async HTTP API** pattern comes for free.
+
+## Pattern 2: fan-out / fan-in
+
+```csharp title="C# isolated worker"
+[Function(nameof(ResizeAll))]
+public static async Task<int> ResizeAll([OrchestrationTrigger] TaskOrchestrationContext ctx)
+{
+    var blobs = await ctx.CallActivityAsync<string[]>(nameof(ListImages), "uploads/2026-12");
+
+    var tasks = blobs.Select(b => ctx.CallActivityAsync<long>(nameof(ResizeImage), b));
+    long[] sizes = await Task.WhenAll(tasks);      // runs in parallel across instances
+
+    await ctx.CallActivityAsync(nameof(WriteReport), sizes.Sum());
+    return sizes.Length;
+}
+```
+
+The framework distributes activities across all scaled-out instances and the orchestrator wakes when all complete. For thousands of items, batch them or use **sub-orchestrations** to keep each history small.
+
+## Pattern 3: human interaction with timeout
+
+```csharp
+[Function(nameof(ApproveExpense))]
+public static async Task<string> ApproveExpense([OrchestrationTrigger] TaskOrchestrationContext ctx)
+{
+    var expense = ctx.GetInput<Expense>();
+    await ctx.CallActivityAsync(nameof(RequestApproval), expense);
+
+    using var cts = new CancellationTokenSource();
+    var deadline = ctx.CurrentUtcDateTime.AddDays(3);
+    Task timeout = ctx.CreateTimer(deadline, cts.Token);
+    Task<bool> approval = ctx.WaitForExternalEvent<bool>("ApprovalResult");
+
+    var winner = await Task.WhenAny(approval, timeout);
+    if (winner == approval)
+    {
+        cts.Cancel();
+        return approval.Result ? "approved" : "rejected";
+    }
+    await ctx.CallActivityAsync(nameof(Escalate), expense);
+    return "escalated";
+}
+```
+
+The manager's approval link calls `client.RaiseEventAsync(instanceId, "ApprovalResult", true)`. While waiting three days, nothing runs and nothing is billed on consumption plans.
+
+## Pattern 4: saga with compensation
+
+Distributed transactions across services cannot use a database transaction. A **saga** runs steps and, if one fails, runs compensating actions for the completed ones:
+
+```python
+@app.orchestration_trigger(context_name="context")
+def book_trip(context):
+    trip = context.get_input()
+    compensations = []
+    retry = df.RetryOptions(first_retry_interval_in_milliseconds=2000, max_number_of_attempts=3)
+    try:
+        flight = yield context.call_activity_with_retry("book_flight", retry, trip)
+        compensations.append(("cancel_flight", flight))
+        hotel = yield context.call_activity_with_retry("book_hotel", retry, trip)
+        compensations.append(("cancel_hotel", hotel))
+        yield context.call_activity_with_retry("charge_customer", retry, trip)
+        return "booked"
+    except Exception:
+        for name, data in reversed(compensations):
+            yield context.call_activity(name, data)
+        return "rolled back"
+```
+
+Activities must be **idempotent** because retries and at-least-once delivery mean they can run twice. Pass an idempotency key (the instance ID plus step name) to external APIs. See [the outbox and idempotency patterns](/messaging/messaging-patterns-outbox-inbox-and-idempotency).
+
+## Pattern 5: monitors and eternal orchestrations
+
+A polling loop that would grow history forever uses `continue_as_new` to restart with fresh history:
+
+```python
+@app.orchestration_trigger(context_name="context")
+def watch_job(context):
+    job = context.get_input()
+    status = yield context.call_activity("get_job_status", job["id"])
+    if status == "done":
+        yield context.call_activity("notify", job)
+        return
+    next_check = context.current_utc_datetime + timedelta(minutes=5)
+    yield context.create_timer(next_check)
+    context.continue_as_new(job)
+```
+
+## Durable entities
+
+Entities are small actors: state plus operations, addressed by `EntityId("Cart", "user-42")`, processed serially so there are no races.
+
+```csharp
+public class Counter : TaskEntity<int>
+{
+    public void Add(int amount) => State += amount;
+    public void Reset() => State = 0;
+    public int Get() => State;
+}
+// From a client or orchestrator:
+await client.Entities.SignalEntityAsync(new EntityInstanceId(nameof(Counter), "page-views"), "Add", 1);
+```
+
+Use them for aggregations, distributed locks (`LockAsync` in orchestrators) and coordination, not as a general database.
+
+## Storage backends and scale
+
+| Provider | Strength |
+|---|---|
+| Azure Storage (default) | Zero setup, cheap; throughput limited by partitions |
+| **Durable Task Scheduler** | Managed backend with dashboard, highest throughput, recommended for new production apps |
+| Netherite (deprecated path) / MSSQL | High throughput / data in SQL you control |
+
+Set **task hub** names per app and per slot so environments do not process each other's work. Monitor with Application Insights and the scheduler dashboard; query instance status with `client.get_status_all()`.
+
+## Versioning
+
+Changing orchestrator code while instances are in flight breaks replay: the new code expects different history. Strategies:
+
+- Make only additive changes after existing awaits, carefully.
+- Use **orchestration versioning** (version on start, branch in code by `context.Version`).
+- Deploy breaking changes **side by side** under a new orchestrator name or task hub, and drain old instances.
+
+## Durable Functions vs Logic Apps vs others
+
+| | Durable Functions | Logic Apps | Service Bus + workers |
+|---|---|---|---|
+| Authoring | Code (C#, JS, Python, Java, PowerShell) | Visual designer, 1,000+ connectors | Code, you build state handling |
+| Best for | Developer-owned complex logic | Integration with SaaS, low-code | Simple async processing |
+| Testing | Unit tests with mocked contexts | Harder | Standard |
+
+Outside Azure, the same ideas appear in Temporal, AWS Step Functions and Dapr Workflow (which uses the same Durable Task engine).
+
+## Pitfalls checklist
+
+- Non-deterministic orchestrator code: infinite replay bugs or `NonDeterministicOrchestrationException`.
+- Large inputs and outputs in history: store payloads in Blob Storage and pass references.
+- Huge fan-outs in one orchestrator: history replay gets slow; split into sub-orchestrations.
+- Non-idempotent activities double-charging customers on retry.
+- Shared task hub between slots or environments.
+- Forgetting to purge completed instance history; it grows indefinitely (`purge_instance_history`).
+
+<KeyPoints>
+- Durable Functions adds stateful orchestrators, activities and entities on top of Azure Functions.
+- Orchestrators checkpoint to a history and replay from the start, so their code must be deterministic and free of I/O.
+- Core patterns: chaining, fan-out/fan-in, async HTTP APIs, human interaction with timers, monitors, sagas.
+- Activities run at least once; make them idempotent.
+- Use continue-as-new for eternal loops, sub-orchestrations for large fan-outs, and versioning for safe deployments.
+- The Durable Task Scheduler is the recommended managed backend for high-scale production.
+</KeyPoints>
+
+<Interview>
+<QA q="Why must orchestrator functions be deterministic?" level="medium">
+Orchestrators are replayed from the start every time they wake up, with completed steps answered from the recorded history. If code made different decisions on replay, such as reading the current time or a random value, it would diverge from the history and the framework could not resume correctly.
+</QA>
+<QA q="How does fan-out/fan-in work in Durable Functions?" level="medium">
+The orchestrator schedules many activity calls without awaiting each one, then awaits all of them together (Task.WhenAll or context.task_all). The framework distributes activities across instances, records each completion, and resumes the orchestrator once all results are in history.
+</QA>
+<QA q="How would you implement an approval that times out after 48 hours?" level="easy">
+In the orchestrator, create a durable timer for now plus 48 hours using the context's deterministic clock, wait for an external event named for the approval, and await whichever completes first. Cancel the timer if approval arrives; otherwise escalate. The approver's action raises the event through the durable client.
+</QA>
+<QA q="What is a saga and how do you build one with Durable Functions?" level="hard">
+A saga is a sequence of local transactions across services where failures are handled by running compensating actions for completed steps. In Durable Functions, the orchestrator calls each step as an activity, records a compensation for each success, and in a catch block runs compensations in reverse order. Activities must be idempotent and use retries.
+</QA>
+<QA q="How do you deploy a breaking change to an orchestrator with running instances?" level="hard">
+Avoid changing the sequence of awaited operations for in-flight instances. Either use orchestration versioning and branch on the instance's version, or deploy the new logic under a new orchestrator name or task hub side by side, start new instances there, and let old instances drain before removing the old code.
+</QA>
+</Interview>

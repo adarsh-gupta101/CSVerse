@@ -1,0 +1,245 @@
+---
+title: "Time-Series Databases: Prometheus, InfluxDB and TimescaleDB Internals"
+description: "How time-series databases store billions of points cheaply: the data model of series, labels and samples, Gorilla delta-of-delta and XOR compression, Prometheus TSDB head blocks, WAL and compaction, inverted label indexes, cardinality explosions, downsampling and retention, TimescaleDB hypertables, InfluxDB's TSM and IOx, and scaling with Thanos, Mimir and VictoriaMetrics."
+difficulty: advanced
+tags: [time-series, prometheus, influxdb, timescaledb, compression, monitoring, tsdb]
+---
+
+Metrics, sensor readings, stock ticks and application telemetry share a shape: an endless stream of `(timestamp, value)` pairs, written in time order, rarely updated, queried by time range and aggregated. A general-purpose database can store this, but it wastes space and gets slower as the table grows. **Time-series databases** (TSDBs) exploit the shape of the data to store a sample in about 1.3 bytes instead of 30+, and to scan millions of points per query.
+
+This lesson goes inside Prometheus's TSDB (the most widely run), then compares InfluxDB, TimescaleDB and the horizontally scalable systems built around Prometheus.
+
+## The data model
+
+A **series** is identified by a metric name plus a set of key-value **labels** (Prometheus) or tags (InfluxDB). Each series holds an ordered list of **samples**.
+
+```text
+http_requests_total{method="GET", route="/api/orders", status="200", pod="api-7f9c"}
+   1734500000000  10423
+   1734500015000  10467
+   1734500030000  10512
+```
+
+Properties the storage engine exploits:
+
+- Writes are almost always appends at "now". Out-of-order writes are rare (and historically rejected).
+- Data is immutable once written. Deletion is by whole time ranges (retention).
+- Recent data is queried far more than old data.
+- Queries select series by label matchers, then aggregate over time ranges.
+- Timestamps are regularly spaced; values change slowly.
+
+## Compression: the Gorilla algorithm
+
+Facebook's 2015 Gorilla paper describes the encoding that Prometheus, InfluxDB, VictoriaMetrics and others adopt in some form.
+
+### Timestamps: delta-of-delta
+
+Scrape every 15 s and timestamps look like `1000, 1015, 1030, 1045`. Deltas are `15, 15, 15`. Deltas of deltas are `0, 0, 0`. Gorilla stores a single `0` bit when delta-of-delta is zero, and a short prefix plus a few bits for small jitter. Most timestamps cost **1 bit**.
+
+### Values: XOR encoding
+
+Consecutive float values are often identical or close. XOR the 64-bit representation of the current value with the previous one. Identical values give all zeros: store one `0` bit. Otherwise the XOR has leading and trailing zeros; store only the meaningful bits in the middle, reusing the previous window when possible.
+
+```python title="gorilla_idea.py"
+import struct
+
+def f2bits(x: float) -> int:
+    return struct.unpack(">Q", struct.pack(">d", x))[0]
+
+prev, cur = 10423.0, 10467.0
+x = f2bits(prev) ^ f2bits(cur)
+leading = 64 - x.bit_length()
+trailing = (x & -x).bit_length() - 1
+print(f"xor={x:064b}")
+print(f"leading zeros={leading}, trailing zeros={trailing}, meaningful={64-leading-trailing} bits")
+```
+
+Combined, a typical sample shrinks from 16 bytes to about **1.37 bytes**. Counters that increase by varying amounts compress worse; constant gauges compress better.
+
+<Callout type="insight" title="Why floats everywhere">
+Prometheus stores every value as a float64. That keeps the encoding uniform. Integer counters up to 2^53 are exact. Native histograms (newer) add a separate sparse bucket encoding.
+</Callout>
+
+## Prometheus TSDB layout
+
+<BoxDiagram width={900} height={280} nodes={[
+  {id:"scrape",label:"Scrapes / remote write",x:120,y:60,w:200,tone:"blue"},
+  {id:"wal",label:"WAL",sub:"128 MB segments",x:120,y:190,w:160,tone:"amber"},
+  {id:"head",label:"Head block (memory)",sub:"last ~2-3 h, chunks per series",x:420,y:60,w:260,tone:"violet"},
+  {id:"mmap",label:"m-mapped head chunks",x:420,y:190,w:220,tone:"slate"},
+  {id:"blocks",label:"Persistent blocks",sub:"2h -> compacted up to 31d",x:740,y:120,w:220,tone:"green",shape:"db"}
+]} edges={[
+  {from:"scrape",to:"head"},{from:"scrape",to:"wal",label:"append"},{from:"head",to:"mmap",label:"full chunks"},{from:"head",to:"blocks",label:"cut every 2h"}
+]} />
+
+### The head block
+
+Incoming samples go into the **head**, an in-memory structure holding each active series and its current chunk (up to 120 samples, Gorilla-compressed). Every sample is also appended to a **write-ahead log** first, so a crash replays the WAL to rebuild the head. Full chunks are flushed to disk and memory-mapped, which keeps RAM usage proportional to active series rather than samples.
+
+### Blocks
+
+Every two hours the oldest part of the head is written out as an immutable **block** directory:
+
+```text
+data/
+  01JF8Z3K.../          # block ULID
+    meta.json           # time range, stats, compaction level
+    index               # symbol table, series, postings
+    chunks/000001       # compressed chunk data
+    tombstones          # deletion markers
+  wal/
+  chunks_head/
+```
+
+Blocks are then **compacted**: three 2h blocks into a 6h block, and so on up to 10% of retention or 31 days. Compaction merges indexes, drops deleted data and reduces how many blocks a query must open. Retention deletes whole blocks older than `--storage.tsdb.retention.time` (or beyond the size limit), which is just removing directories: no expensive row deletes.
+
+### The index: postings lists
+
+A query like `http_requests_total{route="/api/orders", status=~"5.."}` must find matching series fast. The index is an **inverted index**, the same idea as in [Elasticsearch](/infra-internals/elasticsearch-internals):
+
+- A **symbol table** stores each unique string once.
+- For each label pair (`route="/api/orders"`) there is a **postings list**: the sorted IDs of series with that label.
+- The query intersects postings lists (sorted merge), and regex matchers union the postings of every matching value.
+
+Then the engine reads the chunks of only those series that overlap the query time range.
+
+## Cardinality: the number one operational problem
+
+The cost of a TSDB is driven by the number of **active series**, not samples. Every unique combination of label values is a new series with its own index entries, head memory (a few KB each) and chunks.
+
+```text
+# Fine: bounded labels
+http_requests_total{method, route, status}         ~ 5 * 50 * 10 = 2,500 series
+
+# Disaster: unbounded label
+http_requests_total{method, route, status, user_id}  = 2,500 * 1,000,000 users
+```
+
+Labels with unbounded values (user IDs, request IDs, email, full URLs with IDs, timestamps) cause a **cardinality explosion**: memory blows up, the server OOMs, queries time out.
+
+<Callout type="warning" title="Rules for labels">
+Never use unbounded values as labels. Template routes (`/orders/:id`, not `/orders/123`). Put high-cardinality context in logs or traces, and link them with exemplars. Check `prometheus_tsdb_head_series` and the TSDB status page for the top metrics by series count.
+</Callout>
+
+Kubernetes makes this worse with **churn**: each pod restart creates new series (new `pod` label). Series that disappear still occupy the head until it is truncated.
+
+## Querying: PromQL execution
+
+PromQL evaluates over a time range at a step. `rate(http_requests_total[5m])` for each step looks back five minutes, takes the first and last samples of each series, handles counter resets, and computes per-second increase.
+
+```promql
+# p99 latency per route over 5 minutes from a classic histogram
+histogram_quantile(0.99,
+  sum by (le, route) (rate(http_request_duration_seconds_bucket[5m])))
+
+# Error ratio
+sum(rate(http_requests_total{status=~"5.."}[5m]))
+  / sum(rate(http_requests_total[5m]))
+```
+
+Expensive queries are ones that select many series over long ranges. **Recording rules** precompute them on a schedule into new, low-cardinality series, which dashboards then read cheaply.
+
+```yaml title="rules.yml"
+groups:
+  - name: api
+    interval: 30s
+    rules:
+      - record: route:http_requests:rate5m
+        expr: sum by (route) (rate(http_requests_total[5m]))
+```
+
+For the broader picture of metrics, logs and traces see [monitoring and SRE](/devops/monitoring-and-sre).
+
+## Scaling Prometheus: Thanos, Mimir, VictoriaMetrics
+
+A single Prometheus is a single node with local disk: no replication, limited retention, one shard. Solutions:
+
+| System | Approach |
+|---|---|
+| Federation / sharding | Multiple Prometheus servers each scrape a subset; a global one scrapes aggregates |
+| Thanos | Sidecar uploads 2h blocks to object storage; Store Gateway serves them; Querier fans out and deduplicates HA pairs; Compactor downsamples |
+| Grafana Mimir / Cortex | Prometheus remote-writes to distributors; ingesters (replicated, hash ring) build blocks and ship to object storage; horizontally scalable queriers with query sharding |
+| VictoriaMetrics | Separate vminsert / vmstorage / vmselect; custom storage with strong compression and lower RAM per series |
+
+Object storage ([S3 internals](/infra-internals/object-storage-and-s3-internals)) is the common long-term layer: blocks are immutable, so they map naturally to objects.
+
+### Downsampling
+
+Querying a year of 15-second data for a dashboard is wasteful. Thanos's compactor creates 5-minute and 1-hour downsampled blocks storing min, max, sum, count and counter values per window. Queries over long ranges automatically use them. You keep raw data for weeks and downsampled data for years.
+
+## InfluxDB
+
+InfluxDB's model: a **measurement** (like a table), **tags** (indexed strings), **fields** (unindexed values, may be float, int, string, bool) and a timestamp. Written in line protocol:
+
+```text
+cpu,host=web01,region=eu usage_user=12.5,usage_system=3.1 1734500000000000000
+```
+
+- **InfluxDB 1.x/2.x** used the **TSM** engine (time-structured merge tree), an LSM-like design: WAL plus in-memory cache, flushed to immutable TSM files per shard (time-partitioned), with Gorilla-style compression per field, and a TSI index (on-disk inverted index) for tags.
+- **InfluxDB 3 (IOx)** rewrote the engine in Rust on Apache Arrow, DataFusion and [Parquet](/infra-internals/parquet-and-columnar-file-formats) in object storage. It is a columnar database, which largely removes the tag cardinality limits of TSM and supports SQL.
+
+## TimescaleDB
+
+TimescaleDB is a Postgres extension. You create a normal table and convert it to a **hypertable**, which is automatically partitioned into **chunks** by time (and optionally space).
+
+```sql
+CREATE TABLE metrics (
+  time   TIMESTAMPTZ NOT NULL,
+  device TEXT NOT NULL,
+  temp   DOUBLE PRECISION
+);
+SELECT create_hypertable('metrics', by_range('time', INTERVAL '1 day'));
+
+-- Columnar compression for old chunks
+ALTER TABLE metrics SET (timescaledb.compress, timescaledb.compress_segmentby = 'device');
+SELECT add_compression_policy('metrics', INTERVAL '7 days');
+SELECT add_retention_policy('metrics', INTERVAL '90 days');
+
+-- Continuous aggregate (incrementally maintained materialized view)
+CREATE MATERIALIZED VIEW metrics_hourly WITH (timescaledb.continuous) AS
+SELECT time_bucket('1 hour', time) AS bucket, device, avg(temp), max(temp)
+FROM metrics GROUP BY bucket, device;
+```
+
+Recent chunks are ordinary Postgres heap tables with B-tree indexes (fast inserts and updates). Old chunks are converted to a compressed columnar format (delta, delta-of-delta, Gorilla, dictionary encoding per segment), often 90%+ smaller. Retention drops whole chunks. You keep full SQL, joins with relational tables, and the Postgres ecosystem, which is the main reason to choose it.
+
+## Choosing
+
+| Need | Good choice |
+|---|---|
+| Infrastructure and app metrics with alerting | Prometheus (+ Mimir/Thanos/VictoriaMetrics at scale) |
+| IoT or business time series with SQL and joins | TimescaleDB |
+| High-cardinality events, SQL, object storage | InfluxDB 3, ClickHouse |
+| Logs and traces | Loki, Tempo, Elasticsearch, ClickHouse (not a metrics TSDB) |
+
+ClickHouse deserves a mention: its MergeTree tables with `ORDER BY (metric, labels, time)` and codecs like `Delta`, `DoubleDelta` and `Gorilla` make it a strong general time-series store too. See [ClickHouse internals](/infra-internals/clickhouse-and-columnar-olap-engines).
+
+<KeyPoints>
+
+- Time series are append-mostly, immutable, time-ordered and queried by range, which TSDBs exploit for compression and cheap retention.
+- Gorilla compression stores timestamps as delta-of-delta and values as XOR, around 1.37 bytes per sample.
+- Prometheus writes to a WAL plus in-memory head, cuts 2h immutable blocks, compacts them, and deletes old blocks for retention.
+- Series are found with an inverted index of label postings lists intersected per query.
+- Cost scales with active series; unbounded labels cause cardinality explosions and OOMs.
+- Thanos, Mimir and VictoriaMetrics scale Prometheus with object storage, replication, query fan-out and downsampling.
+- TimescaleDB brings time partitioning and columnar compression to Postgres; InfluxDB 3 is columnar on Arrow and Parquet.
+
+</KeyPoints>
+
+<Interview>
+<QA q="Why are time-series databases more efficient than a Postgres table for metrics?" level="easy">
+They exploit the data shape: samples arrive in time order and are never updated, so they can be packed into compressed chunks per series using delta-of-delta timestamps and XOR-encoded values, about a byte per sample. Retention is dropping whole time blocks instead of deleting rows, and indexes map labels to series rather than indexing every row.
+</QA>
+<QA q="What is a cardinality explosion?" level="medium">
+Each unique combination of metric name and label values is a separate series with its own index entry and memory in the head block. Adding a label with unbounded values, like user ID or request ID, multiplies the number of series by that label's cardinality, exhausting memory and making queries slow. The fix is bounded labels, templated routes, and moving per-request detail to logs and traces.
+</QA>
+<QA q="Explain Gorilla compression." level="medium">
+Timestamps are stored as the difference between successive deltas, which is usually zero for regular scrapes and costs one bit. Values are XORed with the previous value; identical values cost one bit, and different ones store only the meaningful middle bits between leading and trailing zeros, often reusing the previous bit window.
+</QA>
+<QA q="How does Prometheus survive a crash?" level="medium">
+Every sample is appended to a write-ahead log before going into the in-memory head block. On restart it replays the WAL (and memory-mapped head chunks) to rebuild the head. Older data is already in immutable on-disk blocks. Since Prometheus is single-node, high availability comes from running two identical replicas and deduplicating at query time.
+</QA>
+<QA q="How would you keep a year of metrics without huge cost?" level="hard">
+Ship blocks to object storage with Thanos or Mimir, compact them, and downsample to 5-minute and 1-hour resolution keeping min, max, sum and count. Keep raw resolution for a few weeks. Use recording rules for expensive dashboard queries, and enforce cardinality limits per tenant.
+</QA>
+</Interview>

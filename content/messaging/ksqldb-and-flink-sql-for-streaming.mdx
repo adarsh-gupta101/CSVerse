@@ -1,0 +1,417 @@
+---
+title: "Streaming SQL with ksqlDB and Flink SQL"
+description: "Process Kafka streams with SQL instead of code: streams vs tables, ksqlDB persistent and push/pull queries, filtering, transformation, stream-table and stream-stream joins, tumbling, hopping, session windows, emit changes vs emit final, materialized views, Flink SQL with the Kafka and upsert-kafka connectors, watermarks and event time, temporal joins, changelog semantics, state and checkpoints, deployment on Confluent Cloud and Kubernetes, and when to choose SQL over Kafka Streams or application code."
+difficulty: advanced
+tags: [ksqldb, flink sql, streaming sql, kafka, windowing, watermarks, materialized views, stream processing, joins]
+---
+
+[Kafka Streams](/messaging/kafka-streams-and-stream-processing) gives you a powerful library for stream processing, but it means writing, testing, packaging and deploying Java code for every pipeline. Many stream jobs are simple enough to express as **SQL**: filter these events, enrich them with that table, count per customer per minute, keep the latest value per key. Streaming SQL engines run those queries continuously against Kafka topics, with the same state, fault tolerance and scaling as code.
+
+The two engines that matter are **ksqlDB** (Confluent, built on Kafka Streams) and **Flink SQL** (Apache Flink, now the strategic choice in Confluent Cloud and most managed platforms). This lesson teaches the concepts once, then shows both dialects, their differences and how to run them in production.
+
+## Thinking in streams and tables
+
+Every streaming SQL engine rests on the **stream-table duality**:
+
+| | Stream | Table |
+|---|---|---|
+| Meaning | Unbounded sequence of immutable facts | Current state per key, continuously updated |
+| Kafka shape | Normal topic (append) | Compacted topic, or a changelog |
+| New record means | Another event happened | The value for this key changed (or was deleted with a null) |
+| Example | `payments`: every payment | `customers`: latest profile per customer |
+
+A table is a stream aggregated by key; a stream is the changelog of a table. Queries that aggregate a stream produce a table (`COUNT ... GROUP BY`). Emitting a table's changes produces a stream.
+
+<Callout type="insight" title="A query that never ends">
+A normal SQL query reads a finite table and returns. A **continuous query** reads an unbounded input and keeps producing output forever, updating results as new data arrives. Everything else (windows, watermarks, emit modes) follows from that.
+</Callout>
+
+## Running the examples locally
+
+```yaml title="docker-compose.yml"
+services:
+  kafka:
+    image: apache/kafka:3.9.0
+    ports: ["9092:9092"]
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+  ksqldb:
+    image: confluentinc/ksqldb-server:0.29.0
+    depends_on: [kafka]
+    ports: ["8088:8088"]
+    environment:
+      KSQL_BOOTSTRAP_SERVERS: kafka:9092
+      KSQL_LISTENERS: http://0.0.0.0:8088
+      KSQL_KSQL_SERVICE_ID: local_
+  flink-jobmanager:
+    image: flink:1.20-scala_2.12
+    command: jobmanager
+    ports: ["8081:8081"]
+    environment: { FLINK_PROPERTIES: "jobmanager.rpc.address: flink-jobmanager" }
+  flink-taskmanager:
+    image: flink:1.20-scala_2.12
+    command: taskmanager
+    depends_on: [flink-jobmanager]
+    environment: { FLINK_PROPERTIES: "jobmanager.rpc.address: flink-jobmanager\ntaskmanager.numberOfTaskSlots: 4" }
+```
+
+Use `docker compose exec ksqldb ksql` for the ksqlDB CLI. For Flink, add the Kafka SQL connector jar (`flink-sql-connector-kafka`) to `/opt/flink/lib` and run `./bin/sql-client.sh` in the jobmanager.
+
+Our sample data: a `payments` topic with JSON events, and a compacted `customers` topic.
+
+```json
+{"paymentId":"p1","customerId":"c1","amountMinor":2500,"currency":"EUR","status":"CAPTURED","ts":"2026-12-18T10:00:03Z"}
+```
+
+## ksqlDB
+
+### Declaring streams and tables over topics
+
+```sql
+CREATE STREAM payments (
+  paymentId VARCHAR KEY,
+  customerId VARCHAR,
+  amountMinor BIGINT,
+  currency VARCHAR,
+  status VARCHAR,
+  ts VARCHAR
+) WITH (KAFKA_TOPIC='payments', VALUE_FORMAT='JSON',
+        TIMESTAMP='ts', TIMESTAMP_FORMAT='yyyy-MM-dd''T''HH:mm:ssX');
+
+CREATE TABLE customers (
+  customerId VARCHAR PRIMARY KEY,
+  name VARCHAR,
+  country VARCHAR,
+  tier VARCHAR
+) WITH (KAFKA_TOPIC='customers', VALUE_FORMAT='JSON');
+```
+
+`TIMESTAMP='ts'` tells ksqlDB to use the event's own time for windowing instead of the Kafka record timestamp. With Avro or Protobuf and Schema Registry, you can omit columns and let ksqlDB infer them.
+
+### Persistent, push and pull queries
+
+| Query type | Syntax | Runs | Result |
+|---|---|---|---|
+| **Persistent** | `CREATE STREAM ... AS SELECT` / `CREATE TABLE ... AS SELECT` | Forever on the server | Writes to a new Kafka topic |
+| **Push** | `SELECT ... EMIT CHANGES` | While the client is connected | Streams changes to the client |
+| **Pull** | `SELECT ... WHERE key = ...` on a materialized table | Once | Current value, like a key-value lookup |
+
+```sql
+-- persistent: filter and transform into a new topic
+CREATE STREAM large_payments WITH (KAFKA_TOPIC='payments.large.v1', VALUE_FORMAT='AVRO') AS
+  SELECT paymentId, customerId, amountMinor / 100.0 AS amount, currency
+  FROM payments
+  WHERE status = 'CAPTURED' AND amountMinor >= 100000
+  EMIT CHANGES;
+
+-- push query: watch it live from the CLI
+SELECT * FROM large_payments EMIT CHANGES;
+```
+
+### Joins
+
+```sql
+-- stream-table join: enrich each payment with the customer's current profile
+CREATE STREAM payments_enriched AS
+  SELECT p.paymentId, p.customerId, c.name, c.country, c.tier, p.amountMinor, p.currency
+  FROM payments p
+  LEFT JOIN customers c ON p.customerId = c.customerId
+  EMIT CHANGES;
+```
+
+Stream-table joins require **co-partitioning**: both topics must have the same number of partitions and be keyed by the join key. If `payments` is keyed by `paymentId`, ksqlDB repartitions it by `customerId` automatically (an internal topic), which costs a round trip through Kafka.
+
+Stream-stream joins need a window because neither side is bounded:
+
+```sql
+-- match each order with its payment if the payment arrives within 30 minutes
+CREATE STREAM paid_orders AS
+  SELECT o.orderId, o.totalMinor, p.paymentId
+  FROM orders o
+  JOIN payments p WITHIN 30 MINUTES GRACE PERIOD 5 MINUTES
+    ON o.orderId = p.orderId
+  EMIT CHANGES;
+```
+
+### Aggregations and windows
+
+```sql
+CREATE TABLE spend_per_minute AS
+  SELECT customerId,
+         WINDOWSTART AS window_start,
+         COUNT(*) AS payments,
+         SUM(amountMinor) AS spent_minor
+  FROM payments
+  WINDOW TUMBLING (SIZE 1 MINUTE, GRACE PERIOD 30 SECONDS)
+  WHERE status = 'CAPTURED'
+  GROUP BY customerId
+  EMIT FINAL;
+```
+
+| Window | Shape | Use |
+|---|---|---|
+| **Tumbling** | Fixed size, non-overlapping | Per-minute counts, billing periods |
+| **Hopping** | Fixed size, overlapping by an advance interval | "Last 5 minutes, updated every minute" |
+| **Session** | Activity bursts separated by an inactivity gap | User sessions, device bursts |
+
+`EMIT CHANGES` outputs an updated result for every input (many intermediate updates). `EMIT FINAL` outputs once per window after the grace period closes, which is what you want for alerts and billing.
+
+### Materialized views and pull queries
+
+The `customers`-derived aggregate tables are backed by RocksDB state on the ksqlDB servers, so you can query them directly:
+
+```sql
+CREATE TABLE customer_totals AS
+  SELECT customerId, SUM(amountMinor) AS lifetime_minor, LATEST_BY_OFFSET(currency) AS currency
+  FROM payments GROUP BY customerId EMIT CHANGES;
+
+SELECT * FROM customer_totals WHERE customerId = 'c1';   -- pull query, milliseconds
+```
+
+Applications can run pull queries via the REST API (`POST /query-stream`) or Java client, turning ksqlDB into a serving layer for simple lookups.
+
+```bash
+curl -s -X POST http://localhost:8088/query-stream \
+  -H 'Content-Type: application/vnd.ksqlapi.delimited.v1' \
+  -d '{"sql":"SELECT * FROM customer_totals WHERE customerId = '\''c1'\'';"}'
+```
+
+### Status of ksqlDB
+
+ksqlDB is mature and still used widely in self-managed Confluent Platform, but Confluent's strategic direction is **Flink SQL**, and new Confluent Cloud workloads are steered there. For new projects, prefer Flink SQL unless you already run ksqlDB or want its pull-query serving model.
+
+## Flink SQL
+
+Flink SQL is ANSI SQL with streaming extensions, executed by Flink's distributed, checkpointed runtime. It is not tied to Kafka: the same query can read Kafka, write to Iceberg, join a JDBC lookup table, and run in batch mode over files. See [Flink and stateful stream processing](/infra-internals/flink-and-stateful-stream-processing) for runtime internals.
+
+### Tables over Kafka with event time
+
+```sql
+CREATE TABLE payments (
+  paymentId STRING,
+  customerId STRING,
+  amountMinor BIGINT,
+  currency STRING,
+  status STRING,
+  ts TIMESTAMP_LTZ(3),
+  WATERMARK FOR ts AS ts - INTERVAL '10' SECOND
+) WITH (
+  'connector' = 'kafka',
+  'topic' = 'payments',
+  'properties.bootstrap.servers' = 'kafka:9092',
+  'properties.group.id' = 'flink-payments',
+  'scan.startup.mode' = 'earliest-offset',
+  'format' = 'json',
+  'json.timestamp-format.standard' = 'ISO-8601'
+);
+
+CREATE TABLE customers (
+  customerId STRING,
+  name STRING,
+  country STRING,
+  tier STRING,
+  PRIMARY KEY (customerId) NOT ENFORCED
+) WITH (
+  'connector' = 'upsert-kafka',
+  'topic' = 'customers',
+  'properties.bootstrap.servers' = 'kafka:9092',
+  'key.format' = 'raw',
+  'value.format' = 'json'
+);
+```
+
+The **`WATERMARK`** clause defines event time and how late data may arrive. A watermark of `ts - 10 seconds` says: "once I have seen an event at 10:00:30, I assume nothing earlier than 10:00:20 is still coming." Windows close when the watermark passes their end. The `upsert-kafka` connector treats the topic as a table: each key's latest value, null values as deletes.
+
+<Callout type="warning" title="Idle partitions stall watermarks">
+The watermark of a source is the minimum across its partitions. One partition with no traffic holds the watermark back and no windows ever close. Set `'scan.watermark.idle-timeout' = '30 s'` on the table (or `table.exec.source.idle-timeout`) so idle partitions are ignored.
+</Callout>
+
+### Windowed aggregation with table-valued functions
+
+```sql
+CREATE TABLE spend_per_minute (
+  customerId STRING,
+  window_start TIMESTAMP(3),
+  window_end TIMESTAMP(3),
+  payments BIGINT,
+  spent_minor BIGINT,
+  PRIMARY KEY (customerId, window_start) NOT ENFORCED
+) WITH ('connector' = 'upsert-kafka', 'topic' = 'spend-per-minute',
+        'properties.bootstrap.servers' = 'kafka:9092', 'key.format' = 'json', 'value.format' = 'json');
+
+INSERT INTO spend_per_minute
+SELECT customerId, window_start, window_end, COUNT(*), SUM(amountMinor)
+FROM TABLE(TUMBLE(TABLE payments, DESCRIPTOR(ts), INTERVAL '1' MINUTE))
+WHERE status = 'CAPTURED'
+GROUP BY customerId, window_start, window_end;
+```
+
+`TUMBLE`, `HOP`, `CUMULATE` and `SESSION` are windowing table-valued functions. Window aggregations over event time emit **final** results once the watermark passes, producing an append-only stream, which is efficient.
+
+### Joins in Flink SQL
+
+| Join | Syntax | State | Use |
+|---|---|---|---|
+| Regular join | `a JOIN b ON ...` | Keeps both sides forever (set state TTL!) | Small, bounded inputs |
+| Interval join | `... AND b.ts BETWEEN a.ts AND a.ts + INTERVAL '30' MINUTE` | Bounded by interval | Order with its payment |
+| **Temporal join** | `JOIN customers FOR SYSTEM_TIME AS OF p.ts` | Versioned table state | Enrich with the value valid *at event time* |
+| Lookup join | `FOR SYSTEM_TIME AS OF p.proc_time` against JDBC/HBase | Optional cache | Enrich from a database |
+
+```sql
+-- temporal join: the customer's tier as it was when the payment happened
+SELECT p.paymentId, p.amountMinor, c.tier
+FROM payments AS p
+LEFT JOIN customers FOR SYSTEM_TIME AS OF p.ts AS c
+  ON p.customerId = c.customerId;
+```
+
+Temporal joins are more correct than ksqlDB's stream-table join for reprocessing: replaying last month's payments joins each with the customer version valid then, not today's.
+
+<Callout type="warning" title="Regular joins grow state without bound">
+A regular streaming join remembers every row from both sides forever, because a matching row could arrive at any time. In production set `table.exec.state.ttl` (for example `'1 d'`) or use interval or temporal joins. Unbounded state is the most common cause of Flink jobs slowly dying.
+</Callout>
+
+### Changelogs, upserts and retractions
+
+Flink tracks whether a result is **append-only** or an **updating** changelog. A non-windowed `GROUP BY` produces updates: each new payment retracts the previous count for that customer and emits a new one. Sinks must support that: the `kafka` connector only accepts append-only streams, `upsert-kafka` accepts updates keyed by primary key. Picking the wrong sink fails at planning time with "doesn't support consuming update changes".
+
+### Deduplication and Top-N
+
+```sql
+-- keep the first event per paymentId (dedupe at-least-once inputs)
+SELECT * FROM (
+  SELECT *, ROW_NUMBER() OVER (PARTITION BY paymentId ORDER BY ts ASC) AS rn FROM payments
+) WHERE rn = 1;
+
+-- top 3 customers by spend per hour
+SELECT * FROM (
+  SELECT *, ROW_NUMBER() OVER (PARTITION BY window_start ORDER BY spent DESC) AS rn
+  FROM (
+    SELECT window_start, window_end, customerId, SUM(amountMinor) AS spent
+    FROM TABLE(TUMBLE(TABLE payments, DESCRIPTOR(ts), INTERVAL '1' HOUR))
+    GROUP BY window_start, window_end, customerId)
+) WHERE rn <= 3;
+```
+
+### Pattern detection with MATCH_RECOGNIZE
+
+```sql
+-- three failed payments followed by a success within 10 minutes: possible card testing
+SELECT *
+FROM payments
+MATCH_RECOGNIZE (
+  PARTITION BY customerId
+  ORDER BY ts
+  MEASURES FIRST(F.ts) AS first_fail, S.ts AS success_ts, S.amountMinor AS amount
+  ONE ROW PER MATCH
+  AFTER MATCH SKIP PAST LAST ROW
+  PATTERN (F{3,} S) WITHIN INTERVAL '10' MINUTE
+  DEFINE F AS F.status = 'FAILED', S AS S.status = 'CAPTURED'
+);
+```
+
+## ksqlDB versus Flink SQL
+
+| Aspect | ksqlDB | Flink SQL |
+|---|---|---|
+| Runtime | Kafka Streams in ksqlDB servers | Flink cluster (JobManager, TaskManagers) |
+| Sources and sinks | Kafka only (plus embedded Connect) | Kafka, files, Iceberg, Paimon, JDBC, Elasticsearch, many more |
+| SQL dialect | Custom, Kafka-centric | ANSI SQL with streaming extensions |
+| Event time | Record timestamp plus grace period | Watermarks, very flexible |
+| Pull queries / serving | Yes | No (write to a store and query it) |
+| Batch mode | No | Same SQL on bounded data |
+| Exactly-once | Kafka transactions | Checkpoints plus two-phase commit sinks |
+| Direction | Maintenance | Growing, managed in Confluent Cloud, AWS, Alibaba, Aiven, Ververica |
+
+## Choosing SQL, Kafka Streams or code
+
+| Requirement | Best fit |
+|---|---|
+| Filter, project, route, enrich, simple windows | Streaming SQL |
+| Analysts or data engineers own the pipeline | Streaming SQL |
+| Complex business logic, external calls, custom state machines | Kafka Streams, Flink DataStream API or a service |
+| Need a queryable state store inside the app | Kafka Streams interactive queries |
+| Lakehouse ingestion (Kafka to Iceberg) with transforms | Flink SQL |
+| One small transform per message, no state | Kafka Connect SMTs or a simple consumer |
+
+## Operating streaming SQL in production
+
+<Steps>
+
+1. **Treat queries as code.** Store SQL in Git, deploy via CI (ksqlDB migrations tool `ksql-migrations`, Flink SQL jobs via the Flink Kubernetes Operator `FlinkDeployment` or Confluent's Terraform provider for Flink statements). Never let production depend on hand-typed CLI statements.
+2. **Plan schema evolution.** Use Avro or Protobuf with Schema Registry. Adding fields to input is safe; changing a query usually means deploying a new query with a new output topic or a state migration.
+3. **Size state.** Aggregations and joins keep state in RocksDB. Estimate keys times bytes, use TTLs, and give TaskManagers fast local disks.
+4. **Configure checkpoints** (Flink): `execution.checkpointing.interval: 60 s`, a durable checkpoint store (S3), and incremental RocksDB checkpoints. Take **savepoints** before upgrades.
+5. **Monitor**: consumer lag on source topics, checkpoint duration and failures, backpressure, watermark lag (event time versus wall clock), state size, restart counts. See [Kafka monitoring](/messaging/kafka-monitoring-and-observability).
+6. **Changing a running query** in ksqlDB requires `CREATE OR REPLACE` only for compatible changes; otherwise drop and recreate, reprocessing from the start or a chosen offset. In Flink, query changes may make state incompatible with the savepoint; plan versioned output topics.
+
+</Steps>
+
+```yaml title="Flink Kubernetes Operator: SQL job"
+apiVersion: flink.apache.org/v1beta1
+kind: FlinkDeployment
+metadata: { name: payments-sql }
+spec:
+  image: registry.example.com/flink-sql-runner:1.20
+  flinkVersion: v1_20
+  flinkConfiguration:
+    taskmanager.numberOfTaskSlots: "4"
+    state.backend.type: rocksdb
+    state.backend.incremental: "true"
+    execution.checkpointing.interval: 60 s
+    state.checkpoints.dir: s3://flink-state/payments-sql/checkpoints
+    state.savepoints.dir: s3://flink-state/payments-sql/savepoints
+    table.exec.state.ttl: 1 d
+  jobManager: { resource: { memory: 2048m, cpu: 1 } }
+  taskManager: { resource: { memory: 4096m, cpu: 2 } }
+  job:
+    jarURI: local:///opt/flink/usrlib/sql-runner.jar
+    args: ["/opt/flink/usrlib/sql-scripts/payments.sql"]
+    parallelism: 8
+    upgradeMode: savepoint
+```
+
+## Calling streaming SQL from applications
+
+Applications usually do not call the engine; they produce input topics and consume output topics with their normal clients ([consumers](/messaging/kafka-consumers-groups-and-offsets)). The exception is ksqlDB pull queries:
+
+```ts title="Node.js: ksqlDB pull query"
+const res = await fetch("http://ksqldb:8088/query-stream", {
+  method: "POST",
+  headers: { "Content-Type": "application/vnd.ksqlapi.delimited.v1" },
+  body: JSON.stringify({ sql: "SELECT * FROM customer_totals WHERE customerId = 'c1';" }),
+});
+const [header, ...rows] = (await res.text()).trim().split("\n").map((l) => JSON.parse(l));
+console.log(header.columnNames, rows);
+```
+
+<KeyPoints>
+
+- Streaming SQL runs continuous queries over Kafka; streams are facts, tables are latest state per key.
+- ksqlDB offers persistent, push and pull queries on Kafka Streams, with tumbling, hopping and session windows and `EMIT FINAL`.
+- Flink SQL is ANSI SQL with watermarks for event time, windowing TVFs, temporal and interval joins, dedupe, Top-N and `MATCH_RECOGNIZE`.
+- Joins need co-partitioning (ksqlDB) or bounded state (Flink interval, temporal joins or state TTL).
+- Updating results need upsert sinks; append-only sinks reject changelogs.
+- Deploy queries as code, monitor lag, watermarks, checkpoints and state, and prefer Flink SQL for new work.
+
+</KeyPoints>
+
+<Interview>
+
+<QA q="What is the difference between a stream and a table in streaming SQL?" level="easy">A stream is an unbounded, append-only sequence of immutable events. A table holds the current value per key, where each new record for a key updates or deletes the previous one. Aggregating a stream by key yields a table; the changes of a table form a stream.</QA>
+
+<QA q="What is a watermark and why does it matter?" level="medium">A watermark is the engine's estimate of event-time progress: a statement that no events older than time T are expected. Windows over event time close and emit when the watermark passes their end. The watermark delay trades latency for tolerance of late data; idle partitions can hold it back unless an idle timeout is set.</QA>
+
+<QA q="Why is a temporal join better than a plain stream-table join for reprocessing?" level="hard">A plain stream-table join uses whatever table state exists when the stream record is processed, so replaying old events joins them with today's dimension values. A temporal join (`FOR SYSTEM_TIME AS OF event_time`) keeps versioned table state and joins each event with the dimension version valid at its event time, producing the same results on replay.</QA>
+
+<QA q="Your Flink SQL job's memory and checkpoint size keep growing. What do you check?" level="hard">Look for operators with unbounded state: regular joins, non-windowed GROUP BY on high-cardinality keys, deduplication without TTL. Set `table.exec.state.ttl`, replace regular joins with interval or temporal joins, use windowed aggregations, and verify watermarks advance (idle partitions) so windows actually close and state is freed.</QA>
+
+<QA q="When would you not use streaming SQL?" level="medium">When logic is complex or procedural, needs external calls per event, custom state machines or fine-grained error handling, or when the pipeline must be embedded in an application with interactive state queries. Then Kafka Streams, the Flink DataStream API or a plain consumer service fits better.</QA>
+
+</Interview>

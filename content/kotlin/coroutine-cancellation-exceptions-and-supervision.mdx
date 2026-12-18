@@ -1,0 +1,327 @@
+---
+title: "Coroutine Cancellation, Exceptions and Supervision"
+description: "The failure model of Kotlin coroutines in depth: the Job hierarchy and its states, cooperative cancellation with isActive, ensureActive and yield, cleanup with finally and NonCancellable, timeouts, how exceptions propagate in launch vs async, CoroutineExceptionHandler, SupervisorJob and supervisorScope, CancellationException pitfalls, and production patterns for resilient services and Android ViewModels."
+difficulty: advanced
+tags: [kotlin, coroutines, cancellation, exceptions, structured concurrency, supervision]
+---
+
+Starting coroutines is easy. Stopping them correctly, and knowing what happens when one fails, is where most production bugs live: leaked work after a user leaves a screen, a whole service scope dying because one request failed, an exception that vanished without a log line, or a "cancelled" coroutine that keeps hammering the database. This lesson goes deep on the rules so you can reason about them instead of guessing.
+
+It assumes you know the basics from [Coroutines Fundamentals](/kotlin/coroutines-fundamentals).
+
+## The Job hierarchy
+
+Every coroutine has a `Job`. Jobs form a tree: a coroutine launched in a scope becomes a child of that scope's job.
+
+```kotlin
+val parent = CoroutineScope(Job() + Dispatchers.Default)
+val child1 = parent.launch { delay(1_000); println("child 1 done") }
+val child2 = parent.launch {
+    launch { delay(500); println("grandchild done") }    // child of child2
+    println("child 2 body done")
+}
+```
+
+<BoxDiagram width={900} height={260} nodes={[{id:"p",label:"Scope Job",sub:"parent",x:450,y:50,w:180,tone:"violet"},{id:"c1",label:"child 1",x:250,y:140,w:150,tone:"blue"},{id:"c2",label:"child 2",x:650,y:140,w:150,tone:"blue"},{id:"g",label:"grandchild",x:650,y:225,w:150,tone:"cyan"}]} edges={[{from:"p",to:"c1"},{from:"p",to:"c2"},{from:"c2",to:"g"}]} />
+
+The three rules of structured concurrency:
+
+1. A parent completes only after all its children complete.
+2. Cancelling a parent cancels all its children, recursively.
+3. A child failing with an exception (other than `CancellationException`) cancels its parent, which cancels all siblings, and the exception propagates up.
+
+### Job states
+
+| State | isActive | isCompleted | isCancelled |
+|---|---|---|---|
+| New (lazy start) | false | false | false |
+| Active | true | false | false |
+| Completing (waiting for children) | true | false | false |
+| Cancelling | false | false | true |
+| Cancelled | false | true | true |
+| Completed | false | true | false |
+
+## Cancellation is cooperative
+
+Calling `job.cancel()` does not stop a thread. It marks the job as cancelling, and the coroutine stops the next time it reaches a **suspension point** that checks for cancellation. All suspending functions in kotlinx.coroutines (`delay`, `withContext`, `yield`, channel operations, `await`) do.
+
+```kotlin
+val job = scope.launch {
+    var i = 0
+    while (true) {               // never suspends: cannot be cancelled!
+        i++
+        crunch(i)
+    }
+}
+job.cancel()                     // marks it cancelled, but the loop keeps running
+```
+
+Make CPU-bound loops cancellable:
+
+```kotlin
+val job = scope.launch(Dispatchers.Default) {
+    for (chunk in chunks) {
+        ensureActive()           // throws CancellationException if cancelled
+        process(chunk)
+    }
+}
+
+// Alternatives:
+while (isActive) { /* ... */ }   // checks the flag, exits the loop normally
+yield()                          // checks cancellation AND lets other coroutines run on this dispatcher
+```
+
+Blocking calls (JDBC, `Thread.sleep`, blocking file I/O) are not cancellable at all; cancellation waits for them to return. For interruptible blocking code, `runInterruptible(Dispatchers.IO) { ... }` interrupts the thread on cancellation.
+
+## How cancellation works: CancellationException
+
+Cancellation is implemented by throwing `CancellationException` at the suspension point. It unwinds the stack like any exception, running `finally` blocks, and the coroutine machinery treats it as normal completion of a cancelled coroutine, not a failure: it does not cancel the parent and is not reported to exception handlers.
+
+This has a sharp consequence:
+
+```kotlin
+// BUG: swallows cancellation
+scope.launch {
+    while (true) {
+        try {
+            val data = api.poll()      // throws CancellationException when scope is cancelled
+            handle(data)
+        } catch (e: Exception) {       // CancellationException IS an Exception
+            log.warn("poll failed", e) // ... caught here, loop continues forever
+        }
+        delay(5_000)                   // throws again, caught again...
+    }
+}
+```
+
+The coroutine is a zombie: cancelled but still running. Fix it by rethrowing:
+
+```kotlin
+} catch (e: CancellationException) {
+    throw e
+} catch (e: Exception) {
+    log.warn("poll failed", e)
+}
+```
+
+Or catch narrower exception types (`IOException`). The same applies to `runCatching`, which catches everything; see [Exceptions and Error Handling in Kotlin](/kotlin/exceptions-and-error-handling-in-kotlin).
+
+<Callout type="warning" title="Don't throw CancellationException for your own errors">
+Because CancellationException is treated as silent cancellation, throwing it (or a subclass) to signal a business error makes the failure disappear without a trace. `TimeoutCancellationException` from `withTimeout` is a subclass, which is why an uncaught timeout inside a scope can look like a silent cancellation.
+</Callout>
+
+## Cleanup
+
+```kotlin
+val job = scope.launch {
+    val conn = pool.acquire()
+    try {
+        conn.stream().collect { emit(it) }
+    } finally {
+        conn.release()                     // runs on cancellation too
+    }
+}
+```
+
+Inside `finally` of a cancelled coroutine, any suspending call immediately throws `CancellationException` again. If cleanup must suspend (closing a network session, writing a final checkpoint), wrap it:
+
+```kotlin
+} finally {
+    withContext(NonCancellable) {
+        session.close()                    // suspending, allowed to complete
+        checkpointStore.save(progress)
+    }
+}
+```
+
+Use `NonCancellable` only for short cleanup; never pass it to `launch` or `async`, which would detach the coroutine from its parent.
+
+## Timeouts
+
+```kotlin
+val user = withTimeout(2_000) { api.fetchUser(id) }        // throws TimeoutCancellationException
+val maybe = withTimeoutOrNull(2_000) { api.fetchUser(id) }  // returns null on timeout
+```
+
+Prefer `withTimeoutOrNull` when the timeout is an expected outcome; it avoids the silent-cancellation trap above. Resources acquired inside the block but returned out of it can leak if the timeout fires between acquisition and return; acquire inside and release in `finally`.
+
+## Exceptions in launch vs async
+
+`launch` treats an uncaught exception as a failure of the coroutine; it propagates to the parent immediately.
+
+`async` also propagates to its parent immediately when used inside a regular scope (structured concurrency), *and* stores the exception to rethrow from `await()`.
+
+```kotlin
+suspend fun loadDashboard() = coroutineScope {
+    val profile = async { api.profile() }
+    val orders = async { api.orders() }      // throws IOException
+    Dashboard(profile.await(), orders.await())
+}
+// orders fails -> coroutineScope cancels profile -> loadDashboard throws IOException
+```
+
+Wrapping `await()` in try/catch does **not** stop the failure from cancelling the scope:
+
+```kotlin
+coroutineScope {
+    val d = async { error("boom") }
+    try { d.await() } catch (e: Exception) { println("caught") }   // prints "caught"...
+    println("after")   // ...but the scope is already cancelled: coroutineScope still throws "boom"
+}
+```
+
+The child failure cancelled the parent the moment it happened. To isolate failures, you need supervision.
+
+## SupervisorJob and supervisorScope
+
+A supervisor's children fail independently: one child's failure does not cancel the supervisor or its siblings.
+
+```kotlin
+suspend fun loadWidgets(): List<Widget?> = supervisorScope {
+    val weather = async { api.weather() }
+    val news = async { api.news() }          // fails
+    val stocks = async { api.stocks() }
+    listOf(weather, news, stocks).map { d ->
+        try { d.await() } catch (e: CancellationException) { throw e } catch (e: Exception) { null }
+    }
+}   // returns [weather, null, stocks]
+```
+
+| | `coroutineScope` / `Job()` | `supervisorScope` / `SupervisorJob()` |
+|---|---|---|
+| Child failure cancels siblings | yes | no |
+| Child failure propagates to parent | yes | no (child must handle it) |
+| Parent cancellation cancels children | yes | yes |
+| Use for | all-or-nothing work | independent tasks, long-lived scopes |
+
+<Callout type="warning" title="SupervisorJob passed to launch is a classic mistake">
+`scope.launch(SupervisorJob()) { launch { fail() }; launch { work() } }` does not do what it looks like. The `SupervisorJob` becomes the *parent* of the new coroutine, breaking its link to `scope`'s job (so cancelling `scope` no longer cancels it), and the inner children are children of a regular job, so they still cancel each other. Use `supervisorScope { }` inside, or create the scope with `CoroutineScope(SupervisorJob() + ...)`.
+</Callout>
+
+## CoroutineExceptionHandler
+
+Uncaught exceptions in `launch`-ed root coroutines go to a `CoroutineExceptionHandler` if present, otherwise to the thread's uncaught exception handler (which on Android crashes the app).
+
+```kotlin
+val handler = CoroutineExceptionHandler { ctx, e ->
+    log.error("coroutine ${ctx[CoroutineName]} failed", e)
+    metrics.increment("coroutine.failures")
+}
+
+val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Default + handler)
+
+appScope.launch(CoroutineName("cache-refresh")) {
+    refreshCache()     // failure logged by handler; appScope and other jobs keep running
+}
+```
+
+Rules:
+
+- The handler is used only on **root** coroutines or direct children of a supervisor. Installing it on a nested `launch` inside a regular scope has no effect, because the child delegates to its parent.
+- It does not catch exceptions from `async`; those are delivered via `await`.
+- It is a last-resort logger, not a recovery mechanism; by the time it runs, the coroutine is finished.
+
+## Patterns for production
+
+### A long-lived service scope
+
+```kotlin
+class NotificationService(private val sender: Sender) : AutoCloseable {
+    private val scope = CoroutineScope(
+        SupervisorJob() + Dispatchers.IO + CoroutineName("notifications") +
+            CoroutineExceptionHandler { _, e -> log.error("notification job failed", e) }
+    )
+
+    fun sendAsync(n: Notification) {
+        scope.launch {
+            retry(times = 3) { sender.send(n) }
+        }
+    }
+
+    override fun close() {
+        scope.cancel()          // on shutdown: cancel all in-flight work
+    }
+}
+
+suspend fun <T> retry(times: Int, initialDelayMs: Long = 200, block: suspend () -> T): T {
+    var delayMs = initialDelayMs
+    repeat(times - 1) {
+        try { return block() }
+        catch (e: CancellationException) { throw e }
+        catch (e: IOException) { log.warn("attempt failed, retrying in $delayMs ms", e) }
+        delay(delayMs)
+        delayMs *= 2
+    }
+    return block()              // last attempt: let the exception propagate
+}
+```
+
+`SupervisorJob` means one failed notification does not kill the service. The handler makes sure failures are logged. `close()` gives clean shutdown.
+
+### Android ViewModel
+
+`viewModelScope` is already `SupervisorJob() + Dispatchers.Main.immediate`, cancelled in `onCleared()`. Handle errors inside each launch and expose them as state:
+
+```kotlin
+fun load() = viewModelScope.launch {
+    _state.value = UiState.Loading
+    _state.value = try {
+        UiState.Success(repo.items())
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        UiState.Error(e.message ?: "unknown error")
+    }
+}
+```
+
+### Graceful shutdown with a deadline
+
+```kotlin
+suspend fun shutdown(scope: CoroutineScope, job: Job) {
+    val finished = withTimeoutOrNull(10_000) { job.children.forEach { it.join() }; true }
+    if (finished == null) {
+        log.warn("in-flight work did not finish in 10 s, cancelling")
+        job.cancelAndJoin()
+    }
+}
+```
+
+## Decision guide
+
+<Steps>
+1. Work that must all succeed together (fan-out for one response): `coroutineScope`; any failure cancels the rest.
+2. Independent tasks where partial results are fine: `supervisorScope` and handle each child's failure.
+3. Long-lived component scopes: `CoroutineScope(SupervisorJob() + dispatcher + handler)`, cancelled on shutdown.
+4. Expected timeouts: `withTimeoutOrNull`.
+5. Suspending cleanup: `withContext(NonCancellable)` inside `finally`.
+6. Every broad catch: rethrow `CancellationException` first.
+</Steps>
+
+<KeyPoints>
+- Jobs form a tree; parents wait for children, cancellation flows down, failures flow up.
+- Cancellation is cooperative: CPU loops need `ensureActive`, `isActive` or `yield`; blocking calls ignore it.
+- Cancellation is a `CancellationException`; never swallow it in broad catches or `runCatching`.
+- Use `finally` for cleanup and `withContext(NonCancellable)` when cleanup must suspend.
+- In a regular scope, a failing `async` cancels the parent even if you catch at `await`.
+- `supervisorScope` and `SupervisorJob` isolate child failures; don't pass `SupervisorJob()` to `launch`.
+- `CoroutineExceptionHandler` only works on root or supervisor-child launches; it logs, it doesn't recover.
+</KeyPoints>
+
+<Interview>
+<QA q="Why might a cancelled coroutine keep running?" level="medium">
+Cancellation is cooperative. If the coroutine is in a CPU loop without suspension points or checks, or in a blocking call, it cannot observe cancellation. It also keeps running if code catches CancellationException (e.g. catch Exception or runCatching) and continues instead of rethrowing.
+</QA>
+<QA q="What is the difference between coroutineScope and supervisorScope?" level="medium">
+In coroutineScope, a child failure cancels all siblings and the scope, then rethrows. In supervisorScope, children fail independently: a failing child doesn't cancel siblings or the scope, so each child must handle its own exceptions (via await try/catch or a handler).
+</QA>
+<QA q="When is CoroutineExceptionHandler invoked?" level="hard">
+Only for uncaught exceptions in coroutines started with launch that are root coroutines or direct children of a SupervisorJob/supervisorScope. In regular child coroutines the exception propagates to the parent instead, and async exceptions are delivered through await. It's a final logging hook, not a way to resume.
+</QA>
+<QA q="How do you run suspending cleanup code in a cancelled coroutine?" level="medium">
+Wrap it in `withContext(NonCancellable) { ... }` inside the finally block. Without it, any suspending call in a cancelled coroutine immediately throws CancellationException.
+</QA>
+<QA q="Why is launch(SupervisorJob()) usually a bug?" level="hard">
+The passed job becomes the parent of the new coroutine, replacing the scope's job, so the coroutine is no longer cancelled when the scope is cancelled (a leak). And the children launched inside are children of the new coroutine's regular Job, so they still cancel each other on failure. Use supervisorScope inside or create the scope with a SupervisorJob.
+</QA>
+</Interview>

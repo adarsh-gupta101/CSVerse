@@ -1,0 +1,194 @@
+---
+title: "KMS, HSMs and Envelope Encryption"
+description: "How production systems actually hold keys: hardware security modules, cloud KMS (AWS KMS, GCP KMS, Azure Key Vault), Vault transit, envelope encryption with data keys and KEKs, encryption context and AAD, key rotation and crypto-shredding, IAM policy design, and costs and failure modes."
+difficulty: advanced
+tags: [kms, hsm, envelope encryption, key management, vault, aws kms, rotation, encryption at rest]
+---
+
+Writing `AES-256-GCM` in a design doc is the easy part. The question every security reviewer asks next is: **where does the key live?** If the answer is "in an environment variable" or "in the same database as the data", the encryption is mostly decoration. Whoever steals the database steals the key too.
+
+Real systems solve this with a key hierarchy anchored in hardware: **HSMs** at the bottom, a **KMS** in front of them, and **envelope encryption** so that bulk data never has to travel to the HSM. This lesson explains how those pieces fit, with working code and the operational details that matter.
+
+## The core problem
+
+Keys must be:
+
+- **usable** by the right service at high throughput,
+- **unusable** by everyone else, including admins and attackers with a database dump,
+- **auditable** (who used which key, when),
+- **rotatable** without re-encrypting petabytes,
+- **destroyable** on demand.
+
+No file on disk satisfies all five. Hardware does.
+
+## Hardware security modules
+
+An **HSM** is a tamper-resistant device (PCIe card, network appliance, or cloud service) that generates and stores keys and performs crypto operations *inside* its boundary. Private keys are created with a "non-extractable" attribute; the host can ask the HSM to sign or decrypt, but no API returns the raw key bytes.
+
+| Property | Meaning |
+| --- | --- |
+| FIPS 140-3 Level 3 | Physical tamper response (zeroise keys if opened), identity-based auth |
+| Non-exportable keys | Keys never leave in plaintext |
+| PKCS#11 / KMIP | Standard APIs to talk to it |
+| Quorum (M-of-N) admin | No single person can export or change root keys |
+| Throughput | Thousands of RSA signs/sec, far fewer than software AES |
+
+Examples: Thales Luna, Entrust nShield, AWS CloudHSM, Azure Dedicated HSM, YubiHSM for small setups. Certificate authorities, payment networks and code-signing services keep root keys in HSMs.
+
+## Cloud KMS
+
+Managing HSM clusters is hard, so clouds wrap them in a **Key Management Service**: a multi-tenant API backed by HSMs, with IAM, audit logs and automatic rotation.
+
+```bash
+aws kms create-key --description "orders-service KEK" --key-usage ENCRYPT_DECRYPT
+aws kms encrypt --key-id alias/orders --plaintext fileb://secret.bin   # max 4 KB
+aws kms enable-key-rotation --key-id alias/orders
+```
+
+Calls are limited to small payloads (4 KB in AWS) and rate-limited (thousands to tens of thousands per second per account and region). That is deliberate: you are not supposed to send your data to KMS. You send **keys**.
+
+## Envelope encryption
+
+<BoxDiagram width={900} height={280} nodes={[{id:"kms",label:"KMS / HSM",sub:"KEK (never leaves)",x:130,y:140,w:180,tone:"violet"},{id:"dek",label:"Data key (DEK)",sub:"random 256-bit",x:420,y:60,w:200,tone:"amber"},{id:"edek",label:"Encrypted DEK",sub:"wrapped by KEK",x:420,y:220,w:200,tone:"slate"},{id:"data",label:"Ciphertext",sub:"AES-GCM(DEK, data)",x:740,y:60,w:200,tone:"blue"},{id:"store",label:"Stored together",sub:"edek + nonce + ciphertext",x:740,y:220,w:220,tone:"green",shape:"db"}]} edges={[{from:"kms",to:"dek",label:"GenerateDataKey"},{from:"kms",to:"edek"},{from:"dek",to:"data",label:"encrypt locally"},{from:"edek",to:"store"},{from:"data",to:"store"}]} />
+
+<Steps>
+
+1. Ask KMS for a data key: it returns a **plaintext DEK** and the same DEK **encrypted under the KEK**.
+2. Encrypt your data locally with the DEK using AES-GCM.
+3. Store the encrypted DEK next to the ciphertext. Wipe the plaintext DEK from memory.
+4. To decrypt, send the encrypted DEK to KMS, get the plaintext DEK back (if IAM allows), decrypt locally.
+
+</Steps>
+
+Benefits: bulk data never crosses the network to KMS; each object or tenant can have its own DEK, limiting blast radius; rotating the KEK only requires re-wrapping small DEKs, not re-encrypting data; and every decrypt is an auditable, policy-checked KMS call.
+
+### Implementation
+
+```python title="envelope.py"
+import os, json, base64, boto3
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+kms = boto3.client("kms")
+KEY_ID = "alias/orders"
+
+def encrypt(plaintext: bytes, tenant_id: str) -> dict:
+    ctx = {"tenant": tenant_id, "purpose": "order-pii"}
+    resp = kms.generate_data_key(KeyId=KEY_ID, KeySpec="AES_256", EncryptionContext=ctx)
+    dek = resp["Plaintext"]
+    nonce = os.urandom(12)
+    aad = json.dumps(ctx, sort_keys=True).encode()
+    ct = AESGCM(dek).encrypt(nonce, plaintext, aad)
+    del dek  # best effort; Python cannot truly zero memory
+    return {
+        "v": 1,
+        "edek": base64.b64encode(resp["CiphertextBlob"]).decode(),
+        "nonce": base64.b64encode(nonce).decode(),
+        "ct": base64.b64encode(ct).decode(),
+        "ctx": ctx,
+    }
+
+def decrypt(blob: dict) -> bytes:
+    ctx = blob["ctx"]
+    dek = kms.decrypt(CiphertextBlob=base64.b64decode(blob["edek"]),
+                      EncryptionContext=ctx)["Plaintext"]
+    aad = json.dumps(ctx, sort_keys=True).encode()
+    return AESGCM(dek).decrypt(base64.b64decode(blob["nonce"]),
+                               base64.b64decode(blob["ct"]), aad)
+```
+
+Two details make this production grade:
+
+- **Encryption context** is non-secret metadata cryptographically bound to the wrapped DEK. KMS refuses to unwrap it with a different context, and it appears in CloudTrail logs, so you can see *which tenant's* data was decrypted. IAM conditions can require it (`kms:EncryptionContext:tenant`).
+- **AAD** on the local AES-GCM layer binds the ciphertext to its context too, so an attacker who can write to the database cannot swap tenant A's blob into tenant B's row.
+
+Do not write this from scratch if you can avoid it: the **AWS Encryption SDK**, **Google Tink** and **Vault transit** implement envelope formats, key caching and versioning correctly.
+
+## Caching data keys
+
+One KMS call per record will hit rate limits and add 5-20 ms latency. Common patterns:
+
+| Pattern | Trade-off |
+| --- | --- |
+| One DEK per object (S3 style) | Simple, many KMS calls; KMS bucket keys reduce them |
+| DEK per tenant, cached in memory for N minutes or N messages | Fewer calls; larger blast radius if process memory leaks |
+| DEK per file / batch | Good for logs and backups |
+
+The AWS Encryption SDK's caching CMM enforces limits such as "max 5 minutes, max 10,000 messages per DEK". Respect AES-GCM's nonce limit too: with random 96-bit nonces, stay well under 2^32 messages per key.
+
+## Key hierarchies
+
+Large systems stack levels:
+
+```
+HSM root key (offline, quorum)
+ └─ KMS KEK per service / region
+     └─ Tenant key (wrapped by KEK)
+         └─ DEK per object (wrapped by tenant key)
+```
+
+Each level is wrapped by the one above. A customer-managed-key (CMK / BYOK) offering lets a SaaS customer own the tenant key in *their* cloud account; revoking your access makes their data unreadable to you. **HYOK / external key stores** (AWS XKS, Google EKM) go further: the KEK lives in the customer's own HSM outside the cloud.
+
+## Rotation
+
+- **KEK rotation** in cloud KMS creates a new backing key version under the same key id. New wraps use the new version; old ciphertexts carry the version and still unwrap. No data migration needed.
+- **DEK rotation** happens naturally if you generate DEKs per object or per period.
+- **Re-wrapping**: to fully retire an old KEK version, decrypt each edek and re-encrypt it (`ReEncrypt` in AWS does this inside KMS without exposing the DEK).
+- **Compromise rotation** is different: if a DEK may have leaked, you must re-encrypt the *data*. Plan for it.
+
+## Crypto-shredding
+
+Deleting data from backups, replicas and data lakes is nearly impossible. Encrypting each user's data under a per-user key and destroying that key renders all copies unreadable at once. This is a standard technique for GDPR erasure. Cloud KMS enforces a 7-30 day deletion waiting period to prevent accidental loss; schedule it, alert on it, and test restoring before the window closes.
+
+## Access policy design
+
+Keys are only as strong as who can call `Decrypt`:
+
+- Separate **key administrators** (can rotate, change policy, cannot decrypt) from **key users** (can encrypt/decrypt, cannot change policy).
+- Grant `kms:Decrypt` to workload identities (IAM roles for pods, service accounts), never to humans by default.
+- Require encryption context conditions per tenant or purpose.
+- Use separate keys per environment and per data classification.
+- Alert on unusual decrypt volume or decrypts from unexpected principals.
+
+## Vault transit and secrets managers
+
+HashiCorp Vault's **transit** engine is "encryption as a service": apps send plaintext, Vault returns `vault:v3:...` ciphertext, and keys never leave Vault. It also offers `datakey` for envelope encryption and `rewrap` for rotation. Secrets managers (AWS Secrets Manager, GCP Secret Manager) are different: they *store* secrets like database passwords, encrypted under KMS, and hand them to authorised workloads. Use KMS for keys and crypto, secrets managers for credentials. See [key derivation and key management](/cryptography/key-derivation-and-key-management).
+
+## Failure modes
+
+| Risk | Mitigation |
+| --- | --- |
+| KMS outage or throttling | Cache DEKs, multi-region keys, backoff + retry, capacity requests |
+| Accidental key deletion | Waiting period, deletion alarms, policy forbidding `ScheduleKeyDeletion` |
+| Region loss | Multi-region replica keys; backups encrypted with a key available in the DR region |
+| Ciphertext without key id | Always store key id/version and format version in the envelope |
+| Plaintext DEK in logs or core dumps | Disable core dumps, scrub logs, short-lived processes |
+
+<Callout type="interview" title="A crisp answer">
+"We encrypt each record with a random AES-256-GCM data key, wrap that data key with a KMS key that never leaves an HSM, and store the wrapped key next to the ciphertext. Decrypts are IAM-checked, logged and bound to an encryption context, and rotation only re-wraps the small keys."
+</Callout>
+
+<KeyPoints>
+- HSMs keep keys inside tamper-resistant hardware; cloud KMS exposes HSM-backed keys through IAM-controlled, audited APIs.
+- Envelope encryption: encrypt data locally with a random DEK, wrap the DEK with a KMS key, store the wrapped DEK beside the ciphertext.
+- Bind context (tenant, purpose) via KMS encryption context and AES-GCM AAD to prevent ciphertext swapping and improve audit logs.
+- KEK rotation is cheap because only DEKs are re-wrapped; crypto-shredding deletes data everywhere by destroying its key.
+- Separate key admins from key users, cache DEKs within limits, and plan for KMS throttling, region loss and deletion mistakes.
+</KeyPoints>
+
+<Interview>
+<QA q="What is envelope encryption and why use it?" level="easy">
+Data is encrypted with a data key, and the data key is encrypted with a master key held in a KMS or HSM. It avoids sending bulk data to the KMS, limits blast radius per data key, and makes master key rotation cheap.
+</QA>
+<QA q="What is the difference between an HSM and a KMS?" level="medium">
+An HSM is the hardware boundary that stores keys and performs operations. A KMS is a managed service, usually backed by HSMs, that adds multi-tenant APIs, IAM policies, audit logging, rotation and integration with other cloud services.
+</QA>
+<QA q="What is encryption context in AWS KMS?" level="medium">
+Non-secret key-value pairs used as additional authenticated data when wrapping a key. Decryption must supply the same context, it appears in audit logs, and IAM policies can require specific values, which prevents misuse of a wrapped key for another tenant or purpose.
+</QA>
+<QA q="How do you implement right-to-erasure for data spread across backups?" level="hard">
+Crypto-shredding: encrypt each user's data under a per-user key wrapped by KMS; to erase, delete the user key. All copies in backups, replicas and analytics stores become unreadable without touching them.
+</QA>
+<QA q="A data key may have leaked. What do you do?" level="hard">
+Rotating the KEK does not help because the attacker has the plaintext DEK. Identify the data encrypted under that DEK from the envelope metadata, re-encrypt it with new DEKs, revoke access paths that leaked it, and review audit logs for decrypts around the incident.
+</QA>
+</Interview>

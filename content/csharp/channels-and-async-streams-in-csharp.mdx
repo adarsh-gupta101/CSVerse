@@ -1,0 +1,293 @@
+---
+title: "Channels, Async Streams and Pipelines in C#"
+description: "Asynchronous data flow in .NET: IAsyncEnumerable and await foreach, yield in async iterators, cancellation with EnumeratorCancellation, System.Threading.Channels with bounded capacity and backpressure, single and multiple producers and consumers, building multi-stage pipelines, fan-out and fan-in, graceful completion and error propagation, System.IO.Pipelines, and streaming results from ASP.NET Core."
+difficulty: advanced
+tags: [csharp, channels, iasyncenumerable, async streams, pipelines, backpressure]
+---
+
+A `Task<T>` delivers one value, once. Lots of real problems are streams: rows coming out of a database, messages off a queue, lines of a 20 GB log, events from a WebSocket. .NET offers two complementary tools: **async streams** (`IAsyncEnumerable<T>`) to *pull* a sequence asynchronously, and **channels** (`System.Threading.Channels`) to *hand off* items between concurrently running producers and consumers with backpressure. Together they let you build pipelines that use bounded memory no matter how much data flows through.
+
+This lesson assumes you're comfortable with [async/await and Tasks](/csharp/async-await-and-tasks).
+
+## Async streams: IAsyncEnumerable
+
+An async iterator combines `async` with `yield return`:
+
+```csharp
+public static async IAsyncEnumerable<Order> ReadOrdersAsync(
+    string path, [EnumeratorCancellation] CancellationToken ct = default)
+{
+    using var reader = new StreamReader(path);
+    string? line;
+    while ((line = await reader.ReadLineAsync(ct)) is not null)
+    {
+        if (string.IsNullOrWhiteSpace(line)) continue;
+        yield return Order.Parse(line);          // produced lazily, one at a time
+    }
+}
+
+await foreach (var order in ReadOrdersAsync("orders.csv", ct))
+{
+    await ProcessAsync(order, ct);
+}
+```
+
+Like ordinary iterators, nothing happens until enumeration starts, and the producer runs only as fast as the consumer pulls. Memory stays flat even for a file of millions of lines.
+
+### Cancellation
+
+`[EnumeratorCancellation]` lets callers supply a token either as an argument or via `WithCancellation`; the compiler combines them:
+
+```csharp
+await foreach (var o in ReadOrdersAsync("orders.csv").WithCancellation(ct)) { }
+```
+
+### Where you'll meet async streams
+
+- **EF Core**: `context.Orders.AsAsyncEnumerable()` streams rows instead of buffering them all (see [Entity Framework Core](/csharp/entity-framework-core)).
+- **gRPC** server and client streaming (see [gRPC and SignalR](/csharp/grpc-and-signalr-in-dotnet)).
+- **ASP.NET Core**: returning `IAsyncEnumerable<T>` from an endpoint streams a JSON array as items are produced.
+- **Azure SDK** paging: `await foreach (var blob in container.GetBlobsAsync())`.
+- **LLM APIs**: streaming tokens as they are generated.
+
+### LINQ for async streams
+
+Since .NET 10, `System.Linq.AsyncEnumerable` ships in the box (earlier, the `System.Linq.Async` package):
+
+```csharp
+var bigEuOrders = ReadOrdersAsync(path)
+    .Where(o => o.Region == "eu")
+    .Where(o => o.Total > 500m)
+    .Take(100);
+
+List<Order> list = await bigEuOrders.ToListAsync(ct);
+```
+
+## The limitation of pull: producers and consumers at different speeds
+
+With `await foreach`, producer and consumer run in lockstep: while you process an item, nothing is being read. If reading takes 5 ms and processing 5 ms, you take 10 ms per item, even though both could overlap. And if you want four consumers working in parallel, a single enumerator can't be shared safely. That's what channels are for.
+
+## Channels
+
+A `Channel<T>` is a thread-safe, async-aware queue with a **writer** end and a **reader** end.
+
+```csharp
+using System.Threading.Channels;
+
+var channel = Channel.CreateBounded<Order>(new BoundedChannelOptions(capacity: 100)
+{
+    FullMode = BoundedChannelFullMode.Wait,   // backpressure: WriteAsync waits when full
+    SingleWriter = true,
+    SingleReader = false,
+});
+
+// Producer
+var producer = Task.Run(async () =>
+{
+    try
+    {
+        await foreach (var order in ReadOrdersAsync(path, ct))
+            await channel.Writer.WriteAsync(order, ct);
+        channel.Writer.Complete();                // no more items
+    }
+    catch (Exception ex)
+    {
+        channel.Writer.Complete(ex);              // propagate failure to readers
+    }
+});
+
+// Four concurrent consumers
+var consumers = Enumerable.Range(0, 4).Select(_ => Task.Run(async () =>
+{
+    await foreach (var order in channel.Reader.ReadAllAsync(ct))
+        await ProcessAsync(order, ct);
+})).ToArray();
+
+await Task.WhenAll(consumers.Append(producer));
+```
+
+### Bounded vs unbounded
+
+| Option | Behavior when consumers are slow | Use |
+|---|---|---|
+| `CreateUnbounded` | Queue grows without limit | Only when producers are naturally limited |
+| Bounded, `Wait` | Producer awaits: **backpressure** | Default choice for pipelines |
+| Bounded, `DropOldest` / `DropNewest` | Discards items | Telemetry, latest-value-wins UI updates |
+| Bounded, `DropWrite` | Rejects the new item | Load shedding |
+
+<Callout type="warning" title="Unbounded channels hide problems">
+An unbounded channel turns a slow consumer into an out-of-memory crash hours later. Bound it, and decide explicitly what happens when it fills: wait, drop, or reject.
+</Callout>
+
+### Reading APIs
+
+```csharp
+// Idiomatic: completes when the writer calls Complete()
+await foreach (var item in reader.ReadAllAsync(ct)) { }
+
+// Lower level, allows batching without per-item awaits
+while (await reader.WaitToReadAsync(ct))
+{
+    var batch = new List<Order>(64);
+    while (batch.Count < 64 && reader.TryRead(out var item)) batch.Add(item);
+    await SaveBatchAsync(batch, ct);
+}
+```
+
+The `WaitToReadAsync`/`TryRead` loop is how you implement **micro-batching**: drain whatever is available, up to a limit, and write it in one database round trip.
+
+## Building a multi-stage pipeline
+
+Each stage reads from one channel and writes to the next. Stages run concurrently, each with its own parallelism.
+
+<BoxDiagram width={900} height={200} nodes={[
+{id:"src",label:"Read lines",sub:"1 task",x:100,y:100,w:140,tone:"blue"},
+{id:"c1",label:"channel (100)",x:260,y:100,w:120,tone:"slate"},
+{id:"parse",label:"Parse + enrich",sub:"4 tasks",x:430,y:100,w:150,tone:"green"},
+{id:"c2",label:"channel (100)",x:600,y:100,w:120,tone:"slate"},
+{id:"sink",label:"Batch insert",sub:"2 tasks",x:780,y:100,w:150,tone:"amber"}
+]} edges={[{from:"src",to:"c1"},{from:"c1",to:"parse"},{from:"parse",to:"c2"},{from:"c2",to:"sink"}]} />
+
+```csharp title="Pipeline.cs"
+public static class Pipeline
+{
+    public static ChannelReader<TOut> Stage<TIn, TOut>(
+        ChannelReader<TIn> input, int workers, int capacity,
+        Func<TIn, CancellationToken, ValueTask<TOut>> transform, CancellationToken ct)
+    {
+        var output = Channel.CreateBounded<TOut>(capacity);
+
+        var tasks = Enumerable.Range(0, workers).Select(_ => Task.Run(async () =>
+        {
+            await foreach (var item in input.ReadAllAsync(ct))
+                await output.Writer.WriteAsync(await transform(item, ct), ct);
+        }, ct)).ToArray();
+
+        // Complete the output once all workers finish (propagating the first error).
+        _ = Task.WhenAll(tasks).ContinueWith(
+            t => output.Writer.TryComplete(t.Exception?.GetBaseException()),
+            CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+
+        return output.Reader;
+    }
+
+    public static ChannelReader<T> Source<T>(IAsyncEnumerable<T> items, int capacity, CancellationToken ct)
+    {
+        var ch = Channel.CreateBounded<T>(capacity);
+        _ = Task.Run(async () =>
+        {
+            try { await foreach (var i in items.WithCancellation(ct)) await ch.Writer.WriteAsync(i, ct); ch.Writer.Complete(); }
+            catch (Exception ex) { ch.Writer.Complete(ex); }
+        }, ct);
+        return ch.Reader;
+    }
+}
+
+// Wiring
+var lines    = Pipeline.Source(File.ReadLinesAsync("events.log", ct), 1_000, ct);
+var parsed   = Pipeline.Stage(lines, workers: 4, capacity: 500, (l, _) => ValueTask.FromResult(Event.Parse(l)), ct);
+var enriched = Pipeline.Stage(parsed, workers: 8, capacity: 500, async (e, t) => e with { Geo = await geo.LookupAsync(e.Ip, t) }, ct);
+
+await foreach (var batch in enriched.ReadAllAsync(ct).Chunk(200))
+    await db.BulkInsertAsync(batch, ct);
+```
+
+Note that parallel workers do not preserve order. If order matters, keep one worker per stage, or attach a sequence number and reorder at the sink.
+
+### Error handling and shutdown
+
+- A stage that fails calls `Writer.Complete(ex)`; downstream `ReadAllAsync` then throws that exception after draining buffered items, so the failure flows to the end of the pipeline.
+- Use **one** `CancellationTokenSource` linked to all stages. Cancel it when any stage fails to stop the others quickly.
+- For graceful shutdown (e.g. in a [background service](/csharp/background-services-and-worker-processes)), stop the source, call `Complete()`, and let consumers drain what remains before the host's shutdown timeout.
+
+## Channels vs alternatives
+
+| Tool | Strengths | Weaknesses |
+|---|---|---|
+| `Channel<T>` | Fast, async, bounded, minimal | You compose stages yourself |
+| `BlockingCollection<T>` | Simple synchronous API | Blocks threads; avoid in async code |
+| TPL Dataflow (`ActionBlock`, `TransformBlock`) | Rich blocks, linking, built-in parallelism | Heavier, older API, more configuration |
+| Rx (`IObservable<T>`) | Push-based, time operators (throttle, buffer by time) | Steep learning curve, no natural backpressure |
+| Message broker (Kafka, RabbitMQ) | Durable, cross-process | Network, ops overhead (see [messaging](/messaging/messaging-fundamentals)) |
+
+Channels are in-memory: items in flight are lost if the process dies. For durability, persist to a broker or database before acknowledging.
+
+## System.IO.Pipelines
+
+For high-performance **byte** streams (parsing network protocols), `System.IO.Pipelines` is the byte-oriented cousin of channels, used inside Kestrel. A `PipeReader` returns `ReadOnlySequence<byte>` buffers from pooled memory and you tell it how much you consumed, which removes the buffer management that makes `Stream`-based parsers tricky.
+
+```csharp
+static async Task ReadLinesAsync(PipeReader reader, Func<ReadOnlySequence<byte>, ValueTask> onLine, CancellationToken ct)
+{
+    while (true)
+    {
+        ReadResult result = await reader.ReadAsync(ct);
+        var buffer = result.Buffer;
+
+        while (TryReadLine(ref buffer, out var line))
+            await onLine(line);
+
+        reader.AdvanceTo(buffer.Start, buffer.End);   // consumed up to Start, examined to End
+        if (result.IsCompleted) break;
+    }
+    await reader.CompleteAsync();
+
+    static bool TryReadLine(ref ReadOnlySequence<byte> buf, out ReadOnlySequence<byte> line)
+    {
+        var pos = buf.PositionOf((byte)'\n');
+        if (pos is null) { line = default; return false; }
+        line = buf.Slice(0, pos.Value);
+        buf = buf.Slice(buf.GetPosition(1, pos.Value));
+        return true;
+    }
+}
+```
+
+## Streaming from ASP.NET Core
+
+```csharp
+app.MapGet("/orders/stream", (OrderDb db, CancellationToken ct) =>
+    db.Orders.Where(o => o.Status == "open").AsAsyncEnumerable());   // JSON array written incrementally
+
+app.MapGet("/events", async (HttpContext ctx, ChannelReader<Notification> feed, CancellationToken ct) =>
+{
+    ctx.Response.Headers.ContentType = "text/event-stream";
+    await foreach (var n in feed.ReadAllAsync(ct))
+    {
+        await ctx.Response.WriteAsync($"data: {JsonSerializer.Serialize(n)}\n\n", ct);
+        await ctx.Response.Body.FlushAsync(ct);
+    }
+});
+```
+
+.NET 10 also adds `TypedResults.ServerSentEvents(...)` that accepts an `IAsyncEnumerable` directly. Note that a single channel reader delivers each item to **one** consumer; to broadcast to many clients, give each subscriber its own channel.
+
+<KeyPoints>
+
+- `IAsyncEnumerable<T>` with `await foreach` streams data lazily with bounded memory; add `[EnumeratorCancellation]`.
+- Pull-based iteration runs producer and consumer in lockstep; channels decouple them.
+- Always prefer bounded channels with an explicit full mode; `Wait` gives backpressure.
+- Complete the writer (with an exception on failure) so readers finish and errors propagate.
+- Compose pipelines from stages with their own parallelism; parallel stages don't preserve order.
+- `WaitToReadAsync` plus `TryRead` enables micro-batching; `System.IO.Pipelines` is the byte-level equivalent.
+- Channels are in-memory and non-durable; use a broker when items must survive crashes.
+
+</KeyPoints>
+
+<Interview>
+<QA q="What is the difference between IAsyncEnumerable and Task of List?" level="easy">
+Task of List produces all items at once after everything is loaded, so memory grows with the result and the consumer waits for the last item. IAsyncEnumerable yields items as they become available, so processing starts immediately and memory stays bounded.
+</QA>
+<QA q="What is backpressure and how do channels provide it?" level="medium">
+Backpressure means slowing producers down when consumers can't keep up, instead of buffering without limit. A bounded channel with FullMode Wait makes WriteAsync wait asynchronously when the buffer is full, so the producer naturally runs at the consumer's pace.
+</QA>
+<QA q="How do errors propagate through a channel-based pipeline?" level="hard">
+A failing stage calls Writer.Complete with the exception. Readers downstream drain remaining items, then ReadAllAsync or Completion throws that exception, which the next stage catches and forwards by completing its own writer with it. A shared cancellation token is cancelled so other stages stop promptly.
+</QA>
+<QA q="Why prefer channels to BlockingCollection in modern code?" level="medium">
+BlockingCollection blocks threads while waiting, which wastes thread-pool threads and can cause starvation in async servers. Channels expose async waits (WriteAsync, ReadAllAsync), are faster and allocate less, and support single-reader/writer optimizations.
+</QA>
+<QA q="How would you broadcast events to many SSE clients using channels?" level="hard">
+A channel delivers each item to only one reader, so keep a registry of per-subscriber bounded channels. A publisher loop reads the source and writes each event to every subscriber's channel, dropping or disconnecting slow subscribers (DropOldest or TryWrite failure) so one slow client can't stall the rest. Remove a subscriber's channel when its request is aborted.
+</QA>
+</Interview>

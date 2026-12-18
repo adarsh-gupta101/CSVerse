@@ -1,0 +1,292 @@
+---
+title: "Deploying to Azure with GitHub Actions and Azure Pipelines"
+description: "CI/CD for Azure end to end: OIDC workload identity federation instead of secrets, GitHub Actions workflows for App Service, Container Apps, Functions and Bicep, environments and approvals, Azure Pipelines YAML with stages and service connections, deployment slots and blue-green, revisions and canary on Container Apps, database migrations, what-if gates, rollback and pipeline security."
+difficulty: intermediate
+tags: [azure, ci/cd, github actions, azure pipelines, oidc, deployment]
+---
+
+Deploying by right-clicking "Publish" in an IDE works exactly once. Real teams need every change built, tested and deployed the same way, with approvals for production, a clear audit trail and a fast rollback. This lesson shows how to build that for Azure with both **GitHub Actions** and **Azure Pipelines**, starting with the most important piece: authenticating without secrets.
+
+General CI/CD concepts live in [GitHub Actions](/cicd-tools/github-actions); infrastructure deployment builds on [Bicep](/azure/bicep-and-infrastructure-as-code).
+
+## Step one: authenticate with OIDC, not secrets
+
+The old way was a service principal secret stored in a CI variable: long-lived, easily leaked, painful to rotate. **Workload identity federation** replaces it. The CI system issues a short-lived signed token describing the job (repository, branch, environment); Entra ID trusts that issuer and exchanges the token for an Azure access token.
+
+```bash
+# 1. An identity for the pipeline (user-assigned managed identity or app registration)
+az identity create -g rg-cicd -n id-gh-orders
+CLIENT_ID=$(az identity show -g rg-cicd -n id-gh-orders --query clientId -o tsv)
+PRINCIPAL_ID=$(az identity show -g rg-cicd -n id-gh-orders --query principalId -o tsv)
+
+# 2. Trust GitHub for one repo and one environment
+az identity federated-credential create -g rg-cicd --identity-name id-gh-orders -n gh-prod \
+  --issuer https://token.actions.githubusercontent.com \
+  --subject repo:contoso/orders:environment:production \
+  --audiences api://AzureADTokenExchange
+
+# 3. Least-privilege RBAC on the target scope only
+az role assignment create --assignee-object-id $PRINCIPAL_ID --assignee-principal-type ServicePrincipal \
+  --role Contributor --scope /subscriptions/<sub>/resourceGroups/rg-orders-prod
+```
+
+The **subject** is the security boundary: scoping it to `environment:production` means only jobs running in the protected GitHub environment can obtain production credentials. Create separate identities per environment.
+
+## GitHub Actions: a complete container app pipeline
+
+```yaml title=".github/workflows/deploy.yml"
+name: build-and-deploy
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  id-token: write      # required for OIDC
+  contents: read
+
+env:
+  REGISTRY: acrcontoso.azurecr.io
+  IMAGE: orders-api
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - run: npm ci && npm test
+      - id: meta
+        run: echo "tag=${GITHUB_SHA::12}" >> "$GITHUB_OUTPUT"
+      - if: github.event_name == 'push'
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID_BUILD }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - if: github.event_name == 'push'
+        run: |
+          az acr login -n acrcontoso
+          docker build -t $REGISTRY/$IMAGE:${{ steps.meta.outputs.tag }} .
+          docker push $REGISTRY/$IMAGE:${{ steps.meta.outputs.tag }}
+
+  deploy-staging:
+    if: github.event_name == 'push'
+    needs: build
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - uses: azure/container-apps-deploy-action@v2
+        with:
+          resourceGroup: rg-orders-staging
+          containerAppName: ca-orders-staging
+          imageToDeploy: ${{ env.REGISTRY }}/${{ env.IMAGE }}:${{ needs.build.outputs.tag }}
+      - run: ./scripts/smoke-test.sh https://orders-staging.contoso.com
+
+  deploy-production:
+    needs: [build, deploy-staging]
+    runs-on: ubuntu-latest
+    environment: production         # required reviewers + branch restriction configured in GitHub
+    steps:
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - uses: azure/container-apps-deploy-action@v2
+        with:
+          resourceGroup: rg-orders-prod
+          containerAppName: ca-orders-prod
+          imageToDeploy: ${{ env.REGISTRY }}/${{ env.IMAGE }}:${{ needs.build.outputs.tag }}
+```
+
+Key ideas: **build once, deploy the same artifact everywhere** (the image tag flows between jobs); environment-scoped variables (`AZURE_CLIENT_ID` differs per environment); production gated by **environment protection rules** (required reviewers, wait timers, branch restrictions).
+
+### Other targets
+
+```yaml
+# App Service (zip deploy to a staging slot)
+- uses: azure/webapps-deploy@v3
+  with: { app-name: app-shop-prod, slot-name: staging, package: ./publish }
+
+# Azure Functions
+- uses: Azure/functions-action@v1
+  with: { app-name: func-orders-prod, package: ./dist }
+
+# Bicep with what-if on PRs and deploy on main
+- uses: azure/bicep-deploy@v2
+  with:
+    type: deployment
+    operation: ${{ github.event_name == 'pull_request' && 'whatIf' || 'create' }}
+    scope: resourceGroup
+    subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+    resource-group-name: rg-orders-prod
+    template-file: infra/main.bicep
+    parameters-file: infra/prod.bicepparam
+```
+
+Posting the `what-if` output as a pull request comment lets reviewers see exactly which resources will change before merging.
+
+## Azure Pipelines
+
+Azure DevOps Pipelines uses YAML with **stages, jobs and steps**, and **service connections** for Azure access (create them with workload identity federation; it is the default now).
+
+```yaml title="azure-pipelines.yml"
+trigger:
+  branches: { include: [main] }
+
+variables:
+  imageTag: $(Build.SourceVersion)
+
+stages:
+- stage: Build
+  jobs:
+  - job: build
+    pool: { vmImage: ubuntu-latest }
+    steps:
+    - script: dotnet test --configuration Release
+    - task: AzureCLI@2
+      inputs:
+        azureSubscription: sc-acr-push          # service connection (federated)
+        scriptType: bash
+        scriptLocation: inlineScript
+        inlineScript: az acr build -r acrcontoso -t orders-api:$(imageTag) .
+
+- stage: Staging
+  dependsOn: Build
+  jobs:
+  - deployment: deploy
+    environment: orders-staging
+    pool: { vmImage: ubuntu-latest }
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - task: AzureContainerApps@1
+            inputs:
+              azureSubscription: sc-orders-staging
+              containerAppName: ca-orders-staging
+              resourceGroup: rg-orders-staging
+              imageToDeploy: acrcontoso.azurecr.io/orders-api:$(imageTag)
+
+- stage: Production
+  dependsOn: Staging
+  jobs:
+  - deployment: deploy
+    environment: orders-production    # approvals and checks configured on the environment
+    pool: { vmImage: ubuntu-latest }
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - task: AzureContainerApps@1
+            inputs:
+              azureSubscription: sc-orders-prod
+              containerAppName: ca-orders-prod
+              resourceGroup: rg-orders-prod
+              imageToDeploy: acrcontoso.azurecr.io/orders-api:$(imageTag)
+```
+
+Environments in Azure DevOps support **approvals and checks**: manual approval, business hours, Azure Monitor alert gates (no active alerts), required template usage, and exclusive locks. Templates (`extends`) let a platform team enforce security steps across all pipelines.
+
+| | GitHub Actions | Azure Pipelines |
+|---|---|---|
+| Azure auth | OIDC via `azure/login` | Service connections (federated) |
+| Gates | Environment protection rules | Environment approvals and checks |
+| Reuse | Reusable workflows, composite actions | Templates with `extends` |
+| Self-hosted runners | Runners, ARC on AKS | Agent pools, Managed DevOps Pools |
+| Best fit | Code on GitHub | Azure DevOps estates, complex gates |
+
+## Zero-downtime deployment strategies
+
+### App Service deployment slots
+
+Deploy to a `staging` slot, warm it up, run smoke tests, then **swap**. The swap redirects traffic with warm instances; swapping back is your instant rollback. Mark environment-specific settings as **slot settings** so they stay with the slot.
+
+```bash
+az webapp deployment slot swap -g rg-shop -n app-shop-prod --slot staging --target-slot production
+```
+
+### Container Apps revisions
+
+In multiple-revision mode, deploy a new revision with 0 percent traffic, test it via its revision URL, then shift traffic gradually:
+
+```bash
+az containerapp revision set-mode -g rg-orders-prod -n ca-orders-prod --mode multiple
+az containerapp ingress traffic set -g rg-orders-prod -n ca-orders-prod \
+  --revision-weight ca-orders-prod--v42=90 ca-orders-prod--v43=10
+```
+
+Automate the canary: shift 10 percent, watch error rate and latency in [Azure Monitor](/azure/azure-monitor-log-analytics-and-kql) for 10 minutes, then promote or roll back.
+
+### AKS
+
+Rolling updates by default; blue-green or canary with a service mesh, Gateway API weights or Argo Rollouts. GitOps with **Flux** (built into AKS as an extension) or Argo CD makes the cluster pull desired state from Git.
+
+## Database migrations
+
+Schema changes are the riskiest part of deployments:
+
+- Run migrations as a **separate pipeline step or job** before deploying the new app version (EF Core bundles, Flyway, Liquibase, Prisma migrate), with a dedicated identity that has DDL rights the app does not.
+- Use **expand-and-contract**: add new columns or tables first (backward compatible), deploy code that writes both, backfill, then remove old structures in a later release. This makes rollback of app code safe.
+- Never auto-run destructive migrations on app startup in production.
+
+## Rollback
+
+| Target | Rollback |
+|---|---|
+| App Service | Swap slots back |
+| Container Apps | Shift traffic to the previous revision |
+| AKS | `kubectl rollout undo` or revert the GitOps commit |
+| Bicep | Redeploy the previous commit's templates |
+| Database | Forward-fix; design migrations to be backward compatible |
+
+Rehearse rollback; a rollback path that has never been used tends not to work.
+
+## Pipeline security checklist
+
+- OIDC federation everywhere; no client secrets or publish profiles.
+- Separate identities per environment, scoped to resource groups, with least-privilege roles.
+- Protect production environments with reviewers and branch restrictions; require PR reviews on `main`.
+- Pin third-party actions to commit SHAs; restrict which actions are allowed.
+- `permissions:` least privilege for `GITHUB_TOKEN`.
+- Scan code, dependencies and images in CI; fail on critical findings.
+- Do not let pull requests from forks access secrets or deployment environments.
+
+See also [Git security and signing](/git/git-security-signing-and-secrets).
+
+<KeyPoints>
+- Use workload identity federation so pipelines get short-lived Azure tokens; scope trust to repo and environment.
+- Build once and promote the same artifact through staging to production.
+- Gate production with environment protection rules or Azure DevOps approvals and checks.
+- Run Bicep what-if on pull requests and deploy on merge.
+- Use slots, Container Apps revisions or progressive delivery for zero-downtime releases with fast rollback.
+- Handle databases with separate migration steps and expand-and-contract changes.
+</KeyPoints>
+
+<Interview>
+<QA q="How does OIDC authentication from GitHub Actions to Azure work?" level="medium">
+The job requests an OIDC token from GitHub's issuer containing claims like repository and environment. An Entra app or managed identity has a federated credential trusting that issuer and subject. azure/login exchanges the GitHub token with Entra for an Azure access token, so no long-lived secret is stored anywhere.
+</QA>
+<QA q="Why build once and deploy many times?" level="easy">
+Rebuilding per environment can produce different artifacts due to changed dependencies or base images, so what you tested is not what you ship. Building one immutable artifact, such as an image tagged with the commit SHA, and promoting it guarantees consistency and simplifies rollback.
+</QA>
+<QA q="How do App Service deployment slots enable zero downtime?" level="medium">
+You deploy to a staging slot, which warms up with production-like settings, validate it, then swap. The platform warms instances and switches routing so users never hit a cold or half-deployed app. Swapping back is an instant rollback, and slot-specific settings stay with each slot.
+</QA>
+<QA q="How would you deploy a breaking database schema change safely?" level="hard">
+Use expand and contract: first deploy an additive migration that old code tolerates, then deploy code that writes to both old and new structures, backfill data, switch reads to the new structure, and in a later release remove the old columns. Each step is backward compatible, so the app can roll back at any point.
+</QA>
+<QA q="What would you do to harden a GitHub Actions deployment pipeline?" level="hard">
+Use OIDC with per-environment identities scoped to resource groups, protect production environments with required reviewers and branch rules, set minimal workflow permissions, pin actions to SHAs, prevent forked PRs from accessing secrets, require reviewed PRs and signed commits on main, and scan dependencies and images before deployment.
+</QA>
+</Interview>

@@ -1,0 +1,309 @@
+---
+title: "Logging, Metrics and Tracing with OpenTelemetry in .NET"
+description: "Observability for .NET services: ILogger and structured logging, log levels, scopes and filtering, source-generated LoggerMessage for performance, Serilog, the three signals, System.Diagnostics Activity for distributed tracing, Meter and instruments for metrics, OpenTelemetry SDK setup and OTLP export, correlation between logs and traces, health checks, .NET Aspire dashboard, sampling, cardinality and cost control."
+difficulty: intermediate
+tags: [csharp, logging, opentelemetry, tracing, metrics, observability, serilog]
+---
+
+When a request fails at 3 a.m. in a system of twenty services, you can't attach a debugger. You can only look at what your code *emitted*: logs, metrics and traces. **Observability** is the property of a system that lets you answer new questions about its behavior from that telemetry without shipping new code. .NET has first-class, vendor-neutral support for all three signals, built on `Microsoft.Extensions.Logging` and `System.Diagnostics`, and exported through **OpenTelemetry**.
+
+## The three signals
+
+| Signal | Answers | .NET API | Example |
+|---|---|---|---|
+| Logs | What happened, in detail? | `ILogger` | "Payment declined for order 81, code 51" |
+| Metrics | How much, how often, how fast? (aggregates) | `Meter`, `Counter`, `Histogram` | p99 checkout latency, orders/min |
+| Traces | Where did the time go across services? | `ActivitySource`, `Activity` | Checkout span → payment span → DB span |
+
+Metrics tell you *something* is wrong (alert), traces tell you *where*, logs tell you *why*. Correlating them by trace ID is what makes the combination powerful.
+
+## Logging with ILogger
+
+```csharp
+public sealed class CheckoutService(ILogger<CheckoutService> log, IPayments payments)
+{
+    public async Task<Order> CheckoutAsync(Cart cart, CancellationToken ct)
+    {
+        log.LogInformation("Checkout started for cart {CartId} with {ItemCount} items", cart.Id, cart.Items.Count);
+        try
+        {
+            var result = await payments.ChargeAsync(cart.Total, ct);
+            log.LogInformation("Charged {Amount} {Currency} for cart {CartId}", cart.Total, "EUR", cart.Id);
+            return Order.From(cart, result);
+        }
+        catch (PaymentDeclinedException ex)
+        {
+            log.LogWarning(ex, "Payment declined for cart {CartId}, reason {Reason}", cart.Id, ex.Reason);
+            throw;
+        }
+    }
+}
+```
+
+### Structured logging
+
+The message template `"Checkout started for cart {CartId}"` is not string interpolation. The provider stores `CartId` as a **separate, queryable field**, so you can search `CartId = "c-81"` or count warnings by `Reason` in your log backend. With `$"..."` interpolation you lose the fields and pay the formatting cost even when the level is disabled.
+
+```csharp
+log.LogInformation($"Order {id} shipped");      // BAD: one opaque string, always formatted
+log.LogInformation("Order {OrderId} shipped", id);   // GOOD: structured, lazy
+```
+
+Name placeholders consistently across the codebase (`OrderId`, not `orderId`/`Id`/`order`) so queries work everywhere.
+
+### Levels
+
+| Level | Use | Production default |
+|---|---|---|
+| `Trace` | Very detailed, may contain sensitive data | Off |
+| `Debug` | Developer diagnostics | Off |
+| `Information` | Normal significant events (request handled, job finished) | On |
+| `Warning` | Unexpected but handled (retry, declined payment) | On |
+| `Error` | Failure of the current operation | On, often alerted |
+| `Critical` | App-wide failure (can't reach DB at startup) | On, paged |
+
+Configure per category in `appsettings.json`, so you can turn up one noisy namespace without redeploying:
+
+```json title="appsettings.json"
+{
+  "Logging": {
+    "LogLevel": {
+      "Default": "Information",
+      "Microsoft.AspNetCore": "Warning",
+      "Microsoft.EntityFrameworkCore.Database.Command": "Warning",
+      "Shop.Payments": "Debug"
+    }
+  }
+}
+```
+
+### Scopes
+
+Scopes attach properties to every log written inside them:
+
+```csharp
+using (log.BeginScope(new Dictionary<string, object> { ["TenantId"] = tenant, ["OrderId"] = order.Id }))
+{
+    log.LogInformation("Reserving stock");     // includes TenantId and OrderId
+    await stock.ReserveAsync(order, ct);
+}
+```
+
+### High-performance logging
+
+In hot paths, even disabled log calls box value-type arguments into a `params object[]`. The `[LoggerMessage]` source generator creates strongly typed, allocation-free methods that check the level first:
+
+```csharp
+public static partial class Log
+{
+    [LoggerMessage(EventId = 1001, Level = LogLevel.Information, Message = "Order {OrderId} shipped via {Carrier}")]
+    public static partial void OrderShipped(this ILogger logger, Guid orderId, string carrier);
+
+    [LoggerMessage(EventId = 1002, Level = LogLevel.Warning, Message = "Stock low for {Sku}: {Remaining} left")]
+    public static partial void StockLow(this ILogger logger, string sku, int remaining);
+}
+
+log.OrderShipped(order.Id, "DHL");
+```
+
+This is the recommended style for libraries and busy services (see [attributes, reflection and source generators](/csharp/attributes-reflection-and-source-generators)).
+
+### Serilog
+
+Many teams use Serilog as the logging backend for its rich sinks and enrichers while still writing code against `ILogger`:
+
+```csharp
+builder.Services.AddSerilog((services, cfg) => cfg
+    .ReadFrom.Configuration(builder.Configuration)
+    .Enrich.FromLogContext()
+    .Enrich.WithProperty("Service", "shop-api")
+    .WriteTo.Console(new Serilog.Formatting.Compact.CompactJsonFormatter()));
+
+app.UseSerilogRequestLogging();    // one concise log line per request instead of several
+```
+
+In containers, write **JSON to stdout** and let the platform (Fluent Bit, the OpenTelemetry Collector, CloudWatch) ship it. Avoid writing log files inside containers.
+
+### What not to log
+
+Never log passwords, tokens, full card numbers, or personal data you don't need. Redact at the source; .NET 8's `Microsoft.Extensions.Compliance.Redaction` can redact properties tagged with data classification attributes automatically.
+
+## Distributed tracing with Activity
+
+A **trace** is a tree of **spans**, one per unit of work (an incoming request, an outgoing HTTP call, a DB query), sharing a trace ID. In .NET a span is a `System.Diagnostics.Activity`. ASP.NET Core, `HttpClient`, gRPC, and most database drivers create activities automatically and propagate the W3C `traceparent` header between services.
+
+Add your own spans for important internal work:
+
+```csharp
+public sealed class PricingEngine
+{
+    private static readonly ActivitySource Source = new("Shop.Pricing");
+
+    public decimal Price(Cart cart)
+    {
+        using Activity? activity = Source.StartActivity("Price cart");
+        activity?.SetTag("cart.id", cart.Id);
+        activity?.SetTag("cart.items", cart.Items.Count);
+
+        try
+        {
+            var total = ApplyRules(cart);
+            activity?.SetTag("cart.total", total);
+            return total;
+        }
+        catch (Exception ex)
+        {
+            activity?.SetStatus(ActivityStatusCode.Error, ex.Message);
+            activity?.AddException(ex);
+            throw;
+        }
+    }
+}
+```
+
+`StartActivity` returns `null` when nothing is listening (no exporter, or not sampled), so the `?.` calls are nearly free. Keep span names low-cardinality ("Price cart", not "Price cart c-81"); put IDs in tags.
+
+## Metrics with Meter
+
+```csharp
+public sealed class ShopMetrics
+{
+    public const string MeterName = "Shop";
+    private readonly Counter<long> _orders;
+    private readonly Histogram<double> _checkoutDuration;
+    private readonly UpDownCounter<int> _activeCarts;
+
+    public ShopMetrics(IMeterFactory factory)
+    {
+        var meter = factory.Create(MeterName);
+        _orders = meter.CreateCounter<long>("shop.orders.placed", unit: "{order}");
+        _checkoutDuration = meter.CreateHistogram<double>("shop.checkout.duration", unit: "s");
+        _activeCarts = meter.CreateUpDownCounter<int>("shop.carts.active");
+    }
+
+    public void OrderPlaced(string country, string paymentMethod) =>
+        _orders.Add(1, new("country", country), new("payment.method", paymentMethod));
+
+    public void CheckoutTook(TimeSpan d) => _checkoutDuration.Record(d.TotalSeconds);
+    public void CartOpened() => _activeCarts.Add(1);
+    public void CartClosed() => _activeCarts.Add(-1);
+}
+
+builder.Services.AddSingleton<ShopMetrics>();
+```
+
+| Instrument | Semantics | Example |
+|---|---|---|
+| `Counter` | Monotonic sum | Requests, orders, errors |
+| `UpDownCounter` | Sum that can decrease | Active connections, queue depth |
+| `Histogram` | Distribution (percentiles) | Latency, payload size |
+| `ObservableGauge` | Sampled current value | Cache size, CPU temperature |
+
+<Callout type="warning" title="Cardinality">
+Every unique combination of tag values creates a separate time series. Tagging a metric with `user.id` or `order.id` creates millions of series, explodes your bill and can crash the backend. Use bounded values (country, status code, endpoint route) on metrics; put high-cardinality IDs on traces and logs.
+</Callout>
+
+The runtime and ASP.NET Core publish built-in metrics: `http.server.request.duration`, `kestrel.active_connections`, GC heap size, thread-pool queue length and more (the same data `dotnet-counters` shows; see [benchmarking and profiling](/csharp/benchmarking-and-profiling-dotnet)).
+
+## Wiring OpenTelemetry
+
+```csharp
+builder.Services.AddOpenTelemetry()
+    .ConfigureResource(r => r.AddService("shop-api", serviceVersion: "1.4.0")
+                             .AddAttributes([new("deployment.environment", builder.Environment.EnvironmentName)]))
+    .WithTracing(t => t
+        .AddAspNetCoreInstrumentation()
+        .AddHttpClientInstrumentation()
+        .AddEntityFrameworkCoreInstrumentation()
+        .AddSource("Shop.*")
+        .SetSampler(new ParentBasedSampler(new TraceIdRatioBasedSampler(0.1))))   // keep 10% of new traces
+    .WithMetrics(m => m
+        .AddAspNetCoreInstrumentation()
+        .AddHttpClientInstrumentation()
+        .AddRuntimeInstrumentation()
+        .AddMeter(ShopMetrics.MeterName))
+    .WithLogging()
+    .UseOtlpExporter();          // endpoint from OTEL_EXPORTER_OTLP_ENDPOINT
+```
+
+OTLP is the vendor-neutral protocol: send to an **OpenTelemetry Collector**, which then fans out to Grafana (Tempo, Loki, Prometheus/Mimir), Jaeger, Datadog, Honeycomb, Azure Monitor or Elastic. Switching vendors then means changing collector config, not code.
+
+<BoxDiagram width={900} height={220} nodes={[
+{id:"app",label:"shop-api",sub:"ILogger, Activity, Meter",x:120,y:110,w:170,tone:"blue"},
+{id:"col",label:"OTel Collector",sub:"batch, sample, redact",x:420,y:110,w:180,tone:"violet"},
+{id:"tr",label:"Traces backend",sub:"Tempo / Jaeger",x:740,y:40,w:180,tone:"green"},
+{id:"mt",label:"Metrics backend",sub:"Prometheus",x:740,y:110,w:180,tone:"amber"},
+{id:"lg",label:"Logs backend",sub:"Loki / Elastic",x:740,y:180,w:180,tone:"cyan"}
+]} edges={[{from:"app",to:"col",label:"OTLP"},{from:"col",to:"tr"},{from:"col",to:"mt"},{from:"col",to:"lg"}]} />
+
+### Local development: the Aspire dashboard
+
+The .NET Aspire dashboard is a free OTLP receiver with a UI for logs, traces and metrics:
+
+```bash
+docker run --rm -p 18888:18888 -p 4317:18889 mcr.microsoft.com/dotnet/aspire-dashboard:latest
+export OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4317
+dotnet run
+```
+
+Open `http://localhost:18888` and you can click from a slow request's trace to the logs emitted inside it.
+
+## Correlating logs and traces
+
+When OpenTelemetry logging is enabled, every log record carries the current `TraceId` and `SpanId`. In your backend you can jump from an error log to the full distributed trace, and from a slow span to its logs. For Serilog or other sinks, enrich with `Activity.Current?.TraceId`. Return the trace ID to clients in error responses (ProblemDetails `traceId` does this by default) so support tickets can be matched to telemetry.
+
+## Health checks
+
+```csharp
+builder.Services.AddHealthChecks()
+    .AddDbContextCheck<ShopDb>(tags: ["ready"])
+    .AddCheck("self", () => HealthCheckResult.Healthy(), tags: ["live"]);
+
+app.MapHealthChecks("/health/live", new() { Predicate = r => r.Tags.Contains("live") });
+app.MapHealthChecks("/health/ready", new() { Predicate = r => r.Tags.Contains("ready") });
+```
+
+Liveness should only answer "is the process functioning?"; if it checks the database, a DB outage makes Kubernetes restart every pod, which makes things worse. Readiness checks dependencies and removes the pod from load balancing temporarily.
+
+## Cost and signal quality
+
+<Steps>
+
+1. **Sample traces**: head sampling (a percentage) in the SDK, or tail sampling in the collector to keep all errors and slow traces while dropping routine ones.
+2. **Log at the right level**: one `Information` line per request or business event; details at `Debug`.
+3. **Control metric cardinality** with bounded tag values.
+4. **Use consistent semantic conventions** (`http.request.method`, `db.system`) so dashboards work across services.
+5. **Alert on symptoms** (error rate, latency SLOs) not causes (CPU at 80%).
+6. **Drop noise** at the collector (health-check spans, verbose framework logs) rather than in every service.
+
+</Steps>
+
+<KeyPoints>
+
+- Logs explain why, metrics show how much, traces show where; correlate them by trace ID.
+- Use structured message templates, never interpolation, with consistent property names.
+- Configure levels per category; use scopes for shared context and `[LoggerMessage]` for hot paths.
+- `Activity`/`ActivitySource` are .NET's spans; framework instrumentation propagates W3C trace context automatically.
+- `Meter` instruments (counter, histogram, up-down counter, gauge) produce metrics; keep tag cardinality bounded.
+- Export everything via OTLP to a collector; use the Aspire dashboard locally.
+- Separate liveness from readiness health checks; sample and filter to control cost.
+
+</KeyPoints>
+
+<Interview>
+<QA q="Why use message templates instead of string interpolation in ILogger calls?" level="easy">
+Templates keep each placeholder as a named structured property that log backends can index and query, and formatting is deferred so nothing is computed when the level is disabled. Interpolation produces a single opaque string and always pays formatting and allocation costs.
+</QA>
+<QA q="How does distributed tracing work across services in .NET?" level="medium">
+Each unit of work is an Activity with a trace ID and span ID. When HttpClient or gRPC calls another service, instrumentation injects the W3C traceparent header; the receiving ASP.NET Core app reads it and starts a child Activity with the same trace ID. Exporters send spans to a backend that reassembles the tree.
+</QA>
+<QA q="What is metric cardinality and why does it matter?" level="medium">
+Cardinality is the number of distinct time series, one per unique combination of metric name and tag values. Tags with unbounded values like user ID create huge numbers of series, increasing memory, storage and cost dramatically and slowing queries. Keep metric tags bounded and put IDs on traces or logs.
+</QA>
+<QA q="What should liveness and readiness probes check?" level="medium">
+Liveness checks only that the process itself is healthy (not deadlocked), so a failure means restart. Readiness checks whether it can serve traffic, including critical dependencies and warm-up, so a failure removes it from load balancing without restarting. Checking external dependencies in liveness causes cascading restarts during outages.
+</QA>
+<QA q="Head-based vs tail-based sampling?" level="hard">
+Head-based sampling decides at the start of a trace (for example keep 10 percent) and propagates the decision, which is cheap but may drop the rare failing requests. Tail-based sampling buffers complete traces in the collector and decides afterwards, keeping all errors and slow traces, at the cost of collector memory and complexity.
+</QA>
+</Interview>

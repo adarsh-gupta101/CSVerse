@@ -1,0 +1,303 @@
+---
+title: "HTTP Clients and Resilience in .NET"
+description: "Calling other services reliably from .NET: HttpClient lifetime and socket exhaustion, IHttpClientFactory with named and typed clients, SocketsHttpHandler pooling and DNS, JSON helpers, timeouts and cancellation, DelegatingHandler middleware for auth and logging, Polly and Microsoft.Extensions.Http.Resilience (retries with backoff and jitter, circuit breakers, hedging, rate limiting), idempotency, Refit typed clients, and testing HTTP code."
+difficulty: intermediate
+tags: [csharp, httpclient, polly, resilience, ihttpclientfactory, microservices]
+---
+
+Modern applications are mostly glue between services: payment providers, identity servers, internal microservices, LLM APIs. Every one of those calls can be slow, fail transiently or fail permanently. In .NET, `HttpClient` makes the call, `IHttpClientFactory` manages its lifetime, and the resilience pipeline (built on Polly) decides what to do when things go wrong. This lesson covers all three, plus the mistakes that take production systems down.
+
+## HttpClient basics
+
+```csharp
+using var client = new HttpClient { BaseAddress = new Uri("https://api.example.com/") };
+
+HttpResponseMessage resp = await client.GetAsync("orders/42", ct);
+resp.EnsureSuccessStatusCode();                              // throws HttpRequestException for non-2xx
+Order? order = await resp.Content.ReadFromJsonAsync<Order>(ct);
+
+// Shorthand helpers from System.Net.Http.Json
+Order? o2 = await client.GetFromJsonAsync<Order>("orders/42", ct);
+HttpResponseMessage created = await client.PostAsJsonAsync("orders", new CreateOrder("ada", 3), ct);
+```
+
+Always pass a `CancellationToken`, and check status codes deliberately: a 404 might be a normal "not found", a 409 a business conflict, a 503 a transient failure worth retrying.
+
+```csharp
+var resp = await client.GetAsync($"customers/{id}", ct);
+return resp.StatusCode switch
+{
+    HttpStatusCode.OK => await resp.Content.ReadFromJsonAsync<Customer>(ct),
+    HttpStatusCode.NotFound => null,
+    _ => throw new HttpRequestException($"Customer API returned {(int)resp.StatusCode}", null, resp.StatusCode),
+};
+```
+
+## The lifetime trap
+
+`HttpClient` implements `IDisposable`, so the intuitive code is wrong:
+
+```csharp
+// DON'T: new client per request
+public async Task<string> GetAsync(string url)
+{
+    using var client = new HttpClient();
+    return await client.GetStringAsync(url);
+}
+```
+
+Each disposed client closes its connections, which linger in the OS `TIME_WAIT` state for up to minutes. Under load you exhaust ephemeral ports (**socket exhaustion**) and requests fail with "Only one usage of each socket address is normally permitted". It also throws away connection pooling and TLS handshakes.
+
+The opposite extreme, one static `HttpClient` forever, reuses connections but never sees **DNS changes**, a problem when a service fails over or behind blue/green deployments. The fix is to recycle connections periodically:
+
+```csharp
+private static readonly HttpClient Shared = new(new SocketsHttpHandler
+{
+    PooledConnectionLifetime = TimeSpan.FromMinutes(5),       // re-resolve DNS regularly
+    PooledConnectionIdleTimeout = TimeSpan.FromMinutes(1),
+    MaxConnectionsPerServer = 100,
+    AutomaticDecompression = DecompressionMethods.All,
+});
+```
+
+That is the right pattern for console apps and libraries. In apps with dependency injection, use the factory.
+
+## IHttpClientFactory
+
+The factory pools handlers, rotates them (default every 2 minutes) to pick up DNS changes, and integrates logging, configuration and resilience.
+
+```csharp
+// Typed client: the recommended style
+public sealed class PaymentsClient(HttpClient http)
+{
+    public async Task<PaymentResult> ChargeAsync(ChargeRequest req, CancellationToken ct)
+    {
+        using var resp = await http.PostAsJsonAsync("v1/charges", req, ct);
+        if (resp.StatusCode == HttpStatusCode.PaymentRequired)
+            return PaymentResult.Declined;
+        resp.EnsureSuccessStatusCode();
+        return (await resp.Content.ReadFromJsonAsync<PaymentResult>(ct))!;
+    }
+}
+
+builder.Services.AddHttpClient<PaymentsClient>(c =>
+{
+    c.BaseAddress = new Uri(builder.Configuration["Payments:BaseUrl"]!);
+    c.DefaultRequestHeaders.UserAgent.ParseAdd("shop-api/1.0");
+    c.Timeout = TimeSpan.FromSeconds(30);                  // overall cap including retries
+});
+```
+
+Then inject `PaymentsClient` wherever needed. Named clients (`AddHttpClient("github", ...)` plus `factory.CreateClient("github")`) are an alternative when you don't want a wrapper class.
+
+<Callout type="warning" title="Don't capture typed clients in singletons">
+Typed clients are registered as transient. Injecting one into a singleton captures one handler forever, losing DNS rotation. Inject `IHttpClientFactory` into singletons and create clients per use, or configure `PooledConnectionLifetime` on the primary handler.
+</Callout>
+
+## Delegating handlers: HTTP middleware
+
+Handlers form an outgoing pipeline, perfect for cross-cutting concerns:
+
+```csharp
+public sealed class BearerTokenHandler(ITokenProvider tokens) : DelegatingHandler
+{
+    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+    {
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", await tokens.GetAsync(ct));
+        var response = await base.SendAsync(request, ct);
+
+        if (response.StatusCode == HttpStatusCode.Unauthorized)      // token expired: refresh once
+        {
+            response.Dispose();
+            request.Headers.Authorization = new("Bearer", await tokens.RefreshAsync(ct));
+            response = await base.SendAsync(request, ct);
+        }
+        return response;
+    }
+}
+
+public sealed class CorrelationHandler(IHttpContextAccessor ctx) : DelegatingHandler
+{
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+    {
+        if (ctx.HttpContext?.Request.Headers["X-Correlation-Id"] is { Count: > 0 } id)
+            request.Headers.TryAddWithoutValidation("X-Correlation-Id", id.ToString());
+        return base.SendAsync(request, ct);
+    }
+}
+
+builder.Services.AddTransient<BearerTokenHandler>();
+builder.Services.AddHttpClient<PaymentsClient>(/*...*/)
+    .AddHttpMessageHandler<BearerTokenHandler>();
+```
+
+W3C trace context headers are propagated automatically by .NET's built-in instrumentation, so distributed tracing works without a custom handler (see [logging and observability](/csharp/logging-observability-and-opentelemetry-in-dotnet)).
+
+## Timeouts and cancellation
+
+There are several layers of timeout, and you want all of them:
+
+| Layer | Setting | Purpose |
+|---|---|---|
+| Connect | `SocketsHttpHandler.ConnectTimeout` | Fail fast on unreachable hosts |
+| Per attempt | Resilience `AttemptTimeout` | Abandon one slow try so a retry can happen |
+| Total | `HttpClient.Timeout` or resilience `TotalRequestTimeout` | Hard cap across retries |
+| Caller | `CancellationToken` from the request | Stop work when the user disconnects |
+
+`HttpClient.Timeout` surfaces as `TaskCanceledException` (with an inner `TimeoutException`), so distinguish it from caller cancellation by checking `ct.IsCancellationRequested`.
+
+## Resilience: what can go wrong and what to do
+
+| Failure | Strategy |
+|---|---|
+| Transient errors (connection reset, 503, 429, 408) | **Retry** with exponential backoff and jitter |
+| Downstream completely down | **Circuit breaker**: stop calling for a while, fail fast |
+| Slow responses | **Timeout** per attempt; **hedging** for tail latency |
+| Too many concurrent calls from us | **Rate limiter / bulkhead** |
+| Optional dependency fails | **Fallback** to cache or default |
+
+### Microsoft.Extensions.Http.Resilience
+
+The `Microsoft.Extensions.Http.Resilience` package wraps Polly v8 with sensible defaults:
+
+```csharp
+builder.Services.AddHttpClient<CatalogClient>(c => c.BaseAddress = new("https://catalog.internal/"))
+    .AddStandardResilienceHandler(o =>
+    {
+        o.Retry.MaxRetryAttempts = 3;
+        o.Retry.BackoffType = DelayBackoffType.Exponential;
+        o.Retry.UseJitter = true;
+        o.AttemptTimeout.Timeout = TimeSpan.FromSeconds(2);
+        o.TotalRequestTimeout.Timeout = TimeSpan.FromSeconds(10);
+        o.CircuitBreaker.FailureRatio = 0.5;
+        o.CircuitBreaker.SamplingDuration = TimeSpan.FromSeconds(30);
+        o.CircuitBreaker.BreakDuration = TimeSpan.FromSeconds(15);
+    });
+```
+
+The standard handler stacks: rate limiter, total timeout, retry, circuit breaker, attempt timeout. It retries on 5xx, 408, 429 and network errors, and honors `Retry-After` headers.
+
+For latency-sensitive reads, `AddStandardHedgingHandler()` sends a second request if the first hasn't answered within a delay, and takes whichever finishes first.
+
+### Custom pipelines with Polly
+
+Polly isn't only for HTTP: wrap database calls, queue publishes or any operation.
+
+```csharp
+builder.Services.AddResiliencePipeline("db", p => p
+    .AddRetry(new RetryStrategyOptions
+    {
+        ShouldHandle = new PredicateBuilder().Handle<TimeoutException>().Handle<DbException>(ex => ex.IsTransient),
+        MaxRetryAttempts = 4,
+        Delay = TimeSpan.FromMilliseconds(200),
+        BackoffType = DelayBackoffType.Exponential,
+        UseJitter = true,
+    })
+    .AddTimeout(TimeSpan.FromSeconds(5)));
+
+public sealed class Repo(ResiliencePipelineProvider<string> pipelines)
+{
+    private readonly ResiliencePipeline _db = pipelines.GetPipeline("db");
+    public ValueTask<Order?> GetAsync(Guid id, CancellationToken ct) =>
+        _db.ExecuteAsync(async token => await LoadAsync(id, token), ct);
+}
+```
+
+### Why jitter and why limits
+
+Without jitter, 1,000 clients that failed at the same moment retry at the same moment, creating synchronized waves (the **thundering herd**) that keep the recovering service down. Randomized delays spread the load. And retries multiply traffic: three layers each retrying three times turn one user request into 27 calls to the bottom service. Retry at **one** layer, usually closest to the caller, and cap total time.
+
+### Retry only what's safe
+
+Retrying a `GET` is safe. Retrying `POST /charges` after a timeout might charge the customer twice, because the first request may have succeeded. Make non-idempotent operations safe with an **idempotency key**:
+
+```csharp
+var request = new HttpRequestMessage(HttpMethod.Post, "v1/charges")
+{
+    Content = JsonContent.Create(charge),
+};
+request.Headers.Add("Idempotency-Key", charge.OrderId.ToString());   // same key on every retry
+```
+
+The server stores the key with the result and returns the stored result for duplicates. See [messaging patterns: outbox, inbox and idempotency](/messaging/messaging-patterns-outbox-inbox-and-idempotency) for the server side.
+
+## Declarative clients with Refit
+
+Refit generates the implementation from an interface:
+
+```csharp
+public interface IGitHubApi
+{
+    [Get("/users/{user}")]
+    Task<GitHubUser> GetUserAsync(string user, CancellationToken ct = default);
+
+    [Post("/repos/{owner}/{repo}/issues")]
+    Task<Issue> CreateIssueAsync(string owner, string repo, [Body] NewIssue issue, CancellationToken ct = default);
+}
+
+builder.Services.AddRefitClient<IGitHubApi>()
+    .ConfigureHttpClient(c => c.BaseAddress = new("https://api.github.com"))
+    .AddStandardResilienceHandler();
+```
+
+Kiota (from OpenAPI specs) and NSwag are alternatives when the provider publishes an OpenAPI document.
+
+## Testing HTTP code
+
+Don't hit real services in unit tests. Replace the primary handler:
+
+```csharp
+public sealed class StubHandler(Func<HttpRequestMessage, HttpResponseMessage> respond) : HttpMessageHandler
+{
+    public List<HttpRequestMessage> Requests { get; } = [];
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage r, CancellationToken ct)
+    {
+        Requests.Add(r);
+        return Task.FromResult(respond(r));
+    }
+}
+
+[Fact]
+public async Task Declined_card_returns_declined()
+{
+    var handler = new StubHandler(_ => new HttpResponseMessage(HttpStatusCode.PaymentRequired));
+    var client = new PaymentsClient(new HttpClient(handler) { BaseAddress = new("https://x/") });
+
+    var result = await client.ChargeAsync(new ChargeRequest("o1", 10m), CancellationToken.None);
+
+    Assert.Equal(PaymentResult.Declined, result);
+    Assert.Equal("/v1/charges", handler.Requests.Single().RequestUri!.AbsolutePath);
+}
+```
+
+For integration tests, WireMock.Net runs a fake HTTP server where you can simulate delays, faults and sequences (fail twice then succeed) to verify the resilience configuration. More in [testing in depth](/csharp/testing-in-depth-xunit-mocks-and-integration-tests).
+
+<KeyPoints>
+
+- Never create and dispose an `HttpClient` per request: it exhausts sockets.
+- Use `IHttpClientFactory` with typed clients in DI apps, or a static client with `PooledConnectionLifetime` elsewhere.
+- Delegating handlers add auth, correlation and logging as outgoing middleware.
+- Layer timeouts: connect, per attempt, total, and the caller's cancellation token.
+- `AddStandardResilienceHandler` gives retries with jittered backoff, circuit breaking and timeouts.
+- Retry only idempotent operations or use idempotency keys; retry at one layer to avoid amplification.
+- Test with a stub `HttpMessageHandler` or WireMock.Net, not real services.
+
+</KeyPoints>
+
+<Interview>
+<QA q="Why is wrapping HttpClient in a using block per request a problem?" level="medium">
+Disposing the client closes its pooled connections, which remain in TIME_WAIT for a while; at high request rates the machine runs out of ephemeral ports (socket exhaustion), and every request pays new TCP and TLS handshakes. HttpClient is designed to be reused.
+</QA>
+<QA q="What problems does IHttpClientFactory solve?" level="medium">
+It pools and reuses HttpMessageHandlers so connections are shared, rotates handlers periodically so DNS changes are picked up, centralizes configuration of named and typed clients, and provides a pipeline for delegating handlers, logging and resilience policies.
+</QA>
+<QA q="What is a circuit breaker and why use one alongside retries?" level="medium">
+It tracks failures and, when a threshold is exceeded, opens to fail calls immediately for a break period, then lets a trial request through (half-open) to test recovery. Retries alone keep hammering a dead service, wasting resources and delaying recovery; the breaker fails fast and gives the dependency room to recover.
+</QA>
+<QA q="Why add jitter to exponential backoff?" level="medium">
+Clients that failed together would otherwise retry at exactly the same intervals, producing synchronized spikes that can knock a recovering service over again. Random jitter spreads retries over time and smooths the load.
+</QA>
+<QA q="How do you safely retry a payment POST that timed out?" level="hard">
+Send an idempotency key (for example the order ID) with the request and reuse it on every retry. The server records the key with the outcome and returns the original result for duplicates instead of charging again. Without server support, don't retry automatically; query the payment status first.
+</QA>
+</Interview>

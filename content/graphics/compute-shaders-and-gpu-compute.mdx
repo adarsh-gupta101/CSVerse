@@ -1,0 +1,231 @@
+---
+title: "Compute Shaders and GPU Compute"
+description: "Using the GPU for general work inside a renderer: the compute execution model (dispatches, workgroups, invocations, wavefronts), shared memory and barriers, storage buffers and textures, synchronisation between passes, parallel patterns (reduction, prefix sum, sorting, histograms), GPU-driven culling with indirect draws, async compute, and real examples: particles, tiled light culling, post-processing and skinning."
+difficulty: advanced
+tags: [graphics, compute shaders, gpgpu, webgpu, gpu-driven rendering]
+---
+
+Shaders started as programs for vertices and pixels, but modern frames spend a large share of GPU time in **compute shaders**: programs that run on the same hardware without the rasteriser, reading and writing arbitrary buffers and textures. Culling, light binning, particle simulation, skinning, post-processing, histogram-based exposure, denoising, terrain generation and sorting are all compute. This lesson teaches the model with WebGPU's WGSL (the concepts map one-to-one to HLSL compute, GLSL compute, Metal kernels and CUDA). It assumes you have read [shaders](/graphics/shaders-glsl-hlsl-and-wgsl) and [graphics APIs](/graphics/modern-graphics-apis-vulkan-d3d12-metal-and-webgpu).
+
+## The execution model
+
+A **dispatch** launches a 3D grid of **workgroups** (thread groups in D3D, threadgroups in Metal, blocks in CUDA). Each workgroup contains a fixed 3D number of **invocations** (threads), declared in the shader. Invocations in the same workgroup run on the same GPU core (a compute unit or SM), can share fast on-chip **workgroup memory**, and can synchronise with barriers. Different workgroups cannot synchronise with each other inside a dispatch.
+
+```wgsl title="add.wgsl"
+@group(0) @binding(0) var<storage, read> a: array<f32>;
+@group(0) @binding(1) var<storage, read> b: array<f32>;
+@group(0) @binding(2) var<storage, read_write> out: array<f32>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3u) {
+  let i = id.x;
+  if (i >= arrayLength(&out)) { return; }   // the grid is rounded up: guard the tail
+  out[i] = a[i] + b[i];
+}
+```
+
+```ts title="dispatch.ts"
+const pipeline = device.createComputePipeline({
+  layout: "auto",
+  compute: { module: device.createShaderModule({ code: wgsl }), entryPoint: "main" },
+});
+const bind = device.createBindGroup({
+  layout: pipeline.getBindGroupLayout(0),
+  entries: [aBuf, bBuf, outBuf].map((buffer, binding) => ({ binding, resource: { buffer } })),
+});
+const enc = device.createCommandEncoder();
+const pass = enc.beginComputePass();
+pass.setPipeline(pipeline);
+pass.setBindGroup(0, bind);
+pass.dispatchWorkgroups(Math.ceil(n / 64));
+pass.end();
+device.queue.submit([enc.finish()]);
+```
+
+Built-in IDs tell each invocation where it is:
+
+| Built-in (WGSL) | HLSL | Meaning |
+|---|---|---|
+| `global_invocation_id` | `SV_DispatchThreadID` | unique index across the whole dispatch |
+| `workgroup_id` | `SV_GroupID` | which workgroup |
+| `local_invocation_id` | `SV_GroupThreadID` | index within the workgroup |
+| `local_invocation_index` | `SV_GroupIndex` | flattened index within the workgroup |
+
+### Waves and occupancy
+
+Hardware executes invocations in lockstep groups called **waves** (AMD wavefronts of 32 or 64, NVIDIA warps of 32, Apple SIMD-groups of 32). All lanes execute the same instruction; diverging branches execute both sides with lanes masked. Workgroup sizes should be a multiple of the wave size; 64 or 256 are safe defaults. Each core keeps many waves resident to hide memory latency (**occupancy**), limited by registers and shared memory per wave. These hardware details are covered in depth in [warps, divergence and occupancy](/cpu-gpu/warps-divergence-and-occupancy).
+
+## Resources
+
+- **Storage buffers**: arbitrary read/write structured data (SSBOs in GL/Vulkan, UAV buffers in D3D).
+- **Storage textures**: images written by coordinate, for post-processing outputs.
+- **Uniform buffers**: small read-only parameters.
+- **Workgroup memory** (`var<workgroup>`, `groupshared`, `__shared__`): tens of KB per workgroup, roughly register-speed, visible only within the group.
+- **Atomics** on buffers and workgroup memory: `atomicAdd`, `atomicMax`, compare-exchange.
+
+## Workgroup memory and barriers
+
+The classic use: load a tile of data once into shared memory, then let every invocation read its neighbours from there instead of from slow global memory. A separable blur:
+
+```wgsl title="blur.wgsl"
+const TILE = 256u;
+const R = 8u;                                         // blur radius
+var<workgroup> cache: array<vec4f, TILE + 2u * R>;
+
+@group(0) @binding(0) var src: texture_2d<f32>;
+@group(0) @binding(1) var dst: texture_storage_2d<rgba16float, write>;
+
+@compute @workgroup_size(256)
+fn blurH(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_id) lid: vec3u) {
+  let dims = vec2i(textureDimensions(src));
+  let y = i32(wg.y);
+  let x0 = i32(wg.x * TILE) - i32(R);
+  // Cooperatively load TILE + 2R texels (some invocations load two).
+  for (var i = lid.x; i < TILE + 2u * R; i += 256u) {
+    let x = clamp(x0 + i32(i), 0, dims.x - 1);
+    cache[i] = textureLoad(src, vec2i(x, y), 0);
+  }
+  workgroupBarrier();                                  // all loads visible to all invocations
+
+  var sum = vec4f(0.0);
+  for (var k = 0u; k <= 2u * R; k++) { sum += cache[lid.x + k]; }
+  let x = i32(wg.x * TILE + lid.x);
+  if (x < dims.x) { textureStore(dst, vec2i(x, y), sum / f32(2u * R + 1u)); }
+}
+```
+
+Without `workgroupBarrier()`, some invocations would read cache slots before their neighbours wrote them: a data race that produces flickering garbage. Barriers must be reached by **all** invocations in the workgroup (never put one inside a branch that only some invocations take).
+
+## Synchronisation between passes
+
+Within one dispatch you cannot synchronise across workgroups. Between dispatches and draws, the API must know about dependencies: "the culling dispatch writes this buffer, the draw reads it". WebGPU and Metal track this automatically. Vulkan and D3D12 require explicit **barriers** (pipeline barriers, resource state transitions) specifying what was written and who will read it. Missing barriers produce intermittent, hardware-dependent corruption, the worst kind of bug. Use the validation layers and GPU-based validation.
+
+```cpp title="vulkan-barrier.cpp"
+VkMemoryBarrier2 b{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+b.srcStageMask  = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+b.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+b.dstStageMask  = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT;
+b.dstAccessMask = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+dep.memoryBarrierCount = 1; dep.pMemoryBarriers = &b;
+vkCmdPipelineBarrier2(cmd, &dep);
+```
+
+Engines centralise this in a **render graph** (frame graph) that declares each pass's reads and writes and derives barriers, resource lifetimes and memory aliasing automatically.
+
+## Core parallel patterns
+
+Most compute work is built from a handful of primitives. Learn these and most GPU algorithms become compositions of them. (Deep dives: [reduction and scan](/cpu-gpu/gpu-parallel-patterns-reduction-and-scan).)
+
+### Reduction
+
+Sum, min, max or average of a big array: each workgroup reduces its chunk in shared memory with a tree, then writes one partial result; a second dispatch (or an atomic) combines the partials. Modern shaders use **subgroup (wave) operations** to reduce within a wave without shared memory:
+
+```wgsl
+enable subgroups;
+// ... inside a compute shader:
+let waveSum = subgroupAdd(value);          // sum across the 32/64 lanes of this wave
+if (subgroupElect()) { atomicAdd(&total, u32(waveSum)); }
+```
+
+Example in a renderer: average scene luminance for auto exposure, or the min/max depth of a tile.
+
+### Prefix sum (scan)
+
+Each output is the sum of all previous inputs. Scan is the key to **stream compaction**: given flags for which items survive (visible objects, alive particles), an exclusive scan gives each survivor its output index, producing a tightly packed list in parallel.
+
+### Histogram
+
+Count values into bins with atomics, first into a per-workgroup histogram in shared memory, then merged into global memory to avoid contention. Used for luminance histograms (auto exposure that ignores outliers), and as the first step of radix sort.
+
+### Sorting
+
+**Bitonic sort** is simple and good for small sets (thousands of particles). **Radix sort** (histogram + scan + scatter per digit) scales to millions of keys and is what particle systems, Gaussian splatting renderers and BVH builders use. AMD's FidelityFX Parallel Sort and the "Onesweep" algorithm are production references.
+
+## GPU-driven rendering
+
+In a traditional renderer the CPU culls objects and issues a draw call per visible object. In a **GPU-driven** renderer all object data lives in GPU buffers, and compute does the work:
+
+<Steps>
+1. A culling dispatch tests each instance against the frustum and against a hierarchical depth buffer from last frame (occlusion culling).
+2. Survivors are compacted (atomic append or scan) and an indirect-draw arguments buffer is written.
+3. The renderer issues one `drawIndexedIndirect` or multi-draw indirect per material bucket.
+4. Optionally, a second pass re-tests objects culled by last frame's depth against this frame's depth to fix popping (two-pass occlusion culling).
+</Steps>
+
+```wgsl title="cull.wgsl"
+struct Instance { center: vec3f, radius: f32, meshIndexCount: u32, firstIndex: u32, pad: vec2u };
+struct DrawArgs { indexCount: u32, instanceCount: u32, firstIndex: u32, baseVertex: i32, firstInstance: u32 };
+
+@group(0) @binding(0) var<storage, read> instances: array<Instance>;
+@group(0) @binding(1) var<storage, read_write> draws: array<DrawArgs>;
+@group(0) @binding(2) var<storage, read_write> drawCount: atomic<u32>;
+@group(0) @binding(3) var<uniform> frustum: array<vec4f, 6>;
+
+@compute @workgroup_size(64)
+fn cull(@builtin(global_invocation_id) id: vec3u) {
+  if (id.x >= arrayLength(&instances)) { return; }
+  let inst = instances[id.x];
+  for (var p = 0; p < 6; p++) {
+    if (dot(frustum[p].xyz, inst.center) + frustum[p].w < -inst.radius) { return; }
+  }
+  let slot = atomicAdd(&drawCount, 1u);
+  draws[slot] = DrawArgs(inst.meshIndexCount, 1u, inst.firstIndex, 0, id.x);
+}
+```
+
+The CPU no longer touches per-object data each frame, which removes the classic draw-call bottleneck and scales to hundreds of thousands of objects. [Culling and LOD](/graphics/culling-level-of-detail-and-visibility) covers the visibility side.
+
+## Async compute
+
+GPUs have multiple hardware queues. Work submitted to a **compute queue** can overlap with graphics work on the main queue, filling idle units. Classic pairings: run SSAO or light culling (compute-bound, using ALUs) during shadow map rendering (bound by rasterisation and depth bandwidth, leaving ALUs idle). Gains of 5 to 15% are common on consoles, but overlap is not free: pairing two bandwidth-bound passes makes both slower. Measure with GPU profilers that show queue overlap.
+
+## Common uses in a renderer
+
+| Task | Technique |
+|---|---|
+| Tiled / clustered light culling | one workgroup per screen tile computes depth bounds, tests lights, writes a light list |
+| Particles | update positions and lifetimes in a buffer, compact alive particles, sort, draw indirectly ([particles](/graphics/particles-and-visual-effects)) |
+| Skinning | transform vertices by bone matrices once per frame into a buffer reused by all passes ([skinning](/graphics/skeletal-animation-and-skinning)) |
+| Post-processing | bloom down/up-sample chains, depth of field, TAA, tone mapping in one or a few dispatches |
+| Auto exposure | luminance histogram plus a reduction |
+| Mip generation | single-pass downsampler (FidelityFX SPD) using shared memory and atomics |
+| Terrain and procedural | generate heightmaps, vegetation placement and meshes on the GPU |
+| Cloth and fluid | position-based dynamics or grid solvers |
+
+## Performance guidelines
+
+- **Coalesce memory access**: adjacent invocations should read adjacent addresses. Struct-of-arrays layouts help.
+- **Use shared memory to reuse data**, but watch bank conflicts and the occupancy cost of large allocations.
+- **Avoid divergence** within waves; sort work by type (material binning) so waves stay coherent.
+- **Avoid global atomics contention**: aggregate per wave or per workgroup first.
+- **Prefer textures for 2D data with spatial locality**; the texture cache is optimised for it.
+- **Keep dispatches big enough** to fill the GPU: a few thousand invocations is tiny on a GPU with tens of thousands of lanes.
+- **Profile** with RenderDoc, PIX, Nsight Graphics or Radeon GPU Profiler; see [GPU performance profiling](/graphics/gpu-performance-profiling-for-games).
+
+<KeyPoints>
+- Compute shaders run arbitrary data-parallel work: a dispatch of workgroups, each with a fixed number of invocations.
+- Invocations in a workgroup share fast memory and synchronise with barriers; workgroups cannot sync within a dispatch.
+- Explicit APIs need barriers between passes; render graphs automate them.
+- Reduction, scan, histogram and sort are the building blocks of GPU algorithms.
+- GPU-driven rendering culls on the GPU and draws indirectly, removing CPU draw-call costs.
+- Async compute overlaps complementary workloads on separate queues.
+</KeyPoints>
+
+<Interview>
+<QA q="What is the difference between a workgroup and a dispatch?" level="easy">
+A dispatch launches a grid of workgroups. A workgroup is a fixed-size set of invocations that runs on one GPU core, can use shared workgroup memory and can synchronise with barriers. Separate workgroups in the same dispatch are independent and cannot synchronise with each other.
+</QA>
+<QA q="Why do you need workgroupBarrier when using shared memory?" level="medium">
+Invocations run asynchronously relative to each other across waves. If some write shared memory and others then read it, a barrier guarantees that all writes are complete and visible before any reads, preventing races. It must be reached by every invocation in the group.
+</QA>
+<QA q="How would you compact the list of visible objects on the GPU?" level="medium">
+Either have each visible object atomically increment a counter to get an output slot, which is simple but not order-preserving, or compute visibility flags, run an exclusive prefix sum to get each survivor's output index, and scatter, which preserves order and avoids atomic contention.
+</QA>
+<QA q="What is GPU-driven rendering?" level="hard">
+Scene and instance data lives in GPU buffers, and compute shaders perform culling, LOD selection and compaction, writing indirect draw arguments that the GPU consumes directly. The CPU issues a few indirect draws instead of thousands of individual calls, removing CPU and driver bottlenecks and enabling fine-grained occlusion culling.
+</QA>
+<QA q="When does async compute help and when can it hurt?" level="hard">
+It helps when the overlapping graphics work leaves hardware idle that compute can use, for example ALU-heavy compute during depth-only shadow rendering. It hurts when both workloads contend for the same resource, such as memory bandwidth or caches, making both slower. It must be validated by profiling.
+</QA>
+</Interview>

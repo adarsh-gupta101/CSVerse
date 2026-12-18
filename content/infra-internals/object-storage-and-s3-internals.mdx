@@ -1,0 +1,231 @@
+---
+title: "Object Storage Internals: How S3, MinIO and Ceph Work"
+description: "What object storage is and how it is built: flat namespaces, buckets, keys and metadata, the separation of metadata and data services, erasure coding versus replication, durability math behind eleven nines, S3's strong read-after-write consistency, multipart uploads, prefixes and request-rate scaling, storage classes and lifecycle rules, conditional writes, and why lakehouses and TSDBs are built on top of it."
+difficulty: intermediate
+tags: [object-storage, s3, minio, ceph, erasure-coding, durability, cloud-storage]
+---
+
+Almost every modern data system eventually writes to **object storage**. Data lakes and [lakehouse table formats](/infra-internals/iceberg-delta-and-table-formats) live on S3. [Prometheus long-term storage](/infra-internals/time-series-databases-prometheus-and-influxdb), Kafka tiered storage, database backups, ML datasets, logs and every image a user uploads go there. It is the cheapest durable storage available, effectively infinite, and accessible over HTTP from anywhere.
+
+It is also unlike a filesystem in ways that trip people up. This lesson explains the model, how services like Amazon S3, MinIO and Ceph are built, and the practical consequences for application and data engineers.
+
+## The model
+
+Object storage has three concepts:
+
+- A **bucket**: a named container with a region, access policy and configuration.
+- A **key**: an arbitrary string up to 1,024 bytes, such as `logs/2026/12/18/app-01.json.gz`.
+- An **object**: the bytes (up to 5 TB in S3) plus metadata (content type, user metadata, ETag, version ID).
+
+The namespace is **flat**. The slashes in a key are just characters. "Folders" in consoles are an illusion created by listing with a `prefix` and a `delimiter`:
+
+```bash
+aws s3api list-objects-v2 --bucket my-data --prefix logs/2026/12/ --delimiter /
+# returns CommonPrefixes: logs/2026/12/17/, logs/2026/12/18/
+```
+
+The API is a small set of HTTP verbs: `PUT` an object, `GET` it (optionally a byte range), `HEAD` for metadata, `DELETE`, and `LIST` by prefix. Objects are **immutable**: you cannot append to or modify part of an object; you replace the whole thing.
+
+| | Block storage (EBS) | File storage (NFS, EFS) | Object storage (S3) |
+|---|---|---|---|
+| Interface | Raw blocks to one VM | POSIX files, directories | HTTP API on whole objects |
+| Modify in place | Yes | Yes | No, rewrite whole object |
+| Rename | n/a | Atomic, cheap | Copy + delete, not atomic |
+| Scale | One volume, TBs | Shared, PBs | Effectively unlimited |
+| Latency | Sub-ms | ms | Tens of ms first byte |
+| Cost (approx.) | High | Higher | Lowest |
+
+## Architecture: separate metadata from data
+
+Every large object store splits into roughly these components.
+
+<BoxDiagram width={900} height={290} nodes={[
+  {id:"c",label:"Client (HTTP/S3 API)",x:110,y:145,w:180,tone:"blue"},
+  {id:"fe",label:"Front-end fleet",sub:"auth, routing, TLS",x:340,y:145,w:180,tone:"violet"},
+  {id:"meta",label:"Metadata / index service",sub:"bucket+key -> placement",x:620,y:60,w:240,tone:"amber",shape:"db"},
+  {id:"data",label:"Storage nodes",sub:"erasure-coded shards on disks",x:620,y:230,w:240,tone:"green",shape:"db"}
+]} edges={[
+  {from:"c",to:"fe"},{from:"fe",to:"meta",label:"lookup / commit"},{from:"fe",to:"data",label:"read / write shards"}
+]} />
+
+- **Front ends** terminate HTTPS, authenticate requests (AWS Signature V4), enforce policies and route.
+- A **metadata service** maps `(bucket, key, version)` to where the data lives, plus object metadata. This is a massively partitioned, strongly consistent key-value index, partitioned by key prefix. It is what makes LIST work and what limits request rates per partition.
+- **Storage nodes** hold the actual bytes on huge numbers of disks, usually as erasure-coded fragments.
+- Background systems handle repair, rebalancing, garbage collection, lifecycle transitions and integrity scrubbing.
+
+A PUT streams data to storage nodes, waits until enough fragments are durable, then atomically commits the metadata entry. Until the metadata commit, the object does not exist. This ordering is why a PUT is atomic: readers see the old object or the new one, never a partial upload.
+
+## Durability: replication vs erasure coding
+
+S3 Standard is designed for 99.999999999% (eleven nines) annual durability. Two ways to protect data against disk and node failures:
+
+**Replication** keeps N full copies. Three copies tolerate two failures but cost 200% overhead.
+
+**Erasure coding** splits an object into k data fragments, computes m parity fragments, and spreads all k + m across different disks, racks and availability zones. Any k fragments reconstruct the object. Reed-Solomon codes are the classic choice.
+
+| Scheme | Overhead | Failures tolerated |
+|---|---|---|
+| 3x replication | 200% | 2 |
+| RS(6,3) | 50% | 3 |
+| RS(10,4) | 40% | 4 |
+| RS(12,4) across 3 AZs | 33% | 4, or a whole AZ if laid out carefully |
+
+Erasure coding gives more fault tolerance for far less storage, at the price of CPU for encoding, more nodes touched per read, and expensive reconstruction (reading k fragments to rebuild one). Systems often replicate small or hot objects and erasure-code large or cold ones.
+
+```python title="xor_parity.py"
+# The simplest erasure code: one XOR parity fragment (RAID-5 style, k data + 1 parity)
+from functools import reduce
+
+data = [b"HELLO___", b"OBJECT__", b"STORAGE_"]           # k = 3 equal-size fragments
+parity = bytes(reduce(lambda a, b: a ^ b, col) for col in zip(*data))
+
+lost = 1                                                 # lose fragment 1
+survivors = [f for i, f in enumerate(data) if i != lost] + [parity]
+rebuilt = bytes(reduce(lambda a, b: a ^ b, col) for col in zip(*survivors))
+assert rebuilt == data[lost]
+print(rebuilt)
+```
+
+Reed-Solomon generalizes this to m parity fragments using arithmetic in a finite field (GF(2^8)), so any m losses can be recovered. See [information theory and coding](/theory/information-theory-and-coding) for the coding theory.
+
+### Where eleven nines come from
+
+Durability is a function of fragment failure rate and **repair time**. If a disk fails, the system must rebuild its fragments elsewhere before more fragments of the same object fail. With fragments spread across thousands of disks, rebuilding is massively parallel and takes minutes to hours. The probability that more than m fragments of one object fail within one repair window is astronomically small. Continuous **scrubbing** (reading and checksumming data) catches silent corruption (bit rot) before it accumulates. Eleven nines means if you store 10 million objects, you would expect to lose one every 10,000 years, but that excludes the biggest real risk: **you** deleting data. Versioning, Object Lock and cross-account backups address that.
+
+## Consistency
+
+Since December 2020, S3 provides **strong read-after-write consistency** for all PUTs, DELETEs and LISTs: after a successful write, any subsequent read or list sees it. Before that, overwrites and lists were eventually consistent, which is why older Hadoop-era tools needed workarounds like S3Guard. Most S3-compatible stores (MinIO, Ceph RGW, GCS, Azure Blob) are also strongly consistent per object.
+
+What object storage still does **not** give you:
+
+- **No multi-object transactions.** Writing ten files is ten independent operations.
+- **No atomic rename.** "Renaming" a prefix copies every object and deletes the originals. That is why table formats like Iceberg and Delta never rename; they write new immutable files and commit by atomically updating a single metadata pointer.
+- **Concurrent writers to one key**: last writer wins, unless you use conditional writes.
+
+### Conditional writes
+
+S3 now supports `If-None-Match: *` (create only if absent) and `If-Match: <etag>` (replace only if unchanged) on PUT. That gives compare-and-swap on a single key, enough to build a commit protocol or a lock without an external database.
+
+```python title="cas_commit.py"
+import boto3
+from botocore.exceptions import ClientError
+
+s3 = boto3.client("s3")
+
+def try_commit(bucket: str, key: str, body: bytes) -> bool:
+    try:
+        s3.put_object(Bucket=bucket, Key=key, Body=body, IfNoneMatch="*")
+        return True
+    except ClientError as e:
+        if e.response["Error"]["Code"] in ("PreconditionFailed", "ConditionalRequestConflict"):
+            return False   # someone else committed this version first
+        raise
+
+# Writers race to create metadata/v00042.json; exactly one wins.
+```
+
+## Performance characteristics
+
+- **Latency.** First-byte latency is typically 10–100 ms. Object storage is not a database; do not put it in a hot request path that needs single-digit ms. S3 Express One Zone offers single-digit ms in exchange for single-AZ durability.
+- **Throughput.** Huge in aggregate. A single stream may do ~100 MB/s; parallel ranged GETs and multipart uploads scale to many GB/s.
+- **Request rates.** S3 supports at least 3,500 writes and 5,500 reads per second **per prefix partition**, and partitions split automatically as load grows. Spreading keys across prefixes (for example a hash prefix or date partitioning) helps very hot workloads. A sudden spike may see `503 Slow Down` until partitions split; clients must retry with exponential backoff.
+- **Costs** are per GB stored, per request and per GB transferred out. Millions of tiny objects make request costs dominate; this is the classic **small files problem** for data lakes, solved by compaction into 128 MB–1 GB files.
+
+### Multipart upload
+
+Large objects are uploaded in parts (5 MB to 5 GB each, up to 10,000 parts), in parallel, with retries per part, and then combined with a final CompleteMultipartUpload call.
+
+```python title="upload.py"
+import boto3
+from boto3.s3.transfer import TransferConfig
+
+cfg = TransferConfig(multipart_threshold=64 * 1024 * 1024,
+                     multipart_chunksize=64 * 1024 * 1024,
+                     max_concurrency=16)
+boto3.client("s3").upload_file("model.safetensors", "ml-artifacts",
+                               "models/v3/model.safetensors", Config=cfg)
+```
+
+Abandoned multipart uploads keep their parts (and cost) until aborted. Always add a lifecycle rule to abort incomplete uploads after a few days.
+
+The **ETag** of a single-part upload is the MD5 of the content; for multipart it is a hash of part hashes plus `-N`. Do not treat ETags as content MD5s generally. Use the newer checksum headers (`x-amz-checksum-sha256`, CRC32C) for end-to-end integrity.
+
+## Storage classes and lifecycle
+
+| Class | Use | Retrieval |
+|---|---|---|
+| Standard | Hot data | ms |
+| Intelligent-Tiering | Unknown access patterns, moves automatically | ms |
+| Standard-IA / One Zone-IA | Infrequent access, per-GB retrieval fee | ms |
+| Glacier Instant Retrieval | Archive read a few times a year | ms |
+| Glacier Flexible / Deep Archive | Long-term archive, compliance | minutes to 12+ hours |
+
+```json title="lifecycle.json"
+{
+  "Rules": [{
+    "ID": "logs-tiering",
+    "Filter": { "Prefix": "logs/" },
+    "Status": "Enabled",
+    "Transitions": [
+      { "Days": 30, "StorageClass": "STANDARD_IA" },
+      { "Days": 180, "StorageClass": "DEEP_ARCHIVE" }
+    ],
+    "Expiration": { "Days": 2555 },
+    "AbortIncompleteMultipartUpload": { "DaysAfterInitiation": 7 }
+  }]
+}
+```
+
+## Self-hosted: MinIO and Ceph
+
+**MinIO** is an S3-compatible server written in Go. A deployment is a set of nodes and drives grouped into **erasure sets**; each object is erasure-coded across one set chosen by hashing the key. There is no separate metadata database: metadata is stored inline with the object (`xl.meta`) on each drive, which keeps the design simple and fast, with strong consistency via distributed locking. It is popular for on-prem data lakes and Kubernetes.
+
+**Ceph** is a general distributed storage system. At its core is **RADOS**, a reliable object store where placement is computed with the **CRUSH** algorithm: a deterministic, topology-aware hash that maps an object to a placement group and then to OSDs (disk daemons), so clients compute locations without asking a central directory. On top sit RBD (block devices), CephFS (POSIX filesystem) and **RGW** (an S3/Swift gateway). Monitors keep the cluster map consistent using Paxos.
+
+| | AWS S3 | MinIO | Ceph RGW |
+|---|---|---|---|
+| Operations | Fully managed | Simple, single binary | Complex, very flexible |
+| Placement | Internal | Hash to erasure set | CRUSH |
+| Also offers | Many integrations | S3 only | Block, file and object |
+
+## Security essentials
+
+- **Block public access** at the account level; most data breaches involving S3 were misconfigured public buckets.
+- Use **IAM roles** and bucket policies with least privilege; avoid long-lived access keys. See [cloud and infrastructure security](/security/cloud-and-infrastructure-security).
+- **Presigned URLs** let browsers upload or download directly without proxying through your servers, with short expiry.
+- Encryption at rest (SSE-S3, SSE-KMS) is on by default; KMS gives audit and key control.
+- **Versioning plus Object Lock** (WORM) protects backups from ransomware and accidental deletes.
+
+## Why everything is built on object storage
+
+Cheap, durable, elastic storage separated from compute changed data architecture. Warehouses (Snowflake, BigQuery), lakehouses, Kafka tiered storage, Thanos and Mimir, Neon and other serverless Postgres designs, and vector stores all keep the source of truth in objects and scale stateless compute independently. The engineering pattern they share: **write immutable files, commit with one atomic metadata operation, cache aggressively** because object reads are slow.
+
+<KeyPoints>
+
+- Object storage offers a flat namespace of immutable objects accessed by HTTP; folders are prefixes, renames are copies.
+- Systems separate front ends, a partitioned strongly consistent metadata index, and storage nodes holding erasure-coded fragments.
+- Erasure coding (Reed-Solomon k+m) gives higher fault tolerance than replication at much lower overhead; fast parallel repair and scrubbing deliver eleven nines.
+- S3 is strongly consistent for reads and lists after writes, but has no multi-object transactions; conditional writes give per-key compare-and-swap.
+- Expect tens of ms latency, high aggregate throughput, per-prefix request limits, and costs dominated by requests for small files.
+- Use multipart uploads, lifecycle rules (including aborting incomplete uploads), storage classes, presigned URLs and versioning with Object Lock.
+- MinIO stores metadata inline and hashes objects to erasure sets; Ceph places data with CRUSH on RADOS.
+
+</KeyPoints>
+
+<Interview>
+<QA q="Why can't you rename a directory atomically in S3?" level="easy">
+S3 has a flat key namespace with no directories; a "directory" is just a key prefix. Renaming means copying every object to a new key and deleting the old ones, which are independent operations that are neither atomic nor cheap. That is why table formats write new immutable files and commit by swapping a single metadata pointer.
+</QA>
+<QA q="Explain erasure coding and why object stores use it." level="medium">
+Data is split into k fragments and m parity fragments are computed so any k of the k+m can reconstruct the original. Spread across disks and zones, it tolerates m failures with an overhead of m/k, for example 40% for RS(10,4) tolerating four failures, versus 200% overhead for three-way replication tolerating two. The cost is encoding CPU and expensive reconstruction reads.
+</QA>
+<QA q="How does S3 achieve eleven nines of durability?" level="hard">
+By spreading erasure-coded fragments of each object across many disks and facilities, detecting failures and corruption quickly through monitoring and scrubbing, and repairing lost fragments in parallel across thousands of disks so the repair window is short. The chance that more fragments than the parity count fail within that window is vanishingly small. Operator error is handled separately with versioning and object lock.
+</QA>
+<QA q="Your data lake queries are slow and S3 costs are high. What do you check?" level="medium">
+Look for the small files problem: millions of tiny objects mean high per-request costs and slow listing and opening. Compact into files of a few hundred MB, use columnar formats like Parquet with partitioning and statistics so engines read fewer bytes, use a table format to avoid LIST operations, and check for abandoned multipart uploads and the right storage classes.
+</QA>
+<QA q="How would you let users upload large files directly to S3 securely?" level="medium">
+Have the backend authenticate the user and generate presigned URLs, or presigned multipart part URLs, scoped to a specific key with short expiry and size or content-type conditions. The browser uploads directly to S3, then notifies the backend or an S3 event triggers processing. Keep the bucket private, block public access, and scan or validate content before using it.
+</QA>
+</Interview>

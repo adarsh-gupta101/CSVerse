@@ -12,8 +12,8 @@ track("foundations", "CS Foundations", "How computers really work — bits, enco
   "binary", "#0ea5e9", "Start Here", 1, [
   ("The Machine", ["how-computers-work", "binary-and-number-systems", "data-representation", "numbers-in-practice-integers-and-floating-point", "boolean-logic", "from-logic-gates-to-a-cpu"]),
   ("From Code to Execution", ["how-programs-run", "memory-stack-and-heap", "operating-systems-in-plain-english", "concurrency-in-plain-english", "programming-fundamentals", "the-command-line"]),
-  ("Thinking Like a Programmer", ["algorithmic-thinking-and-big-o", "recursion-explained", "sorting-and-searching-basics", "data-structures-at-a-glance", "debugging-and-problem-solving", "testing-your-code-basics"]),
-  ("The Wider World", ["how-the-internet-and-web-work", "how-databases-work-basics", "file-formats-and-serialization", "security-and-cryptography-basics", "developer-environment-setup", "version-control-basics", "how-software-is-built-in-teams"]),
+  ("Thinking Like a Programmer", ["algorithmic-thinking-and-big-o", "recursion-explained", "sorting-and-searching-basics", "data-structures-at-a-glance", "debugging-and-problem-solving", "testing-your-code-basics", "programming-paradigms-oop-and-functional", "regular-expressions-basics"]),
+  ("The Wider World", ["how-the-internet-and-web-work", "how-databases-work-basics", "file-formats-and-serialization", "security-and-cryptography-basics", "developer-environment-setup", "version-control-basics", "how-software-is-built-in-teams", "how-browsers-render-web-pages", "apis-and-http-for-beginners", "cloud-and-servers-in-plain-english"]),
 ])
 
 track("dsa", "Data Structures", "Arrays to tries — how data is laid out, and what each structure is fast at.",
@@ -108,10 +108,10 @@ track("system-design", "System Design (HLD)", "Scale from one server to millions
 track("coa", "Computer Architecture", "Logic gates to multicore CPUs — how hardware executes your code.",
   "Computer Organization & Architecture from the transistor up: logic and arithmetic circuits, number formats, instruction sets and assembly, the datapath, pipelining, caches, virtual memory, I/O and parallel hardware.",
   "chip", "#ef4444", "Systems", 7, [
-  ("Digital Logic", ["number-systems-and-data-representation", "boolean-algebra-and-karnaugh-maps", "logic-gates-and-circuits", "sequential-circuits", "computer-arithmetic", "floating-point", "verilog-and-hardware-description"]),
-  ("The Processor", ["cpu-architecture", "instruction-set-architecture", "assembly-language", "risc-v-assembly-programming", "datapath-and-control", "pipelining", "pipeline-hazards-in-depth", "performance-metrics-and-benchmarking"]),
+  ("Digital Logic", ["number-systems-and-data-representation", "boolean-algebra-and-karnaugh-maps", "logic-gates-and-circuits", "sequential-circuits", "computer-arithmetic", "floating-point", "verilog-and-hardware-description", "timing-analysis-and-finite-state-machines"]),
+  ("The Processor", ["cpu-architecture", "instruction-set-architecture", "assembly-language", "risc-v-assembly-programming", "datapath-and-control", "pipelining", "pipeline-hazards-in-depth", "performance-metrics-and-benchmarking", "multicycle-and-microprogrammed-control", "build-a-single-cycle-risc-v-cpu"]),
   ("Memory", ["memory-hierarchy", "cache-memory", "main-memory-and-dram", "virtual-memory-hardware", "storage-devices-hdd-and-ssd"]),
-  ("Beyond the Core", ["io-and-interrupts", "parallelism-and-multicore", "gpus-and-accelerators"]),
+  ("Beyond the Core", ["io-and-interrupts", "parallelism-and-multicore", "gpus-and-accelerators", "system-buses-pcie-and-usb", "embedded-systems-and-microcontrollers"]),
   ("Practice", ["coa-numerical-problems", "coa-interview-questions"]),
 ])
 
@@ -132,23 +132,23 @@ track("cpu-gpu", "CPUs & GPUs", "Inside modern CPUs and GPUs — microarchitectu
 track("graphics", "Computer Graphics & Game Dev", "3D math, the GPU pipeline, shaders, PBR, ray tracing, Vulkan and WebGPU, plus game loops, ECS, physics, AI and netcode.",
   "Real-time graphics and game development from the math up: vectors, matrices, transforms, cameras and quaternions, rasterization and the rendering pipeline, GLSL, HLSL and WGSL shaders, lighting, textures and mipmapping, physically based rendering, shadows, deferred rendering and post-processing, ray tracing and path tracing, Vulkan, Direct3D 12, Metal and WebGPU, then game loops and engine architecture with ECS, game physics and collision detection, pathfinding and behavior trees, multiplayer netcode, and interview questions.",
   "gamepad", "#e11d48", "Systems", 7.5, [
-  ("Foundations", ["graphics-and-game-dev-overview", "math-for-graphics-vectors-and-matrices", "transforms-cameras-and-projection"]),
-  ("Real-Time Rendering", ["rasterization-and-the-rendering-pipeline", "shaders-glsl-hlsl-and-wgsl", "lighting-and-shading", "textures-sampling-and-mipmapping", "physically-based-rendering", "shadows-deferred-rendering-and-post-processing"]),
-  ("Advanced Graphics", ["ray-tracing-and-path-tracing", "modern-graphics-apis-vulkan-d3d12-metal-and-webgpu"]),
-  ("Game Development", ["game-loop-and-engine-architecture", "game-physics-and-collision-detection", "game-ai-pathfinding-and-behavior", "multiplayer-game-networking"]),
+  ("Foundations", ["graphics-and-game-dev-overview", "math-for-graphics-vectors-and-matrices", "transforms-cameras-and-projection", "quaternions-and-rotations", "color-science-and-color-spaces"]),
+  ("Real-Time Rendering", ["rasterization-and-the-rendering-pipeline", "shaders-glsl-hlsl-and-wgsl", "lighting-and-shading", "textures-sampling-and-mipmapping", "physically-based-rendering", "shadows-deferred-rendering-and-post-processing", "meshes-and-vertex-data", "anti-aliasing-techniques", "transparency-and-blending", "image-based-lighting-and-global-illumination"]),
+  ("Advanced Graphics", ["ray-tracing-and-path-tracing", "modern-graphics-apis-vulkan-d3d12-metal-and-webgpu", "compute-shaders-and-gpu-compute", "culling-level-of-detail-and-visibility", "particles-and-visual-effects", "procedural-generation-terrain-and-noise", "gpu-performance-profiling-for-games"]),
+  ("Game Development", ["game-loop-and-engine-architecture", "game-physics-and-collision-detection", "game-ai-pathfinding-and-behavior", "multiplayer-game-networking", "skeletal-animation-and-skinning", "game-audio-programming", "input-cameras-and-game-feel"]),
   ("Interview Prep", ["graphics-and-game-dev-interview-questions"]),
 ])
 
 track("os", "Operating Systems", "Processes, threads, scheduling, memory, file systems and concurrency.",
   "What the operating system does for every program you run: processes and threads, CPU scheduling, synchronisation and deadlocks, virtual memory and paging, file systems, I/O, and virtualisation.",
   "terminal", "#22c55e", "Systems", 8, [
-  ("Basics", ["what-is-an-os", "system-calls-and-kernel", "kernel-architectures-monolithic-micro-and-unikernels"]),
-  ("Processes & Threads", ["processes", "threads", "cpu-scheduling", "inter-process-communication"]),
+  ("Basics", ["what-is-an-os", "system-calls-and-kernel", "kernel-architectures-monolithic-micro-and-unikernels", "boot-process-from-firmware-to-userspace"]),
+  ("Processes & Threads", ["processes", "threads", "cpu-scheduling", "inter-process-communication", "linkers-loaders-and-elf", "multicore-numa-and-scheduler-internals"]),
   ("Concurrency", ["synchronization", "classic-sync-problems", "deadlocks", "kernel-synchronization-rcu-and-lock-free"]),
   ("Memory", ["memory-management", "paging-and-virtual-memory", "page-replacement"]),
   ("Unix in Practice", ["signals-pipes-and-the-unix-process-model", "memory-allocators-malloc-and-slab"]),
-  ("Storage & I/O", ["file-systems", "io-systems-and-disks", "mmap-page-cache-and-file-io", "io-multiplexing-select-epoll-and-io-uring", "crash-consistency-and-journaling"]),
-  ("Modern OS", ["virtualization-and-containers", "linux-internals", "os-security-protection-and-sandboxing", "real-time-and-embedded-operating-systems"]),
+  ("Storage & I/O", ["file-systems", "io-systems-and-disks", "mmap-page-cache-and-file-io", "io-multiplexing-select-epoll-and-io-uring", "crash-consistency-and-journaling", "device-drivers-and-interrupts"]),
+  ("Modern OS", ["virtualization-and-containers", "linux-internals", "os-security-protection-and-sandboxing", "real-time-and-embedded-operating-systems", "os-performance-observability-perf-and-ebpf"]),
 ])
 
 track("networks", "Computer Networks", "From cables to HTTP/3: how data crosses the internet.",
@@ -214,46 +214,49 @@ track("spring", "Spring & Spring Boot", "IoC, DI, Boot auto-configuration, REST 
   ("Building Web APIs", ["spring-mvc-and-rest-controllers", "validation-and-error-handling", "rest-clients", "spring-webflux"]),
   ("Data Access", ["spring-jdbc-and-migrations", "jpa-and-hibernate", "spring-data-jpa", "spring-transactions", "spring-caching"]),
   ("Security", ["spring-security-fundamentals", "jwt-and-oauth2"]),
-  ("Testing", ["testing-spring-boot"]),
-  ("Production & Microservices", ["actuator-and-observability", "scheduling-and-async", "messaging-with-kafka-and-rabbitmq", "spring-cloud-and-microservices", "spring-cloud-gateway", "deploying-spring-boot"]),
+  ("Testing", ["testing-spring-boot", "testcontainers-and-integration-testing-in-spring"]),
+  ("Production & Microservices", ["actuator-and-observability", "scheduling-and-async", "messaging-with-kafka-and-rabbitmq", "spring-cloud-and-microservices", "spring-cloud-gateway", "deploying-spring-boot", "spring-batch-in-practice"]),
   ("Projects & Interviews", ["build-a-rest-api-with-spring-boot", "spring-interview-questions"]),
 ])
 
 track("javascript", "JavaScript & TypeScript", "Closures, prototypes, the event loop, V8 internals and TypeScript.",
   "JavaScript as it really works: types and coercion, scope and closures, this, prototypes, the event loop, promises and async/await, modules, how V8 parses and optimises your code — and TypeScript's type system.",
   "braces", "#f0b400", "Languages & Runtimes", 14, [
-  ("Core Language", ["js-basics", "types-and-coercion", "numbers-dates-and-intl", "strings-regex-and-unicode", "scope-closures-hoisting", "functions-in-depth", "this-keyword", "objects-and-property-descriptors", "prototypes-and-classes"]),
+  ("Core Language", ["js-basics", "types-and-coercion", "numbers-dates-and-intl", "strings-regex-and-unicode", "scope-closures-hoisting", "functions-in-depth", "this-keyword", "objects-and-property-descriptors", "prototypes-and-classes", "modern-javascript-es2015-to-es2025"]),
   ("Collections & Iteration", ["arrays-and-array-methods-in-depth", "maps-sets-and-weak-references", "iterators-and-generators", "proxy-reflect-and-symbols"]),
   ("Async", ["event-loop", "promises-and-async-await", "async-patterns-concurrency-retries-and-cancellation", "error-handling-and-debugging"]),
-  ("Runtime & Ecosystem", ["v8-engine-internals", "memory-management-and-leaks", "modules", "browser-apis-fetch-storage-and-workers", "nodejs-internals"]),
+  ("Runtime & Ecosystem", ["v8-engine-internals", "memory-management-and-leaks", "modules", "browser-apis-fetch-storage-and-workers", "nodejs-internals", "dom-and-events-in-depth", "testing-javascript-with-vitest"]),
   ("TypeScript", ["typescript-basics", "typescript-advanced-types"]),
   ("Interview Prep", ["javascript-interview-questions-and-polyfills"]),
+  ("Patterns & Practice", ["functional-programming-in-javascript", "javascript-design-patterns"]),
 ])
 
 track("typescript", "TypeScript", "The type system in depth: inference, narrowing, generics, conditional and mapped types, tsconfig and real-world patterns.",
   "TypeScript from first principles to type-level programming: how types are erased, inference and narrowing, discriminated unions, classes, generics, keyof and indexed access, conditional types with infer, mapped and template literal types, every utility type, variance and soundness, tsconfig and declaration files, runtime validation with Zod, typing React, design patterns like branded types, publishing typed libraries, and interview questions.",
   "filecode", "#3178c6", "Languages & Runtimes", 14.5, [
-  ("Foundations", ["typescript-why-and-setup", "basic-types-and-inference", "functions-in-typescript", "objects-interfaces-and-type-aliases", "unions-narrowing-and-type-guards", "classes-in-typescript", "enums-literals-and-const-assertions"]),
-  ("Type-Level Programming", ["generics-in-depth", "keyof-typeof-and-indexed-access-types", "conditional-types-and-infer", "mapped-and-template-literal-types", "utility-types-explained", "variance-assignability-and-soundness"]),
-  ("TypeScript in Practice", ["tsconfig-modules-and-declaration-files", "runtime-validation-with-zod", "typescript-with-react", "typescript-design-patterns-branded-types-and-builders", "typescript-for-libraries-and-monorepos"]),
+  ("Foundations", ["typescript-why-and-setup", "basic-types-and-inference", "functions-in-typescript", "objects-interfaces-and-type-aliases", "unions-narrowing-and-type-guards", "classes-in-typescript", "enums-literals-and-const-assertions", "typescript-compiler-and-build-tooling", "strict-mode-and-compiler-flags-explained", "symbols-iterators-and-generators-in-typescript", "async-typescript-promises-and-async-iterators", "typescript-and-the-dom"]),
+  ("Type-Level Programming", ["generics-in-depth", "keyof-typeof-and-indexed-access-types", "conditional-types-and-infer", "mapped-and-template-literal-types", "utility-types-explained", "variance-assignability-and-soundness", "discriminated-unions-and-state-modeling", "recursive-types-and-json-modeling", "satisfies-and-const-type-parameters", "declaration-merging-and-module-augmentation"]),
+  ("TypeScript in Practice", ["tsconfig-modules-and-declaration-files", "runtime-validation-with-zod", "typescript-with-react", "typescript-design-patterns-branded-types-and-builders", "typescript-for-libraries-and-monorepos", "modules-esm-cjs-and-type-only-imports", "writing-declaration-files", "decorators-in-typescript", "error-handling-patterns-and-result-types", "typescript-with-node-and-express", "type-safe-apis-trpc-and-openapi", "testing-typescript-with-vitest"]),
   ("Practice & Interviews", ["type-level-challenges-workbook", "typescript-interview-questions"]),
+  ("Production TypeScript", ["migrating-javascript-to-typescript", "type-checker-performance", "common-typescript-errors-explained", "typescript-best-practices-and-code-review-checklist"]),
 ])
 
 track("kotlin", "Kotlin", "Modern, null-safe Kotlin: idioms, sealed types, generics, coroutines and Flow, Android with Compose, Ktor and Multiplatform.",
   "Kotlin from the basics to production: syntax and expressions, null safety, functions and lambdas, classes, data, sealed and value classes, collections and sequences, generics and variance, coroutines and structured concurrency, Flow and channels, extensions and DSLs, Android with Jetpack Compose, backends with Ktor and Spring, Kotlin Multiplatform, and interview questions.",
   "hexagon", "#7f52ff", "Languages & Runtimes", 12.5, [
-  ("Language Foundations", ["kotlin-basics-and-syntax", "null-safety-and-the-type-system", "functions-lambdas-and-higher-order-functions", "classes-objects-data-and-sealed-classes", "collections-and-sequences", "generics-variance-and-reified-types"]),
-  ("Concurrency", ["coroutines-fundamentals", "flows-and-channels"]),
+  ("Language Foundations", ["kotlin-basics-and-syntax", "null-safety-and-the-type-system", "functions-lambdas-and-higher-order-functions", "classes-objects-data-and-sealed-classes", "collections-and-sequences", "generics-variance-and-reified-types", "strings-and-text-in-kotlin", "interfaces-inheritance-and-delegation", "enums-value-classes-and-type-aliases", "exceptions-and-error-handling-in-kotlin", "properties-and-delegated-properties", "operator-overloading-and-conventions", "annotations-and-reflection-in-kotlin", "java-interop-in-kotlin"]),
+  ("Concurrency", ["coroutines-fundamentals", "flows-and-channels", "coroutine-cancellation-exceptions-and-supervision", "stateflow-sharedflow-and-reactive-state", "shared-mutable-state-mutex-and-actors", "testing-coroutines-and-flows"]),
   ("Idioms & Platforms", ["extensions-scope-functions-and-dsls", "kotlin-for-android-and-jetpack-compose", "kotlin-on-the-server-ktor-and-spring", "kotlin-multiplatform"]),
   ("Interview Prep", ["kotlin-interview-questions"]),
+  ("Ecosystem & Production", ["gradle-kotlin-dsl-and-builds", "testing-kotlin-junit-kotest-and-mockk", "kotlinx-serialization-and-json", "kotlin-design-patterns-and-idioms", "kotlin-performance-and-jvm-internals"]),
 ])
 
 track("csharp", "C# and .NET", "Modern C# and the .NET runtime: types, records, LINQ, async/await, GC and Span, ASP.NET Core, EF Core and testing.",
   "C# and .NET from the language to production: value and reference types, classes, records and interfaces, generics, delegates and events, LINQ, nullable reference types and pattern matching, async/await and Tasks, the garbage collector, Span and performance, CLR, JIT and Native AOT internals, ASP.NET Core web APIs, Entity Framework Core, dependency injection, configuration and testing, and interview questions.",
   "hash", "#512bd4", "Languages & Runtimes", 12.7, [
-  ("Language", ["csharp-and-dotnet-overview", "types-values-and-references", "classes-records-and-interfaces", "generics-delegates-and-events", "linq-in-depth", "nullable-reference-types-and-pattern-matching"]),
-  ("Runtime & Performance", ["async-await-and-tasks", "memory-gc-span-and-performance", "clr-jit-and-runtime-internals"]),
-  ("Building Applications", ["aspnet-core-web-apis", "entity-framework-core", "dependency-injection-configuration-and-testing"]),
+  ("Language", ["csharp-and-dotnet-overview", "types-values-and-references", "classes-records-and-interfaces", "generics-delegates-and-events", "linq-in-depth", "nullable-reference-types-and-pattern-matching", "csharp-strings-formatting-and-text", "collections-in-csharp", "exceptions-and-error-handling-in-csharp", "properties-operators-and-extension-members", "modern-csharp-12-to-14-features", "attributes-reflection-and-source-generators"]),
+  ("Runtime & Performance", ["async-await-and-tasks", "memory-gc-span-and-performance", "clr-jit-and-runtime-internals", "threads-parallelism-and-concurrent-collections", "channels-and-async-streams-in-csharp", "benchmarking-and-profiling-dotnet"]),
+  ("Building Applications", ["aspnet-core-web-apis", "entity-framework-core", "dependency-injection-configuration-and-testing", "dotnet-cli-projects-and-nuget", "files-streams-and-json-serialization-in-csharp", "http-clients-and-resilience-in-dotnet", "aspnet-core-authentication-and-authorization", "logging-observability-and-opentelemetry-in-dotnet", "background-services-and-worker-processes", "grpc-and-signalr-in-dotnet", "testing-in-depth-xunit-mocks-and-integration-tests"]),
   ("Interview Prep", ["csharp-interview-questions"]),
 ])
 
@@ -281,26 +284,26 @@ track("rust", "Rust", "Ownership, borrowing, lifetimes, traits — memory safety
   ("Abstractions", ["traits-and-generics", "advanced-traits-and-the-type-system", "error-handling-in-rust", "smart-pointers", "iterators-closures-and-zero-cost-abstractions", "macros-and-metaprogramming", "rust-design-patterns-and-idioms"]),
   ("Ecosystem & Tooling", ["modules-crates-and-cargo", "testing-and-tooling-in-rust", "serde-and-serialization-in-rust", "performance-and-profiling-in-rust"]),
   ("Concurrency & Async", ["fearless-concurrency", "async-rust", "tokio-in-practice", "web-services-with-axum"]),
-  ("Low Level, Projects & Interviews", ["unsafe-rust-and-ffi", "project-build-a-cli-tool-in-rust", "rust-interview-questions"]),
+  ("Low Level, Projects & Interviews", ["unsafe-rust-and-ffi", "project-build-a-cli-tool-in-rust", "rust-interview-questions", "atomics-memory-ordering-and-lock-free-rust", "embedded-rust-and-no-std", "rust-and-webassembly", "databases-with-sqlx-in-rust", "project-build-a-key-value-store-in-rust"]),
 ])
 
 track("compilers", "Compilers & Interpreters", "Lexing, parsing, ASTs, IR, optimisation, codegen and GC.",
   "How programming languages are implemented: lexers, parsers and grammars, abstract syntax trees, type checking, intermediate representations, optimisation passes, code generation, interpreters and virtual machines, and garbage collection algorithms.",
   "function", "#64748b", "Languages & Runtimes", 17, [
-  ("Front End", ["compiler-overview", "lexical-analysis", "regular-expressions-and-finite-automata", "parsing", "lr-parsing-and-parser-generators", "pratt-parsing-and-operator-precedence", "semantic-analysis", "type-systems-in-depth", "type-inference-hindley-milner"]),
+  ("Front End", ["compiler-overview", "lexical-analysis", "regular-expressions-and-finite-automata", "parsing", "lr-parsing-and-parser-generators", "pratt-parsing-and-operator-precedence", "semantic-analysis", "type-systems-in-depth", "type-inference-hindley-milner", "compiler-diagnostics-and-error-recovery", "macros-and-metaprogramming"]),
   ("Hands-On", ["build-a-tree-walking-interpreter", "build-a-bytecode-compiler-and-vm"]),
-  ("Middle & Back End", ["intermediate-representation-and-optimization", "ssa-and-dataflow-analysis", "loop-optimizations-and-vectorization", "code-generation", "instruction-selection-and-register-allocation", "llvm-in-practice", "linkers-loaders-and-object-files"]),
-  ("Runtimes", ["interpreters-and-vms", "jit-compilers-in-depth", "garbage-collection-algorithms", "runtime-representation-closures-objects-and-exceptions", "webassembly", "language-servers-and-compiler-tooling"]),
+  ("Middle & Back End", ["intermediate-representation-and-optimization", "ssa-and-dataflow-analysis", "loop-optimizations-and-vectorization", "code-generation", "instruction-selection-and-register-allocation", "llvm-in-practice", "linkers-loaders-and-object-files", "generics-implementation-monomorphization-and-dictionaries", "interprocedural-optimization-inlining-lto-and-pgo"]),
+  ("Runtimes", ["interpreters-and-vms", "jit-compilers-in-depth", "garbage-collection-algorithms", "runtime-representation-closures-objects-and-exceptions", "webassembly", "language-servers-and-compiler-tooling", "compiler-testing-and-fuzzing"]),
   ("Interview Prep", ["compilers-interview-questions"]),
 ])
 
 track("web", "Web Development", "HTML, CSS, browsers, React, Node, APIs, auth, security and performance.",
   "Building for the web from scratch: semantic HTML, modern CSS layout, how browsers render pages, JavaScript in the browser, React and state, servers with Node, REST and GraphQL APIs, authentication, web security, performance and rendering strategies.",
   "globe", "#3b82f6", "Web & Cloud", 18, [
-  ("Frontend Foundations", ["html", "css-fundamentals", "css-layout", "responsive-design-and-modern-css", "css-architecture-tailwind-and-design-systems", "browser-rendering", "dom-and-events"]),
+  ("Frontend Foundations", ["html", "css-fundamentals", "css-layout", "responsive-design-and-modern-css", "css-architecture-tailwind-and-design-systems", "browser-rendering", "dom-and-events", "how-the-web-works-http-dns-and-browsers", "web-components-and-shadow-dom", "internationalization-and-localization"]),
   ("Frameworks", ["react-fundamentals", "react-state-and-hooks", "rendering-strategies"]),
   ("React in Depth", ["react-performance-and-rendering-internals", "react-data-fetching-forms-and-routing", "state-management-at-scale", "nextjs-app-router-in-practice"]),
-  ("Backend", ["backend-fundamentals", "rest-and-graphql", "authentication", "soap-and-wsdl-web-services"]),
+  ("Backend", ["backend-fundamentals", "rest-and-graphql", "authentication", "soap-and-wsdl-web-services", "realtime-web-websockets-and-server-sent-events"]),
   ("Quality", ["web-security", "web-performance", "accessibility"]),
   ("Tooling, Testing & Offline", ["frontend-build-tools-bundlers-and-vite", "frontend-testing-vitest-testing-library-and-playwright", "pwas-service-workers-and-offline"]),
   ("Hands-On & Interviews", ["frontend-support-search-capstone", "web-development-interview-questions"]),
@@ -310,7 +313,7 @@ track("react", "React, Next.js & React Native", "React in depth, full-stack apps
   "One track for the whole React ecosystem. React from the mental model to state, effects, refs, reconciliation and Fiber, custom hooks, state architecture, React 19 actions, concurrent rendering and Suspense, server components, TanStack Query, performance and the React Compiler, and testing. Then Next.js: App Router routing, data fetching and caching, server actions, middleware and auth, performance, SEO and deployment. Then React Native: architecture and Expo, navigation with Expo Router, styling, lists, animation and gestures, device APIs and offline storage, performance and native modules, and shipping with EAS. Ends with a full-stack web plus mobile project and interview questions.",
   "atom", "#149eca", "Web & Cloud", 18.2, [
   ("React Foundations", ["react-mental-model-and-jsx", "components-props-and-composition", "state-and-the-render-cycle", "effects-and-synchronization", "refs-portals-and-escape-hatches", "lists-keys-and-reconciliation"]),
-  ("Advanced React", ["custom-hooks-and-hook-patterns", "context-and-state-architecture", "react-19-actions-use-and-forms", "concurrent-react-suspense-and-transitions", "react-server-components-explained", "data-fetching-with-tanstack-query", "react-performance-profiling-and-memoization", "testing-react-applications"]),
+  ("Advanced React", ["custom-hooks-and-hook-patterns", "context-and-state-architecture", "react-19-actions-use-and-forms", "concurrent-react-suspense-and-transitions", "react-server-components-explained", "data-fetching-with-tanstack-query", "react-performance-profiling-and-memoization", "testing-react-applications", "react-forms-with-react-hook-form-and-zod", "client-state-with-zustand-redux-toolkit-and-jotai", "react-accessibility-and-design-systems"]),
   ("Next.js", ["nextjs-fundamentals-routing-and-layouts", "nextjs-data-fetching-caching-and-revalidation", "nextjs-server-actions-and-mutations", "nextjs-middleware-auth-and-route-handlers", "nextjs-performance-seo-and-deployment"]),
   ("React Native", ["react-native-fundamentals-and-architecture", "react-native-navigation-and-expo-router", "react-native-styling-lists-and-gestures", "react-native-native-apis-storage-and-offline", "react-native-performance-and-native-modules", "react-native-shipping-eas-and-app-stores"]),
   ("Projects & Interviews", ["project-full-stack-nextjs-app", "react-and-nextjs-interview-questions", "react-native-interview-questions"]),
@@ -322,25 +325,29 @@ track("angular", "Angular", "Modern Angular: standalone components, signals, DI,
   ("Foundations", ["angular-overview-and-cli", "components-templates-and-control-flow", "signals-and-reactivity", "dependency-injection-in-angular", "routing-in-angular", "forms-in-angular", "http-client-and-data-loading"]),
   ("Advanced Angular", ["rxjs-for-angular-developers", "change-detection-zones-and-zoneless", "state-management-ngrx-and-signal-store", "angular-ssr-hydration-and-defer", "testing-angular-applications", "angular-architecture-and-best-practices"]),
   ("Interview Prep", ["angular-interview-questions"]),
+  ("Components in Depth", ["component-communication-inputs-outputs-and-model", "lifecycle-hooks-and-render-callbacks", "content-projection-and-templates", "custom-directives-attribute-and-structural", "pipes-built-in-and-custom", "styling-encapsulation-and-animations"]),
+  ("UI, Quality and Security", ["angular-material-and-cdk", "angular-i18n-and-accessibility", "angular-security-xss-and-auth", "angular-error-handling-and-logging"]),
+  ("Shipping Angular", ["angular-performance-optimization", "angular-build-deploy-and-environments", "angular-pwa-and-service-workers", "micro-frontends-with-angular", "migrating-to-modern-angular", "project-build-an-angular-dashboard"]),
 ])
 
 track("frontend-frameworks", "Vue, Svelte & Other Frameworks", "Vue and Nuxt, Svelte and SvelteKit, SolidJS, Astro, htmx, Qwik and web components, compared.",
   "Beyond React and Angular: how frontend frameworks differ (virtual DOM, signals, compilation, islands, resumability, hypermedia) and how to choose. Vue 3 with the Composition API, its reactivity internals, Vue Router, Pinia and Nuxt; Svelte 5 runes and SvelteKit; SolidJS fine-grained reactivity; Astro islands for content sites; htmx, Alpine, Qwik and Preact; and framework-agnostic web components with Lit. Ends with interview questions.",
   "layers", "#42b883", "Web & Cloud", 18.4, [
   ("Choosing a Framework", ["frameworks-compared-and-choosing"]),
-  ("Vue", ["vue-fundamentals-and-composition-api", "vue-reactivity-in-depth", "vue-router-pinia-and-state", "nuxt-full-stack-vue"]),
-  ("Svelte & Solid", ["svelte-5-and-runes", "sveltekit-full-stack-svelte", "solidjs-and-fine-grained-reactivity"]),
-  ("Beyond SPAs", ["astro-and-islands-architecture", "htmx-qwik-and-other-approaches", "web-components-and-lit"]),
+  ("Vue", ["vue-fundamentals-and-composition-api", "vue-reactivity-in-depth", "vue-router-pinia-and-state", "nuxt-full-stack-vue", "vue-components-props-emits-and-slots", "vue-composables-and-reusable-logic", "vue-forms-and-validation", "vue-typescript-and-tooling", "testing-vue-applications", "vue-performance-and-large-apps", "nuxt-data-fetching-rendering-and-deployment"]),
+  ("Svelte & Solid", ["svelte-5-and-runes", "sveltekit-full-stack-svelte", "solidjs-and-fine-grained-reactivity", "svelte-transitions-actions-and-advanced-patterns", "sveltekit-forms-actions-and-auth", "testing-svelte-and-sveltekit", "solidstart-full-stack-solid"]),
+  ("Beyond SPAs", ["astro-and-islands-architecture", "htmx-qwik-and-other-approaches", "web-components-and-lit", "astro-content-collections-and-server-rendering", "htmx-hypermedia-apps-in-depth", "alpinejs-lightweight-interactivity", "qwik-and-resumability-in-depth", "preact-and-signals"]),
   ("Interview Prep", ["frontend-frameworks-interview-questions"]),
+  ("Cross-Framework Engineering", ["vite-and-frontend-build-tooling", "micro-frontends-and-module-federation"]),
 ])
 
 track("nodejs", "Node.js Backend Engineering", "Express APIs, async and streams, databases, real-time, queues, testing and production.",
   "Build and run backend services in Node.js: Express APIs with validation and error handling, async patterns, streams and performance, databases and ORMs, WebSockets and job queues, event-driven services, testing, Docker and Kubernetes deployment.",
   "server", "#5fa04e", "Web & Cloud", 18.5, [
-  ("Runtime Foundations", ["nodejs-runtime-fundamentals-and-modules", "nodejs-event-loop-in-depth", "nodejs-core-modules-fs-path-events-and-crypto", "typescript-for-nodejs-backends", "npm-packages-and-supply-chain-security"]),
-  ("Building APIs", ["express-rest-api-from-scratch", "nodejs-api-design-and-validation", "nestjs-and-fastify-frameworks", "nodejs-databases-and-orms", "nodejs-authentication-and-security", "graphql-apis-with-nodejs", "nodejs-project-structure-and-architecture"]),
-  ("Async, Networking and Performance", ["nodejs-async-streams-and-performance", "nodejs-http-clients-and-networking", "nodejs-worker-threads-and-child-processes", "nodejs-caching-jobs-and-file-uploads", "nodejs-realtime-queues-and-microservices", "webhooks-and-notifications-in-nodejs"]),
-  ("Production", ["nodejs-error-handling-and-resilience", "nodejs-configuration-secrets-and-environments", "nodejs-logging-and-observability", "nodejs-testing-deployment-and-production", "nodejs-debugging-profiling-and-memory-leaks"]),
+  ("Runtime Foundations", ["nodejs-runtime-fundamentals-and-modules", "nodejs-event-loop-in-depth", "nodejs-core-modules-fs-path-events-and-crypto", "typescript-for-nodejs-backends", "npm-packages-and-supply-chain-security", "nodejs-cli-tools-and-scripting"]),
+  ("Building APIs", ["express-rest-api-from-scratch", "nodejs-api-design-and-validation", "nestjs-and-fastify-frameworks", "nodejs-databases-and-orms", "nodejs-authentication-and-security", "graphql-apis-with-nodejs", "nodejs-project-structure-and-architecture", "nodejs-rate-limiting-and-api-protection"]),
+  ("Async, Networking and Performance", ["nodejs-async-streams-and-performance", "nodejs-http-clients-and-networking", "nodejs-worker-threads-and-child-processes", "nodejs-caching-jobs-and-file-uploads", "nodejs-realtime-queues-and-microservices", "webhooks-and-notifications-in-nodejs", "nodejs-server-sent-events-and-streaming-responses"]),
+  ("Production", ["nodejs-error-handling-and-resilience", "nodejs-configuration-secrets-and-environments", "nodejs-logging-and-observability", "nodejs-testing-deployment-and-production", "nodejs-debugging-profiling-and-memory-leaks", "nodejs-clustering-scaling-and-graceful-shutdown", "nodejs-docker-and-kubernetes-deployment"]),
   ("Projects and Interview Prep", ["project-build-a-realtime-chat-backend", "nodejs-interview-questions"]),
 ])
 
@@ -348,9 +355,9 @@ track("devops", "DevOps & Cloud", "Linux, Git, Docker, Kubernetes, CI/CD, cloud 
   "Shipping and running software: Linux and the shell, Git internals, Docker and containers, Kubernetes, CI/CD pipelines, cloud fundamentals, infrastructure as code, and monitoring.",
   "cloud", "#0ea5e9", "Web & Cloud", 19, [
   ("Culture & Tools", ["devops-culture-and-principles", "linux-essentials", "git", "docker"]),
-  ("Platforms", ["kubernetes", "cloud-fundamentals", "aws-azure-and-gcp-compared", "serverless-and-edge", "cloud-iam-and-workload-identity", "dns-tls-and-certificate-management"]),
-  ("Delivery", ["ci-cd", "infrastructure-as-code", "immutable-infrastructure-and-golden-images", "zero-downtime-deployments-and-database-migrations", "platform-engineering-and-developer-portals"]),
-  ("Reliability Engineering", ["monitoring-and-sre", "slos-and-error-budgets-in-practice", "incident-management-and-on-call", "backup-and-disaster-recovery", "chaos-engineering-and-resilience-testing", "load-testing-and-capacity-planning", "devops-troubleshooting-scenarios-lab"]),
+  ("Platforms", ["kubernetes", "cloud-fundamentals", "aws-azure-and-gcp-compared", "serverless-and-edge", "cloud-iam-and-workload-identity", "dns-tls-and-certificate-management", "cloud-networking-vpcs-subnets-and-load-balancers", "cloud-storage-and-managed-databases"]),
+  ("Delivery", ["ci-cd", "infrastructure-as-code", "immutable-infrastructure-and-golden-images", "zero-downtime-deployments-and-database-migrations", "platform-engineering-and-developer-portals", "secrets-and-configuration-management", "devsecops-and-shift-left-security"]),
+  ("Reliability Engineering", ["monitoring-and-sre", "slos-and-error-budgets-in-practice", "incident-management-and-on-call", "backup-and-disaster-recovery", "chaos-engineering-and-resilience-testing", "load-testing-and-capacity-planning", "devops-troubleshooting-scenarios-lab", "multi-region-and-high-availability-design"]),
   ("Cost, Practice & Interviews", ["finops-and-cloud-cost-management", "devops-end-to-end-project", "devops-interview-questions"]),
 ])
 
@@ -358,9 +365,9 @@ track("linux", "Linux & Shell", "Filesystem and core commands, permissions, pack
   "The practical Linux skills every engineer and SRE needs: the filesystem and core commands, users and permissions, package management, processes and systemd units and timers, writing reliable bash, grep, sed and awk, SSH tunnels, firewalls with netfilter and nftables, the boot process, hardening with SELinux and auditd, network and performance debugging, storage, and interview scenarios.",
   "terminal", "#eab308", "Web & Cloud", 14.1, [
   ("Fundamentals", ["linux-filesystem-and-core-commands", "shell-pipes-redirection-and-job-control", "users-permissions-and-sudo", "package-management-and-software", "processes-signals-and-systemd", "storage-lvm-and-filesystems"]),
-  ("Shell Productivity", ["bash-scripting", "text-processing-grep-sed-awk", "find-xargs-and-command-line-power-tools", "vim-tmux-and-terminal-productivity", "ssh-and-tunnels"]),
-  ("System Administration", ["systemd-units-timers-and-journald", "boot-process-and-kernel-modules", "firewalls-iptables-nftables-and-ufw", "linux-hardening-and-mandatory-access-control", "cron-logging-and-log-management", "linux-network-configuration", "backups-rsync-and-disaster-recovery"]),
-  ("Under the Hood", ["namespaces-cgroups-and-containers-from-scratch", "proc-sys-and-kernel-tuning"]),
+  ("Shell Productivity", ["bash-scripting", "text-processing-grep-sed-awk", "find-xargs-and-command-line-power-tools", "vim-tmux-and-terminal-productivity", "ssh-and-tunnels", "environment-variables-shell-startup-and-dotfiles", "archives-compression-and-file-transfer"]),
+  ("System Administration", ["systemd-units-timers-and-journald", "boot-process-and-kernel-modules", "firewalls-iptables-nftables-and-ufw", "linux-hardening-and-mandatory-access-control", "cron-logging-and-log-management", "linux-network-configuration", "backups-rsync-and-disaster-recovery", "nfs-samba-and-network-filesystems"]),
+  ("Under the Hood", ["namespaces-cgroups-and-containers-from-scratch", "proc-sys-and-kernel-tuning", "memory-management-swap-and-the-oom-killer", "virtualization-with-kvm-and-qemu"]),
   ("Troubleshooting", ["network-troubleshooting", "performance-troubleshooting", "tracing-and-debugging-strace-gdb-and-ebpf", "deploying-a-web-service-on-linux", "linux-interview-questions"]),
 ])
 
@@ -380,8 +387,8 @@ track("terraform", "Terraform & Ansible", "Infrastructure as code: Terraform wor
   "Provision and configure infrastructure as code. Terraform fundamentals, remote state and drift, modules and repository layout, production CI/CD with policy and testing, plus Ansible playbooks, roles, Jinja2, vault and dynamic inventory, a hands-on AWS project and interview prep.",
   "cog", "#7c3aed", "Web & Cloud", 14.3, [
   ("Terraform Core", ["terraform-basics", "hcl-language-deep-dive", "terraform-providers-and-resource-lifecycle", "terraform-state-and-backends", "terraform-modules-and-workspaces", "terraform-data-sources-and-cross-stack-references"]),
-  ("Terraform in Production", ["terraform-in-practice", "terraform-import-refactoring-and-state-surgery", "terraform-testing-security-and-policy", "terraform-drift-and-day-2-operations", "infracost-and-infrastructure-cost-control", "terraform-aws-hands-on-project"]),
-  ("Terraform at Scale", ["terragrunt-and-multi-environment-layouts", "terraform-for-azure-and-gcp", "terraform-with-kubernetes-and-helm", "writing-a-custom-terraform-provider"]),
+  ("Terraform in Production", ["terraform-in-practice", "terraform-import-refactoring-and-state-surgery", "terraform-testing-security-and-policy", "terraform-drift-and-day-2-operations", "infracost-and-infrastructure-cost-control", "terraform-aws-hands-on-project", "atlantis-and-terraform-pull-request-automation", "hcp-terraform-and-terraform-enterprise", "terraform-gcp-hands-on-project"]),
+  ("Terraform at Scale", ["terragrunt-and-multi-environment-layouts", "terraform-for-azure-and-gcp", "terraform-with-kubernetes-and-helm", "writing-a-custom-terraform-provider", "terraform-performance-and-large-scale-state", "terraform-stacks-and-ephemeral-resources"]),
   ("Beyond Terraform", ["opentofu-cdktf-and-pulumi", "crossplane-and-kubernetes-native-iac", "packer-and-image-pipelines"]),
   ("Ansible", ["ansible-fundamentals", "ansible-roles-and-production", "ansible-templates-vault-and-dynamic-inventory", "ansible-advanced-playbook-patterns", "ansible-testing-with-molecule-and-lint"]),
   ("Interview Prep", ["terraform-and-ansible-interview-questions"]),
@@ -392,9 +399,9 @@ track("cicd-tools", "CI/CD & Ops Tooling", "GitHub Actions, Jenkins, GitOps with
   "rocket", "#16a34a", "Web & Cloud", 14.4, [
   ("Delivery", ["github-actions", "github-actions-advanced", "gitlab-ci-in-depth", "jenkins", "gitops-and-argocd", "deployment-strategies-and-release-engineering"]),
   ("Pipelines at Scale", ["ci-pipeline-performance-and-caching", "monorepo-ci-with-nx-turborepo-and-bazel", "self-hosted-runners-and-ci-infrastructure", "testing-in-pipelines-and-preview-environments", "artifact-management-and-release-versioning"]),
-  ("Advanced Delivery", ["flux-cd-in-depth", "feature-flags-and-progressive-rollouts"]),
-  ("Observability", ["prometheus-and-grafana", "logging-with-elk-and-loki", "opentelemetry-and-distributed-tracing", "promql-in-depth", "continuous-profiling-and-ebpf-observability"]),
-  ("Edge & Security", ["nginx-and-reverse-proxies", "envoy-traefik-and-api-gateways", "tls-certificates-and-cert-manager", "secrets-management-vault", "software-supply-chain-security", "policy-as-code-with-opa-and-kyverno"]),
+  ("Advanced Delivery", ["flux-cd-in-depth", "feature-flags-and-progressive-rollouts", "tekton-and-kubernetes-native-pipelines", "argo-rollouts-and-automated-canary-analysis", "dora-metrics-and-delivery-analytics"]),
+  ("Observability", ["prometheus-and-grafana", "logging-with-elk-and-loki", "opentelemetry-and-distributed-tracing", "promql-in-depth", "continuous-profiling-and-ebpf-observability", "alertmanager-and-alerting-design"]),
+  ("Edge & Security", ["nginx-and-reverse-proxies", "envoy-traefik-and-api-gateways", "tls-certificates-and-cert-manager", "secrets-management-vault", "software-supply-chain-security", "policy-as-code-with-opa-and-kyverno", "static-analysis-and-quality-gates"]),
   ("Interview Prep", ["cicd-and-devops-tooling-interview-questions"]),
 ])
 
@@ -418,19 +425,21 @@ track("aws", "AWS", "EC2, S3, Lambda, VPC, IAM, DynamoDB, RDS and how to archite
 track("gcp", "Google Cloud (GCP)", "Projects and IAM, Cloud Run, GKE, Compute Engine, global VPC, Cloud Storage, Spanner, BigQuery, Pub/Sub and Vertex AI.",
   "Google Cloud Platform in practice: the resource hierarchy and billing, IAM, service accounts and Workload Identity Federation, Compute Engine and managed instance groups, global VPC networking and load balancing, Cloud Run and serverless, GKE Autopilot, Cloud Storage, Cloud SQL, AlloyDB, Spanner, Firestore and Bigtable, BigQuery and the data stack, Pub/Sub and event-driven design, Vertex AI and Gemini, DevOps and observability, and architecture scenarios with interview questions.",
   "cloud", "#4285f4", "Web & Cloud", 20.1, [
-  ("Foundations", ["gcp-fundamentals-and-resource-hierarchy", "gcp-iam-and-security"]),
-  ("Compute & Networking", ["compute-engine", "vpc-networking-and-load-balancing", "cloud-run-and-serverless", "gke-google-kubernetes-engine"]),
-  ("Data & Messaging", ["cloud-storage", "gcp-databases", "bigquery-and-data-analytics", "pubsub-and-event-driven-architecture"]),
-  ("AI, Operations & Architecture", ["vertex-ai-and-gemini", "gcp-devops-observability-and-iac", "gcp-architecture-and-interview-questions"]),
+  ("Foundations", ["gcp-fundamentals-and-resource-hierarchy", "gcp-iam-and-security", "gcloud-cli-sdks-and-client-libraries", "billing-budgets-and-cost-optimization", "organization-policies-and-landing-zones"]),
+  ("Compute & Networking", ["compute-engine", "vpc-networking-and-load-balancing", "cloud-run-and-serverless", "gke-google-kubernetes-engine", "cloud-dns-cdn-and-cloud-armor", "hybrid-connectivity-vpn-interconnect-and-private-service-connect"]),
+  ("Data & Messaging", ["cloud-storage", "gcp-databases", "bigquery-and-data-analytics", "pubsub-and-event-driven-architecture", "cloud-sql-and-alloydb-in-depth", "spanner-in-depth", "firestore-and-bigtable-in-depth", "dataflow-and-apache-beam", "dataproc-composer-and-dataplex"]),
+  ("AI, Operations & Architecture", ["vertex-ai-and-gemini", "gcp-devops-observability-and-iac", "gcp-architecture-and-interview-questions", "cloud-build-artifact-registry-and-cloud-deploy", "cloud-monitoring-logging-and-sre-on-gcp", "gcp-high-availability-and-disaster-recovery"]),
+  ("Security & Identity", ["workload-identity-federation-and-service-account-security", "secret-manager-and-cloud-kms", "vpc-service-controls-and-security-command-center"]),
+  ("Integration & APIs", ["workflows-cloud-tasks-and-scheduler", "apigee-and-api-gateway"]),
 ])
 
 track("azure", "Microsoft Azure", "Entra ID and RBAC, App Service, Functions, Container Apps, AKS, VNets, Storage, Azure SQL, Cosmos DB, Service Bus, Azure OpenAI and Bicep.",
   "Microsoft Azure in practice: the tenant, management group, subscription and resource group hierarchy, Entra ID, RBAC, managed identities and Key Vault, virtual machines and scale sets, VNets, private endpoints and load balancing, App Service and Azure Functions, Container Apps and AKS, Storage, Azure SQL, PostgreSQL and Cosmos DB, Service Bus, Event Grid and Event Hubs, Azure OpenAI and AI Foundry, Bicep, DevOps, Azure Monitor and governance, and architecture scenarios with interview questions.",
   "blocks", "#0078d4", "Web & Cloud", 20.2, [
-  ("Foundations", ["azure-fundamentals-and-resource-hierarchy", "entra-id-rbac-and-security"]),
-  ("Compute & Networking", ["azure-virtual-machines-and-scale-sets", "azure-networking", "app-service-and-azure-functions", "aks-and-container-apps"]),
-  ("Data & Integration", ["azure-storage", "azure-databases", "azure-messaging-and-integration", "azure-openai-and-ai-foundry"]),
-  ("Operations & Architecture", ["bicep-and-infrastructure-as-code", "azure-devops-monitoring-and-governance", "azure-architecture-and-interview-questions"]),
+  ("Foundations", ["azure-fundamentals-and-resource-hierarchy", "entra-id-rbac-and-security", "azure-cli-powershell-and-cloud-shell", "azure-key-vault-and-managed-identities", "azure-landing-zones-and-policy-at-scale", "azure-cost-management-and-finops"]),
+  ("Compute & Networking", ["azure-virtual-machines-and-scale-sets", "azure-networking", "app-service-and-azure-functions", "aks-and-container-apps", "azure-load-balancing-front-door-and-application-gateway", "azure-hybrid-networking-vpn-and-expressroute", "azure-container-registry-and-image-supply-chain", "durable-functions-and-serverless-patterns"]),
+  ("Data & Integration", ["azure-storage", "azure-databases", "azure-messaging-and-integration", "azure-openai-and-ai-foundry", "cosmos-db-in-depth", "azure-cache-for-redis", "azure-data-factory-synapse-and-fabric", "azure-api-management", "azure-ai-search-and-rag"]),
+  ("Operations & Architecture", ["bicep-and-infrastructure-as-code", "azure-devops-monitoring-and-governance", "azure-architecture-and-interview-questions", "azure-monitor-log-analytics-and-kql", "azure-backup-site-recovery-and-disaster-recovery", "deploying-to-azure-with-github-actions-and-pipelines", "defender-for-cloud-and-microsoft-sentinel"]),
 ])
 
 track("c", "C Programming", "Pointers, memory, structs, the preprocessor, system calls and undefined behaviour.",
@@ -455,21 +464,22 @@ track("cpp", "C++", "RAII, move semantics, templates, the STL, concurrency and m
 track("go", "Go", "Simple, fast, concurrent: slices, interfaces, goroutines, channels and the runtime.",
   "Go for backend and infrastructure work: the type system, slices and maps, structs and interfaces, error handling and defer, goroutines and channels, sync and context, the scheduler and garbage collector, generics, testing and building web services.",
   "zap", "#00add8", "Languages & Runtimes", 16.3, [
-  ("The Language", ["go-basics", "slices-maps-and-strings-in-go", "structs-interfaces-and-methods", "errors-defer-and-panic", "reflection-and-type-assertions-in-go", "modern-go-iterators-and-new-features", "go-project-structure-and-idioms"]),
+  ("The Language", ["go-basics", "slices-maps-and-strings-in-go", "structs-interfaces-and-methods", "errors-defer-and-panic", "reflection-and-type-assertions-in-go", "modern-go-iterators-and-new-features", "go-project-structure-and-idioms", "go-memory-model-and-atomics", "time-timers-and-scheduling-in-go", "cgo-unsafe-and-low-level-go"]),
   ("Standard Library & Tooling", ["go-modules-and-dependency-management", "go-standard-library-tour", "io-readers-writers-and-files-in-go", "json-and-serialization-in-go", "building-cli-tools-in-go"]),
   ("Concurrency", ["goroutines-and-channels", "sync-and-context", "go-concurrency-patterns", "go-runtime-scheduler-and-gc"]),
-  ("Production Go", ["generics-and-testing-in-go", "testing-in-depth-in-go", "go-web-services", "http-clients-and-resilience-in-go", "go-databases-grpc-and-service-architecture", "observability-in-go", "go-performance-profiling-and-optimization"]),
-  ("Projects & Interview Prep", ["project-concurrent-web-crawler-in-go", "go-interview-questions"]),
+  ("Production Go", ["generics-and-testing-in-go", "testing-in-depth-in-go", "go-web-services", "http-clients-and-resilience-in-go", "go-databases-grpc-and-service-architecture", "observability-in-go", "go-performance-profiling-and-optimization", "building-and-deploying-go-services"]),
+  ("Projects & Interview Prep", ["project-concurrent-web-crawler-in-go", "go-interview-questions", "project-rest-api-with-postgres-in-go"]),
 ])
 
 track("infra-internals", "Data Systems Internals", "How Redis, Kafka, Postgres, MongoDB, Cassandra, Elasticsearch and Spark work inside.",
   "Under the hood of the systems you use every day: Redis data structures and persistence, Kafka logs and consumer groups, RabbitMQ, PostgreSQL MVCC and tuning, MongoDB, Cassandra, Elasticsearch, Spark and the warehouse and lakehouse.",
   "database", "#dc382d", "Systems", 11.5, [
   ("Caching & Messaging", ["redis-internals", "redis-patterns-and-use-cases", "kafka-internals", "kafka-in-practice", "rabbitmq-and-message-brokers", "pulsar-and-nats"]),
-  ("Databases", ["postgresql-internals", "postgresql-performance-tuning", "mongodb-internals", "cassandra-and-wide-column-stores", "elasticsearch-internals", "mysql-innodb-internals", "sqlite-internals", "rocksdb-and-lsm-engines", "dynamodb-internals", "vector-database-internals"]),
+  ("Databases", ["postgresql-internals", "postgresql-performance-tuning", "mongodb-internals", "cassandra-and-wide-column-stores", "elasticsearch-internals", "mysql-innodb-internals", "sqlite-internals", "rocksdb-and-lsm-engines", "dynamodb-internals", "vector-database-internals", "distributed-sql-cockroachdb-and-spanner-internals", "time-series-databases-prometheus-and-influxdb", "graph-database-internals-neo4j"]),
   ("Coordination", ["etcd-and-zookeeper-internals"]),
   ("Big Data", ["spark-fundamentals", "data-warehouse-and-lakehouse", "batch-and-stream-pipelines", "clickhouse-and-columnar-olap-engines", "flink-and-stateful-stream-processing", "parquet-and-columnar-file-formats", "iceberg-delta-and-table-formats", "data-governance-lineage-and-catalogs"]),
   ("Interview Prep", ["data-systems-internals-interview-questions"]),
+  ("Storage", ["object-storage-and-s3-internals"]),
 ])
 
 track("messaging", "Messaging & Event Streaming", "Kafka from zero to production, plus RabbitMQ, SQS/SNS, Pub/Sub, Service Bus and IBM MQ, with Node.js, Spring, Go and Python in every lesson.",
@@ -477,10 +487,10 @@ track("messaging", "Messaging & Event Streaming", "Kafka from zero to production
   "route", "#f97316", "Systems", 11.6, [
   ("Start Here", ["messaging-fundamentals", "kafka-from-zero"]),
   ("Kafka Core", ["kafka-architecture-brokers-kraft-and-replication", "kafka-producers-in-depth", "kafka-consumers-groups-and-offsets", "kafka-delivery-semantics-and-exactly-once", "kafka-topic-design-partitions-keys-and-retention"]),
-  ("Reliable Pipelines", ["kafka-error-handling-retries-and-dead-letter-topics", "schema-registry-avro-protobuf-and-evolution", "messaging-patterns-outbox-inbox-and-idempotency"]),
-  ("Streams & Integration", ["kafka-streams-and-stream-processing", "kafka-connect-and-cdc-with-debezium"]),
-  ("Kafka in Production", ["kafka-in-production-sizing-config-and-security", "kafka-monitoring-and-observability", "kafka-on-kubernetes-and-managed-kafka", "kafka-troubleshooting-and-performance-tuning"]),
-  ("Other Brokers", ["rabbitmq-in-depth", "cloud-messaging-sqs-sns-pubsub-and-service-bus", "ibm-mq-and-jms"]),
+  ("Reliable Pipelines", ["kafka-error-handling-retries-and-dead-letter-topics", "schema-registry-avro-protobuf-and-evolution", "messaging-patterns-outbox-inbox-and-idempotency", "event-design-envelopes-and-cloudevents", "message-ordering-and-concurrent-consumers", "testing-event-driven-systems", "asyncapi-and-event-catalogs"]),
+  ("Streams & Integration", ["kafka-streams-and-stream-processing", "kafka-connect-and-cdc-with-debezium", "ksqldb-and-flink-sql-for-streaming"]),
+  ("Kafka in Production", ["kafka-in-production-sizing-config-and-security", "kafka-monitoring-and-observability", "kafka-on-kubernetes-and-managed-kafka", "kafka-troubleshooting-and-performance-tuning", "kafka-admin-cli-and-day-2-operations"]),
+  ("Other Brokers", ["rabbitmq-in-depth", "cloud-messaging-sqs-sns-pubsub-and-service-bus", "ibm-mq-and-jms", "nats-and-jetstream", "apache-pulsar", "redis-streams-and-background-job-queues"]),
   ("Hands-On & Interview Prep", ["kafka-hands-on-project", "messaging-and-kafka-interview-questions"]),
 ])
 
@@ -509,17 +519,17 @@ track("career", "Career & Interview Toolkit", "Interview strategy, behavioural a
 track("projects", "Build Real Systems", "Hands-on projects: URL shortener, mini Redis, HTTP server, load balancer, LSM store, shell, interpreter, Git clone and more.",
   "Learn by building. End-to-end projects that combine design, implementation, testing and operations: a URL shortener, a job queue, an API gateway with rate limiting, a search engine, a Redis-compatible server, real-time chat, an HTTP server and load balancer from scratch, an LSM-tree storage engine, a Unix shell, an interpreter and a Git clone.",
   "blocks", "#14b8a6", "Interview Prep", 4.9, [
-  ("Backend Projects", ["project-url-shortener-end-to-end", "project-job-queue-and-scheduler", "project-api-gateway-and-rate-limiter", "project-search-engine", "project-build-a-notification-service", "project-build-a-payment-ledger", "project-build-a-collaborative-editor", "project-build-a-rag-assistant"]),
-  ("Systems Projects", ["project-build-a-mini-redis", "project-realtime-chat-system", "project-http-server-from-scratch", "project-build-a-load-balancer", "project-lsm-tree-key-value-store", "project-build-a-dns-resolver", "project-build-a-message-queue", "project-build-a-distributed-cache", "project-build-a-time-series-database"]),
-  ("Distributed & Infrastructure Projects", ["project-build-raft-consensus", "project-build-a-mini-ci-system"]),
-  ("Under the Hood", ["project-build-a-unix-shell", "project-build-an-interpreter", "project-build-a-git-clone", "project-build-a-sql-database", "project-build-a-memory-allocator", "project-build-a-container-runtime"]),
+  ("Backend Projects", ["project-url-shortener-end-to-end", "project-job-queue-and-scheduler", "project-api-gateway-and-rate-limiter", "project-search-engine", "project-build-a-notification-service", "project-build-a-payment-ledger", "project-build-a-collaborative-editor", "project-build-a-rag-assistant", "project-build-a-web-crawler", "project-build-a-feature-flag-service"]),
+  ("Systems Projects", ["project-build-a-mini-redis", "project-realtime-chat-system", "project-http-server-from-scratch", "project-build-a-load-balancer", "project-lsm-tree-key-value-store", "project-build-a-dns-resolver", "project-build-a-message-queue", "project-build-a-distributed-cache", "project-build-a-time-series-database", "project-build-an-object-storage-service"]),
+  ("Distributed & Infrastructure Projects", ["project-build-raft-consensus", "project-build-a-mini-ci-system", "project-build-a-log-aggregation-pipeline"]),
+  ("Under the Hood", ["project-build-a-unix-shell", "project-build-an-interpreter", "project-build-a-git-clone", "project-build-a-sql-database", "project-build-a-memory-allocator", "project-build-a-container-runtime", "project-build-a-regex-engine"]),
 ])
 
 track("ai", "AI & Machine Learning", "From linear regression to transformers, LLMs, embeddings and RAG.",
   "Machine learning from first principles: the maths you actually need, core supervised and unsupervised algorithms, neural networks and backpropagation, CNNs and RNNs, attention and transformers, large language models, embeddings and retrieval-augmented generation, and running ML in production.",
   "brain", "#d946ef", "AI & Security", 21, [
   ("Foundations", ["what-is-machine-learning", "math-for-ml", "linear-and-logistic-regression", "gradient-descent"]),
-  ("Classical ML", ["classical-ml-algorithms", "model-evaluation", "feature-engineering-and-data-preprocessing", "gradient-boosting-in-depth", "clustering-and-dimensionality-reduction"]),
+  ("Classical ML", ["classical-ml-algorithms", "model-evaluation", "feature-engineering-and-data-preprocessing", "gradient-boosting-in-depth", "clustering-and-dimensionality-reduction", "recommender-systems"]),
   ("Deep Learning", ["neural-networks", "backpropagation", "cnns", "rnns-and-sequence-models", "training-deep-networks", "pytorch-in-depth"]),
   ("Modern AI", ["attention-and-transformers", "large-language-models", "tokenization-and-llm-pretraining", "fine-tuning-and-alignment", "llm-inference-optimization", "embeddings-and-rag", "building-llm-agents", "diffusion-models-and-generative-ai", "reinforcement-learning-fundamentals", "mlops", "llm-hallucinations-and-grounding", "llm-evals-and-testing", "llm-observability-and-production-monitoring"]),
   ("Interview Prep", ["ai-ml-interview-questions"]),
@@ -532,15 +542,15 @@ track("cryptography", "Cryptography & Security", "Hashing, AES, RSA, ECC, signat
   ("Public Key", ["public-key-cryptography", "rsa", "diffie-hellman-and-ecc", "digital-signatures", "pki-and-certificates"]),
   ("Protocols & Key Management", ["key-derivation-and-key-management", "tls-1-3-handshake-in-depth", "end-to-end-encryption-and-the-signal-protocol", "merkle-trees-and-commitments", "disk-and-file-encryption"]),
   ("Attacks & Advanced Topics", ["common-attacks", "side-channel-attacks-and-constant-time-code", "post-quantum-cryptography", "zero-knowledge-proofs"]),
-  ("Applied", ["password-storage", "applied-cryptography-in-practice", "cryptography-interview-questions"]),
+  ("Applied", ["password-storage", "applied-cryptography-in-practice", "cryptography-interview-questions", "jwt-jose-and-token-cryptography", "ssh-protocol-cryptography", "kms-hsms-and-envelope-encryption", "code-signing-and-sigstore", "homomorphic-encryption-and-secure-multiparty-computation"]),
 ])
 
 track("security", "Application & Systems Security", "Threat modeling, OWASP, web attacks, authentication, secure coding, testing and incident response.",
   "A practical security curriculum for developers: threat modeling, the OWASP Top 10 in depth, injection, XSS, CSRF and SSRF, authentication and sessions, secure coding and secrets, the software supply chain, security testing, cloud security and incident response.",
   "shield", "#ef4444", "AI & Security", 22.5, [
   ("Foundations", ["security-fundamentals-and-threat-modeling", "owasp-top-10-in-depth", "web-security-headers-cors-and-csp"]),
-  ("Attacks and Defences", ["injection-xss-csrf-and-ssrf-deep-dive", "authentication-and-session-security", "oauth2-oidc-and-jwt-deep-dive", "authorization-models-rbac-abac-rebac", "access-control-bugs-idor-and-business-logic-flaws", "account-takeover-passwords-mfa-and-credential-attacks", "api-security", "secure-coding-secrets-and-supply-chain", "saml-and-enterprise-sso"]),
-  ("Systems and Emerging Threats", ["memory-safety-and-binary-exploitation", "network-security-firewalls-ids-and-zero-trust", "malware-ransomware-and-endpoint-security", "ddos-bot-and-abuse-protection", "llm-and-ai-application-security"]),
+  ("Attacks and Defences", ["injection-xss-csrf-and-ssrf-deep-dive", "authentication-and-session-security", "oauth2-oidc-and-jwt-deep-dive", "authorization-models-rbac-abac-rebac", "access-control-bugs-idor-and-business-logic-flaws", "account-takeover-passwords-mfa-and-credential-attacks", "api-security", "secure-coding-secrets-and-supply-chain", "saml-and-enterprise-sso", "deserialization-xxe-and-file-upload-attacks", "browser-security-model-same-origin-and-sandboxing", "mobile-application-security"]),
+  ("Systems and Emerging Threats", ["memory-safety-and-binary-exploitation", "network-security-firewalls-ids-and-zero-trust", "malware-ransomware-and-endpoint-security", "ddos-bot-and-abuse-protection", "llm-and-ai-application-security", "container-and-kubernetes-security"]),
   ("Testing and Operations", ["application-security-testing", "penetration-testing-methodology", "devsecops-and-secure-sdlc", "vulnerability-management-cves-and-patching", "cloud-and-infrastructure-security", "detection-engineering-logging-and-siem", "incident-response-and-security-operations", "privacy-engineering-and-compliance"]),
   ("Interview Prep", ["security-interview-questions"]),
 ])
@@ -548,20 +558,20 @@ track("security", "Application & Systems Security", "Threat modeling, OWASP, web
 track("theory", "Math & Theory", "Discrete math, probability, automata, computability and P vs NP.",
   "The mathematical foundations of computer science: logic and proofs, sets and functions, combinatorics, probability, graph theory, automata and formal languages, computability and complexity theory.",
   "sigma", "#7c3aed", "Theory", 23, [
-  ("Discrete Math", ["logic-and-proofs", "induction-and-recursive-definitions", "sets-relations-functions", "combinatorics", "advanced-counting-and-generating-functions", "number-theory-for-cs", "probability", "graph-theory", "matchings-flows-and-graph-coloring"]),
-  ("Math for Engineers", ["recurrence-relations-and-master-theorem", "linear-algebra-for-cs", "statistics-for-engineers", "calculus-and-optimization-for-cs", "markov-chains-and-random-processes", "information-theory-and-coding", "numerical-methods-for-programmers"]),
-  ("Theory of Computation", ["automata-and-regular-languages", "context-free-grammars", "pumping-lemmas-and-closure-properties", "turing-machines-and-computability", "complexity-classes", "np-completeness-and-reductions", "space-complexity-and-beyond-np", "approximation-and-randomized-algorithms"]),
+  ("Discrete Math", ["logic-and-proofs", "induction-and-recursive-definitions", "sets-relations-functions", "combinatorics", "advanced-counting-and-generating-functions", "number-theory-for-cs", "probability", "graph-theory", "matchings-flows-and-graph-coloring", "asymptotic-notation-and-algorithm-analysis", "game-theory-for-computer-scientists"]),
+  ("Math for Engineers", ["recurrence-relations-and-master-theorem", "linear-algebra-for-cs", "statistics-for-engineers", "calculus-and-optimization-for-cs", "markov-chains-and-random-processes", "information-theory-and-coding", "numerical-methods-for-programmers", "linear-programming-and-duality"]),
+  ("Theory of Computation", ["automata-and-regular-languages", "context-free-grammars", "pumping-lemmas-and-closure-properties", "turing-machines-and-computability", "complexity-classes", "np-completeness-and-reductions", "space-complexity-and-beyond-np", "approximation-and-randomized-algorithms", "lambda-calculus-and-type-theory"]),
   ("Interview Prep", ["theory-of-computation-practice-problems", "math-and-probability-interview-puzzles"]),
 ])
 
 track("git", "Git & GitHub", "From your first commit to internals, branching, recovery, team workflows, hooks and large repositories.",
   "Master Git end to end: fundamentals, how Git stores data (objects, refs, the index), branching, merging and rebasing, undoing mistakes and recovering lost work, pull requests and GitHub workflows, hooks and automation, bisect, worktrees, submodules, LFS and monorepos, plus interview scenarios.",
   "git", "#f05133", "Engineering Practice", 24.5, [
-  ("Getting Started", ["git-fundamentals-hands-on", "git-configuration-aliases-and-productivity", "git-internals-objects-and-refs"]),
+  ("Getting Started", ["git-fundamentals-hands-on", "git-configuration-aliases-and-productivity", "git-internals-objects-and-refs", "gitignore-gitattributes-and-line-endings", "git-tooling-gh-cli-ides-and-tuis"]),
   ("Everyday Git", ["branching-merging-and-rebasing", "git-log-diff-and-history-search", "undoing-changes-and-recovering-work", "stash-cherry-pick-and-patches"]),
   ("History & Merging in Depth", ["commit-messages-and-conventional-commits", "interactive-rebase-and-clean-history", "resolving-merge-conflicts-in-depth", "how-git-merge-and-diff-work", "rewriting-history-and-splitting-repositories"]),
-  ("Teams and Automation", ["git-collaboration-and-github-workflows", "git-remotes-fetch-push-and-refspecs", "branching-strategies-in-depth", "git-hooks-and-automation", "git-security-signing-and-secrets", "tags-releases-and-semantic-versioning", "code-review-and-pull-requests", "git-in-ci-cd-pipelines"]),
-  ("Advanced", ["advanced-git-bisect-worktrees-submodules-and-lfs", "monorepos-and-scaling-git", "packfiles-gc-and-repository-maintenance", "git-troubleshooting-scenarios-lab", "git-interview-questions"]),
+  ("Teams and Automation", ["git-collaboration-and-github-workflows", "git-remotes-fetch-push-and-refspecs", "branching-strategies-in-depth", "git-hooks-and-automation", "git-security-signing-and-secrets", "tags-releases-and-semantic-versioning", "code-review-and-pull-requests", "git-in-ci-cd-pipelines", "forks-upstreams-and-open-source-contribution", "github-repository-settings-codeowners-and-rulesets"]),
+  ("Advanced", ["advanced-git-bisect-worktrees-submodules-and-lfs", "monorepos-and-scaling-git", "packfiles-gc-and-repository-maintenance", "git-troubleshooting-scenarios-lab", "git-interview-questions", "lesser-known-git-commands-rerere-notes-and-range-diff"]),
 ])
 
 track("software-engineering", "Engineering Practice", "SDLC, agile, testing, code review, versioning and debugging.",

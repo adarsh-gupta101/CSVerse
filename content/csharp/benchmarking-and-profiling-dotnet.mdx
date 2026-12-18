@@ -1,0 +1,269 @@
+---
+title: "Benchmarking and Profiling .NET Applications"
+description: "Measuring .NET performance properly: why Stopwatch microbenchmarks lie, BenchmarkDotNet with MemoryDiagnoser, parameters and baselines, the dotnet-counters, dotnet-trace, dotnet-dump and dotnet-gcdump tools, reading CPU flame graphs, finding allocations and memory leaks, diagnosing thread-pool starvation and high CPU in production, load testing, and a repeatable optimization workflow."
+difficulty: advanced
+tags: [csharp, performance, benchmarkdotnet, profiling, dotnet-trace, diagnostics]
+---
+
+"Make it faster" is only meaningful if you can measure *how fast it is now* and *where the time goes*. .NET has excellent tooling for both: BenchmarkDotNet for trustworthy microbenchmarks, and a family of cross-platform `dotnet-*` diagnostic tools that work on a live Linux container just as well as on your laptop. This lesson teaches the workflow; [memory, GC and Span](/csharp/memory-gc-span-and-performance) covers the techniques you'll apply once you know what to fix.
+
+## The optimization loop
+
+<Steps>
+
+1. **Define the goal** in user terms: p99 latency under 200 ms at 500 RPS, or a batch job under 10 minutes.
+2. **Measure the whole system** under realistic load (load test, production metrics).
+3. **Profile** to find the hot spot: CPU, allocations, locks, I/O waits.
+4. **Form a hypothesis** and write a microbenchmark for the hot code.
+5. **Change one thing**, re-run the benchmark, then re-run the system test.
+6. **Keep the benchmark** to prevent regressions.
+
+</Steps>
+
+Skipping step 3 is the most common mistake: developers optimize the code they *suspect*, which is rarely where the time actually goes. A database round trip of 5 ms dwarfs any LINQ micro-optimization.
+
+## Why Stopwatch benchmarks lie
+
+```csharp
+var sw = Stopwatch.StartNew();
+for (int i = 0; i < 1000; i++) Parse(input);
+Console.WriteLine(sw.Elapsed);
+```
+
+Problems: the first calls include JIT compilation, **tiered compilation** later recompiles hot methods with better code, the JIT may eliminate work whose result is unused, the GC may run in one measurement but not another, CPU frequency scaling and other processes add noise, and Debug builds disable optimizations. You end up measuring the setup, not the code.
+
+## BenchmarkDotNet
+
+BenchmarkDotNet handles warmup, statistical analysis, process isolation, and outlier removal.
+
+```bash
+dotnet new console -n Benchmarks
+cd Benchmarks
+dotnet add package BenchmarkDotNet
+```
+
+```csharp title="Program.cs"
+using BenchmarkDotNet.Attributes;
+using BenchmarkDotNet.Running;
+
+BenchmarkRunner.Run<SlugBenchmarks>();
+
+[MemoryDiagnoser]                  // report allocations per operation
+[RankColumn]
+public class SlugBenchmarks
+{
+    [Params(16, 256)]
+    public int Length;
+
+    private string _input = "";
+
+    [GlobalSetup]
+    public void Setup() => _input = string.Concat(Enumerable.Repeat("Hello World! ", Length / 13 + 1))[..Length];
+
+    [Benchmark(Baseline = true)]
+    public string Regex_() => System.Text.RegularExpressions.Regex.Replace(_input.ToLowerInvariant(), "[^a-z0-9]+", "-");
+
+    [Benchmark]
+    public string StringBuilder_()
+    {
+        var sb = new System.Text.StringBuilder(_input.Length);
+        bool dash = false;
+        foreach (char c in _input)
+        {
+            if (char.IsAsciiLetterOrDigit(c)) { sb.Append(char.ToLowerInvariant(c)); dash = false; }
+            else if (!dash) { sb.Append('-'); dash = true; }
+        }
+        return sb.ToString();
+    }
+
+    [Benchmark]
+    public string StringCreate() => string.Create(_input.Length, _input, static (span, src) =>
+    {
+        for (int i = 0; i < src.Length; i++)
+        {
+            char c = src[i];
+            span[i] = char.IsAsciiLetterOrDigit(c) ? char.ToLowerInvariant(c) : '-';
+        }
+    });
+}
+```
+
+Run in Release (it refuses otherwise):
+
+```bash
+dotnet run -c Release
+dotnet run -c Release -- --filter '*Slug*' --runtimes net8.0 net10.0   # compare runtimes
+```
+
+Typical output (illustrative):
+
+| Method | Length | Mean | Ratio | Allocated |
+|---|---|---|---|---|
+| Regex_ | 256 | 2,950 ns | 1.00 | 1,184 B |
+| StringBuilder_ | 256 | 610 ns | 0.21 | 1,136 B |
+| StringCreate | 256 | 140 ns | 0.05 | 536 B |
+
+How to read it: **Mean** with its error/stddev columns, **Ratio** against the baseline, and **Allocated** per operation. Allocations matter as much as time in servers because they drive GC frequency.
+
+### Benchmarking pitfalls
+
+- **Return results** from benchmark methods (or use `Consumer`) so the JIT can't eliminate dead code.
+- Keep setup out of the measured method (`[GlobalSetup]`, `[IterationSetup]` sparingly).
+- Test realistic **input sizes and shapes** with `[Params]`; an algorithm can win at 10 items and lose at 10,000.
+- Don't benchmark I/O with BenchmarkDotNet; network noise swamps everything. Load test instead.
+- Run on hardware similar to production; ARM and x64 differ, as do container CPU limits.
+- Add `[DisassemblyDiagnoser]` to see JIT output, or `[EventPipeProfiler(EventPipeProfile.CpuSampling)]` to get a trace of the benchmark.
+
+## The dotnet diagnostic tools
+
+Install once as global tools (or bake them into a debug sidecar image):
+
+```bash
+dotnet tool install -g dotnet-counters
+dotnet tool install -g dotnet-trace
+dotnet tool install -g dotnet-dump
+dotnet tool install -g dotnet-gcdump
+dotnet-counters ps        # list .NET processes
+```
+
+| Tool | Answers | Overhead |
+|---|---|---|
+| `dotnet-counters` | Is something wrong? CPU, GC, thread pool, exceptions, requests/s | Very low, safe in prod |
+| `dotnet-trace` | Where is the time going? CPU samples, events | Low to moderate |
+| `dotnet-gcdump` | What objects are on the heap? | Pauses briefly |
+| `dotnet-dump` | What is every thread doing? Full memory snapshot | Pause; large file |
+
+### dotnet-counters: the vital signs
+
+```bash
+dotnet-counters monitor -p 1234 --counters System.Runtime,Microsoft.AspNetCore.Hosting
+```
+
+What to look for:
+
+| Counter | Healthy | Warning sign |
+|---|---|---|
+| CPU usage | Proportional to load | High with low throughput (busy loops, lock spinning) |
+| GC heap size | Sawtooth that returns to baseline | Steadily rising (leak) |
+| Gen 2 GC count | Rare | Frequent: long-lived allocations or LOH churn |
+| % time in GC | Under ~5% | Over 10-20%: too many allocations |
+| ThreadPool queue length | Near 0 | Growing: starvation |
+| ThreadPool thread count | Stable | Climbing steadily: blocking calls |
+| Exception count | Low | Thousands per second: exceptions as control flow |
+| Lock contention count | Low | High: hot lock |
+
+The same metrics are exported through OpenTelemetry for dashboards; see [logging and observability](/csharp/logging-observability-and-opentelemetry-in-dotnet).
+
+### dotnet-trace: CPU profiling
+
+```bash
+dotnet-trace collect -p 1234 --profile cpu-sampling --duration 00:00:30
+# produces trace.nettrace; convert for other viewers:
+dotnet-trace convert trace.nettrace --format speedscope
+```
+
+Open the `.nettrace` in Visual Studio, PerfView or JetBrains dotTrace, or the speedscope file at speedscope.app. A **flame graph** shows call stacks: width is time spent (inclusive). Look for wide plateaus at the top: methods that consume CPU themselves. Common findings: JSON serialization of huge objects, regex without source generation, LINQ in tight loops, logging that formats strings at disabled levels, and `ToList()` called repeatedly.
+
+You can also trace from startup: `dotnet-trace collect -- dotnet MyApp.dll`.
+
+### Finding allocation hot spots
+
+```bash
+dotnet-trace collect -p 1234 --profile gc-verbose --duration 00:00:30
+```
+
+The `gc-verbose` profile samples allocations (every ~100 KB) with stacks, so you can see which code allocates the most bytes. Visual Studio's ".NET Object Allocation" tool and dotMemory give the same view interactively.
+
+## Memory leaks
+
+In .NET a "leak" means objects stay reachable when you think they shouldn't. Usual suspects:
+
+- Static collections or caches that only grow (use `MemoryCache` with size limits/expiration).
+- **Event handlers** keeping subscribers alive: `publisher.Changed += subscriber.OnChanged` without unsubscribing.
+- Captured closures in long-lived timers or callbacks.
+- Singletons holding scoped services (DI captive dependency).
+- Undisposed `HttpClient`/`CancellationTokenSource.CreateLinkedTokenSource` registrations, timers.
+
+Workflow: confirm with counters that the heap grows across GCs, take two gcdumps a few minutes apart, and compare:
+
+```bash
+dotnet-gcdump collect -p 1234 -o before.gcdump
+# ... apply load ...
+dotnet-gcdump collect -p 1234 -o after.gcdump
+dotnet-gcdump report after.gcdump | head -30
+```
+
+Open both in Visual Studio or PerfView and diff by type: the type whose count grows is your leak, and "paths to root" shows who holds it.
+
+## Hangs, deadlocks and starvation: dotnet-dump
+
+```bash
+dotnet-dump collect -p 1234 -o hang.dmp
+dotnet-dump analyze hang.dmp
+> threadpool            # queue length, worker counts
+> clrstack -all         # managed stacks of all threads
+> syncblk               # who owns which Monitor locks
+> dumpasync             # async state machines and what they await
+> dumpheap -stat        # object counts by type
+> gcroot <address>      # why is this object alive?
+```
+
+If dozens of threads show stacks ending in `Task.Wait`/`GetResult` called from your code, you have sync-over-async starvation (explained in [threads and concurrent collections](/csharp/threads-parallelism-and-concurrent-collections)).
+
+In Kubernetes, run the tools from an ephemeral debug container sharing the process namespace (`kubectl debug -it pod --image=mcr.microsoft.com/dotnet/sdk:10.0 --target=app`), or configure `DOTNET_DbgEnableMiniDump=1` to write dumps automatically on crash.
+
+## Load testing
+
+Microbenchmarks tell you about functions; load tests tell you about the system. Tools: **k6**, **NBomber** (C#), **bombardier**, **wrk**, and Azure Load Testing.
+
+```javascript title="load.js (k6)"
+import http from 'k6/http';
+export const options = { stages: [{ duration: '1m', target: 200 }, { duration: '3m', target: 200 }] };
+export default function () { http.get('http://localhost:5000/orders/42'); }
+```
+
+Measure percentiles (p50, p95, p99), not averages; tail latency is what users feel. Collect counters and a trace *while* the load test runs.
+
+## Common wins once you've measured
+
+| Finding | Typical fix |
+|---|---|
+| Many small allocations in a hot loop | Spans, `ArrayPool`, struct enumerators, avoid LINQ there |
+| JSON dominates CPU | Source-generated `JsonSerializerContext`, smaller DTOs, stream instead of buffer |
+| Regex hot | `[GeneratedRegex]`, or replace with span searches |
+| Logging cost | `[LoggerMessage]` source-generated logging, check levels |
+| N+1 database queries | Eager loading or projections ([EF Core](/csharp/entity-framework-core)) |
+| Lock contention | Shard state, use `ConcurrentDictionary`, reduce critical section |
+| Startup time | ReadyToRun, Native AOT, trim unused code |
+| GC pauses | Server GC, reduce LOH allocations, `GCSettings.LatencyMode` tuning |
+
+Also: upgrading the runtime is often the cheapest optimization. Each .NET release ships hundreds of performance improvements, and a straight .NET 6 to .NET 10 upgrade frequently gives double-digit percentage gains for free.
+
+<KeyPoints>
+
+- Measure the system first, profile to find the hot spot, then microbenchmark the fix.
+- Stopwatch loops are distorted by JIT, tiering, GC and dead-code elimination; use BenchmarkDotNet in Release with MemoryDiagnoser.
+- `dotnet-counters` gives vital signs; `dotnet-trace` gives CPU and allocation profiles; `dotnet-gcdump` finds leaks; `dotnet-dump` explains hangs.
+- Leaks are unintended references: statics, events, closures, captive dependencies.
+- Load test with percentiles and collect diagnostics during the test.
+- Keep benchmarks in the repo to catch regressions; upgrading .NET is often a free win.
+
+</KeyPoints>
+
+<Interview>
+<QA q="Why shouldn't you benchmark with a Stopwatch loop?" level="easy">
+The measurement includes JIT compilation and tier transitions, the optimizer may remove unused work, GC pauses and CPU frequency changes add noise, and a single run gives no statistical confidence. BenchmarkDotNet handles warmup, isolation, many iterations and statistics.
+</QA>
+<QA q="A service's memory grows until it is OOM-killed. How do you investigate?" level="medium">
+Confirm with dotnet-counters that the GC heap grows across Gen 2 collections (not just native memory or a large cache by design). Take two gcdumps or full dumps some time apart, diff object counts by type, and follow paths to root for the growing type to find what holds it: a static cache, event subscription, closure or singleton capturing scoped objects. Fix and verify the heap plateaus under load.
+</QA>
+<QA q="CPU is low but latency is huge under load. What do you suspect?" level="hard">
+Thread-pool starvation from blocking calls, or waiting on a contended lock or external dependency. Check thread-pool queue length and thread count with dotnet-counters, then take a dump and inspect threads with clrstack and dumpasync for Task.Wait/Result or Monitor waits. The fix is removing sync-over-async or the contention.
+</QA>
+<QA q="What does Allocated in BenchmarkDotNet tell you and why does it matter?" level="medium">
+It is the managed heap bytes allocated per operation, measured by MemoryDiagnoser. In servers, allocation rate drives GC frequency and pause time, which affects throughput and tail latency across all requests, so reducing allocations often helps more than shaving nanoseconds of CPU.
+</QA>
+<QA q="How do you read a flame graph?" level="medium">
+Each box is a function in a sampled call stack; the x-axis width is proportional to time spent in it including callees, and the y-axis is stack depth. Wide boxes near the top are where CPU is actually burned; follow a wide tower down to see which of your code paths lead there.
+</QA>
+</Interview>

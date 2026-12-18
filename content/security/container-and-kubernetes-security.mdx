@@ -1,0 +1,324 @@
+---
+title: "Container and Kubernetes Security"
+description: "Securing containers and clusters end to end: how container isolation really works and how it breaks, image hardening and scanning, signing and admission control, non-root and read-only containers, seccomp, AppArmor and capabilities, Pod Security Standards, Kubernetes RBAC and service account tokens, network policies, secrets, the API server and etcd, runtime detection with Falco, and common attack paths."
+difficulty: advanced
+tags: [kubernetes, container-security, docker, rbac, pod-security, supply-chain, falco]
+---
+
+Containers changed how software ships, and they changed the attack surface with it. A typical cluster runs hundreds of images built from thousands of third-party packages, shares one kernel across many tenants, exposes a powerful API server, and hands every pod a credential by default. Attackers who land in one container look for the paths out: a privileged flag, a mounted Docker socket, an over-permissive service account, the cloud metadata endpoint.
+
+This lesson covers the layers, from the build to the runtime. It assumes you know the basics of [Docker](/containers) and Kubernetes objects; the cloud side is in [cloud and infrastructure security](/security/cloud-and-infrastructure-security).
+
+## How container isolation works (and its limits)
+
+A container is a normal Linux process with restrictions:
+
+- **Namespaces** give it its own view of PIDs, network, mounts, hostname, IPC and users.
+- **cgroups** limit CPU, memory, PIDs and I/O.
+- **Capabilities** split root's powers into pieces; Docker drops most by default.
+- **seccomp** filters which system calls it may make.
+- **AppArmor/SELinux** (LSMs) restrict file and resource access.
+
+All containers on a node share the **host kernel**. A kernel vulnerability (Dirty Pipe, CVE-2022-0847; various io_uring bugs) can let a container process become root on the host. Containers are therefore a weaker boundary than virtual machines. For hostile multi-tenancy (running customer code) use sandboxed runtimes: **gVisor** (user-space kernel), **Kata Containers** or **Firecracker** microVMs.
+
+<Callout type="warning" title="Root in a container is root-ish on the host">
+Without user namespaces, UID 0 inside the container is UID 0 on the host, held back only by capabilities, seccomp and LSMs. Each flag you loosen (privileged, hostPath, extra capabilities) removes one of those walls.
+</Callout>
+
+### Classic escapes from misconfiguration
+
+| Misconfiguration | Why it is fatal |
+|---|---|
+| `privileged: true` | All capabilities, all devices, no seccomp/AppArmor: mount the host disk and chroot into it |
+| Mounting `/var/run/docker.sock` or containerd socket | Ask the runtime to start a new privileged container mounting `/` |
+| `hostPath: /` or `/etc`, `/root/.ssh` | Direct read/write of host files |
+| `hostPID: true` / `hostNetwork: true` | See and signal host processes; reach node-local services and metadata |
+| `CAP_SYS_ADMIN`, `CAP_SYS_PTRACE`, `CAP_NET_ADMIN` | Mount filesystems, inject into processes, reconfigure networking |
+| Writable cgroup v1 `release_agent` with CAP_SYS_ADMIN | Run a command on the host when a cgroup empties |
+
+Almost every real container escape in incident reports is one of these, not a kernel zero-day.
+
+## Layer 1: build secure images
+
+<Steps>
+1. **Minimal base images.** Distroless, Chainguard/Wolfi, Alpine or `scratch` for static binaries. Fewer packages, fewer CVEs, no shell for attackers.
+2. **Multi-stage builds** so compilers and build tools never reach the final image.
+3. **Run as non-root** with a fixed numeric UID.
+4. **Pin base images by digest**, rebuild regularly to pick up patches.
+5. **No secrets in layers.** Build args and `COPY .env` persist in image history; use BuildKit secret mounts.
+6. **Scan** images in CI and in the registry (Trivy, Grype, Snyk), and fail builds on fixable critical CVEs.
+7. **Generate an SBOM** (Syft, `docker buildx --sbom`) and sign images (Sigstore cosign).
+</Steps>
+
+```dockerfile title="Dockerfile"
+# syntax=docker/dockerfile:1.7
+FROM golang:1.23@sha256:<digest> AS build
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN --mount=type=cache,target=/go/pkg/mod go mod download
+COPY . .
+RUN --mount=type=secret,id=netrc,target=/root/.netrc \
+    CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/api ./cmd/api
+
+FROM gcr.io/distroless/static-debian12:nonroot
+COPY --from=build /out/api /api
+USER 65532:65532
+EXPOSE 8080
+ENTRYPOINT ["/api"]
+```
+
+```bash
+trivy image --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 registry.example.com/api:1.4.2
+cosign sign --yes registry.example.com/api@sha256:<digest>          # keyless via OIDC in CI
+cosign verify registry.example.com/api@sha256:<digest> \
+  --certificate-identity-regexp 'https://github.com/example/api/.+' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+Vulnerability triage matters as much as scanning: most reported CVEs in images are in packages your code never loads. Prioritize by reachability, exploitability (EPSS, CISA KEV) and exposure (see [vulnerability management](/security/vulnerability-management-cves-and-patching)).
+
+## Layer 2: admission control
+
+Kubernetes accepts any valid manifest by default. **Admission controllers** let you enforce policy at the API server before objects are stored.
+
+### Pod Security Standards
+
+Built-in **Pod Security Admission** enforces three profiles per namespace:
+
+- **privileged**: no restrictions (for system components only).
+- **baseline**: blocks known privilege escalations (privileged, host namespaces, hostPath, extra capabilities).
+- **restricted**: baseline plus non-root, no privilege escalation, dropped capabilities, seccomp `RuntimeDefault`.
+
+```yaml
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: payments
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+    pod-security.kubernetes.io/warn: restricted
+```
+
+### Policy engines
+
+For organization-specific rules (only images from our registry, signed images only, required labels, no `latest` tag, resource limits set) use **Kyverno**, **OPA Gatekeeper**, or built-in **ValidatingAdmissionPolicy** (CEL expressions).
+
+```yaml title="require-signed-images.yaml (Kyverno)"
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: verify-signed-images
+spec:
+  validationFailureAction: Enforce
+  rules:
+    - name: check-signature
+      match:
+        any:
+          - resources: { kinds: [Pod] }
+      verifyImages:
+        - imageReferences: ["registry.example.com/*"]
+          attestors:
+            - entries:
+                - keyless:
+                    subject: "https://github.com/example/*"
+                    issuer: "https://token.actions.githubusercontent.com"
+```
+
+## Layer 3: a hardened pod spec
+
+```yaml title="deployment.yaml"
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: api, namespace: payments }
+spec:
+  replicas: 3
+  selector: { matchLabels: { app: api } }
+  template:
+    metadata: { labels: { app: api } }
+    spec:
+      serviceAccountName: api
+      automountServiceAccountToken: false        # opt in only if the app calls the K8s API
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        fsGroup: 65532
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: api
+          image: registry.example.com/api@sha256:<digest>
+          securityContext:
+            allowPrivilegeEscalation: false      # blocks setuid binaries gaining privileges
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { memory: 256Mi }
+          volumeMounts:
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        - name: tmp
+          emptyDir: { medium: Memory, sizeLimit: 64Mi }
+```
+
+Each line closes an attack path: non-root plus dropped capabilities limits what a compromised process can do; read-only root filesystem stops attackers dropping tools or modifying binaries; seccomp blocks dangerous syscalls (including many used in kernel exploits); memory limits prevent noisy-neighbour DoS.
+
+## Layer 4: identity and RBAC
+
+### Kubernetes RBAC
+
+Permissions are granted by binding **Roles** (namespaced) or **ClusterRoles** to users, groups or service accounts. Principles:
+
+- Grant per namespace with `RoleBinding`, rarely `ClusterRoleBinding`.
+- Avoid wildcards (`verbs: ["*"]`, `resources: ["*"]`).
+- Watch for permissions that are equivalent to cluster admin:
+
+| Permission | Why it is dangerous |
+|---|---|
+| `create pods` (any namespace you can use) | Create a pod mounting any secret or service account in that namespace, or a privileged pod if admission allows |
+| `get/list secrets` | Read all credentials, including service account tokens |
+| `create pods/exec` | Shell into any pod and steal its identity |
+| `escalate`, `bind`, `impersonate` | Grant yourself more roles or act as another user |
+| `patch nodes`, `create nodes/proxy` | Node-level control, kubelet API access |
+| `update` on webhook configurations | Intercept or alter every API request |
+
+```bash
+kubectl auth can-i --list --as=system:serviceaccount:payments:api -n payments
+kubectl auth can-i create pods --as=system:serviceaccount:ci:deployer -n prod
+```
+
+Tools like `rbac-tool`, KubiScan and `kubectl-who-can` map who can do what.
+
+### Service account tokens
+
+Each pod historically got a long-lived token for its service account, mounted at `/var/run/secrets/kubernetes.io/serviceaccount/token`. Modern clusters use **bound, projected tokens**: short-lived, audience-scoped and tied to the pod's lifetime. Still, set `automountServiceAccountToken: false` for workloads that never call the API.
+
+### Workload identity to the cloud
+
+Never put cloud access keys in Kubernetes secrets if you can avoid it. Use **IRSA / EKS Pod Identity** (AWS), **Workload Identity** (GKE), or **Azure Workload Identity**, which exchange the pod's service account token for short-lived cloud credentials scoped to that workload.
+
+### The metadata endpoint
+
+Pods can usually reach the cloud instance metadata service at `169.254.169.254`, which hands out the **node's** IAM credentials. A single SSRF in any pod then compromises the node role. Block it with network policy, require IMDSv2 with hop limit 1 on AWS, and rely on workload identity instead.
+
+## Layer 5: network policies
+
+By default every pod can talk to every pod in the cluster. Once an attacker is in, lateral movement is free. **NetworkPolicies** (enforced by the CNI: Calico, Cilium) restrict it. Start with default deny in each namespace, then allow what is needed.
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: default-deny, namespace: payments }
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: api-allow, namespace: payments }
+spec:
+  podSelector: { matchLabels: { app: api } }
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: ingress-nginx } }
+      ports: [{ port: 8080 }]
+  egress:
+    - to:
+        - podSelector: { matchLabels: { app: postgres } }
+      ports: [{ port: 5432 }]
+    - to:
+        - namespaceSelector: {}
+          podSelector: { matchLabels: { k8s-app: kube-dns } }
+      ports: [{ port: 53, protocol: UDP }]
+```
+
+Egress restriction is the underrated half: it blocks reverse shells, data exfiltration, crypto-mining pools and the metadata endpoint. A service mesh (Istio, Linkerd) adds mutual TLS and identity-based authorization between services, which is the zero-trust step beyond IP-based policy (see [network security and zero trust](/security/network-security-firewalls-ids-and-zero-trust)).
+
+## Layer 6: secrets
+
+Kubernetes Secrets are **base64-encoded, not encrypted**. Anyone who can read them via the API, or read etcd, has them.
+
+- Enable **encryption at rest** for Secrets in etcd with a KMS provider.
+- Restrict `get/list/watch` on secrets tightly; `list` returns values too.
+- Prefer external secret stores (Vault, AWS Secrets Manager, GCP Secret Manager) via the **External Secrets Operator** or the **Secrets Store CSI driver**.
+- Mount as files rather than environment variables (env vars leak into crash dumps, `/proc`, child processes and logs).
+- Never commit plain secrets in manifests; use Sealed Secrets or SOPS for GitOps.
+
+## Layer 7: the control plane
+
+- **API server**: not exposed to the internet (private endpoint or IP allowlist), authentication via OIDC, anonymous auth disabled, audit logging enabled and shipped to a SIEM.
+- **etcd**: holds everything, including secrets; TLS for peer and client traffic, reachable only from API servers, encrypted backups.
+- **Kubelet**: anonymous auth off, authorization mode Webhook; its port 10250 should not be reachable from pods.
+- **Dashboards and add-ons**: the Tesla cryptojacking incident began with an unauthenticated Kubernetes dashboard. Inventory everything that has cluster permissions: CI systems, GitOps controllers, operators, monitoring agents.
+- Keep the cluster version supported and patched; managed services (EKS, GKE, AKS) handle most control-plane hardening.
+
+Benchmark against the **CIS Kubernetes Benchmark** with `kube-bench`, and scan configurations with Kubescape, Checkov or Trivy's misconfiguration scanner.
+
+## Layer 8: runtime detection and response
+
+Prevention fails eventually. Watch for behaviour that should never happen in a container:
+
+- A shell spawned in a production container.
+- Package managers (`apt`, `apk`) running.
+- Writes to `/etc` or binary directories.
+- Outbound connections to unexpected destinations.
+- Reading service account tokens or `/proc/*/environ` of other processes.
+
+**Falco** (eBPF-based) and commercial tools (Sysdig, Aqua, Prisma Cloud, Wiz Defend) implement rules like these; **Tetragon** (Cilium) can also enforce, killing the process.
+
+```yaml title="falco-rule.yaml"
+- rule: Terminal shell in container
+  desc: A shell was spawned with an attached terminal inside a container
+  condition: >
+    spawned_process and container and proc.name in (bash, sh, zsh, ash)
+    and proc.tty != 0
+  output: "Shell in container (user=%user.name pod=%k8s.pod.name ns=%k8s.ns.name image=%container.image.repository cmd=%proc.cmdline)"
+  priority: WARNING
+```
+
+Send alerts and Kubernetes audit logs to your detection pipeline ([detection engineering](/security/detection-engineering-logging-and-siem)), and have a playbook: isolate the pod with a network policy, snapshot it for forensics (do not just delete it), rotate any credentials it could reach.
+
+## An attack path, end to end
+
+<BoxDiagram width={900} height={250} nodes={[
+  {id:"a",label:"RCE in web pod",sub:"vulnerable dependency",x:110,y:125,w:180,tone:"rose"},
+  {id:"b",label:"Read SA token",sub:"automounted",x:310,y:60,w:170,tone:"amber"},
+  {id:"c",label:"SA can create pods",sub:"over-broad RBAC",x:510,y:60,w:180,tone:"amber"},
+  {id:"d",label:"Privileged pod + hostPath /",sub:"no admission policy",x:520,y:190,w:220,tone:"amber"},
+  {id:"e",label:"Node root, node IAM role",sub:"cluster and cloud compromise",x:780,y:125,w:200,tone:"rose"}
+]} edges={[
+  {from:"a",to:"b"},{from:"b",to:"c"},{from:"c",to:"d"},{from:"d",to:"e"}
+]} />
+
+Every arrow is a control from this lesson: patched minimal images, `automountServiceAccountToken: false`, least-privilege RBAC, Pod Security `restricted`, and blocked metadata access with workload identity. Defence in depth means the attacker has to beat all of them.
+
+<KeyPoints>
+
+- Containers share the host kernel; namespaces, cgroups, capabilities, seccomp and LSMs are the walls, and privileged mode, host mounts and the runtime socket tear them down.
+- Build minimal, non-root, digest-pinned images without secrets; scan, generate SBOMs and sign them.
+- Enforce Pod Security Standards (restricted) and policy engines like Kyverno or Gatekeeper at admission, including signature verification.
+- Harden pods: runAsNonRoot, drop ALL capabilities, no privilege escalation, read-only root filesystem, seccomp RuntimeDefault, resource limits.
+- Treat create pods, secrets access, exec, escalate, bind and impersonate as near-admin RBAC; disable token automount where unused.
+- Default-deny network policies (including egress) and block the cloud metadata endpoint; use workload identity for cloud access.
+- Encrypt secrets at rest, prefer external secret stores, lock down the API server, etcd and kubelet, and detect runtime anomalies with Falco or Tetragon.
+
+</KeyPoints>
+
+<Interview>
+<QA q="Why are containers a weaker isolation boundary than VMs?" level="easy">
+All containers on a host share one kernel and are isolated only by kernel features like namespaces, cgroups, capabilities, seccomp and LSMs. A kernel vulnerability or a loosened setting can let a process escape to the host. VMs each run their own kernel on a hypervisor with a much smaller attack surface. For untrusted code use gVisor, Kata or Firecracker.
+</QA>
+<QA q="Why is mounting the Docker socket into a container dangerous?" level="medium">
+The socket is the API of the container runtime running as root. Anything that can talk to it can start a new privileged container that mounts the host's root filesystem, which is full host compromise. It is equivalent to giving root on the node.
+</QA>
+<QA q="Which Kubernetes RBAC permissions effectively grant cluster admin?" level="hard">
+Being able to create pods in a namespace lets you mount any secret or service account there and, without admission controls, run privileged pods on nodes. Reading secrets exposes all credentials. pods/exec lets you take over running workloads. escalate, bind and impersonate allow granting yourself roles or acting as others. Modifying admission webhooks or node objects gives control over the cluster.
+</QA>
+<QA q="How do you stop a compromised pod from moving laterally?" level="medium">
+Default-deny ingress and egress network policies with explicit allows, mTLS with identity-based authorization in a mesh, disabling service account token automount or limiting its RBAC, blocking the metadata endpoint and using workload identity, restricted pod security so it cannot escape to the node, and runtime detection to catch and isolate it quickly.
+</QA>
+<QA q="Kubernetes secrets are base64. How do you protect them?" level="medium">
+Enable etcd encryption at rest using a KMS provider, tightly restrict get, list and watch on secrets via RBAC, audit access, mount them as files rather than env vars, and preferably keep the source of truth in an external manager like Vault or a cloud secret manager synced via External Secrets or the CSI driver. In Git use Sealed Secrets or SOPS.
+</QA>
+</Interview>

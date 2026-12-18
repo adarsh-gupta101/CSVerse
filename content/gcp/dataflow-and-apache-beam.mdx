@@ -1,0 +1,292 @@
+---
+title: "Dataflow and Apache Beam"
+description: "Unified batch and streaming data processing on Google Cloud: the Apache Beam model of pipelines, PCollections and transforms, ParDo, GroupByKey and Combine, windowing, watermarks, triggers and late data, exactly-once processing, Dataflow runner features such as autoscaling, Streaming Engine, Dataflow Prime and flex templates, Pub/Sub to BigQuery streaming patterns, dead-letter queues, testing pipelines, monitoring and cost tuning."
+difficulty: advanced
+tags: [gcp, dataflow, apache beam, streaming, batch, etl, windowing]
+---
+
+**Apache Beam** is an open-source programming model for data pipelines that treats batch and streaming as the same thing: a batch is just a bounded stream. **Dataflow** is Google Cloud's fully managed runner for Beam, handling workers, autoscaling, shuffles, state and exactly-once guarantees. The Beam model came out of Google's internal MillWheel and FlumeJava systems and the famous "Dataflow model" paper, so on GCP it is the native way to build real-time pipelines from [Pub/Sub](/gcp/pubsub-and-event-driven-architecture) into [BigQuery](/gcp/bigquery-and-data-analytics), [Bigtable](/gcp/firestore-and-bigtable-in-depth) or Cloud Storage.
+
+## The Beam model
+
+| Concept | Meaning |
+|---|---|
+| Pipeline | The whole graph of transforms |
+| PCollection | An immutable, distributed collection of elements; bounded (batch) or unbounded (streaming) |
+| PTransform | An operation: Read, ParDo, GroupByKey, Combine, Flatten, Write, composite transforms |
+| Runner | What executes the pipeline: DirectRunner (local), Dataflow, Flink, Spark |
+| Event time | When the event happened |
+| Processing time | When the pipeline sees it |
+
+### Core transforms
+
+- **ParDo / Map / FlatMap**: element-wise processing (parse, filter, enrich). The function is a `DoFn`.
+- **GroupByKey**: group values by key, a shuffle.
+- **CombinePerKey / Combine.globally**: aggregations with partial combining before the shuffle (much cheaper than GroupByKey then sum).
+- **CoGroupByKey**: join multiple keyed PCollections.
+- **Flatten / Partition**: merge or split collections.
+- **Side inputs**: small extra data broadcast to every worker (lookup tables).
+
+### A batch pipeline
+
+```python title="wordcount_batch.py"
+import apache_beam as beam
+from apache_beam.options.pipeline_options import PipelineOptions
+
+def run(argv=None):
+    opts = PipelineOptions(argv)
+    with beam.Pipeline(options=opts) as p:
+        (
+            p
+            | "Read" >> beam.io.ReadFromText("gs://shop-dev-raw/logs/*.txt")
+            | "Words" >> beam.FlatMap(lambda line: line.lower().split())
+            | "Pair" >> beam.Map(lambda w: (w, 1))
+            | "Count" >> beam.CombinePerKey(sum)
+            | "Format" >> beam.MapTuple(lambda w, c: f"{w},{c}")
+            | "Write" >> beam.io.WriteToText("gs://shop-dev-out/wordcount/part")
+        )
+
+if __name__ == "__main__":
+    run()
+```
+
+```bash
+# local
+python wordcount_batch.py --runner=DirectRunner
+# on Dataflow
+python wordcount_batch.py --runner=DataflowRunner --project=shop-dev-123 --region=europe-west3 \
+  --temp_location=gs://shop-dev-tmp/beam --service_account_email=dataflow-wc@shop-dev-123.iam.gserviceaccount.com \
+  --subnetwork=regions/europe-west3/subnetworks/data --no_use_public_ips
+```
+
+## Streaming: windows, watermarks and triggers
+
+In an unbounded stream, "count events per user" never finishes. You must say *which slice of time* you are aggregating (windows), *when you think a slice is complete* (watermarks) and *when to emit results* (triggers).
+
+### Windows
+
+| Window | Behaviour | Example |
+|---|---|---|
+| Fixed (tumbling) | Non-overlapping equal intervals | Orders per minute |
+| Sliding | Overlapping intervals of length L every P | 10-minute average every minute |
+| Session | Per key, closed after a gap of inactivity | User sessions with 30-minute gap |
+| Global | One window for everything | Batch, or with custom triggers |
+
+### Watermarks and late data
+
+The **watermark** is the system's estimate of how far event time has progressed: "I believe I have seen all events with timestamps before T." For Pub/Sub sources, Dataflow estimates it from publish or event timestamps. Events arriving with timestamps behind the watermark are **late**.
+
+- `allowed_lateness` keeps window state around for late events and re-emits updated results.
+- Events later than that are dropped (count them via metrics or route them to a side output).
+
+### Triggers and accumulation
+
+Triggers decide when a window emits:
+
+- `AfterWatermark()`: once, when the watermark passes the window end (the default).
+- Early firings: `AfterProcessingTime(60)` for speculative results every minute.
+- Late firings: `AfterCount(1)` for each late element.
+- **Accumulation mode**: `ACCUMULATING` (each firing contains all data so far, consumers overwrite) or `DISCARDING` (each firing contains only new data, consumers add).
+
+<BoxDiagram width={900} height={200} nodes={[{id:"ps",label:"Pub/Sub",sub:"orders topic",x:110,y:100,w:150,tone:"amber"},{id:"parse",label:"Parse + validate",sub:"DLQ side output",x:320,y:100,w:170,tone:"blue"},{id:"win",label:"Window 1 min",sub:"watermark, triggers",x:530,y:100,w:170,tone:"violet"},{id:"agg",label:"Combine per key",x:700,y:60,w:150,tone:"cyan"},{id:"bq",label:"BigQuery",sub:"Storage Write API",x:800,y:150,w:150,shape:"db",tone:"green"}]} edges={[{from:"ps",to:"parse"},{from:"parse",to:"win"},{from:"win",to:"agg"},{from:"agg",to:"bq"}]} />
+
+### A streaming pipeline: Pub/Sub to BigQuery
+
+```python title="orders_streaming.py"
+import json
+import logging
+import apache_beam as beam
+from apache_beam import window
+from apache_beam.transforms.trigger import AfterWatermark, AfterProcessingTime, AfterCount, AccumulationMode
+from apache_beam.options.pipeline_options import PipelineOptions, StandardOptions
+
+class ParseOrder(beam.DoFn):
+    DEAD = "dead"
+
+    def process(self, msg):
+        try:
+            data = json.loads(msg.data.decode("utf-8"))
+            ts = float(data["created_at_epoch"])
+            yield window.TimestampedValue(
+                {"store_id": data["store_id"], "amount": float(data["amount"])}, ts)
+        except Exception as e:  # never let one bad record kill the pipeline
+            yield beam.pvalue.TaggedOutput(self.DEAD, {
+                "payload": msg.data.decode("utf-8", "replace"), "error": str(e)})
+
+def run(argv=None):
+    opts = PipelineOptions(argv, save_main_session=True)
+    opts.view_as(StandardOptions).streaming = True
+
+    with beam.Pipeline(options=opts) as p:
+        parsed = (
+            p
+            | "ReadPubSub" >> beam.io.ReadFromPubSub(
+                subscription="projects/shop-prod-456/subscriptions/orders-dataflow",
+                with_attributes=True)
+            | "Parse" >> beam.ParDo(ParseOrder()).with_outputs(ParseOrder.DEAD, main="ok")
+        )
+
+        (
+            parsed.ok
+            | "Window" >> beam.WindowInto(
+                window.FixedWindows(60),
+                trigger=AfterWatermark(early=AfterProcessingTime(15), late=AfterCount(1)),
+                allowed_lateness=600,
+                accumulation_mode=AccumulationMode.ACCUMULATING)
+            | "KeyByStore" >> beam.Map(lambda o: (o["store_id"], o["amount"]))
+            | "Sum" >> beam.CombinePerKey(sum)
+            | "ToRow" >> beam.ParDo(ToRow())
+            | "WriteBQ" >> beam.io.WriteToBigQuery(
+                "shop-prod-456:sales.revenue_per_minute",
+                schema="store_id:STRING,window_start:TIMESTAMP,revenue:FLOAT",
+                method=beam.io.WriteToBigQuery.Method.STORAGE_WRITE_API,
+                create_disposition=beam.io.BigQueryDisposition.CREATE_IF_NEEDED,
+                write_disposition=beam.io.BigQueryDisposition.WRITE_APPEND)
+        )
+
+        (
+            parsed.dead
+            | "DeadToJson" >> beam.Map(lambda d: json.dumps(d).encode("utf-8"))
+            | "WriteDLQ" >> beam.io.WriteToPubSub(topic="projects/shop-prod-456/topics/orders-dlq")
+        )
+
+class ToRow(beam.DoFn):
+    def process(self, kv, win=beam.DoFn.WindowParam):
+        store_id, revenue = kv
+        yield {"store_id": store_id, "window_start": win.start.to_utc_datetime().isoformat(),
+               "revenue": round(revenue, 2)}
+
+if __name__ == "__main__":
+    logging.getLogger().setLevel(logging.INFO)
+    run()
+```
+
+With accumulating mode, early and late firings re-emit the full window total, so the BigQuery table receives several rows per window; downstream queries take the latest per `(store_id, window_start)`, or you write to a table with upsert semantics (Storage Write API CDC with primary keys).
+
+## Exactly-once and state
+
+Dataflow provides **exactly-once processing** of each element through transforms in streaming: it deduplicates by record IDs, checkpoints state durably, and commits outputs atomically with state. Sinks matter, though:
+
+- BigQuery Storage Write API in exactly-once mode and Bigtable writes are effectively exactly-once.
+- Side effects inside a `DoFn` (HTTP calls, emails) can run more than once on retries; make them idempotent.
+- **At-least-once streaming mode** is cheaper and lower latency when duplicates are acceptable.
+
+Beam also offers **stateful DoFns** and **timers** for per-key state machines (deduplication windows, session logic, rate limiting) when windows and combiners are not enough.
+
+## Dataflow runner features
+
+| Feature | What it does |
+|---|---|
+| Horizontal autoscaling | Adds or removes workers based on backlog and CPU |
+| Streaming Engine | Moves shuffle and state out of workers into a service; smaller workers, smoother autoscaling, faster updates |
+| Dataflow Shuffle (batch) | Service-based shuffle for batch |
+| Dataflow Prime | Vertical autoscaling of memory, right-fitting resources per stage |
+| Flex templates | Package a pipeline as a container image and launch it with parameters |
+| Google-provided templates | Pub/Sub to BigQuery, GCS to BigQuery, JDBC to BigQuery, Spanner change streams and more, no code |
+| Dataflow ML | `RunInference` for model inference in pipelines, GPUs on workers |
+| Job updates | Replace a running streaming job with compatible new code, preserving state |
+| Drain vs cancel | Drain finishes in-flight windows and stops reading; cancel stops immediately |
+
+### Flex templates for deployment
+
+```dockerfile title="Dockerfile"
+FROM gcr.io/dataflow-templates-base/python311-template-launcher-base
+WORKDIR /template
+COPY requirements.txt orders_streaming.py ./
+RUN pip install --no-cache-dir -r requirements.txt
+ENV FLEX_TEMPLATE_PYTHON_PY_FILE=/template/orders_streaming.py
+ENV FLEX_TEMPLATE_PYTHON_REQUIREMENTS_FILE=/template/requirements.txt
+```
+
+```bash
+gcloud dataflow flex-template build gs://shop-prod-templates/orders-streaming.json \
+  --image-gcr-path=europe-west3-docker.pkg.dev/shop-prod-456/dataflow/orders-streaming:1.3.0 \
+  --sdk-language=PYTHON --flex-template-base-image=PYTHON3 --py-path=. \
+  --env=FLEX_TEMPLATE_PYTHON_PY_FILE=orders_streaming.py
+
+gcloud dataflow flex-template run orders-streaming-$(date +%Y%m%d-%H%M) \
+  --template-file-gcs-location=gs://shop-prod-templates/orders-streaming.json \
+  --region=europe-west3 --enable-streaming-engine \
+  --service-account-email=dataflow-orders@shop-prod-456.iam.gserviceaccount.com \
+  --max-workers=20 --worker-machine-type=n2-standard-2 \
+  --additional-experiments=enable_streaming_engine_resource_based_billing
+```
+
+Build templates in CI with [Cloud Build](/gcp/cloud-build-artifact-registry-and-cloud-deploy), and launch or update jobs from Terraform (`google_dataflow_flex_template_job`) or [Workflows](/gcp/workflows-cloud-tasks-and-scheduler).
+
+## Testing pipelines
+
+```python title="test_pipeline.py"
+import apache_beam as beam
+from apache_beam.testing.test_pipeline import TestPipeline
+from apache_beam.testing.util import assert_that, equal_to
+
+def test_sum_per_store():
+    with TestPipeline() as p:
+        out = (
+            p
+            | beam.Create([("s1", 10.0), ("s2", 5.0), ("s1", 2.5)])
+            | beam.CombinePerKey(sum)
+        )
+        assert_that(out, equal_to([("s1", 12.5), ("s2", 5.0)]))
+```
+
+`TestStream` lets you script element arrivals and watermark advances to test windowing, triggers and late data deterministically. Keep business logic in plain functions and `DoFn`s that are unit-testable without a runner.
+
+## Monitoring and troubleshooting
+
+- The **job graph** shows per-step throughput, wall time and backlog; the slowest step is usually the bottleneck.
+- Key metrics: **system lag** (oldest unprocessed element age), **data freshness** (watermark age), backlog bytes from Pub/Sub, worker CPU.
+- **Hot keys**: a single key with huge volume serialises on one worker after GroupByKey. Mitigate with `with_hot_key_fanout` on combiners, key salting, or pre-aggregation.
+- **Fusion** merges steps into one stage for efficiency, but can prevent parallelism after a high fan-out (one file expanding into millions of records). Insert `beam.Reshuffle()` to break fusion.
+- Logs from workers go to Cloud Logging; avoid logging per element.
+- Alert on system lag and data freshness in [Cloud Monitoring](/gcp/cloud-monitoring-logging-and-sre-on-gcp).
+
+## Cost tuning
+
+- Use Streaming Engine with resource-based billing and right-sized machine types (n2-standard-2 is often enough for streaming).
+- Set `--max-workers` to bound cost spikes.
+- Prefer `Combine` over `GroupByKey` + aggregate; filter and project early to shrink shuffles.
+- For batch, use FlexRS (flexible resource scheduling) with preemptible capacity and delayed start for cheaper jobs.
+- Consider whether you need Dataflow at all: simple Pub/Sub to BigQuery ingestion can use **BigQuery subscriptions** directly, and scheduled SQL transformations belong in BigQuery or Dataform.
+
+## Dataflow vs alternatives
+
+| Need | Tool |
+|---|---|
+| Unified batch and streaming, managed, exactly-once | Dataflow |
+| Existing Spark or Hadoop code | [Dataproc](/gcp/dataproc-composer-and-dataplex) |
+| SQL-only transformations in the warehouse | BigQuery, Dataform, continuous queries |
+| Direct Pub/Sub ingestion without transforms | BigQuery or Cloud Storage subscriptions |
+| Low-code integration | Data Fusion, Application Integration |
+| Kafka-native stream processing | Kafka Streams or Flink on [Managed Kafka](/messaging) |
+
+<KeyPoints>
+
+- Beam unifies batch and streaming with pipelines of PTransforms over PCollections; Dataflow is the managed runner.
+- Use Combine for aggregations and side inputs for small lookup data.
+- Windows slice event time, watermarks estimate completeness, triggers control emission and lateness handling.
+- Dataflow gives exactly-once processing; make external side effects idempotent and choose exactly-once sinks.
+- Route bad records to a dead-letter output instead of failing the pipeline.
+- Package with flex templates, update streaming jobs in place, drain to stop gracefully.
+- Watch system lag, data freshness, hot keys and fusion; tune cost with Streaming Engine, right-sizing and worker caps.
+
+</KeyPoints>
+
+<Interview>
+<QA q="Explain windows, watermarks and triggers." level="medium">
+Windows divide an unbounded stream by event time into finite groups such as fixed, sliding or session windows. The watermark is the runner's estimate that all events up to a given event time have arrived, and triggers decide when to emit window results, for example when the watermark passes the window end, with optional early speculative and late updating firings.
+</QA>
+<QA q="How do you handle late data in Beam?" level="medium">
+Set allowed lateness on the window so its state is retained beyond the watermark, configure late firings to emit updated results, choose accumulating or discarding mode based on how consumers merge results, and capture data later than allowed lateness in metrics or a side output.
+</QA>
+<QA q="What is a hot key and how do you fix it?" level="hard">
+A key with disproportionate volume, so after a GroupByKey or Combine all its elements go to one worker, limiting parallelism and increasing lag. Fixes include using combiners with hot key fanout to pre-aggregate intermediate results, salting the key and combining in two stages, filtering or sampling, or rethinking the key choice.
+</QA>
+<QA q="Drain vs cancel a streaming Dataflow job?" level="easy">
+Drain stops reading new input but finishes processing buffered data and closes open windows, firing their triggers, so no data is lost. Cancel stops immediately, discarding in-flight data and state. Use drain for planned stops, or update the job in place when code is compatible.
+</QA>
+<QA q="When would you not use Dataflow?" level="medium">
+When simpler managed features suffice, such as BigQuery subscriptions for direct Pub/Sub ingestion, SQL transformations inside BigQuery with Dataform or scheduled queries, or when a team already has Spark jobs that fit Dataproc or Serverless Spark better.
+</QA>
+</Interview>

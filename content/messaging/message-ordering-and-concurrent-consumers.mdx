@@ -1,0 +1,321 @@
+---
+title: "Message Ordering and Concurrent Consumers"
+description: "When ordering matters and how to keep it while scaling: total vs per-key vs causal ordering, how Kafka, RabbitMQ, SQS FIFO, Pub/Sub ordering keys and Service Bus sessions each guarantee order, what breaks it (retries, max.in.flight, rebalances, DLQs, parallel handlers), key-based parallelism inside a partition with the Confluent Parallel Consumer and worker pools, sequence numbers and version checks for out-of-order delivery, and code in Node.js, Spring Boot, Go and Python."
+difficulty: advanced
+tags: [message ordering, partition key, concurrency, parallel consumer, sqs fifo, message groups, service bus sessions, pubsub ordering keys, optimistic concurrency]
+---
+
+"Are messages delivered in order?" has no single answer. It depends on the broker, the configuration, how you key messages, how you retry, and how your consumer processes them. Ordering is also expensive: every ordering guarantee limits parallelism. Good designs ask for **the weakest ordering the business actually needs**, usually *per entity*, and then scale everything else freely.
+
+This lesson explains the kinds of ordering, how each major broker provides them, the many ways ordering silently breaks, and patterns for processing concurrently without losing correctness. Read [Kafka consumers and groups](/messaging/kafka-consumers-groups-and-offsets) and [delivery semantics](/messaging/kafka-delivery-semantics-and-exactly-once) first if those are new.
+
+## Kinds of ordering
+
+| Ordering | Guarantee | Cost | Example need |
+|---|---|---|---|
+| **None** | Any order | Unlimited parallelism | Sending marketing emails, resizing images |
+| **Per key** (partial) | Messages with the same key are processed in send order | Parallelism up to the number of distinct keys (bounded by partitions) | Account balance updates, order lifecycle |
+| **Causal** | If B was caused by A, B after A; unrelated messages free | Needs causal metadata | Comment reply after the comment |
+| **Total** | Everyone sees all messages in one global order | One partition, one consumer at a time | Rare: a single ledger sequence, leader log |
+
+Total ordering is almost never worth it. A topic with one partition caps throughput at what one consumer thread can do. Per-key ordering is the sweet spot.
+
+<Callout type="insight" title="Ask the business question">
+"Must all orders be processed in global order?" Almost always the answer is "no, but events for the *same order* must be." That turns an impossible scaling problem into a trivial one: key by `orderId`.
+</Callout>
+
+## How brokers provide ordering
+
+### Kafka
+
+Kafka guarantees order **within a partition**. The producer's partitioner hashes the key (murmur2) to choose the partition, so records with the same key go to the same partition, and a consumer group assigns each partition to exactly one consumer at a time. Therefore, same key implies ordered processing, as long as you do not break it yourself.
+
+Caveats:
+
+- **Changing the partition count** remaps keys. `hash(key) % 12` differs from `hash(key) % 24`. During the change, old messages for a key sit in one partition and new ones in another. Plan partition counts up front or migrate to a new topic.
+- **Producer retries** could reorder batches with `max.in.flight.requests.per.connection > 1` on non-idempotent producers. With `enable.idempotence=true` (default since Kafka 3.0) ordering is preserved with up to 5 in-flight requests.
+- **Null keys** are spread by the sticky partitioner: no ordering.
+
+### RabbitMQ
+
+A single classic or quorum queue delivers in FIFO order to consumers, but with **multiple consumers** or **prefetch > 1** messages are processed concurrently and finish out of order. Requeued (nacked) messages go back near the head and can be redelivered after later ones. For per-key ordering with scale-out, use the **consistent hash exchange** to shard keys across several queues, each with a single active consumer (`x-single-active-consumer: true`). RabbitMQ streams also preserve order per stream.
+
+### Amazon SQS FIFO
+
+FIFO queues order messages by **`MessageGroupId`**. Within a group, SQS delivers one batch at a time: the next message in a group is not visible until the previous one is deleted or its visibility times out. Different groups are processed in parallel. This is per-key ordering built into the broker. Throughput is 300 messages per second per API action, up to thousands with batching and high-throughput mode.
+
+### Google Pub/Sub
+
+Enable message ordering on the subscription and publish with an **ordering key**. Pub/Sub delivers messages with the same key in order to the subscriber. If a publish fails for a key, the publisher pauses that key until you call `resumePublish`, otherwise later messages could overtake the failed one.
+
+### Azure Service Bus
+
+**Sessions** group messages by `SessionId`. A receiver locks a session and gets its messages in order; other receivers take other sessions. It is the same idea as SQS message groups.
+
+| Broker | Ordering unit | Scaling unit |
+|---|---|---|
+| Kafka | Partition (via key) | Partitions per consumer group |
+| RabbitMQ | Queue (with one active consumer) | Number of queues (sharding) |
+| SQS FIFO | `MessageGroupId` | Number of active groups |
+| Pub/Sub | Ordering key | Keys across subscriber clients |
+| Service Bus | `SessionId` | Concurrent sessions |
+
+## What breaks ordering
+
+Even with a correct key, many things reorder processing:
+
+<Steps>
+
+1. **Concurrent handlers in one consumer.** Pulling a batch and processing it with `Promise.all` or a thread pool processes key A's messages simultaneously.
+2. **Retries that skip ahead.** Message 1 fails, you send it to a retry topic and continue with message 2. Now 2 is applied before 1. Retry topics trade ordering for liveness; see [error handling](/messaging/kafka-error-handling-retries-and-dead-letter-topics).
+3. **Dead-letter queues.** A message moved to the DLQ and replayed later lands after newer messages for the same key.
+4. **Rebalances.** A consumer loses a partition while still processing; the new owner re-reads from the last committed offset and processes some messages again, possibly while the old consumer is finishing. Duplicates and apparent reordering follow.
+5. **Multiple producers for the same key.** Two instances of a service publish updates for the same order. Kafka orders them by arrival at the broker, which may not match the order in which the business changes happened.
+6. **Redelivery after a visibility timeout** in SQS standard or RabbitMQ with multiple consumers.
+7. **Repartitioning** or moving to a new topic without draining.
+
+</Steps>
+
+<Callout type="warning" title="Multiple producers are the silent killer">
+Ordering guarantees only cover the order in which the broker received messages. If two API pods both emit `BalanceChanged` for the same account, the broker order reflects network timing. Fix it at the source: emit from a single writer (the database transaction via the [outbox pattern](/messaging/messaging-patterns-outbox-inbox-and-idempotency)) and include a version number.
+</Callout>
+
+## Defensive consumers: sequence numbers and versions
+
+Because ordering can break in so many ways, robust consumers do not *trust* order; they *check* it. Each event carries a monotonic **version** per entity, typically the aggregate version from the database row (`orders.version`) written in the same transaction as the outbox entry.
+
+```json
+{ "type": "OrderStatusChanged", "orderId": "ord_81f2", "version": 7, "status": "SHIPPED" }
+```
+
+The consumer applies an update only if it is newer than what it has:
+
+```sql title="conditional upsert"
+INSERT INTO order_view (order_id, status, version)
+VALUES ($1, $2, $3)
+ON CONFLICT (order_id) DO UPDATE
+  SET status = EXCLUDED.status, version = EXCLUDED.version
+  WHERE order_view.version < EXCLUDED.version;
+```
+
+Old or duplicate events become no-ops. This works with **full-state** events. With **delta** events you need gap detection: if you have version 5 and receive 7, buffer 7 (or park it) and wait for 6, or fetch current state from the source.
+
+| Strategy | Works with | Handles duplicates | Handles reordering | Handles gaps |
+|---|---|---|---|---|
+| Last-writer-wins by version | Full state | Yes | Yes | Yes (skips) |
+| Strict next-version check | Deltas | Yes | Detects | Detects, must buffer or refetch |
+| Commutative updates (counters, sets) | CRDT-like ops | Needs dedupe | Yes | No issue |
+
+Designing operations to be **commutative** (adding to a set, incrementing a counter with dedupe) removes ordering as a concern entirely. Prefer it where the domain allows.
+
+## Parallelism within a partition
+
+Kafka's parallelism equals the number of partitions in a consumer group. If processing is slow (an HTTP call of 200 ms per message), 12 partitions give you at most 60 messages per second. Options:
+
+1. **More partitions.** Simple, but partitions have costs and changing the count remaps keys.
+2. **Unordered parallel processing** within a partition, if order does not matter. Commit only the lowest fully-completed offset.
+3. **Key-ordered parallel processing**: process different keys concurrently, but each key sequentially. This keeps per-key order and multiplies throughput by the number of distinct keys in flight.
+
+The **Confluent Parallel Consumer** (Java) implements option 3 and tracks per-record completion so it can commit safely, encoding incomplete offsets in commit metadata.
+
+```java title="Spring Boot / Java with Parallel Consumer"
+var options = ParallelConsumerOptions.<String, String>builder()
+    .ordering(ParallelConsumerOptions.ProcessingOrder.KEY) // per-key order, keys in parallel
+    .maxConcurrency(200)
+    .consumer(kafkaConsumer)                                 // enable.auto.commit=false
+    .commitMode(ParallelConsumerOptions.CommitMode.PERIODIC_CONSUMER_ASYNCHRONOUS)
+    .build();
+
+ParallelStreamProcessor<String, String> processor =
+    ParallelStreamProcessor.createEosStreamProcessor(options);
+processor.subscribe(List.of("orders.order.events.v1"));
+processor.poll(ctx -> {
+  ConsumerRecord<String, String> rec = ctx.getSingleConsumerRecord();
+  orderService.apply(rec.key(), rec.value()); // may take 200 ms; other keys run concurrently
+});
+```
+
+### Building key-ordered workers yourself
+
+The idea is simple: hash each key to one of N worker lanes; each lane processes sequentially. Track offsets per partition and commit only up to the lowest offset that is complete.
+
+<CodeTabs>
+
+```ts title="Node.js"
+import { Kafka, EachBatchPayload } from "kafkajs";
+
+const LANES = 32;
+const kafka = new Kafka({ clientId: "order-view", brokers: ["localhost:9092"] });
+const consumer = kafka.consumer({ groupId: "order-view" });
+
+function laneOf(key: string) {
+  let h = 0;
+  for (const c of key) h = (h * 31 + c.charCodeAt(0)) | 0;
+  return Math.abs(h) % LANES;
+}
+
+await consumer.connect();
+await consumer.subscribe({ topic: "orders.order.events.v1" });
+await consumer.run({
+  eachBatchAutoResolve: false,
+  eachBatch: async ({ batch, resolveOffset, heartbeat, commitOffsetsIfNecessary }: EachBatchPayload) => {
+    const lanes: Promise<void>[] = Array.from({ length: LANES }, () => Promise.resolve());
+    for (const m of batch.messages) {
+      const lane = laneOf(m.key?.toString() ?? "");
+      lanes[lane] = lanes[lane].then(() => apply(m.key!.toString(), m.value!.toString()));
+    }
+    await Promise.all(lanes);               // whole batch done: every lane finished in order
+    resolveOffset(batch.messages.at(-1)!.offset);
+    await heartbeat();
+    await commitOffsetsIfNecessary();
+  },
+});
+
+async function apply(key: string, value: string) { /* idempotent, version-checked write */ }
+```
+
+```go title="Go"
+package main
+
+import (
+	"context"
+	"hash/fnv"
+	"sync"
+
+	"github.com/twmb/franz-go/pkg/kgo"
+)
+
+const lanes = 32
+
+func lane(key []byte) int { h := fnv.New32a(); h.Write(key); return int(h.Sum32() % lanes) }
+
+func main() {
+	cl, _ := kgo.NewClient(
+		kgo.SeedBrokers("localhost:9092"),
+		kgo.ConsumerGroup("order-view"),
+		kgo.ConsumeTopics("orders.order.events.v1"),
+		kgo.DisableAutoCommit(),
+	)
+	defer cl.Close()
+	ctx := context.Background()
+	for {
+		fetches := cl.PollFetches(ctx)
+		buckets := make([][]*kgo.Record, lanes)
+		fetches.EachRecord(func(r *kgo.Record) { i := lane(r.Key); buckets[i] = append(buckets[i], r) })
+
+		var wg sync.WaitGroup
+		for _, b := range buckets {
+			if len(b) == 0 {
+				continue
+			}
+			wg.Add(1)
+			go func(recs []*kgo.Record) { // one goroutine per lane: sequential within lane
+				defer wg.Done()
+				for _, r := range recs {
+					apply(r)
+				}
+			}(b)
+		}
+		wg.Wait()
+		_ = cl.CommitUncommittedOffsets(ctx) // everything polled is processed
+	}
+}
+
+func apply(r *kgo.Record) { /* idempotent, version-checked */ }
+```
+
+```python title="Python"
+from concurrent.futures import ThreadPoolExecutor
+from collections import defaultdict
+from confluent_kafka import Consumer
+import zlib
+
+LANES = 16
+c = Consumer({"bootstrap.servers": "localhost:9092", "group.id": "order-view",
+              "enable.auto.commit": False, "auto.offset.reset": "earliest"})
+c.subscribe(["orders.order.events.v1"])
+pool = ThreadPoolExecutor(max_workers=LANES)
+
+def apply(key, value):
+    ...  # idempotent, version-checked write
+
+def run_lane(msgs):
+    for m in msgs:           # sequential within a lane keeps per-key order
+        apply(m.key(), m.value())
+
+while True:
+    msgs = c.consume(num_messages=500, timeout=1.0)
+    msgs = [m for m in msgs if m.error() is None]
+    if not msgs:
+        continue
+    buckets = defaultdict(list)
+    for m in msgs:
+        buckets[zlib.crc32(m.key() or b"") % LANES].append(m)
+    list(pool.map(run_lane, buckets.values()))   # wait for all lanes
+    c.commit(asynchronous=False)
+```
+
+</CodeTabs>
+
+These batch-barrier versions are simple and correct: commit after the whole batch completes. Their weakness is head-of-line blocking: one slow key holds the batch. Production libraries keep lanes running continuously and commit the lowest contiguous completed offset per partition.
+
+### Spring Kafka concurrency
+
+In Spring, `ConcurrentKafkaListenerContainerFactory.setConcurrency(n)` creates `n` consumer threads; each gets some partitions, so per-partition order is preserved. Do not add `@Async` inside the listener; that hands records to a pool and destroys ordering and safe commits.
+
+```java
+@KafkaListener(topics = "orders.order.events.v1", groupId = "order-view", concurrency = "6")
+public void on(ConsumerRecord<String, String> rec) {
+  orderView.applyIfNewer(rec.key(), rec.value()); // runs on the partition's thread
+}
+```
+
+## Retries without breaking order
+
+If one message for key K fails transiently, what should happen to later messages for K?
+
+| Approach | Order kept? | Liveness | Use when |
+|---|---|---|---|
+| Blocking retry in place (backoff, then retry same offset) | Yes | Whole partition stalls | Short outages; strict ordering |
+| Retry topic / delayed queue | No | Other messages continue | Order does not matter |
+| **Park the key**: send K's message and all later K messages to a holding area until resolved | Yes per key | Other keys continue | Strict per-key order with isolation |
+| DLQ and skip | No | Full | Poison messages, manual fix |
+
+Parking is the most sophisticated: keep a small table of "blocked keys"; when a message for a blocked key arrives, append it to that key's parked list instead of processing it. A background job retries the head of each parked list and drains it in order when it succeeds.
+
+## Exactly-once and ordering together
+
+Kafka transactions ([exactly-once](/messaging/kafka-delivery-semantics-and-exactly-once)) make read-process-write cycles atomic within Kafka, and preserve partition order. They do not help when side effects leave Kafka (a database, an HTTP call). There, combine at-least-once delivery with idempotent, version-checked writes. That combination handles duplicates, reordering and replays uniformly.
+
+## Testing ordering
+
+Ordering bugs only appear under concurrency and failure. Test them deliberately:
+
+- Generate interleaved events for many keys and assert final state per key equals sequential application.
+- Inject failures and rebalances (kill a consumer mid-batch) with [Testcontainers](/messaging/testing-event-driven-systems).
+- Shuffle input in a property-based test to prove version checks make consumers order-insensitive.
+
+<KeyPoints>
+
+- Ask for the weakest ordering the business needs; usually per entity, achieved by keying messages by entity id.
+- Kafka orders per partition, SQS FIFO per message group, Pub/Sub per ordering key, Service Bus per session, RabbitMQ per queue with a single active consumer.
+- Ordering breaks with parallel handlers, retry topics, DLQ replays, rebalances, multiple producers per key and partition count changes.
+- Make consumers defensive with per-entity versions and conditional writes, or commutative operations.
+- Scale beyond partitions with key-ordered parallelism (Confluent Parallel Consumer or lanes) and commit only completed offsets.
+- For strict per-key order with failures, block in place or park the failing key rather than using a retry topic.
+
+</KeyPoints>
+
+<Interview>
+
+<QA q="Does Kafka guarantee message ordering?" level="easy">Only within a partition. Records with the same key go to the same partition, and each partition is consumed by one consumer per group, so per-key order holds if the producer is idempotent (or has max in-flight 1), the partition count does not change, and the consumer processes each partition sequentially.</QA>
+
+<QA q="Your consumer is too slow and you already have one consumer per partition. How do you scale while keeping per-key ordering?" level="medium">Process different keys concurrently within each partition while keeping each key sequential, for example with the Confluent Parallel Consumer in KEY ordering mode or with hash-based worker lanes, and commit only the lowest offset below which everything is complete. Alternatively increase partitions, accepting that keys remap so you must drain or migrate carefully.</QA>
+
+<QA q="How can a consumer handle out-of-order or duplicate events safely?" level="medium">Include a monotonically increasing per-entity version in each event, written in the same transaction as the state change, and apply updates conditionally only if the version is newer. For full-state events this is last-writer-wins and handles duplicates, reordering and gaps; for deltas you must detect gaps and buffer or refetch.</QA>
+
+<QA q="Why do retry topics break ordering, and what is the alternative?" level="medium">Sending a failed message to a retry topic lets later messages for the same key be processed first. If ordering matters, retry in place with backoff (stalling the partition) or park the key: divert the failed message and all subsequent ones for that key to a holding store, and drain them in order once the problem is resolved, while other keys continue.</QA>
+
+<QA q="Two instances of a service publish updates for the same account. Is per-key ordering preserved?" level="hard">Only in broker arrival order, which reflects network timing rather than the order of the business changes. Two concurrent writers can produce version 6 after version 7. Fix it by having a single source of truth emit events, ideally via a transactional outbox keyed by account, and include a version so consumers can reject stale updates.</QA>
+
+</Interview>

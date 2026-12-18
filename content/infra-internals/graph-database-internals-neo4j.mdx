@@ -1,0 +1,225 @@
+---
+title: "Graph Database Internals: Neo4j, Property Graphs and Traversal Engines"
+description: "How graph databases store and traverse connected data: the property graph model, index-free adjacency and Neo4j's fixed-size record store, relationship chains and dense nodes, Cypher query planning and expand operators, transactions and clustering, RDF triple stores and SPARQL, distributed graph partitioning, and when a graph database beats SQL joins."
+difficulty: advanced
+tags: [graph-database, neo4j, cypher, property-graph, rdf, traversal, internals]
+---
+
+Some questions are about relationships more than records. *Who are friends of my friends who also bought this product? Which accounts share a device with a known fraudster, within three hops? What services transitively depend on this library?* In SQL, each hop is a join, and the cost of multi-hop joins grows quickly with depth and data size. **Graph databases** make relationships first-class stored objects so that following one is a pointer dereference, not an index lookup.
+
+This lesson explains how Neo4j (the most widely used native graph database) lays data out on disk, how it executes Cypher queries, and how other designs (RDF stores, graph layers over KV stores, distributed graphs) differ. For graph algorithms themselves see [graph theory](/theory/graph-theory).
+
+## The property graph model
+
+- **Nodes** represent entities. Each has zero or more **labels** (`:Person`, `:Account`).
+- **Relationships** connect exactly two nodes, have a **type** (`:FOLLOWS`) and a direction, and are stored as objects in their own right.
+- Both nodes and relationships carry **properties** (key-value pairs).
+
+```cypher
+CREATE (ada:Person {name: "Ada", born: 1815})
+CREATE (charles:Person {name: "Charles"})
+CREATE (ada)-[:WORKED_WITH {since: 1833}]->(charles)
+```
+
+Compared with a relational schema, a many-to-many join table becomes a relationship type, and properties on the join table become relationship properties. The schema is optional (Neo4j supports constraints and indexes, but labels and properties can vary per node).
+
+## Index-free adjacency
+
+The defining idea of a **native** graph database: each node record points directly to its relationships, and each relationship points to its two nodes and to the next relationship in each node's chain. Traversing a hop costs O(1) per relationship followed, independent of total graph size.
+
+In a relational database, finding a person's friends means an index lookup on `friendships(person_id)`: O(log n) per hop through a B-tree, and the B-tree itself grows with the whole table. For a 5-hop query visiting thousands of intermediate nodes, these logarithmic factors and random I/O add up. Index-free adjacency trades that for pointer chasing.
+
+<Callout type="insight" title="Not magic">
+Index-free adjacency does not make graph databases faster at everything. It makes *local* traversals cost proportional to the part of the graph you touch. Global scans and aggregations ("average age of all users") are often faster in a relational or columnar database.
+</Callout>
+
+## Neo4j's record store
+
+Neo4j's classic storage format uses separate files of **fixed-size records**. Fixed size means record N lives at offset `N * record_size`, so an ID is effectively a physical address.
+
+| Store file | Record size | Contents |
+|---|---|---|
+| `neostore.nodestore.db` | 15 bytes | in-use flag, ID of first relationship, ID of first property, label info |
+| `neostore.relationshipstore.db` | 34 bytes | start node, end node, type, prev/next relationship for the start node, prev/next for the end node, first property |
+| `neostore.propertystore.db` | 41 bytes | up to four property blocks, pointer to next property record |
+| strings / arrays stores | dynamic | long values spill into linked dynamic records |
+
+<BoxDiagram width={900} height={260} nodes={[
+  {id:"n1",label:"Node 1 (Ada)",sub:"firstRel -> R7",x:130,y:130,w:180,tone:"blue"},
+  {id:"r7",label:"Rel 7 WORKED_WITH",sub:"start=1 end=2",x:420,y:60,w:220,tone:"violet"},
+  {id:"r9",label:"Rel 9 FOLLOWS",sub:"start=1 end=5",x:420,y:200,w:220,tone:"violet"},
+  {id:"n2",label:"Node 2 (Charles)",x:740,y:60,w:180,tone:"green"},
+  {id:"n5",label:"Node 5",x:740,y:200,w:180,tone:"green"}
+]} edges={[
+  {from:"n1",to:"r7",label:"first rel"},{from:"r7",to:"r9",label:"next for node 1",dashed:true},{from:"r7",to:"n2"},{from:"r9",to:"n5"}
+]} />
+
+To expand from Ada: read node record 1, follow `firstRel` to relationship 7, read its end node, follow "next relationship for node 1" to relationship 9, and so on. Each relationship sits in **two doubly linked lists**, one per endpoint, so it can be traversed from either side and deleted in O(1).
+
+Newer Neo4j versions (5.x) introduced the **block format**, which co-locates a node's properties, labels and small relationship sets in 128-byte blocks to cut random reads, but the logical model is the same.
+
+### Dense nodes
+
+A celebrity with 10 million followers has a 10-million-long relationship chain. Asking "who does this celebrity follow" (a few hundred outgoing `FOLLOWS`) would scan the whole chain. Neo4j handles nodes above a threshold (50 relationships by default) as **dense nodes**: relationships are grouped into **relationship group records** per type and direction, so the engine jumps straight to the right group.
+
+Supernodes still hurt queries that must touch all their relationships. Modelling fixes include adding intermediate nodes (bucket followers by year), using more specific relationship types (`FOLLOWS_2024`), or keeping the aggregation elsewhere.
+
+### Caching and I/O
+
+Neo4j relies on a **page cache** that maps store files into memory in 8 KB pages. Sizing it to fit the whole store (`server.memory.pagecache.size`) is the single most important tuning step: graph traversals are random-access by nature, and a traversal that hits disk on every hop is orders of magnitude slower. Heap memory is separately used for query execution and transaction state.
+
+## Indexes still matter
+
+Index-free adjacency only helps once you are *on* the graph. Finding the starting point (`MATCH (p:Person {email: $email})`) needs an index, otherwise Neo4j scans every node with that label.
+
+```cypher
+CREATE CONSTRAINT person_email IF NOT EXISTS
+FOR (p:Person) REQUIRE p.email IS UNIQUE;          -- backed by a range index
+
+CREATE INDEX account_created IF NOT EXISTS FOR (a:Account) ON (a.createdAt);
+CREATE FULLTEXT INDEX productText FOR (p:Product) ON EACH [p.name, p.description];
+CREATE VECTOR INDEX productEmbedding FOR (p:Product) ON p.embedding
+OPTIONS { indexConfig: { `vector.dimensions`: 768, `vector.similarity_function`: 'cosine' } };
+```
+
+The token lookup index (labels to node IDs) exists by default. Range, text, point, full-text (Lucene) and vector indexes cover property lookups. Vector indexes make Neo4j a common choice for **GraphRAG**, combining semantic search with graph context (see [vector database internals](/infra-internals/vector-database-internals)).
+
+## Cypher and query execution
+
+Cypher is declarative pattern matching:
+
+```cypher
+// Accounts within 3 hops of a known fraudster via shared devices or cards
+MATCH (f:Account {flagged: true})
+MATCH path = (f)-[:USED_DEVICE|USED_CARD*1..3]-(other:Account)
+WHERE other.flagged = false
+RETURN other.id, min(length(path)) AS hops
+ORDER BY hops LIMIT 100;
+```
+
+The planner (cost-based, like a SQL optimizer) turns this into a tree of operators. Running `PROFILE` shows it:
+
+```text
++------------------+---------+------------+
+| Operator         | Rows    | DB Hits    |
++------------------+---------+------------+
+| ProduceResults   | 100     | 0          |
+| Top              | 100     | 0          |
+| EagerAggregation | 2,311   | 0          |
+| Filter           | 9,870   | 19,740     |
+| VarLengthExpand  | 10,004  | 61,233     |
+| NodeIndexSeek    | 17      | 18         |
++------------------+---------+------------+
+```
+
+Key operators:
+
+- **NodeIndexSeek / NodeByLabelScan / AllNodesScan**: find starting nodes. An AllNodesScan in a hot query is a red flag.
+- **Expand(All)**: follow relationships from a bound node (the index-free adjacency step).
+- **Expand(Into)**: check whether a relationship exists between two already-bound nodes.
+- **VarLengthExpand** and **ShortestPath**: multi-hop traversal, done with BFS-style algorithms.
+- **NodeHashJoin**: join two sub-patterns when expanding from both sides is cheaper.
+
+"DB hits" count storage accesses, the main cost metric. Optimizing Cypher is about picking a selective starting point, bounding variable-length patterns (`*1..3`, never unbounded `*` on a big graph), filtering early and avoiding cartesian products between disconnected patterns.
+
+<Callout type="warning" title="Unbounded paths">
+`MATCH (a)-[*]-(b)` on a well-connected graph can enumerate an exponential number of paths. Always bound path length, use `shortestPath`, or use the newer quantified path patterns with filters.
+</Callout>
+
+### Pattern semantics
+
+Cypher uses **relationship isomorphism** within a pattern: the same relationship cannot be traversed twice in one match, which prevents infinite loops but not revisiting nodes. Understanding this explains why a friend-of-friend query can return yourself (via a different relationship) unless you filter `WHERE fof <> me`.
+
+## Transactions and durability
+
+Neo4j is fully ACID. Writes build up transaction state in memory, then at commit are written to the **transaction log** (a WAL) and applied to the stores. Checkpoints flush dirty pages so logs can be pruned. Default isolation is read committed, with write locks on nodes and relationships; adding or removing a relationship locks both endpoints, so highly concurrent writes to the same supernode contend and can deadlock (Neo4j detects deadlocks and aborts one transaction, which you retry).
+
+## Clustering and scaling
+
+Neo4j clusters use **Raft** among primary servers for writes (the transaction log is replicated, commit on majority) and asynchronous **secondaries** for read scaling. Each server holds a full copy of the graph: Neo4j scales reads horizontally but writes vertically. Neo4j's "Fabric"/composite databases let you shard manually by putting different subgraphs in different databases and querying across them.
+
+Truly partitioning a graph across machines is hard: any partitioning cuts edges, and a traversal that crosses partitions becomes a network round trip per hop. Distributed graph systems take different approaches:
+
+| System | Design |
+|---|---|
+| Neo4j | Native store, full replication, Raft |
+| JanusGraph | Graph layer over Cassandra, HBase or ScyllaDB; adjacency lists stored as wide rows |
+| Amazon Neptune | Managed, shared storage layer (Aurora-like), supports Gremlin, openCypher and SPARQL |
+| TigerGraph | Native distributed, MPP-style parallel traversal, GSQL |
+| Dgraph | Distributed, predicates sharded across groups, GraphQL-like DQL |
+| Memgraph | In-memory, Cypher compatible |
+
+JanusGraph's trick is to store each vertex as a row whose columns are its edges, sorted by edge label, so a vertex's adjacency list is one wide-row read in [Cassandra](/infra-internals/cassandra-and-wide-column-stores).
+
+## RDF triple stores
+
+The other family is **RDF**: every fact is a triple `(subject, predicate, object)`, identified by URIs, queried with **SPARQL**. Used heavily in knowledge graphs, life sciences and the semantic web.
+
+```sparql
+PREFIX foaf: <http://xmlns.com/foaf/0.1/>
+SELECT ?friendName WHERE {
+  <http://example.org/ada> foaf:knows ?f .
+  ?f foaf:name ?friendName .
+}
+```
+
+Triple stores (Apache Jena, GraphDB, Blazegraph, Virtuoso) usually store triples in several sorted indexes (SPO, POS, OSP and so on) so any pattern with bound positions is a range scan, then evaluate queries as joins. They support reasoning (inferring triples from ontologies, e.g. OWL). Property graphs are more convenient for application data; RDF is better for integrating data from many sources with shared vocabularies. ISO **GQL** (2024) now standardizes property graph queries, heavily influenced by Cypher.
+
+## When to use a graph database
+
+Strong fits:
+
+- Fraud and risk: rings of accounts sharing devices, cards, addresses.
+- Recommendations based on co-purchase and similarity paths (compare [recommender systems](/ai/recommender-systems)).
+- Network and IT dependency mapping, impact analysis.
+- Identity and access graphs (who can reach what through group nesting); compare [ReBAC](/security/authorization-models-rbac-abac-rebac).
+- Knowledge graphs and GraphRAG.
+
+Weak fits:
+
+- Mostly tabular data with shallow relationships: Postgres joins are fine and recursive CTEs handle occasional hierarchies.
+- Heavy aggregations and analytics over all records.
+- Very high write throughput across a huge graph.
+
+```sql title="Postgres recursive CTE for comparison"
+WITH RECURSIVE reach(id, depth) AS (
+  SELECT 42, 0
+  UNION
+  SELECT f.friend_id, r.depth + 1
+  FROM reach r JOIN friendships f ON f.person_id = r.id
+  WHERE r.depth < 3
+)
+SELECT DISTINCT id FROM reach;
+```
+
+This works well for modest data. When depth or fan-out grows and the query runs on every request, a graph engine's traversal model and planner usually win.
+
+<KeyPoints>
+
+- Property graphs store nodes, typed directed relationships and properties; relationships are first-class records.
+- Index-free adjacency makes each hop a pointer dereference, so traversal cost depends on the subgraph touched, not total graph size.
+- Neo4j uses fixed-size records where IDs are offsets, and each relationship sits in two doubly linked chains; dense nodes group relationships by type.
+- Indexes are still needed to find starting nodes; the page cache should hold the whole store.
+- Cypher is planned into operators like NodeIndexSeek, Expand and VarLengthExpand; always bound path lengths and profile DB hits.
+- Graphs are hard to partition, so Neo4j replicates fully with Raft; other systems shard over KV stores or use MPP traversal.
+- RDF stores use triples, multiple sorted indexes and SPARQL, suited to knowledge integration.
+
+</KeyPoints>
+
+<Interview>
+<QA q="What is index-free adjacency?" level="easy">
+Each node record stores a direct pointer to its first relationship, and each relationship stores pointers to its start and end nodes and to the next relationships for each. Following a relationship is a pointer dereference costing constant time, instead of a B-tree index lookup that grows with table size as with SQL joins.
+</QA>
+<QA q="How does Neo4j store relationships on disk?" level="medium">
+In a relationship store of fixed-size records, where the record ID times record size gives the file offset. Each record holds start and end node IDs, type, a pointer to its properties, and previous and next pointers for both the start node's and the end node's relationship chains, so it belongs to two doubly linked lists and can be traversed from either end.
+</QA>
+<QA q="What is the supernode problem and how do you deal with it?" level="medium">
+A node with millions of relationships makes any traversal through it expensive and causes lock contention on writes. Neo4j mitigates it with relationship groups per type and direction for dense nodes. Modelling fixes include more specific relationship types, intermediate bucketing nodes, filtering on relationship properties, and avoiding traversing through such nodes in hot queries.
+</QA>
+<QA q="Why is sharding a graph database hard?" level="hard">
+Any partitioning cuts some edges, and real graphs are highly connected with power-law degree distributions, so traversals frequently cross partitions. Each crossing becomes a network round trip, destroying the local pointer-chasing benefit. Balanced minimum-cut partitioning is NP-hard and changes as the graph evolves, so many systems replicate the whole graph instead or accept distributed traversal costs.
+</QA>
+<QA q="When would you choose Postgres over a graph database for relationship queries?" level="medium">
+When relationships are shallow (one or two joins), queries are mostly tabular or aggregate-heavy, or occasional hierarchy queries can be handled with recursive CTEs. Adding a second database brings sync and operational costs, so a graph database earns its place when deep, variable-length traversals are central and frequent.
+</QA>
+</Interview>

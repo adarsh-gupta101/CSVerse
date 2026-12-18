@@ -1,0 +1,457 @@
+---
+title: "Redis Streams and Background Job Queues"
+description: "Lightweight messaging without a dedicated broker: Redis pub/sub vs lists vs streams, XADD, XREAD, consumer groups with XREADGROUP, XACK, the pending entries list, XAUTOCLAIM for crashed consumers, trimming and memory, durability limits, then background job frameworks built on Redis and databases: BullMQ, Celery, Sidekiq, Asynq, Spring with JobRunr, and Postgres-based queues with SKIP LOCKED, covering retries, backoff, scheduling, rate limits, idempotency and monitoring."
+difficulty: intermediate
+tags: [redis streams, consumer groups, bullmq, celery, sidekiq, asynq, background jobs, task queue, postgres queue, skip locked]
+---
+
+Not every system needs Kafka or RabbitMQ. A web app that sends emails, resizes images and generates reports in the background usually already runs **Redis** or **Postgres**, and both can carry messages well enough for moderate volumes. This lesson covers the messaging primitives in Redis (pub/sub, lists, and especially **streams**), the popular **background job frameworks** built on them, and **database-backed queues**, along with the production concerns every job system shares: retries, idempotency, scheduling, rate limiting and visibility.
+
+The deeper theory of queues versus logs is in [messaging fundamentals](/messaging/messaging-fundamentals).
+
+## Three ways to message with Redis
+
+| Primitive | Persistence | Delivery | Replay | Consumer groups | Use |
+|---|---|---|---|---|---|
+| **Pub/Sub** (`PUBLISH`/`SUBSCRIBE`) | None | At-most-once to connected subscribers | No | No | Live notifications, cache invalidation, chat fan-out |
+| **Lists** (`LPUSH` / `BRPOP`, `BLMOVE`) | In memory, persisted with RDB/AOF | One consumer per item | No | No (DIY) | Simple job queues (used by Sidekiq, older Celery) |
+| **Streams** (`XADD` / `XREADGROUP`) | Same | At-least-once with acks | Yes, by id | Yes | Event logs, job queues with recovery |
+
+Pub/Sub is fire-and-forget: a subscriber that is down misses messages. Lists are a queue, but if a worker pops an item and crashes, the item is gone unless you use the **reliable queue** pattern (`BLMOVE source processing` then `LREM` when done, plus a reaper for stuck items). Streams solve this properly and look a lot like a mini Kafka.
+
+## Redis Streams
+
+A stream is an append-only log of entries, each with an auto-generated id `<milliseconds>-<sequence>` and a set of field-value pairs.
+
+```bash
+XADD orders * orderId o1 totalMinor 4599 currency EUR
+# "1734512043120-0"
+XADD orders MAXLEN ~ 1000000 * orderId o2 totalMinor 990 currency EUR   # trim approximately to 1M entries
+XLEN orders
+XRANGE orders - + COUNT 10            # read from the start
+XREVRANGE orders + - COUNT 1          # latest
+XREAD BLOCK 5000 STREAMS orders $     # wait for new entries (like tail -f)
+```
+
+### Consumer groups
+
+A **consumer group** tracks a last-delivered id for the group and a **Pending Entries List (PEL)** of entries delivered but not yet acknowledged, per consumer. Each entry is delivered to one consumer in the group; different groups each see every entry.
+
+```bash
+XGROUP CREATE orders billing $ MKSTREAM          # start from new entries ($) or 0 for all history
+XREADGROUP GROUP billing worker-1 COUNT 10 BLOCK 5000 STREAMS orders >
+XACK orders billing 1734512043120-0
+XPENDING orders billing - + 10                    # pending entries with idle time and delivery count
+XAUTOCLAIM orders billing worker-2 60000 0-0 COUNT 10   # take over entries idle > 60 s
+XINFO GROUPS orders                                # lag, pending, last-delivered-id
+```
+
+The special id `>` means "entries never delivered to this group". Reading with id `0` instead returns **this consumer's own pending entries**, which is how a restarted consumer recovers its unacknowledged work.
+
+<Callout type="insight" title="The PEL is your redelivery mechanism">
+Redis never redelivers automatically. If worker-1 crashes holding entries, they sit in its PEL forever until something claims them. Every consumer should, on startup, process its own pending entries (read with id 0), and periodically run `XAUTOCLAIM` to steal entries idle longer than a timeout from dead consumers. Use the delivery count to send poison entries to a dead-letter stream.
+</Callout>
+
+### A complete consumer in four languages
+
+<CodeTabs>
+
+```ts title="Node.js"
+// npm i ioredis
+import Redis from "ioredis";
+
+const redis = new Redis(process.env.REDIS_URL ?? "redis://localhost:6379");
+const STREAM = "orders", GROUP = "billing", CONSUMER = `worker-${process.pid}`;
+const MAX_DELIVERIES = 5, IDLE_MS = 60_000;
+
+await redis.xgroup("CREATE", STREAM, GROUP, "$", "MKSTREAM").catch((e) => {
+  if (!String(e).includes("BUSYGROUP")) throw e;
+});
+
+function toObj(fields: string[]) {
+  const o: Record<string, string> = {};
+  for (let i = 0; i < fields.length; i += 2) o[fields[i]] = fields[i + 1];
+  return o;
+}
+
+async function processEntries(entries: [string, string[]][]) {
+  for (const [id, fields] of entries) {
+    try {
+      await handle(toObj(fields));
+      await redis.xack(STREAM, GROUP, id);
+    } catch (err) {
+      console.error("failed", id, err); // stays pending; retried by reclaim
+    }
+  }
+}
+
+async function reclaim() {
+  const [, claimed] = (await redis.xautoclaim(STREAM, GROUP, CONSUMER, IDLE_MS, "0-0", "COUNT", 50)) as [string, [string, string[]][]];
+  for (const [id, fields] of claimed) {
+    const [[, , , deliveries]] = (await redis.xpending(STREAM, GROUP, id, id, 1)) as [string, string, number, number][];
+    if (deliveries > MAX_DELIVERIES) {
+      await redis.multi().xadd(`${STREAM}:dlq`, "*", ...fields, "originalId", id).xack(STREAM, GROUP, id).exec();
+    } else {
+      await processEntries([[id, fields]]);
+    }
+  }
+}
+
+// recover own pending entries first, then loop
+const own = (await redis.xreadgroup("GROUP", GROUP, CONSUMER, "COUNT", 100, "STREAMS", STREAM, "0")) as any;
+if (own) await processEntries(own[0][1]);
+setInterval(() => reclaim().catch(console.error), 30_000);
+
+for (;;) {
+  const res = (await redis.xreadgroup("GROUP", GROUP, CONSUMER, "COUNT", 50, "BLOCK", 5000, "STREAMS", STREAM, ">")) as any;
+  if (res) await processEntries(res[0][1]);
+}
+
+async function handle(e: Record<string, string>) { /* idempotent */ }
+```
+
+```go title="Go"
+package main
+
+import (
+	"context"
+	"log"
+	"os"
+	"time"
+
+	"github.com/redis/go-redis/v9"
+)
+
+func main() {
+	ctx := context.Background()
+	rdb := redis.NewClient(&redis.Options{Addr: "localhost:6379"})
+	stream, group, consumer := "orders", "billing", "worker-"+os.Getenv("HOSTNAME")
+	_ = rdb.XGroupCreateMkStream(ctx, stream, group, "$").Err() // ignore BUSYGROUP
+
+	go func() {
+		for range time.Tick(30 * time.Second) {
+			msgs, _, _ := rdb.XAutoClaim(ctx, &redis.XAutoClaimArgs{
+				Stream: stream, Group: group, Consumer: consumer, MinIdle: time.Minute, Start: "0-0", Count: 50,
+			}).Result()
+			process(ctx, rdb, stream, group, msgs)
+		}
+	}()
+
+	for {
+		res, err := rdb.XReadGroup(ctx, &redis.XReadGroupArgs{
+			Group: group, Consumer: consumer, Streams: []string{stream, ">"}, Count: 50, Block: 5 * time.Second,
+		}).Result()
+		if err == redis.Nil {
+			continue
+		} else if err != nil {
+			log.Println(err)
+			time.Sleep(time.Second)
+			continue
+		}
+		process(ctx, rdb, stream, group, res[0].Messages)
+	}
+}
+
+func process(ctx context.Context, rdb *redis.Client, stream, group string, msgs []redis.XMessage) {
+	for _, m := range msgs {
+		if err := handle(m.Values); err != nil {
+			log.Println("failed", m.ID, err)
+			continue
+		}
+		rdb.XAck(ctx, stream, group, m.ID)
+	}
+}
+
+func handle(v map[string]any) error { return nil }
+```
+
+```python title="Python"
+# pip install redis
+import os, time, redis
+
+r = redis.Redis.from_url(os.getenv("REDIS_URL", "redis://localhost:6379"), decode_responses=True)
+STREAM, GROUP, CONSUMER = "orders", "billing", f"worker-{os.getpid()}"
+try:
+    r.xgroup_create(STREAM, GROUP, id="$", mkstream=True)
+except redis.ResponseError as e:
+    if "BUSYGROUP" not in str(e):
+        raise
+
+def handle(fields: dict) -> None:
+    ...
+
+def process(entries):
+    for entry_id, fields in entries:
+        try:
+            handle(fields)
+            r.xack(STREAM, GROUP, entry_id)
+        except Exception as exc:
+            print("failed", entry_id, exc)
+
+last_claim = 0.0
+while True:
+    if time.monotonic() - last_claim > 30:
+        _, claimed, _ = r.xautoclaim(STREAM, GROUP, CONSUMER, min_idle_time=60_000, start_id="0-0", count=50)
+        process(claimed)
+        last_claim = time.monotonic()
+    resp = r.xreadgroup(GROUP, CONSUMER, {STREAM: ">"}, count=50, block=5000)
+    for _, entries in resp or []:
+        process(entries)
+```
+
+```java title="Spring Boot"
+@Configuration
+class StreamConfig {
+  @Bean
+  Subscription billing(RedisConnectionFactory cf, StringRedisTemplate redis) {
+    try { redis.opsForStream().createGroup("orders", ReadOffset.latest(), "billing"); }
+    catch (Exception ignored) { /* BUSYGROUP */ }
+
+    var options = StreamMessageListenerContainer.StreamMessageListenerContainerOptions.builder()
+        .pollTimeout(Duration.ofSeconds(5)).batchSize(50).build();
+    var container = StreamMessageListenerContainer.create(cf, options);
+
+    Subscription sub = container.receive(
+        Consumer.from("billing", "worker-" + UUID.randomUUID()),
+        StreamOffset.create("orders", ReadOffset.lastConsumed()),
+        (MapRecord<String, String, String> rec) -> {
+          handle(rec.getValue());
+          redis.opsForStream().acknowledge("billing", rec);  // ack only after success
+        });
+    container.start();
+    return sub;
+  }
+  static void handle(Map<String, String> v) { }
+}
+```
+
+</CodeTabs>
+
+### Limits of Redis Streams
+
+- **Memory-bound.** Streams live in RAM. Trim with `MAXLEN` or `MINID` on every `XADD` and size memory for your retention.
+- **Durability depends on persistence.** With RDB snapshots you can lose minutes of entries; AOF with `appendfsync everysec` loses up to about a second; replication to replicas is asynchronous, so a failover can lose acknowledged writes (`WAIT` mitigates). Do not treat Redis as a system of record for financial events.
+- **No partitioning across nodes** for a single stream. In Redis Cluster a stream lives on one shard; scale by sharding into several streams yourself.
+- **No schema registry, connectors or stream processing ecosystem.**
+
+For moderate volumes (thousands to tens of thousands of messages per second), short retention, and an existing Redis, streams are an excellent choice. Valkey (the open-source Redis fork) supports the same commands.
+
+## Background job frameworks
+
+Most teams do not use raw streams or lists for background work. They use a **job framework** that adds retries with backoff, scheduling, cron, priorities, rate limits, concurrency control, dashboards and dead job sets.
+
+| Framework | Language | Backend | Notes |
+|---|---|---|---|
+| **BullMQ** | Node.js | Redis (streams and Lua scripts) | Flows (parent-child jobs), rate limits, repeatable jobs, Bull Board UI |
+| **Celery** | Python | RabbitMQ or Redis (results in Redis/DB) | Mature, canvas (chains, groups, chords), beat for cron, Flower UI |
+| **RQ, Dramatiq, arq** | Python | Redis | Simpler alternatives to Celery |
+| **Sidekiq** | Ruby | Redis lists | High throughput, Pro/Enterprise reliability features |
+| **Asynq** | Go | Redis | Retries, scheduling, unique tasks, Asynqmon UI |
+| **River** | Go | Postgres | Transactional enqueue with your data |
+| **JobRunr, Quartz, db-scheduler** | Java | Database (and Redis for JobRunr) | Spring integration, dashboards |
+| **Solid Queue, GoodJob, Oban, pg-boss, Graphile Worker** | Ruby, Elixir, Node | Postgres | Database-backed queues |
+
+<CodeTabs>
+
+```ts title="Node.js (BullMQ)"
+import { Queue, Worker, QueueEvents } from "bullmq";
+const connection = { host: "localhost", port: 6379 };
+
+export const emailQueue = new Queue("email", {
+  connection,
+  defaultJobOptions: { attempts: 5, backoff: { type: "exponential", delay: 2000 }, removeOnComplete: 1000, removeOnFail: 5000 },
+});
+
+// enqueue: jobId makes it idempotent (a second add with the same id is ignored)
+await emailQueue.add("welcome", { userId: "u1" }, { jobId: "welcome:u1" });
+await emailQueue.add("digest", {}, { repeat: { pattern: "0 8 * * *", tz: "Europe/Berlin" } });
+await emailQueue.add("reminder", { userId: "u1" }, { delay: 24 * 3600 * 1000 });
+
+new Worker("email", async (job) => {
+  if (job.name === "welcome") await sendWelcome(job.data.userId);
+}, { connection, concurrency: 20, limiter: { max: 100, duration: 1000 } }); // 100 jobs/s across workers
+
+async function sendWelcome(userId: string) {}
+```
+
+```python title="Python (Celery)"
+# celery -A tasks worker --concurrency=8 ; celery -A tasks beat
+from celery import Celery
+from celery.schedules import crontab
+
+app = Celery("tasks", broker="amqp://guest@localhost//", backend="redis://localhost:6379/1")
+app.conf.update(
+    task_acks_late=True,                 # ack after the task finishes: survive worker crashes
+    task_reject_on_worker_lost=True,
+    worker_prefetch_multiplier=1,        # fair dispatch for long tasks
+    task_time_limit=300, task_soft_time_limit=270,
+    beat_schedule={"digest": {"task": "tasks.send_digest", "schedule": crontab(hour=8, minute=0)}},
+)
+
+@app.task(bind=True, autoretry_for=(ConnectionError,), retry_backoff=True, retry_backoff_max=600,
+          retry_jitter=True, max_retries=5, rate_limit="100/s")
+def send_welcome(self, user_id: str) -> None:
+    ...  # idempotent: check "welcome_sent" flag first
+
+@app.task
+def send_digest() -> None:
+    ...
+
+# enqueue: send_welcome.delay("u1") or send_welcome.apply_async(args=["u1"], countdown=60)
+```
+
+```go title="Go (Asynq)"
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"time"
+
+	"github.com/hibiken/asynq"
+)
+
+func enqueue() error {
+	client := asynq.NewClient(asynq.RedisClientOpt{Addr: "localhost:6379"})
+	defer client.Close()
+	payload, _ := json.Marshal(map[string]string{"userId": "u1"})
+	_, err := client.Enqueue(asynq.NewTask("email:welcome", payload),
+		asynq.MaxRetry(5), asynq.Timeout(30*time.Second),
+		asynq.Unique(24*time.Hour), asynq.Queue("critical"))
+	return err
+}
+
+func main() {
+	srv := asynq.NewServer(asynq.RedisClientOpt{Addr: "localhost:6379"}, asynq.Config{
+		Concurrency: 20, Queues: map[string]int{"critical": 6, "default": 3, "low": 1},
+	})
+	mux := asynq.NewServeMux()
+	mux.HandleFunc("email:welcome", func(ctx context.Context, t *asynq.Task) error {
+		var p struct{ UserID string `json:"userId"` }
+		if err := json.Unmarshal(t.Payload(), &p); err != nil {
+			return asynq.SkipRetry // poison: do not retry
+		}
+		return sendWelcome(ctx, p.UserID) // non-nil error -> retry with backoff
+	})
+	_ = srv.Run(mux)
+}
+
+func sendWelcome(ctx context.Context, userID string) error { return nil }
+```
+
+```java title="Spring Boot (JobRunr)"
+// implementation("org.jobrunr:jobrunr-spring-boot-3-starter")
+// application.yml: jobrunr.background-job-server.enabled: true, jobrunr.dashboard.enabled: true
+@Service
+class Onboarding {
+  private final JobScheduler jobs;
+  Onboarding(JobScheduler jobs) { this.jobs = jobs; }
+
+  void userRegistered(String userId) {
+    jobs.enqueue(UUID.nameUUIDFromBytes(("welcome:" + userId).getBytes()),  // deterministic id = idempotent
+        () -> emailService().sendWelcome(userId));
+    jobs.schedule(Instant.now().plus(Duration.ofDays(1)), () -> emailService().sendReminder(userId));
+  }
+
+  @Recurring(id = "daily-digest", cron = "0 8 * * *", zoneId = "Europe/Berlin")
+  @Job(name = "Daily digest", retries = 5)
+  public void digest() { /* ... */ }
+
+  private EmailService emailService() { return null; /* injected bean in real code */ }
+}
+```
+
+</CodeTabs>
+
+## Postgres as a queue
+
+If your data already lives in Postgres, a table can be a perfectly good queue, with one huge advantage: **you can enqueue a job in the same transaction as the business change**. No outbox, no dual write. The trick that makes it concurrent is `FOR UPDATE SKIP LOCKED`.
+
+```sql title="jobs table"
+CREATE TABLE jobs (
+  id          bigserial PRIMARY KEY,
+  queue       text        NOT NULL DEFAULT 'default',
+  kind        text        NOT NULL,
+  payload     jsonb       NOT NULL,
+  run_at      timestamptz NOT NULL DEFAULT now(),
+  attempts    int         NOT NULL DEFAULT 0,
+  max_attempts int        NOT NULL DEFAULT 5,
+  locked_until timestamptz,
+  unique_key  text UNIQUE,                    -- idempotent enqueue
+  last_error  text
+);
+CREATE INDEX jobs_ready ON jobs (queue, run_at) WHERE locked_until IS NULL;
+```
+
+```sql title="worker: claim a batch"
+WITH next AS (
+  SELECT id FROM jobs
+  WHERE queue = 'default' AND run_at <= now()
+    AND (locked_until IS NULL OR locked_until < now())     -- includes jobs of crashed workers
+    AND attempts < max_attempts
+  ORDER BY run_at
+  LIMIT 10
+  FOR UPDATE SKIP LOCKED
+)
+UPDATE jobs j SET locked_until = now() + interval '5 minutes', attempts = attempts + 1
+FROM next WHERE j.id = next.id
+RETURNING j.*;
+```
+
+On success, `DELETE` the job (or move it to an archive). On failure, set `locked_until = NULL, run_at = now() + backoff, last_error = ...`. `SKIP LOCKED` lets many workers claim different rows without blocking each other. `LISTEN/NOTIFY` can wake workers immediately instead of polling.
+
+<Callout type="warning" title="Know the limits of database queues">
+High-churn queue tables create dead tuples; autovacuum must keep up (tune it per table, or use partitioning and drop old partitions). At thousands of jobs per second the queue competes with your OLTP workload. Libraries like River, Oban, pg-boss, Solid Queue and Graphile Worker handle these details. Beyond that scale, move to a real broker.
+</Callout>
+
+## Production concerns for any job system
+
+<Steps>
+
+1. **Idempotency.** Jobs run at least once. Use deterministic job ids or unique keys to deduplicate enqueues, and make handlers check-then-act safely (unique constraints, "already sent" flags). See [idempotency patterns](/messaging/messaging-patterns-outbox-inbox-and-idempotency).
+2. **Ack late.** Acknowledge after the work completes, not when it is received, so a crash causes a retry rather than a loss (Celery `acks_late`, BullMQ's lock renewal, PEL in streams).
+3. **Retries with exponential backoff and jitter**, a maximum attempt count, and a **dead set** for jobs that exhausted retries, with alerts and a way to replay them.
+4. **Timeouts.** Every job needs a hard timeout, otherwise a hung job holds a worker slot and its lock forever.
+5. **Small payloads.** Pass ids, not objects. The job should load fresh data when it runs, since state may have changed since enqueue.
+6. **Enqueue transactionally.** Enqueue after the database commit (or in the same transaction with a database queue, or via an outbox). Enqueueing before commit causes jobs that reference rows which do not exist yet or were rolled back.
+7. **Separate queues by priority and latency.** Do not let a 2-hour report block password-reset emails; give critical queues dedicated workers.
+8. **Rate limits and concurrency limits** per external dependency (email provider, payment API) so retries do not stampede.
+9. **Graceful shutdown.** On SIGTERM, stop fetching, finish or release in-flight jobs within the termination grace period, as covered for [Kubernetes workloads](/containers/pods-and-workloads).
+10. **Observability.** Track queue depth, age of oldest job, throughput, failure rate, retry counts and job duration; alert on oldest-job age, which captures both stuck and slow workers.
+
+</Steps>
+
+## When to graduate to a real broker
+
+| Signal | Consider |
+|---|---|
+| Many independent consumers of the same events, replay needed for days | [Kafka](/messaging/kafka-from-zero) |
+| Complex routing, many queues, per-message TTL and priorities at scale | [RabbitMQ](/messaging/rabbitmq-in-depth) |
+| Managed, serverless, no ops | [SQS, Pub/Sub, Service Bus](/messaging/cloud-messaging-sqs-sns-pubsub-and-service-bus) |
+| Low latency request-reply and edge | [NATS](/messaging/nats-and-jetstream) |
+| Job throughput saturating Redis memory or Postgres I/O | Any of the above |
+
+<KeyPoints>
+
+- Redis pub/sub is fire-and-forget, lists are simple queues that need the reliable-queue pattern, and streams give logs with consumer groups and acks.
+- Consumer groups track a pending entries list; recover your own pending entries on startup and use `XAUTOCLAIM` to take over stuck entries, with a dead-letter stream for poison messages.
+- Streams are memory-bound and only as durable as Redis persistence and replication; trim them and do not use them as a system of record.
+- Job frameworks such as BullMQ, Celery, Sidekiq, Asynq and JobRunr add retries, scheduling, priorities, rate limits and dashboards.
+- Postgres queues with `FOR UPDATE SKIP LOCKED` allow transactional enqueue with business data, up to moderate throughput.
+- Every job system needs idempotency, late acks, backoff with a dead set, timeouts, small payloads, transactional enqueue and age-of-oldest-job alerts.
+
+</KeyPoints>
+
+<Interview>
+
+<QA q="What is the difference between Redis pub/sub and Redis streams?" level="easy">Pub/sub delivers messages only to currently connected subscribers and stores nothing, so offline subscribers miss messages. Streams persist entries in an append-only log with ids, support reading history, blocking reads and consumer groups with acknowledgement and a pending entries list, giving at-least-once processing.</QA>
+
+<QA q="A Redis Streams consumer crashed. What happens to the messages it was processing?" level="medium">They remain in the group's pending entries list, assigned to the dead consumer, and are not redelivered automatically. A restarted consumer with the same name can read its own pending entries with id 0; otherwise another consumer must claim them with `XAUTOCLAIM` or `XCLAIM` after an idle timeout. The delivery count helps route poison messages to a dead-letter stream.</QA>
+
+<QA q="Why should a background job be enqueued after the database transaction commits?" level="medium">If you enqueue first, a fast worker may run before the commit and not find the row, or the transaction may roll back leaving a job for something that never happened. Enqueue after commit, use a transactional outbox, or use a database-backed queue so the job row commits atomically with the business data.</QA>
+
+<QA q="How does SKIP LOCKED make a Postgres table usable as a concurrent queue?" level="hard">Workers select ready jobs with `FOR UPDATE SKIP LOCKED`, which locks the selected rows and skips rows already locked by other transactions instead of waiting. Many workers can therefore claim disjoint batches concurrently without contention. Combining it with a lease column (locked_until) and attempt counters handles crashed workers and retries.</QA>
+
+<QA q="Which metric best indicates a background job system is unhealthy?" level="medium">The age of the oldest ready job per queue. Queue depth alone can be high during normal bursts, but a growing oldest-job age means workers are stuck, too slow or down, and directly reflects the delay users experience. Pair it with failure and retry rates and job duration.</QA>
+
+</Interview>

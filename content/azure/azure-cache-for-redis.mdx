@@ -1,0 +1,189 @@
+---
+title: "Azure Cache for Redis and Azure Managed Redis"
+description: "Caching on Azure with managed Redis: tiers from Basic to Enterprise and Azure Managed Redis, clustering and sharding, cache-aside, write-through and session patterns, TTLs and eviction policies, avoiding stampedes and hot keys, Entra authentication and private endpoints, persistence, geo-replication, client configuration and reconnection, monitoring and troubleshooting latency."
+difficulty: intermediate
+tags: [azure, redis, caching, performance, azure managed redis]
+---
+
+A cache is the cheapest performance upgrade most systems ever get. Reading a product page from Redis takes well under a millisecond; reading it from SQL with joins can take tens. Caches also shield databases from load spikes, store sessions for stateless web tiers, and power rate limiters and leaderboards.
+
+Azure offers Redis as a managed service. This lesson covers choosing a tier, the caching patterns, the failure modes that turn a cache into an outage, and production configuration. For how Redis works internally, see [Redis internals](/infra-internals/redis-internals).
+
+## Offerings and tiers
+
+Azure is consolidating on **Azure Managed Redis** (built on Redis Enterprise), while **Azure Cache for Redis** (Basic, Standard, Premium, Enterprise tiers) remains widely deployed.
+
+| Option | Highlights | Use for |
+|---|---|---|
+| Azure Cache for Redis Basic | Single node, no SLA | Dev/test only |
+| Standard | Primary/replica, 99.9% SLA | Small production caches |
+| Premium | Clustering, persistence, VNet injection, zones, geo-replication (passive) | Classic production |
+| **Azure Managed Redis** (Memory Optimized, Balanced, Compute Optimized, Flash) | Redis Enterprise stack, modules (RediSearch, JSON, TimeSeries, Bloom), active-active geo-replication, high throughput per vCPU | New deployments |
+
+```bash
+az redisenterprise create -g rg-shop -n redis-shop -l westeurope --sku Balanced_B5 \
+  --minimum-tls-version 1.2 --public-network-access Disabled
+```
+
+## The patterns
+
+### Cache-aside (lazy loading)
+
+The default. The app checks the cache; on a miss it reads the database and populates the cache with a TTL.
+
+```python title="product_cache.py"
+import json, redis
+from azure.identity import DefaultAzureCredential
+from redis_entraid.cred_provider import create_from_default_azure_credential
+
+cred_provider = create_from_default_azure_credential(("https://redis.azure.com/.default",))
+r = redis.Redis(host="redis-shop.westeurope.redis.azure.net", port=10000, ssl=True,
+                credential_provider=cred_provider, decode_responses=True)
+
+def get_product(product_id: str) -> dict:
+    key = f"product:v2:{product_id}"
+    cached = r.get(key)
+    if cached:
+        return json.loads(cached)
+    product = db_load_product(product_id)            # slow path
+    r.set(key, json.dumps(product), ex=600)          # 10 minutes
+    return product
+
+def update_product(product: dict) -> None:
+    db_save_product(product)
+    r.delete(f"product:v2:{product['id']}")          # invalidate, don't update
+```
+
+Invalidate on write rather than updating the cached value; concurrent writers can otherwise leave stale data. The `v2` in the key lets you change the cached shape without a flush.
+
+### Write-through and write-behind
+
+Write-through updates cache and database together on every write, keeping the cache warm at the cost of write latency. Write-behind writes to the cache and persists to the database asynchronously; fast, but risks data loss, so use only with durable queues.
+
+### Session state and output caching
+
+Stateless web tiers on [App Service](/azure/app-service-and-azure-functions) store sessions in Redis (ASP.NET Core `AddStackExchangeRedisCache`, Express `connect-redis`, Spring Session). Use a separate logical database or key prefix and shorter TTLs.
+
+### Beyond caching
+
+- **Rate limiting** with `INCR` plus `EXPIRE` or sliding windows with sorted sets.
+- **Leaderboards** with sorted sets (`ZADD`, `ZREVRANGE`).
+- **Distributed locks** (`SET key value NX PX 30000`) for short, best-effort mutual exclusion; do not rely on them for correctness-critical fencing.
+- **Pub/sub and streams** for lightweight messaging; prefer [Service Bus](/azure/azure-messaging-and-integration) for durable business messages.
+- **Vector search** with RediSearch for semantic caching of LLM responses.
+
+## TTLs and eviction
+
+Every cached key should have a TTL; without one, stale data lives forever and memory fills. When memory is full, the **maxmemory policy** decides what goes:
+
+| Policy | Behaviour |
+|---|---|
+| `volatile-lru` (Azure default) | Evict least recently used keys **that have a TTL** |
+| `allkeys-lru` | Evict any key by LRU; best for pure caches |
+| `allkeys-lfu` | Evict least frequently used |
+| `noeviction` | Return errors on writes when full; use when Redis holds data you cannot lose |
+
+Add **jitter** to TTLs (600 plus or minus 60 seconds) so keys created together do not expire together. Reserve memory for fragmentation and replication (`maxmemory-reserved`, `maxfragmentationmemory-reserved` on Azure Cache for Redis, typically 10–20 percent).
+
+## Failure modes that cause outages
+
+### Cache stampede
+
+A popular key expires; a thousand requests miss simultaneously and all hit the database. Mitigations:
+
+- **Request coalescing**: one request recomputes while others wait (a short lock key, or in-process single-flight).
+- **Early refresh**: refresh in the background when TTL drops below a threshold.
+- **Stale-while-revalidate**: serve the stale value while one worker refreshes.
+
+```python
+def get_with_lock(key, loader, ttl=600):
+    val = r.get(key)
+    if val is not None:
+        return json.loads(val)
+    if r.set(f"lock:{key}", "1", nx=True, ex=10):     # we won the right to rebuild
+        try:
+            data = loader()
+            r.set(key, json.dumps(data), ex=ttl + random.randint(-60, 60))
+            return data
+        finally:
+            r.delete(f"lock:{key}")
+    time.sleep(0.05)
+    return get_with_lock(key, loader, ttl)            # others retry briefly
+```
+
+### Hot keys and big keys
+
+One key receiving most traffic saturates one shard's CPU in a cluster. Replicate hot data across several keys (`config:1` to `config:8`, pick randomly) or cache it in-process for a few seconds. Big values (multi-MB) and huge collections block the single-threaded command loop; keep values under about 100 KB and avoid `KEYS *`, use `SCAN`.
+
+### The cache going away
+
+Treat the cache as optional: on Redis errors, fall back to the database with timeouts and a circuit breaker, and make sure the database can survive a cold cache (warm critical keys after failover). Plan for **maintenance**: Azure patches nodes and fails over; clients must reconnect gracefully.
+
+## Clustering
+
+Premium and Managed Redis shard keys across nodes by hash slot. Multi-key operations (`MGET`, transactions, Lua) require keys in the same slot; use **hash tags**: `cart:{user42}:items` and `cart:{user42}:total` share the slot from `user42`. Managed Redis offers an **OSS cluster** policy (client is cluster-aware, highest throughput) or **Enterprise** policy (single endpoint, proxy routes).
+
+## Security
+
+- **Entra ID authentication** with managed identities (shown above); disable access keys.
+- TLS 1.2+ only; the non-TLS port disabled.
+- **Private endpoints** with public access disabled.
+- Data access policies (Redis ACLs) to restrict commands like `FLUSHALL` for app identities.
+
+## Persistence and geo-replication
+
+Caches usually do not need persistence. When Redis holds data that is expensive to rebuild, enable **RDB snapshots** or **AOF** to storage. For DR:
+
+- **Passive geo-replication** (Premium): a read-only secondary in another region with manual failover.
+- **Active geo-replication** (Managed/Enterprise): multiple writable instances with CRDT-based conflict resolution, giving local latency in each region.
+
+## Client configuration
+
+Most "Redis is slow" incidents are client-side.
+
+```csharp title="StackExchange.Redis"
+var options = ConfigurationOptions.Parse("redis-shop.westeurope.redis.azure.net:10000");
+options.Ssl = true;
+options.AbortOnConnectFail = false;      // keep retrying in background
+options.ConnectTimeout = 5000;
+options.SyncTimeout = 2000;
+options.ReconnectRetryPolicy = new ExponentialRetry(5000);
+await options.ConfigureForAzureWithTokenCredentialAsync(new DefaultAzureCredential());
+var mux = await ConnectionMultiplexer.ConnectAsync(options);   // singleton for the app
+```
+
+- Reuse one connection (multiplexer) per process; creating connections per request exhausts resources.
+- Set timeouts and retries; enable reconnect on maintenance events.
+- Configure enough thread pool minimum threads in .NET to avoid timeouts under bursts.
+- Place the app and cache in the **same region** (and ideally zone).
+
+## Monitoring
+
+Watch these metrics in Azure Monitor: **server load / CPU** (keep under about 70 percent), **used memory and evictions**, **cache hit ratio**, **connected clients**, **errors and failovers**, **network bandwidth**. A sudden drop in hit ratio usually means a deploy changed key formats or TTLs.
+
+<KeyPoints>
+- Choose Azure Managed Redis for new deployments; Standard or above for any production SLA.
+- Cache-aside with TTLs and invalidate-on-write is the default pattern; version your keys.
+- Pick an eviction policy deliberately and add TTL jitter.
+- Guard against stampedes, hot keys and big keys; design the app to survive a cold or missing cache.
+- Use hash tags for multi-key operations in clustered caches.
+- Secure with Entra auth, TLS and private endpoints; reuse connections and configure timeouts and reconnects.
+</KeyPoints>
+
+<Interview>
+<QA q="Explain the cache-aside pattern." level="easy">
+The application reads the cache first; on a miss it loads from the database, stores the result in the cache with a TTL and returns it. On updates it writes to the database and deletes the cache entry so the next read reloads fresh data.
+</QA>
+<QA q="What is a cache stampede and how do you prevent it?" level="medium">
+When a hot key expires, many concurrent requests miss and all query the backend at once, potentially overloading it. Prevent it with request coalescing using a lock so only one rebuilds, early or background refresh before expiry, serving stale data while revalidating, and TTL jitter.
+</QA>
+<QA q="Why do multi-key operations fail in a clustered Redis?" level="medium">
+Keys are distributed across shards by hash slot, and multi-key commands, transactions and Lua scripts must operate on keys in one slot. Use hash tags (the braces portion of the key) so related keys hash to the same slot.
+</QA>
+<QA q="Which eviction policy for a pure cache, and which for a session store?" level="medium">
+For a pure cache, allkeys-lru or allkeys-lfu so any key can be evicted under pressure. For sessions where silent loss is unacceptable, volatile-lru with TTLs or noeviction with adequate sizing and alerts, accepting write errors rather than losing data silently.
+</QA>
+<QA q="Users report intermittent Redis timeouts. How do you investigate?" level="hard">
+Check server load, memory and evictions, and whether timeouts align with maintenance failovers. On the client, check connection reuse, thread pool starvation, timeouts and large payloads, and look for slow commands (SLOWLOG), big keys and hot keys. Verify the app and cache are co-located and that network bandwidth limits for the SKU are not exceeded.
+</QA>
+</Interview>

@@ -1,0 +1,413 @@
+---
+title: "Kafka Admin CLI and Day-2 Operations"
+description: "The operational toolkit for running Kafka: kafka-topics, kafka-configs, kafka-consumer-groups and kafka-acls in depth, resetting offsets safely, increasing partitions, partition reassignment and throttling, preferred leader election, rolling restarts and upgrades with KRaft, adding and decommissioning brokers, Cruise Control, retention and disk emergencies, topic deletion, the AdminClient API in Node.js, Spring Boot, Go and Python, and runbooks for the most common operational tasks."
+difficulty: advanced
+tags: [kafka admin, kafka cli, consumer group reset, partition reassignment, cruise control, rolling upgrade, kraft, adminclient, operations]
+---
+
+Building a Kafka cluster is a day's work. Running one for years is a different skill: resetting a consumer group after a bad deploy, adding partitions to a hot topic, moving partitions off a dying disk, upgrading brokers with zero downtime, deciding what to do at 3 a.m. when a disk hits 95%. This lesson is the operator's handbook: the CLI tools, the AdminClient API for automation, and runbooks for common tasks.
+
+It assumes you know the [architecture](/messaging/kafka-architecture-brokers-kraft-and-replication) and [production configuration](/messaging/kafka-in-production-sizing-config-and-security). Examples use the scripts shipped in Kafka's `bin/` directory (`kafka-topics.sh`; in Confluent packages the `.sh` is dropped).
+
+## Connecting the tools securely
+
+Every tool takes `--bootstrap-server` and a client properties file. Never put credentials on the command line.
+
+```properties title="admin.properties"
+security.protocol=SASL_SSL
+sasl.mechanism=SCRAM-SHA-512
+sasl.jaas.config=org.apache.kafka.common.security.scram.ScramLoginModule required \
+  username="ops-admin" password="${file:/etc/kafka/secrets.properties:ops.password}";
+config.providers=file
+config.providers.file.class=org.apache.kafka.common.config.provider.FileConfigProvider
+ssl.truststore.location=/etc/kafka/truststore.jks
+ssl.truststore.password=changeit
+```
+
+```bash
+export BS=kafka-1.prod:9093
+alias kt='kafka-topics.sh --bootstrap-server $BS --command-config admin.properties'
+alias kcg='kafka-consumer-groups.sh --bootstrap-server $BS --command-config admin.properties'
+alias kc='kafka-configs.sh --bootstrap-server $BS --command-config admin.properties'
+```
+
+## Topics
+
+```bash
+kt --list --exclude-internal
+kt --describe --topic orders.order.events.v1
+kt --create --topic orders.order.events.v1 --partitions 24 --replication-factor 3 \
+   --config min.insync.replicas=2 --config retention.ms=604800000
+
+# find problems
+kt --describe --under-replicated-partitions
+kt --describe --under-min-isr-partitions
+kt --describe --unavailable-partitions
+kt --describe --at-min-isr-partitions
+```
+
+`--describe` shows, per partition, the **leader**, **replicas** (the assignment, first is preferred leader) and **ISR**. A partition whose ISR is shorter than its replica list is under-replicated; below `min.insync.replicas` producers with `acks=all` fail.
+
+### Increasing partitions
+
+```bash
+kt --alter --topic orders.order.events.v1 --partitions 48
+```
+
+Partition count can only go up. This instantly remaps keys (`hash % 48`), breaking per-key ordering across the transition, and consumer groups rebalance. Safe options: increase only on keyless topics, accept a short ordering break for idempotent consumers, or create a new topic with more partitions and migrate. Decide partition counts with headroom up front; see [topic design](/messaging/kafka-topic-design-partitions-keys-and-retention).
+
+### Deleting topics
+
+Requires `delete.topic.enable=true` (default). Deletion is asynchronous and irreversible. Guard it: restrict `Delete` ACLs to an ops principal and manage topics via IaC so deletion goes through review.
+
+## Configuration with kafka-configs
+
+Kafka has **dynamic configuration** at topic, broker, broker-default, client and user levels, stored in the metadata log and applied without restarts.
+
+```bash
+# topic overrides
+kc --entity-type topics --entity-name orders.order.events.v1 --describe
+kc --entity-type topics --entity-name orders.order.events.v1 --alter \
+   --add-config retention.ms=259200000,max.message.bytes=2097152
+kc --entity-type topics --entity-name orders.order.events.v1 --alter --delete-config retention.ms
+
+# cluster-wide dynamic broker default
+kc --entity-type brokers --entity-default --alter --add-config log.retention.hours=72
+
+# one broker
+kc --entity-type brokers --entity-name 3 --describe --all
+
+# client quotas
+kc --entity-type clients --entity-name analytics-batch --alter \
+   --add-config producer_byte_rate=10485760,consumer_byte_rate=20971520,request_percentage=50
+kc --entity-type users --entity-name svc-reporting --alter --add-config consumer_byte_rate=5242880
+```
+
+Precedence: topic override, then dynamic per-broker, then dynamic cluster default, then `server.properties`, then the built-in default. `--describe --all` shows the effective value and its source.
+
+<Callout type="tip" title="Quotas protect the cluster from your own teams">
+A backfill job reading from offset zero at full speed can saturate brokers and network for everyone. Byte-rate quotas per client id or user throttle it; the broker delays responses rather than failing them. Set default quotas for unknown clients too.
+</Callout>
+
+## Consumer groups
+
+```bash
+kcg --list
+kcg --describe --group billing-service
+kcg --describe --group billing-service --members --verbose
+kcg --describe --group billing-service --state
+```
+
+`--describe` shows for each partition the committed offset, the log end offset and **LAG**, plus the consumer id and host. `--state` shows `Stable`, `PreparingRebalance`, `CompletingRebalance` or `Empty`. A group stuck rebalancing usually means consumers exceed `max.poll.interval.ms`; see [troubleshooting](/messaging/kafka-troubleshooting-and-performance-tuning).
+
+### Resetting offsets
+
+The most common emergency operation: a bug corrupted data and you need to reprocess, or a consumer is days behind and you need to skip.
+
+<Steps>
+
+1. **Stop every consumer in the group.** Offsets can only be reset when the group is `Empty`. Scale the deployment to zero.
+2. **Dry run** (the default without `--execute`) to see the new offsets:
+   `kcg --group billing-service --topic orders.order.events.v1 --reset-offsets --to-datetime 2026-12-18T08:00:00.000 --dry-run`
+3. **Export the current offsets** first, so you can undo: `kcg --group billing-service --describe > offsets-before.txt` or `--reset-offsets --to-current --export > backup.csv`.
+4. **Execute**: replace `--dry-run` with `--execute`.
+5. **Restart consumers** and watch lag and errors.
+
+</Steps>
+
+| Reset option | Effect |
+|---|---|
+| `--to-earliest` / `--to-latest` | Beginning or end of each partition |
+| `--to-datetime 2026-12-18T08:00:00.000` | First offset with timestamp at or after the time (uses the time index) |
+| `--by-duration PT2H` | Two hours ago |
+| `--shift-by -1000` | Move back (or forward) a number of offsets |
+| `--to-offset 42` | Exact offset |
+| `--from-file backup.csv` | Restore a previously exported CSV |
+
+Scope with `--topic name`, `--topic name:0,3` for specific partitions, or `--all-topics`. Reprocessing requires idempotent consumers, see [outbox, inbox and idempotency](/messaging/messaging-patterns-outbox-inbox-and-idempotency).
+
+Delete an abandoned group (it must be empty) with `kcg --delete --group old-group`; otherwise its committed offsets linger until `offsets.retention.minutes` (7 days by default) after it becomes empty.
+
+## ACLs
+
+```bash
+kafka-acls.sh --bootstrap-server $BS --command-config admin.properties --add \
+  --allow-principal User:svc-billing --operation Read --operation Describe \
+  --topic orders.order.events.v1
+kafka-acls.sh --bootstrap-server $BS --command-config admin.properties --add \
+  --allow-principal User:svc-billing --operation Read --group billing-service
+kafka-acls.sh --bootstrap-server $BS --command-config admin.properties --add \
+  --allow-principal User:svc-orders --operation Write --operation Describe \
+  --topic orders. --resource-pattern-type prefixed
+kafka-acls.sh --bootstrap-server $BS --command-config admin.properties --list --principal User:svc-billing
+```
+
+A consumer needs `Read` on the topic **and** on its group. A transactional producer additionally needs `Write` on its `transactional-id` and `IdempotentWrite` on the cluster for older versions. Prefixed ACLs keep the number manageable.
+
+## Partition reassignment
+
+Reassignment moves replicas between brokers: to balance load, to drain a broker, to use new brokers, or to change replication factor.
+
+```bash
+cat > topics.json <<'EOF'
+{"version":1,"topics":[{"topic":"orders.order.events.v1"}]}
+EOF
+# propose a plan spreading over brokers 1-6
+kafka-reassign-partitions.sh --bootstrap-server $BS --command-config admin.properties \
+  --topics-to-move-json-file topics.json --broker-list "1,2,3,4,5,6" --generate > plan.txt
+# save the "Proposed" JSON as reassign.json and the "Current" JSON as rollback.json
+
+kafka-reassign-partitions.sh --bootstrap-server $BS --command-config admin.properties \
+  --reassignment-json-file reassign.json --execute --throttle 50000000   # 50 MB/s
+kafka-reassign-partitions.sh --bootstrap-server $BS --command-config admin.properties \
+  --reassignment-json-file reassign.json --verify                          # also removes throttle when done
+```
+
+<Callout type="warning" title="Always throttle reassignments">
+Moving replicas copies whole partitions across the network. Without `--throttle`, replication traffic competes with production traffic and can push latencies up and ISRs down. Start at a conservative rate, watch, and raise it with `--execute --additional --throttle`. Run `--verify` after completion or the throttle stays configured.
+</Callout>
+
+To **increase replication factor**, write a reassignment JSON listing three replicas for each partition where there were two.
+
+### Preferred leader election
+
+After restarts, leadership can concentrate on a few brokers. With `auto.leader.rebalance.enable=true` (default) Kafka moves leadership back to preferred replicas periodically. To force it:
+
+```bash
+kafka-leader-election.sh --bootstrap-server $BS --admin.config admin.properties \
+  --election-type preferred --all-topic-partitions
+```
+
+`--election-type unclean` elects an out-of-sync replica when all ISR members are dead. It restores availability **at the cost of data loss**; use only consciously during a disaster.
+
+## Cruise Control
+
+Manually balancing a cluster of dozens of brokers and thousands of partitions is impractical. **Cruise Control** (LinkedIn, also integrated in Strimzi as `KafkaRebalance`) collects broker metrics, models load (disk, network in/out, CPU, replica counts, rack awareness) and computes and executes balanced reassignments with throttling.
+
+```yaml title="Strimzi KafkaRebalance"
+apiVersion: kafka.strimzi.io/v1beta2
+kind: KafkaRebalance
+metadata:
+  name: add-brokers
+  labels: { strimzi.io/cluster: prod }
+spec:
+  mode: add-brokers
+  brokers: [6, 7]
+  goals: [RackAwareGoal, ReplicaCapacityGoal, DiskCapacityGoal, NetworkInboundCapacityGoal, ReplicaDistributionGoal]
+```
+
+Strimzi computes a proposal; you review it and approve with the annotation `strimzi.io/rebalance=approve`. Modes include `full`, `add-brokers` and `remove-brokers`. See [Kafka on Kubernetes](/messaging/kafka-on-kubernetes-and-managed-kafka).
+
+## Adding and removing brokers
+
+**Adding**: start the new broker with a unique `node.id`, the same cluster id and listeners. It joins with no partitions. Reassign partitions onto it (Cruise Control `add-brokers`), otherwise it sits idle.
+
+**Decommissioning** a broker:
+
+<Steps>
+
+1. Reassign every replica off the broker (Cruise Control `remove-brokers`, or `--generate` with a broker list excluding it).
+2. Verify `kt --describe` shows no replica on it and no under-replicated partitions.
+3. Shut it down cleanly. In KRaft, unregister it: `kafka-cluster.sh unregister --bootstrap-server $BS --id 7`.
+4. If it was a controller, change the controller quorum (dynamic quorums with `kafka-metadata-quorum.sh add-controller` / `remove-controller` in Kafka 3.9+).
+
+</Steps>
+
+## Rolling restarts and upgrades
+
+Kafka supports zero-downtime rolling operations if replication is healthy and clients use `acks=all` with `min.insync.replicas=2` and replication factor 3.
+
+<Steps>
+
+1. Check health: no under-replicated or offline partitions, controller quorum healthy (`kafka-metadata-quorum.sh --bootstrap-server $BS describe --status`).
+2. Restart **one broker at a time**. A clean shutdown (`controlled.shutdown.enable=true`) migrates leadership away first.
+3. Wait until the broker is back and **under-replicated partitions return to zero** before the next one. Automate this check; never use a fixed sleep.
+4. Restart controllers last (or first, per release notes) one at a time, keeping a quorum majority.
+5. After all nodes run the new version, finalise features: `kafka-features.sh --bootstrap-server $BS upgrade --metadata 3.9` (this replaces the old `inter.broker.protocol.version` dance in KRaft).
+
+</Steps>
+
+Read upgrade notes for every version jump; clients are compatible both ways across many versions, but deprecated configs and protocols are removed in major releases (Kafka 4.0 removed ZooKeeper mode entirely, so ZooKeeper clusters must migrate to KRaft on 3.x first).
+
+## Disk emergencies
+
+Disk full is the classic Kafka outage: a broker whose log directory fills crashes, and partitions on it go offline.
+
+| Situation | Action |
+|---|---|
+| Disk at 80% and rising | Find the biggest topics (`kafka-log-dirs.sh --describe`), lower retention on the culprit, add brokers or disk, rebalance |
+| One topic exploded (bug produced a flood) | Temporarily set `retention.ms` low or `retention.bytes` on that topic; segments are deleted at the next check (`log.retention.check.interval.ms`) |
+| Need to drop data immediately | `kafka-delete-records.sh` with offsets JSON advances the log start offset; whole segments below it are deleted |
+| Broker already crashed on full disk | Free space (expand volume, remove old segments of a deleted topic carefully), restart, let it catch up; never delete arbitrary segment files of live topics |
+| JBOD single disk failure | Broker marks the log dir offline; replace disk, restart, replicas re-sync |
+
+```bash
+kafka-log-dirs.sh --bootstrap-server $BS --command-config admin.properties --describe --broker-list 1 \
+  | tail -1 | jq -r '.brokers[].logDirs[].partitions[] | "\(.size)\t\(.partition)"' | sort -nr | head -20
+```
+
+Prevention: alert on disk usage at 70 and 85%, set `retention.bytes` on high-volume topics, and enable [tiered storage](/messaging/kafka-in-production-sizing-config-and-security) so old segments move to object storage.
+
+## Automating with the AdminClient
+
+Scripts calling CLI tools are fine for humans; automation should use the AdminClient API, for example in a topic provisioning service or a lag reporter.
+
+<CodeTabs>
+
+```ts title="Node.js"
+import { Kafka } from "kafkajs";
+
+const admin = new Kafka({ clientId: "ops", brokers: ["localhost:9092"] }).admin();
+await admin.connect();
+
+await admin.createTopics({
+  waitForLeaders: true,
+  topics: [{ topic: "orders.order.events.v1", numPartitions: 24, replicationFactor: 3,
+    configEntries: [{ name: "min.insync.replicas", value: "2" }, { name: "retention.ms", value: "604800000" }] }],
+});
+
+// lag per partition for a group
+const topic = "orders.order.events.v1";
+const [committed] = await admin.fetchOffsets({ groupId: "billing-service", topics: [topic] });
+const ends = await admin.fetchTopicOffsets(topic);
+for (const p of committed.partitions) {
+  const end = Number(ends.find((e) => e.partition === p.partition)!.high);
+  console.log(p.partition, "lag", end - Math.max(Number(p.offset), 0));
+}
+
+// reset (group must be empty)
+await admin.setOffsets({ groupId: "billing-service", topic, partitions: committed.partitions.map((p) => ({ partition: p.partition, offset: "0" })) });
+await admin.disconnect();
+```
+
+```java title="Spring Boot"
+@Configuration
+class Topics {
+  @Bean NewTopic orderEvents() {   // KafkaAdmin creates or grows it at startup
+    return TopicBuilder.name("orders.order.events.v1").partitions(24).replicas(3)
+        .config(TopicConfig.MIN_IN_SYNC_REPLICAS_CONFIG, "2")
+        .config(TopicConfig.RETENTION_MS_CONFIG, "604800000").build();
+  }
+}
+
+@Service
+class LagReporter {
+  private final Admin admin;
+  LagReporter(KafkaAdmin kafkaAdmin) { this.admin = Admin.create(kafkaAdmin.getConfigurationProperties()); }
+
+  Map<TopicPartition, Long> lag(String group) throws Exception {
+    Map<TopicPartition, OffsetAndMetadata> committed =
+        admin.listConsumerGroupOffsets(group).partitionsToOffsetAndMetadata().get();
+    Map<TopicPartition, OffsetSpec> req = committed.keySet().stream()
+        .collect(Collectors.toMap(tp -> tp, tp -> OffsetSpec.latest()));
+    var ends = admin.listOffsets(req).all().get();
+    return committed.entrySet().stream().collect(Collectors.toMap(Map.Entry::getKey,
+        e -> ends.get(e.getKey()).offset() - e.getValue().offset()));
+  }
+}
+```
+
+```go title="Go"
+package main
+
+import (
+	"context"
+	"fmt"
+
+	"github.com/twmb/franz-go/pkg/kadm"
+	"github.com/twmb/franz-go/pkg/kgo"
+)
+
+func main() {
+	ctx := context.Background()
+	cl, _ := kgo.NewClient(kgo.SeedBrokers("localhost:9092"))
+	defer cl.Close()
+	adm := kadm.NewClient(cl)
+
+	ret := "604800000"
+	_, err := adm.CreateTopics(ctx, 24, 3, map[string]*string{"retention.ms": &ret}, "orders.order.events.v1")
+	if err != nil {
+		panic(err)
+	}
+
+	lags, err := adm.Lag(ctx, "billing-service")
+	if err != nil {
+		panic(err)
+	}
+	for _, gl := range lags {
+		fmt.Println(gl.Group, "total lag", gl.Lag.Total())
+		for _, pl := range gl.Lag.Sorted() {
+			fmt.Printf("  %s/%d lag=%d\n", pl.Topic, pl.Partition, pl.Lag)
+		}
+	}
+}
+```
+
+```python title="Python"
+from confluent_kafka.admin import AdminClient, NewTopic, NewPartitions, ConfigResource
+from confluent_kafka import Consumer, TopicPartition
+
+admin = AdminClient({"bootstrap.servers": "localhost:9092"})
+
+fs = admin.create_topics([NewTopic("orders.order.events.v1", num_partitions=24, replication_factor=3,
+                                   config={"min.insync.replicas": "2"})])
+for t, f in fs.items():
+    try: f.result()
+    except Exception as e: print(t, e)
+
+# describe effective config
+res = admin.describe_configs([ConfigResource(ConfigResource.Type.TOPIC, "orders.order.events.v1")])
+for r, f in res.items():
+    print({k: v.value for k, v in f.result().items() if not v.is_default})
+
+# lag for a group
+c = Consumer({"bootstrap.servers": "localhost:9092", "group.id": "billing-service"})
+md = c.list_topics("orders.order.events.v1")
+tps = [TopicPartition("orders.order.events.v1", p) for p in md.topics["orders.order.events.v1"].partitions]
+for tp in c.committed(tps):
+    low, high = c.get_watermark_offsets(tp)
+    print(tp.partition, "lag", high - (tp.offset if tp.offset >= 0 else low))
+c.close()
+```
+
+</CodeTabs>
+
+## Day-2 runbook checklist
+
+| Task | Command or tool | Pre-check |
+|---|---|---|
+| Reprocess last N hours | `kcg --reset-offsets --by-duration` | Consumers stopped, idempotent, offsets exported |
+| Hot partition | Describe, check key skew, consider new key or more partitions | Ordering impact |
+| Broker replacement | Cruise Control `remove-brokers`, then add | No URPs |
+| Upgrade | Rolling restart, then `kafka-features upgrade` | Release notes, health checks |
+| Disk filling | `kafka-log-dirs`, lower retention, add capacity | Identify culprit topic |
+| Noisy client | `kc --entity-type clients ... producer_byte_rate` | Identify client id from metrics |
+| New consumer team | ACLs for topic and group via IaC | Owner approval |
+
+Use web UIs such as **Kafbat UI** (formerly Kafka UI), **AKHQ**, **Redpanda Console** or Confluent Control Center for browsing and safe operations, with RBAC. They are wrappers over the same AdminClient calls.
+
+<KeyPoints>
+
+- Use client properties files for secure CLI access and aliases for speed; automate through AdminClient.
+- `kafka-topics --describe --under-replicated-partitions` and `--under-min-isr-partitions` are the first health checks.
+- Dynamic configs and client quotas change behaviour without restarts; know the precedence order.
+- Reset offsets only with the group empty: dry run, export, execute, restart, and rely on idempotent consumers.
+- Reassign partitions with throttles and `--verify`; use Cruise Control for real clusters.
+- Roll restarts one broker at a time gated on zero URPs, then finalise metadata versions in KRaft.
+- Handle disk emergencies with retention changes and delete-records, never by deleting live segment files.
+
+</KeyPoints>
+
+<Interview>
+
+<QA q="How do you make a consumer group reprocess the last six hours of data?" level="easy">Stop all members so the group is empty, export the current offsets as a backup, run `kafka-consumer-groups --reset-offsets --by-duration PT6H --topic ... --dry-run` to inspect, then repeat with `--execute`, restart the consumers and monitor. The consumers must be idempotent since they will see messages again.</QA>
+
+<QA q="What are the risks of increasing a topic's partition count?" level="medium">Keys are remapped because the partition is hash modulo count, so events for the same key may land in different partitions before and after, breaking ordering during the transition; consumer groups rebalance; stateful stream apps that are co-partitioned with other topics break. Partitions cannot be decreased. Alternatives are planning headroom or migrating to a new topic.</QA>
+
+<QA q="Why throttle partition reassignment and how?" level="medium">Reassignment copies entire partition replicas across the network and disks, competing with produce and fetch traffic, which raises latency and can shrink ISRs. Pass `--throttle` bytes per second to `kafka-reassign-partitions --execute`, raise it gradually with `--additional`, and run `--verify` afterwards to remove the throttle configs.</QA>
+
+<QA q="Describe a zero-downtime Kafka upgrade." level="hard">Confirm health (no under-replicated or offline partitions, healthy KRaft quorum, RF 3 with min ISR 2 and acks=all clients). Upgrade and restart one node at a time using controlled shutdown, waiting until under-replicated partitions return to zero before continuing, keeping a controller majority. After all nodes run the new binaries and look healthy, bump the metadata version with `kafka-features upgrade`. Read release notes for removed configs, and keep the old version available until the feature level is finalised.</QA>
+
+<QA q="A broker's disk is at 95% at 3 a.m. What do you do?" level="hard">Identify the largest partitions with `kafka-log-dirs`, find the topic responsible (often a runaway producer), temporarily lower its `retention.ms` or `retention.bytes` or use `kafka-delete-records` if data is expendable, and throttle the producer with quotas. If data must be kept, expand the volume or reassign partitions to other brokers with a throttle. Afterwards, add alerts at lower thresholds, retention.bytes limits and tiered storage.</QA>
+
+</Interview>

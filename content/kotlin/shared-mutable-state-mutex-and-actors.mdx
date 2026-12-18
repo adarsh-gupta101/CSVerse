@@ -1,0 +1,319 @@
+---
+title: "Shared Mutable State: Mutex, Atomics and Actors"
+description: "Concurrency correctness with coroutines: why coroutines still race, thread confinement with limitedParallelism and single-threaded dispatchers, Mutex and withLock (and why not synchronized), Semaphore for limiting concurrency, atomics and AtomicFU, concurrent collections, the actor pattern with channels, immutable state with StateFlow.update, and choosing the right tool with benchmarks and pitfalls."
+difficulty: advanced
+tags: [kotlin, coroutines, concurrency, mutex, atomics, actors, thread safety]
+---
+
+Coroutines make asynchronous code look sequential, which leads to a dangerous assumption: that it is also safe. It is not. Coroutines on `Dispatchers.Default` or `Dispatchers.IO` run on a pool of threads in parallel, and any mutable state they share can be corrupted exactly as with raw threads. This lesson shows the problem and the toolkit for fixing it, from confinement to mutexes, atomics and actors.
+
+Background: [Coroutines Fundamentals](/kotlin/coroutines-fundamentals). For the JVM memory model and threads in general, see [Fearless Concurrency in Rust](/rust/fearless-concurrency) for a contrasting compile-time approach.
+
+## The race
+
+```kotlin
+import kotlinx.coroutines.*
+
+suspend fun massiveRun(action: suspend () -> Unit) = coroutineScope {
+    repeat(100) {
+        launch(Dispatchers.Default) { repeat(1_000) { action() } }
+    }
+}
+
+var counter = 0
+
+fun main() = runBlocking {
+    massiveRun { counter++ }
+    println("Counter = $counter")     // expected 100000, prints something like 61473
+}
+```
+
+`counter++` is read, add, write. Two threads read the same value, both add one, both write: one increment is lost. Marking it `@Volatile` does not help; volatile guarantees visibility, not atomicity of the read-modify-write.
+
+Coroutines add a second, subtler class of race: **logical races across suspension points**, even on a single thread.
+
+```kotlin
+// Even on Dispatchers.Main (one thread), this is broken:
+suspend fun reserveSeat(seatId: String) {
+    if (!booked.contains(seatId)) {       // check
+        api.reserve(seatId)               // SUSPENDS: another coroutine runs and books the seat
+        booked.add(seatId)                // act on a stale check
+    }
+}
+```
+
+Any time a coroutine suspends between reading state and acting on it, other coroutines may change that state.
+
+## Option 1: confinement
+
+The simplest fix is to not share: make sure only one thread touches the state.
+
+```kotlin
+@OptIn(ExperimentalCoroutinesApi::class)
+val counterContext = Dispatchers.Default.limitedParallelism(1)   // at most 1 thread at a time
+
+var counter = 0
+
+fun main() = runBlocking {
+    massiveRun {
+        withContext(counterContext) { counter++ }       // fine-grained confinement
+    }
+    println(counter)   // 100000
+}
+```
+
+`limitedParallelism(1)` creates a view of the dispatcher that runs at most one coroutine at a time, without creating a new thread (unlike the old `newSingleThreadContext`, which allocates a dedicated thread that you must close).
+
+Fine-grained confinement (switching for every increment) is slow because of context switches. **Coarse-grained** confinement, running the whole component's logic in one context, is fast and is exactly what Android does: UI state is confined to `Dispatchers.Main`.
+
+```kotlin
+class Inventory {
+    private val confined = Dispatchers.Default.limitedParallelism(1)
+    private val stock = mutableMapOf<String, Int>()      // only touched in 'confined'
+
+    suspend fun reserve(sku: String, qty: Int): Boolean = withContext(confined) {
+        val available = stock[sku] ?: 0
+        if (available < qty) return@withContext false
+        stock[sku] = available - qty
+        true
+    }
+}
+```
+
+Confinement protects against thread races, but not against logical races across suspension points inside the confined block. Keep the confined section free of suspending calls to other services.
+
+## Option 2: Mutex
+
+`Mutex` is a coroutine-aware lock. Waiting for it **suspends** rather than blocks the thread.
+
+```kotlin
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+
+val mutex = Mutex()
+var counter = 0
+
+massiveRun {
+    mutex.withLock { counter++ }
+}
+```
+
+Fixing the seat booking:
+
+```kotlin
+class SeatService(private val api: SeatApi) {
+    private val mutex = Mutex()
+    private val booked = mutableSetOf<String>()
+
+    suspend fun reserveSeat(seatId: String): Boolean = mutex.withLock {
+        if (seatId in booked) return false
+        api.reserve(seatId)          // holding the lock across a suspension: correct but serialises all bookings
+        booked += seatId
+        true
+    }
+}
+```
+
+That is correct but every booking now waits for the previous API call. Finer locking (a mutex per seat, or a reservation marker set before the call) improves throughput:
+
+```kotlin
+suspend fun reserveSeat(seatId: String): Boolean {
+    val claimed = mutex.withLock { pending.add(seatId) && seatId !in booked }   // short critical section
+    if (!claimed) return false
+    return try {
+        api.reserve(seatId)
+        mutex.withLock { booked += seatId; pending -= seatId }
+        true
+    } catch (e: Exception) {
+        mutex.withLock { pending -= seatId }
+        throw e
+    }
+}
+```
+
+### Why not synchronized?
+
+```kotlin
+synchronized(lock) {
+    api.reserve(seatId)     // compile error: suspension point inside a critical section
+}
+```
+
+The compiler forbids suspending inside `synchronized` because the coroutine could resume on another thread, and JVM monitors are owned by threads. Even for non-suspending code, `synchronized` blocks the thread while waiting, which starves a dispatcher's limited threads. Using `synchronized` for very short, non-suspending sections is fine and faster than `Mutex`; just never call suspending code inside.
+
+<Callout type="warning" title="Mutex is not reentrant">
+A coroutine that holds a `Mutex` and calls a function that tries to lock the same mutex deadlocks forever. Unlike `ReentrantLock`, there is no owner-based reentrancy. Structure code so public functions take the lock and private helpers assume it is held.
+</Callout>
+
+## Option 3: Semaphore for limiting concurrency
+
+Often you don't need mutual exclusion; you need to cap parallelism, for example to stay within a rate limit or connection pool size.
+
+```kotlin
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+
+val downloads = Semaphore(permits = 8)
+
+suspend fun downloadAll(urls: List<String>): List<ByteArray> = coroutineScope {
+    urls.map { url ->
+        async { downloads.withPermit { http.get(url) } }   // at most 8 requests in flight
+    }.awaitAll()
+}
+```
+
+Alternatively, `Dispatchers.IO.limitedParallelism(8)` caps how many threads run blocking work for a particular resource, isolating it from the rest of the IO pool.
+
+## Option 4: atomics
+
+For single variables, lock-free atomic operations are the fastest choice:
+
+```kotlin
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.atomic.LongAdder
+
+val counter = AtomicInteger()
+massiveRun { counter.incrementAndGet() }
+
+// High-contention counters: LongAdder stripes across cells
+val hits = LongAdder()
+hits.increment(); println(hits.sum())
+
+// Atomic reference with immutable state
+data class Stats(val requests: Long = 0, val errors: Long = 0)
+val stats = AtomicReference(Stats())
+stats.updateAndGet { it.copy(requests = it.requests + 1) }
+```
+
+`updateAndGet` is a compare-and-set loop: the lambda may run several times under contention, so it must be pure. Kotlin 2.1+ also has common `kotlin.concurrent.atomics` types usable in Multiplatform code, and the AtomicFU library offers efficient atomics for KMP.
+
+`MutableStateFlow.update` works the same way and adds observability; see [StateFlow, SharedFlow and Reactive State](/kotlin/stateflow-sharedflow-and-reactive-state).
+
+## Option 5: concurrent collections
+
+```kotlin
+import java.util.concurrent.ConcurrentHashMap
+
+val cache = ConcurrentHashMap<String, User>()
+val user = cache.computeIfAbsent(id) { loadUserBlocking(it) }   // atomic per key
+cache.merge("hits", 1) { old, inc -> old + inc }                  // atomic update
+```
+
+Individual operations are atomic, but sequences are not: `if (!map.containsKey(k)) map[k] = v` is still a race. Use the atomic compound methods (`putIfAbsent`, `compute`, `merge`). `computeIfAbsent` cannot call suspend functions; for async caching, store `Deferred` values:
+
+```kotlin
+private val inFlight = ConcurrentHashMap<String, Deferred<User>>()
+
+suspend fun getUser(id: String): User = coroutineScope {
+    inFlight.computeIfAbsent(id) { scope.async { api.fetchUser(id) } }.await()   // request coalescing
+}
+```
+
+(Here `scope` is a long-lived component scope so one caller's cancellation does not cancel the shared fetch; remove failed entries so errors are retried.)
+
+## Option 6: the actor pattern
+
+An actor is a coroutine that owns state and processes messages from a channel one at a time. No locks: the state is confined to the actor, and everyone else communicates by sending messages.
+
+```kotlin
+import kotlinx.coroutines.channels.Channel
+
+sealed interface AccountMsg {
+    data class Deposit(val amount: Long) : AccountMsg
+    data class Withdraw(val amount: Long, val reply: CompletableDeferred<Boolean>) : AccountMsg
+    data class Balance(val reply: CompletableDeferred<Long>) : AccountMsg
+}
+
+class AccountActor(scope: CoroutineScope) {
+    private val mailbox = Channel<AccountMsg>(capacity = Channel.UNLIMITED)
+
+    init {
+        scope.launch {
+            var balance = 0L                         // state owned by this coroutine only
+            for (msg in mailbox) {
+                when (msg) {
+                    is AccountMsg.Deposit -> balance += msg.amount
+                    is AccountMsg.Withdraw -> {
+                        val ok = balance >= msg.amount
+                        if (ok) balance -= msg.amount
+                        msg.reply.complete(ok)
+                    }
+                    is AccountMsg.Balance -> msg.reply.complete(balance)
+                }
+            }
+        }
+    }
+
+    suspend fun deposit(amount: Long) = mailbox.send(AccountMsg.Deposit(amount))
+    suspend fun withdraw(amount: Long): Boolean =
+        CompletableDeferred<Boolean>().also { mailbox.send(AccountMsg.Withdraw(amount, it)) }.await()
+    suspend fun balance(): Long =
+        CompletableDeferred<Long>().also { mailbox.send(AccountMsg.Balance(it)) }.await()
+}
+```
+
+Actors shine when state transitions are complex and ordering matters (a session, an order's lifecycle, a game room). The old `actor { }` builder in kotlinx.coroutines is obsolete; the hand-rolled channel version above is the recommended form. Use a bounded capacity in production so a flood of messages applies backpressure instead of exhausting memory.
+
+## Choosing a tool
+
+| Situation | Best tool |
+|---|---|
+| UI state | confine to Main; expose `StateFlow` |
+| A counter or flag | `AtomicInteger`, `AtomicBoolean`, `LongAdder` |
+| Immutable snapshot replaced atomically | `AtomicReference.updateAndGet` or `MutableStateFlow.update` |
+| Map accessed from many coroutines | `ConcurrentHashMap` with compound methods |
+| Multi-step invariant, short, no suspension | `Mutex` (or `synchronized` if hot and non-suspending) |
+| Multi-step invariant with suspension | `Mutex`, ideally with short critical sections |
+| Complex stateful entity with ordered commands | actor (channel + single coroutine) |
+| Limit parallel calls to a resource | `Semaphore` or `limitedParallelism(n)` |
+| Shared across processes or servers | not in memory: database transactions, row locks, Redis locks |
+
+## Measuring
+
+Rough relative costs for 100,000 increments over 100 coroutines on a typical laptop:
+
+| Approach | Relative time |
+|---|---|
+| `AtomicInteger` | 1x (fastest) |
+| coarse confinement (whole loop in one context) | ~1x |
+| `Mutex.withLock` per increment | ~10 to 30x |
+| fine-grained `withContext(single)` per increment | ~30 to 100x |
+
+Numbers vary widely; the lesson is that per-operation suspension and context switching costs dominate when the critical section is tiny. Benchmark with JMH or kotlinx-benchmark before optimising.
+
+## Pitfalls
+
+- Shared mutable state in `object` singletons or companion objects accessed from request handlers.
+- `@Volatile var x` with `x++`: visible but not atomic.
+- Calling blocking code while holding a `Mutex`: other coroutines suspend, and the blocked thread is wasted.
+- Forgetting that in-memory locks don't work across multiple server instances. Use database constraints (unique indexes, optimistic locking with version columns) for real resources like seats or inventory.
+- Deadlock via lock ordering: two mutexes acquired in different orders by two coroutines. Always acquire in a consistent global order.
+
+<KeyPoints>
+- Coroutines on multi-threaded dispatchers race like threads; suspension points also create logical races on one thread.
+- Prefer not sharing: confine state with `limitedParallelism(1)` or the Main dispatcher.
+- `Mutex.withLock` suspends instead of blocking; it is not reentrant; keep critical sections short.
+- Never suspend inside `synchronized`; the compiler forbids it for good reason.
+- Use atomics or `MutableStateFlow.update` for single values, `ConcurrentHashMap` compound ops for maps.
+- `Semaphore` caps concurrency; actors own state and process messages sequentially.
+- Cross-process state needs database or distributed coordination, not in-memory locks.
+</KeyPoints>
+
+<Interview>
+<QA q="Are coroutines thread-safe by default?" level="easy">
+No. Coroutines on Dispatchers.Default or IO run on multiple threads in parallel, so unsynchronised shared mutable state races exactly as with threads. Even on a single thread, state can change across suspension points between a check and an action.
+</QA>
+<QA q="Mutex vs synchronized in coroutine code?" level="medium">
+Mutex suspends a waiting coroutine instead of blocking its thread and can be held across suspension points. synchronized blocks the thread and cannot contain suspension points because the coroutine may resume on a different thread than the one owning the monitor. synchronized is fine for tiny non-suspending sections.
+</QA>
+<QA q="What does limitedParallelism(1) give you?" level="medium">
+A view of an existing dispatcher that executes at most one coroutine at a time, providing thread confinement without allocating a dedicated thread. It's a lightweight replacement for newSingleThreadContext for protecting state.
+</QA>
+<QA q="Explain the actor pattern." level="medium">
+A single coroutine owns some state and processes messages from a channel sequentially. Other code interacts only by sending messages, possibly with a CompletableDeferred for replies. Because only the actor touches the state, no locks are needed and ordering is preserved.
+</QA>
+<QA q="Why is @Volatile not enough for a counter?" level="hard">
+Volatile guarantees that writes are visible to other threads and prevents certain reorderings, but `counter++` is a read-modify-write of three steps. Two threads can read the same value and both write value+1, losing an update. You need an atomic CAS operation, a lock, or confinement.
+</QA>
+</Interview>

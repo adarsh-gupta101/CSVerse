@@ -1,0 +1,275 @@
+---
+title: "Distributed SQL: CockroachDB, Spanner and TiDB Internals"
+description: "How NewSQL databases give you SQL and serializable transactions across many machines: range-based sharding, Raft per range, leaseholders, MVCC with hybrid logical clocks, Spanner's TrueTime and commit wait, parallel commits, transaction contention, follower reads, geo-partitioning and when distributed SQL is worth its latency."
+difficulty: advanced
+tags: [distributed-sql, cockroachdb, spanner, tidb, raft, mvcc, transactions, newsql]
+---
+
+For decades you had to pick. A single-node relational database like [PostgreSQL](/infra-internals/postgresql-internals) gave you SQL, joins and ACID transactions, but scaling writes meant manual sharding. NoSQL stores like [Cassandra](/infra-internals/cassandra-and-wide-column-stores) and [DynamoDB](/infra-internals/dynamodb-internals) scaled horizontally but dropped joins and cross-key transactions. **Distributed SQL** (sometimes called NewSQL) tries to give you both: a SQL interface with serializable transactions, running on a cluster where you add nodes to add capacity and survive node, zone or even region failures.
+
+Google Spanner (2012) proved it could be done. CockroachDB, YugabyteDB and TiDB brought the design to open source. This lesson explains how they work underneath, because the internals decide what is fast, what is slow, and how to design schemas that do not fight the system.
+
+## The layered architecture
+
+Every distributed SQL system has roughly the same layers.
+
+<BoxDiagram width={900} height={300} nodes={[
+  {id:"sql",label:"SQL layer",sub:"parse, plan, distribute",x:150,y:70,w:200,tone:"blue"},
+  {id:"txn",label:"Transaction layer",sub:"MVCC, intents, timestamps",x:450,y:70,w:220,tone:"violet"},
+  {id:"dist",label:"Distribution layer",sub:"key space split into ranges",x:750,y:70,w:220,tone:"amber"},
+  {id:"r1",label:"Range A (Raft group)",sub:"3 replicas",x:200,y:220,w:220,tone:"green"},
+  {id:"r2",label:"Range B (Raft group)",sub:"3 replicas",x:450,y:220,w:220,tone:"green"},
+  {id:"kv",label:"Storage engine",sub:"Pebble / RocksDB (LSM)",x:720,y:220,w:220,tone:"slate",shape:"db"}
+]} edges={[
+  {from:"sql",to:"txn"},{from:"txn",to:"dist"},{from:"dist",to:"r1"},{from:"dist",to:"r2"},{from:"r2",to:"kv"}
+]} />
+
+1. **SQL layer.** Parses SQL, plans the query, and turns rows into key-value operations. A table row becomes one or more KV pairs, keyed by `/table_id/index_id/primary_key`.
+2. **Transaction layer.** Implements serializable (or snapshot) isolation on top of the KV store using MVCC and write intents.
+3. **Distribution layer.** The whole sorted key space is chopped into contiguous **ranges** (CockroachDB, about 512 MiB each) or **regions** (TiDB's TiKV). A metadata index maps keys to ranges.
+4. **Replication layer.** Each range is its own **Raft group** with typically three or five replicas on different nodes. See [Raft](/distributed-systems/consensus-and-raft) for the consensus protocol.
+5. **Storage engine.** Each node stores its replicas in a local LSM engine (Pebble for CockroachDB, RocksDB for TiKV). See [RocksDB and LSM engines](/infra-internals/rocksdb-and-lsm-engines).
+
+### Rows as key-value pairs
+
+```text
+CREATE TABLE users (id INT PRIMARY KEY, email STRING UNIQUE, name STRING);
+
+Primary index row:   /users/primary/42          -> {email: "a@x.io", name: "Ada"}
+Secondary index row: /users/email_idx/"a@x.io"  -> 42
+```
+
+Because keys are sorted, a primary key range scan is a contiguous scan over one or a few ranges. A secondary index is a separate set of keys, probably living in different ranges on different nodes. So inserting one row with two indexes touches up to three ranges, and therefore is a **distributed transaction**. That is the first big cost difference from a single-node database.
+
+## Ranges, splitting and rebalancing
+
+Ranges split automatically when they grow too large or too hot (load-based splitting), and merge when they shrink. A rebalancer moves replicas between nodes to even out disk usage, leaseholder count and QPS. Adding a node therefore just means the rebalancer starts streaming range snapshots to it.
+
+Range-based (ordered) partitioning, as opposed to hash partitioning, keeps range scans efficient but creates a classic hotspot: **monotonically increasing keys**. If the primary key is a timestamp or a `SERIAL`, every insert goes to the last range, and one Raft group takes all the write load.
+
+```sql
+-- Hotspot: all inserts land on the tail range
+CREATE TABLE events (id SERIAL PRIMARY KEY, payload JSONB);
+
+-- Better: random UUIDs spread inserts across ranges
+CREATE TABLE events (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), payload JSONB);
+
+-- Or hash-sharded index when you need time ordering (CockroachDB)
+CREATE TABLE events (
+  ts TIMESTAMPTZ NOT NULL,
+  id UUID DEFAULT gen_random_uuid(),
+  payload JSONB,
+  PRIMARY KEY (ts, id) USING HASH WITH (bucket_count = 16)
+);
+```
+
+<Callout type="warning" title="SERIAL is an anti-pattern here">
+Advice that is fine on Postgres is harmful on distributed SQL. Sequential IDs serialize all writes onto one range. Use UUIDs, or hash-sharded indexes, unless you have measured that the write rate is low.
+</Callout>
+
+## Raft per range and the leaseholder
+
+Each range's replicas run Raft. A write is committed when a majority of replicas have appended it to their logs. With three replicas you survive one failure; with five, two.
+
+Running Raft for reads would be expensive, so CockroachDB grants one replica a **range lease**. The leaseholder serves consistent reads locally without a Raft round, because it knows no other replica can be committing writes it has not seen. Writes are proposed by the leaseholder (which is usually also the Raft leader). TiDB has the same idea with a Raft leader plus read index or lease reads. Spanner uses Paxos groups with long-lived leaders.
+
+Consequence for latency:
+
+| Operation | Typical cost |
+|---|---|
+| Point read at leaseholder in same region | ~1 ms |
+| Point write, replicas in 3 zones of one region | 2–5 ms (one round trip to a quorum) |
+| Write with replicas across 3 regions | 50–150 ms (cross-region quorum) |
+| Read from a remote region's leaseholder | one WAN round trip |
+
+The physics of replication is the dominant cost. Distributed SQL is not slow because of software; it is slow because consensus requires agreement across distance.
+
+## MVCC and timestamps
+
+All of these systems use multi-version concurrency control. Each KV write stores a version tagged with a timestamp, so a key looks like:
+
+```text
+/users/primary/42 @ 1734500000.000000005  -> {name: "Ada L."}
+/users/primary/42 @ 1734400000.000000001  -> {name: "Ada"}
+```
+
+A read at timestamp T returns the newest version at or below T. Old versions are garbage-collected after a TTL (CockroachDB's `gc.ttlseconds`, 4 hours by default in recent versions), which is also what enables `AS OF SYSTEM TIME` queries and backups at a consistent point.
+
+The hard question is: **where do timestamps come from** when there is no single clock?
+
+### Spanner: TrueTime and commit wait
+
+Spanner uses GPS receivers and atomic clocks in every data centre. The TrueTime API does not return a time; it returns an interval `[earliest, latest]` guaranteed to contain true time, with uncertainty ε typically under 7 ms.
+
+To commit, Spanner picks timestamp `s = TT.now().latest`, then **waits** until `TT.now().earliest > s` before releasing locks and acknowledging. This "commit wait" (about 2ε) guarantees that any transaction that starts after this one commits will get a strictly larger timestamp. The result is **external consistency** (strict serializability): the timestamp order matches real-time order, across the planet.
+
+### CockroachDB: hybrid logical clocks and uncertainty
+
+CockroachDB runs on commodity hardware with NTP, so it cannot bound clock error tightly. It uses **hybrid logical clocks** (HLC): a physical component plus a logical counter, updated whenever messages are exchanged so causality is preserved. It assumes a configured maximum clock offset (500 ms by default) and nodes that drift beyond it shut themselves down.
+
+When a read at timestamp T encounters a value with timestamp in `(T, T + max_offset]`, the reader cannot tell whether that write really happened before it in real time. This is the **uncertainty interval**. The transaction must restart with a higher timestamp (an "uncertainty restart"). CockroachDB provides serializability, plus linearizability for single keys, but not full strict serializability across keys the way Spanner does.
+
+### TiDB: a timestamp oracle
+
+TiDB's Placement Driver (PD) hands out monotonically increasing timestamps from a central **timestamp oracle** (TSO). Simple and correct, at the cost of a round trip to PD per transaction start and commit (batched heavily), and PD becomes a component you must keep highly available and close.
+
+| System | Timestamp source | Isolation offered | Trade-off |
+|---|---|---|---|
+| Spanner | TrueTime (GPS + atomic clocks) | Strict serializable | Special hardware, commit wait |
+| CockroachDB | HLC + max offset | Serializable (default) | Uncertainty restarts |
+| TiDB | Central TSO in PD | Snapshot isolation / RC | Extra hop, central component |
+| YugabyteDB | HLC | Snapshot, serializable | Similar to CockroachDB |
+
+## How a distributed transaction commits
+
+CockroachDB's protocol is a good model to learn.
+
+<Steps>
+1. The gateway node (whichever node received the SQL) starts a transaction with a provisional timestamp and creates a **transaction record**, stored on the range of the first key written.
+2. Each write is laid down as a **write intent**: an MVCC value marked provisional, pointing at the transaction record. Intents act as exclusive locks.
+3. Reads that hit another transaction's intent must check the record: if committed, the value is real; if pending, the reader waits (or pushes the other transaction's timestamp or aborts it, depending on priorities).
+4. To commit, the record flips to COMMITTED. Intents are then resolved asynchronously into ordinary values.
+</Steps>
+
+### Parallel commits
+
+Naively, committing requires two sequential consensus rounds: first replicate all intents, then replicate the COMMITTED record. CockroachDB's **parallel commits** writes a STAGING record listing all intended writes at the same time as the final intents. The transaction is considered committed as soon as all those writes succeed, so the client is answered after **one** round of consensus. If the coordinator crashes, anyone can determine the outcome by checking whether all listed intents exist.
+
+TiDB uses the Percolator protocol (from Google's incremental indexing system): a primary lock, secondary locks, then committing the primary. TiDB added "async commit" and "1PC" optimizations along the same lines.
+
+### Serializability and read refreshes
+
+CockroachDB detects conflicts with a **timestamp cache** per range recording the latest read of each key. If a write arrives with a timestamp below a later read, the write's timestamp is pushed forward. At commit, a transaction whose timestamp was pushed must verify that nothing it read changed between its original and new timestamps (a "read refresh"). If refresh fails, the client sees a retry error:
+
+```text
+ERROR: restart transaction: TransactionRetryWithProtoRefreshError: ... (SQLSTATE 40001)
+```
+
+**Your application must retry on SQLSTATE 40001.** This is not optional on serializable distributed databases.
+
+```go title="retry.go"
+import (
+	"context"
+	"database/sql"
+	"errors"
+
+	"github.com/jackc/pgx/v5/pgconn"
+)
+
+func withRetry(ctx context.Context, db *sql.DB, fn func(*sql.Tx) error) error {
+	for attempt := 0; attempt < 5; attempt++ {
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		if err = fn(tx); err == nil {
+			err = tx.Commit()
+		} else {
+			_ = tx.Rollback()
+		}
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "40001" {
+			continue // serialization failure: safe to retry the whole txn
+		}
+		return err
+	}
+	return errors.New("transaction retry limit exceeded")
+}
+```
+
+The `cockroach-go` library ships `crdb.ExecuteTx`, which does exactly this. In Java, Spring Retry or a simple loop around a `@Transactional` method achieves the same.
+
+## Contention: the thing that hurts most
+
+Distributed SQL scales beautifully for workloads whose transactions touch different keys. It degrades badly when many transactions fight over the same rows: a global counter, a single "inventory" row for a hot product, a sequence. Each conflicting transaction waits on intents or retries, and each retry costs consensus rounds.
+
+Mitigations:
+
+- **Avoid hot rows.** Split counters into N shards and sum them on read.
+- **Keep transactions short.** No user think time or external HTTP calls inside a transaction.
+- **Use `SELECT ... FOR UPDATE`** to lock early when you know you will write, which avoids retries from read-write conflicts later.
+- **Batch writes** in one statement (`INSERT ... VALUES (...), (...)`) rather than many round trips.
+- **Watch contention metrics.** CockroachDB has `crdb_internal.cluster_contention_events` and the Insights page.
+
+## Multi-region: placement is a schema decision
+
+The big promise is surviving region failures and serving users locally. The tools:
+
+- **Zone survival vs region survival.** With replicas in three zones of one region, writes are fast but a region outage takes you down. Region survival needs replicas in at least three regions and pays cross-region latency on every write.
+- **Regional-by-row tables.** Each row has a home region (e.g. a `crdb_region` column) and its leaseholder lives there, so a European user's row is read and written with local latency.
+- **Global tables.** For read-mostly reference data, CockroachDB writes with a future timestamp so every region can serve consistent reads locally; writes are slow.
+- **Follower reads.** `AS OF SYSTEM TIME follower_read_timestamp()` reads slightly stale data (a few seconds) from the nearest replica, avoiding a trip to the leaseholder. Spanner's equivalent is stale reads with bounded staleness.
+
+```sql
+ALTER DATABASE shop SET PRIMARY REGION "us-east1";
+ALTER DATABASE shop ADD REGION "europe-west1";
+ALTER DATABASE shop ADD REGION "asia-southeast1";
+ALTER DATABASE shop SURVIVE REGION FAILURE;
+
+ALTER TABLE users SET LOCALITY REGIONAL BY ROW;
+ALTER TABLE currencies SET LOCALITY GLOBAL;
+```
+
+<Callout type="insight" title="Latency follows data placement">
+In a single-node database, query latency is mostly about indexes. In distributed SQL it is just as much about where the leaseholders of the ranges you touch live relative to the gateway. `EXPLAIN ANALYZE` shows which nodes and regions a query visited.
+</Callout>
+
+## Query execution
+
+The SQL layer builds a distributed physical plan. Filters and aggregations are pushed to the nodes holding the data (DistSQL in CockroachDB, coprocessors in TiKV), and partial results are merged at the gateway. Joins can be lookup joins (good when one side is small and indexed), hash joins or merge joins. TiDB adds **TiFlash**, a columnar replica fed by Raft learners, so analytic queries run on column storage while OLTP uses row storage (an HTAP design; compare [ClickHouse](/infra-internals/clickhouse-and-columnar-olap-engines)).
+
+Schema changes are online: CockroachDB and Spanner follow the F1 protocol, moving an index through states (delete-only, write-only, backfill, public) so nodes on different schema versions never corrupt data.
+
+## When to use distributed SQL
+
+Good fit:
+
+- You need relational modelling and transactions, and your write volume or data size outgrows a single primary.
+- You need automatic failover with zero data loss (RPO = 0) across zones or regions.
+- You serve users globally and want data residency (rows pinned to EU regions for GDPR).
+
+Poor fit:
+
+- A single Postgres instance with read replicas comfortably handles your load. Distributed SQL adds 2–10x write latency and operational complexity for nothing.
+- Heavy contention on a few rows.
+- Workloads that rely on Postgres-specific extensions (PostGIS works in some, but compatibility is partial).
+- Pure analytics: a warehouse or [lakehouse](/infra-internals/data-warehouse-and-lakehouse) is cheaper.
+
+| | Single-node Postgres | Sharded Postgres (Citus/Vitess) | Distributed SQL |
+|---|---|---|---|
+| Cross-shard transactions | n/a | Limited or 2PC | Native, serializable |
+| Write scaling | Vertical | Horizontal, manual shard key | Horizontal, automatic ranges |
+| Failover | Async replica, risk of loss | Per shard | Raft, RPO 0 |
+| Latency per write | ~1 ms | ~1 ms in shard | 2–5 ms in region |
+
+For more on consistency models behind these guarantees see [consistency models](/distributed-systems/consistency-models), and for the interview side of these systems see [data systems interview questions](/infra-internals/data-systems-internals-interview-questions).
+
+<KeyPoints>
+
+- Distributed SQL maps rows to sorted KV pairs, splits the key space into ranges, and replicates each range with its own Raft or Paxos group.
+- A leaseholder per range serves consistent reads without consensus; writes need a quorum round trip, so replica placement sets latency.
+- MVCC timestamps come from TrueTime (Spanner), hybrid logical clocks with an uncertainty window (CockroachDB) or a central oracle (TiDB).
+- Spanner's commit wait gives strict serializability; CockroachDB gives serializability and may restart transactions on clock uncertainty.
+- Write intents, transaction records and parallel commits let a distributed transaction commit in one consensus round.
+- Applications must retry on SQLSTATE 40001, avoid sequential keys and hot rows, and keep transactions short.
+- Multi-region features (regional-by-row, global tables, follower reads) make data placement part of the schema.
+
+</KeyPoints>
+
+<Interview>
+<QA q="Why is a SERIAL primary key a problem in CockroachDB but not in Postgres?" level="easy">
+CockroachDB partitions data by sorted key ranges. Monotonically increasing keys always fall into the last range, so every insert goes to one Raft group on one leaseholder, creating a hotspot that cannot scale out. Postgres is a single node writing to a B-tree, where appending at the right edge is actually efficient. Use UUIDs or hash-sharded indexes in distributed SQL.
+</QA>
+<QA q="What is TrueTime and why does Spanner need commit wait?" level="medium">
+TrueTime returns an interval guaranteed to contain the true current time, using GPS and atomic clocks to keep the uncertainty small. Spanner assigns a commit timestamp at the top of the interval and then waits until the bottom of the interval has passed it before making the commit visible. That ensures any transaction starting afterwards in real time gets a larger timestamp, giving external consistency without any global coordination of reads.
+</QA>
+<QA q="How does CockroachDB achieve serializability without TrueTime?" level="hard">
+It uses hybrid logical clocks plus a maximum clock offset. Reads that encounter values within the uncertainty window above their timestamp restart at a higher timestamp. A per-range timestamp cache records reads, so a conflicting later write gets its timestamp pushed above them; at commit, a pushed transaction must refresh its reads to show nothing changed, else it returns a retryable 40001 error. Write intents act as locks and are resolved via transaction records.
+</QA>
+<QA q="What are parallel commits?" level="hard">
+A protocol that cuts commit latency to one consensus round. The coordinator writes a STAGING transaction record listing all keys it intends to write, concurrently with the final intents. Once all those writes are replicated the transaction is implicitly committed and the client can be told, and the record is later marked COMMITTED. Recovery after a coordinator crash checks whether every listed intent exists to decide commit or abort.
+</QA>
+<QA q="When would you not choose distributed SQL?" level="medium">
+When a single Postgres primary with replicas handles the load, since distributed SQL adds write latency and operational cost. Also for workloads with heavy contention on a few rows, analytics-heavy workloads better served by a warehouse, or apps relying on Postgres extensions that are not compatible.
+</QA>
+</Interview>

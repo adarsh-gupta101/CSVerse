@@ -1,0 +1,240 @@
+---
+title: "Multicore, NUMA and Linux Scheduler Internals"
+description: "How a modern OS schedules on many cores: per-CPU run queues, CFS and its successor EEVDF, vruntime and nice weights, load balancing and scheduling domains, CPU affinity and isolation, cache coherence and false sharing, NUMA topology and memory placement, cgroup CPU quotas and throttling, real-time classes, and tuning latency-sensitive services."
+difficulty: advanced
+tags: [scheduler, cfs, eevdf, numa, multicore, cpu affinity, cgroups, performance]
+---
+
+The textbook [CPU scheduling](/os/cpu-scheduling) lesson imagines one CPU and a queue of processes. A real server has 2 sockets, 128 cores, 256 hardware threads, several levels of shared cache and memory attached to specific sockets. Where a thread runs now matters as much as *when*: a thread moved to another socket loses its warm caches and may find its memory on the far side of the interconnect.
+
+This lesson covers how Linux schedules on such machines and how to diagnose and tune the problems this creates: noisy neighbours, NUMA penalties, false sharing, and Kubernetes CPU throttling.
+
+## The hardware: a topology, not a pool
+
+```bash
+$ lscpu | egrep 'Socket|Core|Thread|NUMA|L3'
+Thread(s) per core:  2
+Core(s) per socket:  32
+Socket(s):           2
+L3 cache:            2 x 128 MiB
+NUMA node(s):        2
+NUMA node0 CPU(s):   0-31,64-95
+NUMA node1 CPU(s):   32-63,96-127
+```
+
+| Level | Shared between | Cost of migrating a thread across it |
+| --- | --- | --- |
+| SMT sibling (hyperthread) | Two hardware threads on one core: L1, L2, execution units | Almost free, but siblings compete for the core |
+| Core cluster / CCX | Cores sharing an L3 slice | Lose L1/L2 |
+| Socket / package | All cores on one die (or chiplet group) | Lose L3 |
+| NUMA node | Memory controller and its DRAM | Memory becomes remote: ~1.5-2x latency |
+
+`lstopo` (from hwloc) draws this tree. The scheduler models it as **scheduling domains**.
+
+## Per-CPU run queues
+
+A single global run queue protected by one lock would collapse on 128 cores. Linux keeps a **run queue per CPU** (`struct rq`), each with its own lock. A CPU picks the next task only from its own queue, so the hot path never contends. The cost: queues get unbalanced, so a separate **load balancer** must move tasks between them.
+
+Each run queue contains sub-queues per **scheduling class**, checked in strict priority order:
+
+| Class | Policies | Use |
+| --- | --- | --- |
+| stop | (internal) | Migration, CPU hotplug |
+| deadline | `SCHED_DEADLINE` | Tasks with runtime/period/deadline guarantees |
+| real-time | `SCHED_FIFO`, `SCHED_RR` | Priority 1-99, always preempt normal tasks |
+| fair | `SCHED_NORMAL`, `SCHED_BATCH` | Almost everything |
+| idle | `SCHED_IDLE` | Only when nothing else wants the CPU |
+
+## The fair class: from CFS to EEVDF
+
+### CFS and virtual runtime
+
+From 2.6.23 to 6.5, the fair class was the **Completely Fair Scheduler**. Its idea: model an ideal CPU that runs all runnable tasks simultaneously, each at `1/n` speed. Track for each task its **vruntime**, the CPU time it has received scaled by its weight:
+
+```
+vruntime += delta_exec * (NICE_0_WEIGHT / task_weight)
+```
+
+Always run the task with the **smallest vruntime**, kept in a red-black tree keyed by vruntime (so the leftmost node is O(1) to find, insertion O(log n)).
+
+**Nice values** map to weights; each nice step is about a 10% CPU share change (weight ratio ~1.25):
+
+| nice | weight |
+| --- | --- |
+| -20 | 88761 |
+| -5 | 3121 |
+| 0 | 1024 |
+| 5 | 335 |
+| 19 | 15 |
+
+Two CPU-bound tasks at nice 0 and nice 5 split the CPU about 75% / 25%. A task waking from sleep has its vruntime set to roughly the queue minimum, so sleepers get to run promptly without being able to "bank" unlimited credit.
+
+### EEVDF (Linux 6.6+)
+
+CFS handled throughput fairly but expressed latency preferences awkwardly through heuristics. **EEVDF** (Earliest Eligible Virtual Deadline First) replaced it:
+
+- Each task has **lag**: how much service it is owed versus the ideal. Tasks with lag of zero or more are **eligible**.
+- Each task gets a **virtual deadline** = eligible time + requested slice / weight.
+- Among eligible tasks, pick the one with the **earliest virtual deadline**.
+
+Tasks requesting shorter slices (latency-sensitive) get earlier deadlines and run sooner, without receiving more total CPU. Linux 6.12 also added **sched_ext**, which lets you load an entire scheduling policy as a BPF program, used by Meta and Google for workload-specific scheduling.
+
+## Load balancing
+
+Periodically (every few ms, scaled by domain level) and when a CPU goes idle, the balancer walks scheduling domains from the smallest (SMT siblings) to the largest (whole machine across NUMA nodes):
+
+1. Find the busiest group in the domain.
+2. If imbalance exceeds a threshold, **pull** tasks to this CPU, preferring tasks that are cache-cold and allowed by affinity.
+3. Higher domains balance less often and with higher thresholds, because migrating across sockets is expensive.
+
+Additional mechanisms:
+
+- **Wake-up placement** (`select_task_rq_fair`): when a task wakes, try to put it on an idle CPU sharing cache with the waker or its previous CPU.
+- **Idle balancing**: an idle CPU tries to steal work immediately.
+- **NOHZ idle balancing**: tickless idle CPUs are woken to balance when others are overloaded.
+
+## Cache coherence and false sharing
+
+Each core has private caches. **Cache coherence** protocols (MESI and variants) keep them consistent: before a core writes a 64-byte cache line, it must invalidate the copies in all other cores. If two threads write *different variables that sit in the same line*, they ping-pong the line between cores. That is **false sharing**, and it can make "parallel" code slower than serial.
+
+```c title="false_sharing.c"
+#include <pthread.h>
+#include <stdio.h>
+#define N 500000000L
+
+struct { long a; long b; } shared;                         // same cache line
+struct { long a; char pad[56]; long b; } padded;            // different lines
+// C11: struct { _Alignas(64) long a; _Alignas(64) long b; }
+
+void *inc_a(void *p) { for (long i = 0; i < N; i++) __atomic_fetch_add(&shared.a, 1, __ATOMIC_RELAXED); return 0; }
+void *inc_b(void *p) { for (long i = 0; i < N; i++) __atomic_fetch_add(&shared.b, 1, __ATOMIC_RELAXED); return 0; }
+
+int main(void) {
+    pthread_t t1, t2;
+    pthread_create(&t1, 0, inc_a, 0);
+    pthread_create(&t2, 0, inc_b, 0);
+    pthread_join(t1, 0); pthread_join(t2, 0);
+    printf("%ld %ld\n", shared.a, shared.b);
+}
+```
+
+Swapping `shared` for `padded` commonly gives a several-fold speedup. Detect it with `perf c2c`. Java offers `@Contended`; Rust's crossbeam has `CachePadded`; Go programs pad structs manually. Per-CPU counters (summed on read) avoid the problem entirely, which is how the kernel itself counts.
+
+## NUMA
+
+In a **non-uniform memory access** machine, each socket has its own memory controller. Accessing local memory might take 90 ns, remote memory 140+ ns, and the interconnect (Intel UPI, AMD Infinity Fabric) has limited bandwidth.
+
+```bash
+$ numactl --hardware
+node distances:
+node   0   1
+  0:  10  21
+  1:  21  10
+$ numastat -p $(pgrep -f postgres) # per-node memory of a process
+```
+
+### Memory placement policies
+
+| Policy | Behaviour |
+| --- | --- |
+| **first-touch** (default) | A page is allocated on the node of the CPU that first writes it |
+| `bind` | Only allocate from given nodes |
+| `preferred` | Try a node, fall back |
+| `interleave` | Round-robin pages across nodes (good for big shared hash tables) |
+
+First-touch has a classic trap: a single thread initialises a huge array, so all of it lands on node 0, then 64 threads on both sockets hammer it and half pay remote latency. Initialise in parallel with the same thread layout that will use the data.
+
+```bash
+numactl --cpunodebind=0 --membind=0 ./server       # pin to node 0
+numactl --interleave=all ./cache-server
+```
+
+### Automatic NUMA balancing
+
+With `kernel.numa_balancing=1`, the kernel periodically unmaps pages to provoke "NUMA hinting faults", learns which node accesses each page, and migrates pages toward their users or tasks toward their memory. It helps general workloads but costs CPU; databases often disable it and pin explicitly.
+
+Databases and JVMs care: MySQL and MongoDB recommend interleaving or careful pinning, and JVMs have `-XX:+UseNUMA`. See [memory management](/os/memory-management).
+
+## CPU affinity and isolation
+
+```bash
+taskset -c 2-5 ./worker           # restrict to CPUs 2-5
+taskset -pc 8 1234                # change a running process
+chrt -f 50 ./audio-engine         # SCHED_FIFO priority 50
+```
+
+```c
+cpu_set_t set; CPU_ZERO(&set); CPU_SET(3, &set);
+pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+```
+
+For ultra-low latency (trading, packet processing with DPDK), dedicate cores:
+
+| Mechanism | Effect |
+| --- | --- |
+| `isolcpus=` / cpuset partitions | Keep the general scheduler off these CPUs |
+| `nohz_full=` | Stop the periodic tick on CPUs running one task |
+| `rcu_nocbs=` | Move RCU callbacks elsewhere |
+| IRQ affinity (`/proc/irq/*/smp_affinity`) | Steer device interrupts away (see [device drivers and interrupts](/os/device-drivers-and-interrupts)) |
+
+## Real-time classes and their danger
+
+`SCHED_FIFO` tasks run until they block or a higher priority RT task arrives; a buggy busy-looping FIFO task can starve the whole CPU. Linux protects with **RT throttling** (`sched_rt_runtime_us` = 950000 of each 1000000 µs by default). `SCHED_DEADLINE` uses admission control: a task declares runtime, deadline and period, and the kernel refuses it if the total would be unschedulable. See [real-time and embedded operating systems](/os/real-time-and-embedded-operating-systems).
+
+## cgroups: shares vs quotas
+
+cgroup v2 controls CPU in two different ways:
+
+| Knob | Semantics | When it bites |
+| --- | --- | --- |
+| `cpu.weight` (1-10000) | Proportional share **under contention** only | Never caps an idle machine |
+| `cpu.max` = `quota period` | Hard cap: at most `quota` µs per `period` µs | Throttles even when CPUs are idle |
+| `cpuset.cpus` | Which CPUs are allowed | Placement |
+
+Kubernetes maps `requests.cpu` to `cpu.weight` and `limits.cpu` to `cpu.max` with a 100 ms period. A pod with `limits.cpu: 1` running a multi-threaded runtime can burn 100 ms of quota in 12.5 ms on 8 threads, then sit **throttled** for 87.5 ms, giving terrible p99 latency while dashboards show "50% CPU". Check:
+
+```bash
+cat /sys/fs/cgroup/<pod>/cpu.stat
+# nr_periods 12000  nr_throttled 3400  throttled_usec 210000000
+```
+
+Mitigations: raise or remove CPU limits for latency-sensitive services (keep requests), match runtime thread pools to the limit (`GOMAXPROCS` via automaxprocs, JVM `-XX:ActiveProcessorCount`, Node's libuv pool), use `cpu.max.burst`, or use the static CPU manager policy for exclusive cores.
+
+## Observing the scheduler
+
+```bash
+perf sched record -- sleep 5 && perf sched latency   # per-task wait times
+perf stat -e context-switches,cpu-migrations,cache-misses ./app
+runqlat-bpfcc 10 1            # histogram of run queue wait (BCC)
+cat /proc/<pid>/sched         # vruntime, migrations, wait sum
+cat /proc/pressure/cpu        # PSI: % time tasks stalled waiting for CPU
+mpstat -P ALL 1               # per-CPU utilisation, look for imbalance
+```
+
+**Run queue latency** (time runnable but not running) is the scheduler's real health metric; high CPU utilisation alone is not a problem. See [OS performance observability](/os/os-performance-observability-perf-and-ebpf).
+
+<KeyPoints>
+- Modern machines are a topology of SMT threads, cores, caches, sockets and NUMA nodes; migration cost grows at each level.
+- Linux uses per-CPU run queues and scheduling classes; the fair class moved from CFS (smallest vruntime) to EEVDF (earliest eligible virtual deadline) in 6.6.
+- A hierarchical load balancer moves tasks across scheduling domains, more reluctantly at higher levels.
+- False sharing makes cores fight over cache lines; pad or use per-CPU data. NUMA first-touch placement can strand memory on one node.
+- cgroup cpu.weight shares under contention while cpu.max hard-caps; Kubernetes CPU limits cause throttling that hurts tail latency.
+</KeyPoints>
+
+<Interview>
+<QA q="Why does Linux use per-CPU run queues instead of one global queue?" level="medium">
+A global queue requires a shared lock and cache line touched by every CPU on every scheduling decision, which does not scale. Per-CPU queues keep the hot path local and preserve cache affinity, at the cost of needing a load balancer.
+</QA>
+<QA q="How does CFS decide which task to run next?" level="medium">
+It runs the task with the smallest virtual runtime, the CPU time received scaled inversely by the task's weight from its nice value, stored in a red-black tree. EEVDF, its successor, picks the eligible task with the earliest virtual deadline.
+</QA>
+<QA q="What is false sharing and how do you fix it?" level="medium">
+Two threads write different variables that share a cache line, so coherence traffic bounces the line between cores and serialises them. Fix by padding or aligning hot variables to separate cache lines or using per-thread data merged later.
+</QA>
+<QA q="A latency-sensitive service on Kubernetes shows 40% CPU usage but terrible p99. What do you check?" level="hard">
+CPU throttling from limits: check nr_throttled and throttled_usec in cpu.stat. Multi-threaded runtimes can exhaust the CFS quota early in each 100 ms period. Remove or raise the limit, size thread pools to the quota, consider cpu.max.burst, and also check run queue latency and noisy neighbours.
+</QA>
+<QA q="How can first-touch NUMA policy hurt a parallel program?" level="hard">
+If one thread initialises a large array, every page is allocated on that thread's node. Threads on other sockets then access remote memory with higher latency and contend for interconnect bandwidth. Initialise data in parallel matching the access pattern, or use interleave or explicit binding.
+</QA>
+</Interview>
