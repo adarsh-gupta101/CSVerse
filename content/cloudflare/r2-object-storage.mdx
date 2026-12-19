@@ -1,0 +1,319 @@
+---
+title: "R2 Object Storage"
+description: "Cloudflare R2, S3-compatible object storage with no egress fees: buckets, the Workers binding API (put, get, head, list, delete, conditional and range requests), streaming uploads, multipart uploads, presigned URLs via the S3 API, public buckets and custom domains with caching, CORS, lifecycle rules, storage classes, event notifications to Queues, Super Slurper and Sippy migrations, and data catalog features."
+difficulty: intermediate
+tags: [cloudflare, r2, object storage, s3, workers, storage]
+---
+
+**R2** is Cloudflare's object storage. It speaks the S3 API, so existing tools and SDKs work against it, and it charges **no egress fees**: you pay for storage and operations, not for bytes downloaded. For media, user uploads, backups, build artefacts and datasets that are read a lot, that pricing model can change the economics of an application. Check the current pricing page for storage and operation rates.
+
+You can use R2 in two ways: from a Worker through a **binding** (fast, no credentials), or from anywhere through the **S3-compatible API** with access keys. This lesson covers both. Background on objects, keys and consistency in general lives in [object storage and S3 internals](/infra-internals/object-storage-and-s3-internals).
+
+## Buckets
+
+```bash
+npx wrangler r2 bucket create user-uploads
+npx wrangler r2 bucket create user-uploads --location=weur    # optional location hint
+npx wrangler r2 bucket list
+npx wrangler r2 object put user-uploads/hello.txt --file=./hello.txt --remote
+```
+
+Buckets can have a **jurisdiction** (for example EU) that guarantees data is stored within it, for data-residency requirements. R2 is strongly consistent: once a write returns, subsequent reads and lists see it, unlike [KV](/cloudflare/workers-kv).
+
+```jsonc title="wrangler.jsonc"
+{
+  "name": "media-api",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "r2_buckets": [
+    { "binding": "UPLOADS", "bucket_name": "user-uploads" }
+  ]
+}
+```
+
+## The binding API
+
+```ts title="src/index.ts"
+export default {
+  async fetch(request, env): Promise<Response> {
+    const url = new URL(request.url);
+    const key = decodeURIComponent(url.pathname.slice(1)); // "/avatars/u1.png" -> "avatars/u1.png"
+
+    switch (request.method) {
+      case "PUT": {
+        // stream the body straight into R2; no buffering in memory
+        const obj = await env.UPLOADS.put(key, request.body, {
+          httpMetadata: { contentType: request.headers.get("content-type") ?? "application/octet-stream" },
+          customMetadata: { uploadedBy: "user-123" },
+        });
+        return Response.json({ key: obj?.key, etag: obj?.httpEtag, size: obj?.size }, { status: 201 });
+      }
+
+      case "GET": {
+        const obj = await env.UPLOADS.get(key, {
+          range: request.headers,          // honours Range: bytes=...
+          onlyIf: request.headers,         // honours If-None-Match / If-Modified-Since
+        });
+        if (obj === null) return new Response("Not found", { status: 404 });
+
+        const headers = new Headers();
+        obj.writeHttpMetadata(headers);    // content-type, cache-control, etc.
+        headers.set("etag", obj.httpEtag);
+
+        // a conditional request matched: object without body
+        if (!("body" in obj)) return new Response(null, { status: 304, headers });
+
+        const status = obj.range ? 206 : 200;
+        return new Response(obj.body, { status, headers });
+      }
+
+      case "DELETE":
+        await env.UPLOADS.delete(key);
+        return new Response(null, { status: 204 });
+
+      default:
+        return new Response("Method not allowed", { status: 405, headers: { allow: "GET, PUT, DELETE" } });
+    }
+  },
+} satisfies ExportedHandler<Env>;
+```
+
+<Callout type="warning" title="Never expose a raw bucket proxy">
+The example above lets anyone read, overwrite or delete any key. Real handlers must authenticate the caller, authorise the key (for example only `avatars/${userId}.png`), validate content type and size, and never let users choose arbitrary keys.
+</Callout>
+
+Other methods:
+
+| Method | Purpose |
+|---|---|
+| `head(key)` | metadata only (size, etag, uploaded, httpMetadata, customMetadata) |
+| `list({ prefix, delimiter, cursor, limit, include })` | enumerate keys; `delimiter: "/"` gives folder-like listing via `delimitedPrefixes` |
+| `delete(keys)` | one key or an array of keys |
+| `put(key, value, { onlyIf, md5, sha256 })` | conditional writes and integrity checks |
+| `createMultipartUpload` / `resumeMultipartUpload` | large uploads in parts |
+
+### Conditional writes
+
+`onlyIf` on `put` gives compare-and-swap semantics, which lets you safely update JSON documents in R2 without races:
+
+```ts
+const current = await env.UPLOADS.get("manifests/site.json");
+const manifest = current ? await current.json<{ version: number }>() : { version: 0 };
+const next = { ...manifest, version: manifest.version + 1 };
+
+const written = await env.UPLOADS.put("manifests/site.json", JSON.stringify(next), {
+  onlyIf: current ? { etagMatches: current.etag } : undefined,
+});
+if (written === null) {
+  // someone else updated it first: re-read and retry
+}
+```
+
+## Large files: multipart uploads
+
+A Worker's request body size is limited by plan (check current limits), and single PUTs have a size ceiling. For large files use multipart uploads: the client uploads parts (each at least 5 MiB except the last), then you complete the upload.
+
+```ts title="src/multipart.ts"
+// POST /mpu/create?key=...            -> { uploadId }
+// PUT  /mpu/part?key=&uploadId=&n=   -> { partNumber, etag }
+// POST /mpu/complete?key=&uploadId=  body: { parts: [...] }
+export async function handleMultipart(request: Request, env: Env): Promise<Response> {
+  const url = new URL(request.url);
+  const key = url.searchParams.get("key")!;
+  const uploadId = url.searchParams.get("uploadId");
+
+  if (url.pathname === "/mpu/create") {
+    const mpu = await env.UPLOADS.createMultipartUpload(key, {
+      httpMetadata: { contentType: request.headers.get("content-type") ?? undefined },
+    });
+    return Response.json({ uploadId: mpu.uploadId });
+  }
+
+  const mpu = env.UPLOADS.resumeMultipartUpload(key, uploadId!);
+
+  if (url.pathname === "/mpu/part") {
+    const n = Number(url.searchParams.get("n"));
+    const part = await mpu.uploadPart(n, request.body!);
+    return Response.json(part); // { partNumber, etag }
+  }
+
+  if (url.pathname === "/mpu/complete") {
+    const { parts } = await request.json<{ parts: R2UploadedPart[] }>();
+    const obj = await mpu.complete(parts);
+    return Response.json({ key: obj.key, etag: obj.httpEtag });
+  }
+
+  if (url.pathname === "/mpu/abort") {
+    await mpu.abort();
+    return new Response(null, { status: 204 });
+  }
+  return new Response("Not found", { status: 404 });
+}
+```
+
+Configure a lifecycle rule to abort incomplete multipart uploads after a few days, otherwise abandoned parts accumulate storage charges.
+
+## The S3 API and presigned URLs
+
+Create an R2 API token in the dashboard (Object Read & Write, scoped to specific buckets). You get an access key ID and secret, and the endpoint is `https://<ACCOUNT_ID>.r2.cloudflarestorage.com`.
+
+```ts title="scripts/upload.ts (Node.js)"
+import { S3Client, PutObjectCommand } from "@aws-sdk/client-s3";
+
+const s3 = new S3Client({
+  region: "auto",
+  endpoint: `https://${process.env.CF_ACCOUNT_ID}.r2.cloudflarestorage.com`,
+  credentials: {
+    accessKeyId: process.env.R2_ACCESS_KEY_ID!,
+    secretAccessKey: process.env.R2_SECRET_ACCESS_KEY!,
+  },
+});
+
+await s3.send(new PutObjectCommand({ Bucket: "user-uploads", Key: "backups/db.sql.gz", Body: fileBuffer }));
+```
+
+The usual pattern for browser uploads is a **presigned URL**: your Worker authorises the user and returns a short-lived signed URL, and the browser uploads directly to R2 so large files never pass through your Worker. Inside Workers the lightweight `aws4fetch` library signs requests:
+
+```ts title="src/presign.ts"
+import { AwsClient } from "aws4fetch";
+
+export async function presignUpload(env: Env, userId: string, contentType: string) {
+  const r2 = new AwsClient({
+    accessKeyId: env.R2_ACCESS_KEY_ID,
+    secretAccessKey: env.R2_SECRET_ACCESS_KEY,
+    service: "s3",
+    region: "auto",
+  });
+
+  const key = `uploads/${userId}/${crypto.randomUUID()}`;
+  const url = new URL(`https://${env.CF_ACCOUNT_ID}.r2.cloudflarestorage.com/user-uploads/${key}`);
+  url.searchParams.set("X-Amz-Expires", "600"); // 10 minutes
+
+  const signed = await r2.sign(new Request(url, { method: "PUT", headers: { "content-type": contentType } }), {
+    aws: { signQuery: true },
+  });
+  return { key, uploadUrl: signed.url };
+}
+```
+
+Store the access key and secret with `wrangler secret put`. Configure **CORS** on the bucket so browsers can PUT to it:
+
+```json title="cors.json"
+[
+  {
+    "AllowedOrigins": ["https://app.example.com"],
+    "AllowedMethods": ["GET", "PUT"],
+    "AllowedHeaders": ["content-type"],
+    "MaxAgeSeconds": 3600
+  }
+]
+```
+
+```bash
+npx wrangler r2 bucket cors set user-uploads --file cors.json
+```
+
+<Callout type="tip" title="Validate after upload">
+A presigned PUT cannot enforce maximum size on its own. After the client reports completion, `head` the object to check size and content type, and delete or quarantine anything unexpected. R2 event notifications (below) can automate this.
+</Callout>
+
+## Serving public content
+
+Three options for public reads:
+
+1. **r2.dev subdomain**: quick public access for development; rate limited and not cached. Not for production.
+2. **Custom domain** on a bucket (for example `cdn.example.com`): served through Cloudflare's CDN, so [cache rules](/cloudflare/cdn-caching-and-cache-rules), WAF and [Images transformations](/cloudflare/images-stream-and-media-delivery) apply. This is the production choice for public assets.
+3. **A Worker in front**: when you need auth, signed cookies, per-user access, or on-the-fly logic.
+
+Set `cacheControl` in `httpMetadata` at upload time (for example `public, max-age=31536000, immutable` for content-hashed filenames) so the CDN caches aggressively.
+
+## Lifecycle rules and storage classes
+
+Lifecycle rules delete or transition objects by age and prefix:
+
+```bash
+npx wrangler r2 bucket lifecycle add user-uploads --name expire-tmp --prefix tmp/ --expire-days 7
+npx wrangler r2 bucket lifecycle list user-uploads
+```
+
+R2 offers a **Standard** class and an **Infrequent Access** class with lower storage cost but retrieval charges and a minimum storage duration. Transition rarely read data such as old backups and logs. Check current pricing before choosing.
+
+## Event notifications
+
+R2 can publish events (object created, deleted) to a [Queue](/cloudflare/queues-cron-triggers-and-workflows), which a consumer Worker processes. This is the R2 equivalent of S3 event notifications:
+
+```bash
+npx wrangler r2 bucket notification create user-uploads --event-type object-create --queue upload-events --prefix uploads/
+```
+
+```ts title="src/consumer.ts"
+interface R2Event {
+  action: string;
+  bucket: string;
+  object: { key: string; size: number; eTag: string };
+  eventTime: string;
+}
+
+export default {
+  async queue(batch: MessageBatch<R2Event>, env: Env): Promise<void> {
+    for (const msg of batch.messages) {
+      const { key, size } = msg.body.object;
+      if (size > 50 * 1024 * 1024) {
+        await env.UPLOADS.delete(key); // too large: reject
+      } else {
+        await env.DB.prepare("INSERT INTO uploads (key, size) VALUES (?, ?) ON CONFLICT DO NOTHING")
+          .bind(key, size).run();
+      }
+      msg.ack();
+    }
+  },
+} satisfies ExportedHandler<Env, R2Event>;
+```
+
+Typical consumers generate thumbnails, scan for malware, index metadata in [D1](/cloudflare/d1-serverless-sqlite) or embed documents into Vectorize for [AI search](/cloudflare/workers-ai-vectorize-and-ai-gateway).
+
+## Migrating from S3
+
+- **Super Slurper** copies an entire bucket from S3 (or GCS and other S3-compatible stores) into R2 as a one-off job.
+- **Sippy** enables incremental migration: R2 serves objects it has, fetches missing ones from the source bucket on first request and copies them in. You stop paying S3 egress gradually without a big-bang cutover.
+- `rclone` works against R2's S3 endpoint for scripted copies.
+
+## Analytics and tables
+
+R2 also underpins **R2 Data Catalog**, a managed Apache Iceberg catalog so engines like Spark, DuckDB or Snowflake can query tables stored in R2 (see [table formats](/infra-internals/iceberg-delta-and-table-formats)). Check current availability.
+
+## Pitfalls
+
+- Using r2.dev URLs in production (no caching, rate limits).
+- Buffering whole files in a Worker with `arrayBuffer()`; stream `request.body` instead.
+- Forgetting to abort incomplete multipart uploads.
+- Over-broad API tokens; scope tokens to buckets and read-only where possible.
+- Hot listing: `list` on every request is slow; keep an index in D1 or KV.
+- Assuming the S3 API is 100% identical; a few features (some ACL and versioning behaviours) differ, so check compatibility docs.
+
+<KeyPoints>
+- R2 is S3-compatible object storage with no egress fees; strong consistency for reads after writes.
+- From Workers use the binding: `put` (streaming), `get` with range and conditional headers, `head`, `list`, `delete`, conditional `onlyIf` writes.
+- Multipart uploads handle large files; add a lifecycle rule to abort stale uploads.
+- From outside, use the S3 API with scoped tokens; presigned URLs let browsers upload directly.
+- Serve public assets through a custom domain to get CDN caching and security features.
+- Lifecycle rules, Infrequent Access, event notifications to Queues, Super Slurper and Sippy round out production use.
+</KeyPoints>
+
+<Interview>
+<QA q="Why might a company move media storage from S3 to R2?" level="easy">
+Egress. S3 charges per GB transferred out to the internet, which dominates costs for heavily downloaded content; R2 has no egress fees and integrates with Cloudflare's CDN. Because R2 is S3-compatible, migration mostly means changing the endpoint and credentials, and Sippy allows incremental migration.
+</QA>
+<QA q="How would you let users upload 2 GB videos?" level="medium">
+Authenticate in a Worker and either return presigned URLs for a multipart upload so the browser uploads parts directly to R2, or proxy parts through the Worker's multipart API. Complete the upload with the part ETags, verify size and type afterwards (head or an event notification), and set a lifecycle rule to abort incomplete uploads.
+</QA>
+<QA q="Binding vs S3 API: when do you use each?" level="easy">
+Inside a Worker use the binding: no credentials, lower latency and typed. Use the S3 API from servers, CLIs, other clouds, data tools, or to generate presigned URLs for browsers.
+</QA>
+<QA q="How can you safely update a JSON manifest in R2 from concurrent Workers?" level="hard">
+Use conditional writes: read the object and its etag, modify, then `put` with `onlyIf: { etagMatches }`. If another writer changed it, `put` returns null and you retry. For high contention or complex logic, serialise writes through a Durable Object.
+</QA>
+<QA q="Why should public assets be served via a custom domain rather than r2.dev?" level="medium">
+The r2.dev endpoint is meant for development: it is rate limited and does not go through Cloudflare's cache or security features. A custom domain puts the bucket behind the CDN with cache rules, WAF, bot protection, analytics and image transformations.
+</QA>
+</Interview>

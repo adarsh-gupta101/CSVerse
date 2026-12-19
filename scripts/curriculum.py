@@ -433,6 +433,18 @@ track("gcp", "Google Cloud (GCP)", "Projects and IAM, Cloud Run, GKE, Compute En
   ("Integration & APIs", ["workflows-cloud-tasks-and-scheduler", "apigee-and-api-gateway"]),
 ])
 
+track("cloudflare", "Cloudflare", "DNS, CDN and caching, WAF and DDoS protection, Zero Trust, Workers, D1, R2, KV, Durable Objects, Queues and Workers AI.",
+  "Cloudflare from the ground up: how its anycast network works, DNS and SSL/TLS modes, caching and cache rules, the WAF, DDoS and bot protection, rate limiting, load balancing and Argo, Zero Trust with Access and Tunnel, and the developer platform: Workers, Pages, KV, D1, R2, Durable Objects, Queues, Hyperdrive, Workers AI and Vectorize. Real code, Wrangler and Terraform configuration, and production practices.",
+  "cloud", "#f38020", "Web & Cloud", 20.15, [
+  ("Foundations", ["cloudflare-fundamentals-and-the-global-network", "cloudflare-dns-in-depth", "ssl-tls-modes-and-certificates-on-cloudflare", "cdn-caching-and-cache-rules", "rules-engine-redirects-transforms-and-page-rules"]),
+  ("Security", ["waf-and-managed-rulesets", "ddos-protection-and-how-cloudflare-absorbs-attacks", "bot-management-and-turnstile", "rate-limiting-and-api-shield", "zero-trust-access-and-cloudflare-tunnel"]),
+  ("Performance & Networking", ["load-balancing-and-health-checks-on-cloudflare", "argo-smart-routing-and-performance-features", "images-stream-and-media-delivery", "spectrum-magic-transit-and-network-services"]),
+  ("Workers Platform", ["cloudflare-workers-fundamentals", "wrangler-local-dev-and-deployment", "workers-kv", "d1-serverless-sqlite", "r2-object-storage", "durable-objects-and-stateful-edge", "queues-cron-triggers-and-workflows", "hyperdrive-and-connecting-to-databases", "cloudflare-pages-and-full-stack-apps"]),
+  ("AI & Advanced", ["workers-ai-vectorize-and-ai-gateway", "realtime-websockets-and-durable-object-patterns", "workers-performance-limits-and-pricing"]),
+  ("Operations", ["cloudflare-with-terraform-and-ci-cd", "observability-logs-analytics-and-logpush", "migrating-a-site-to-cloudflare", "project-build-a-full-stack-app-on-workers"]),
+  ("Interview Prep", ["cloudflare-interview-questions"]),
+])
+
 track("azure", "Microsoft Azure", "Entra ID and RBAC, App Service, Functions, Container Apps, AKS, VNets, Storage, Azure SQL, Cosmos DB, Service Bus, Azure OpenAI and Bicep.",
   "Microsoft Azure in practice: the tenant, management group, subscription and resource group hierarchy, Entra ID, RBAC, managed identities and Key Vault, virtual machines and scale sets, VNets, private endpoints and load balancing, App Service and Azure Functions, Container Apps and AKS, Storage, Azure SQL, PostgreSQL and Cosmos DB, Service Bus, Event Grid and Event Hubs, Azure OpenAI and AI Foundry, Bicep, DevOps, Azure Monitor and governance, and architecture scenarios with interview questions.",
   "blocks", "#0078d4", "Web & Cloud", 20.2, [

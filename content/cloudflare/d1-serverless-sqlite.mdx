@@ -1,0 +1,327 @@
+---
+title: "D1: Serverless SQLite"
+description: "Cloudflare D1, a managed serverless SQL database built on SQLite: creating databases, the binding API (prepare, bind, first, all, run, raw, batch), migrations with Wrangler, indexes and query plans, transactions via batch, read replication and the Sessions API, Time Travel point-in-time recovery, using Drizzle ORM, multi-tenant database-per-tenant designs, and size and throughput limits to plan around."
+difficulty: intermediate
+tags: [cloudflare, d1, sqlite, sql, database, drizzle]
+---
+
+**D1** is Cloudflare's managed SQL database. Under the hood each database is a SQLite database run by Cloudflare, with durable storage, automatic backups and a binding you query from a Worker. You get real SQL (joins, indexes, constraints, JSON functions, full-text search via FTS5) without running a server, and you pay for rows read and written plus storage.
+
+D1 is the default choice for relational data in a Workers app. It complements [KV](/cloudflare/workers-kv) (fast global reads, no queries) and [Durable Objects](/cloudflare/durable-objects-and-stateful-edge) (coordination). If you already run Postgres or MySQL, see [Hyperdrive](/cloudflare/hyperdrive-and-connecting-to-databases) instead.
+
+## The mental model
+
+A D1 database has a **primary** located in one region (chosen near where it was first created, or with a location hint). Writes always go to the primary. Each database is single-threaded like SQLite: queries execute one at a time. That gives simple, strong semantics but means throughput per database depends on how fast your queries are. A 1 ms query allows on the order of a thousand queries per second; a 100 ms table scan allows ten.
+
+Two consequences shape D1 design:
+
+1. **Index everything you filter on.** Slow queries do not just hurt one request, they queue every other request.
+2. **Scale out with many databases.** D1 is designed so that you can create very many databases (check the current per-account limit), for example one per tenant, rather than one enormous database. Each database has a maximum size (check current limits, it has been 10 GB).
+
+## Create and bind
+
+```bash
+npx wrangler d1 create shop --location=weur   # location hint is optional
+```
+
+```jsonc title="wrangler.jsonc"
+{
+  "name": "shop-api",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "shop",
+      "database_id": "<id from create>",
+      "migrations_dir": "migrations"
+    }
+  ]
+}
+```
+
+## Migrations
+
+D1 migrations are plain numbered SQL files tracked in a `d1_migrations` table.
+
+```bash
+npx wrangler d1 migrations create shop init
+```
+
+```sql title="migrations/0001_init.sql"
+CREATE TABLE customers (
+  id         TEXT PRIMARY KEY,
+  email      TEXT NOT NULL UNIQUE,
+  name       TEXT NOT NULL,
+  created_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+
+CREATE TABLE orders (
+  id          TEXT PRIMARY KEY,
+  customer_id TEXT NOT NULL REFERENCES customers(id),
+  status      TEXT NOT NULL CHECK (status IN ('pending','paid','shipped','cancelled')),
+  total_cents INTEGER NOT NULL,
+  created_at  INTEGER NOT NULL DEFAULT (unixepoch())
+);
+
+CREATE INDEX idx_orders_customer_created ON orders (customer_id, created_at DESC);
+CREATE INDEX idx_orders_status ON orders (status);
+```
+
+```bash
+npx wrangler d1 migrations list shop --local
+npx wrangler d1 migrations apply shop --local
+npx wrangler d1 migrations apply shop --remote
+```
+
+<Callout type="warning" title="Migrate before you deploy, and stay compatible">
+Apply migrations before deploying code that depends on them, and make each change backwards compatible (add nullable columns, backfill, then switch code, then drop old columns in a later release). During a gradual deployment both old and new Worker versions query the same database.
+</Callout>
+
+SQLite's `ALTER TABLE` is limited (you can add and rename columns, but changing a column type requires creating a new table, copying, and renaming). Foreign keys are enforced in D1; to rebuild a table inside a migration you can use `PRAGMA defer_foreign_keys = on`.
+
+## Querying from a Worker
+
+```ts title="src/index.ts"
+import { Hono } from "hono";
+
+type Order = { id: string; customer_id: string; status: string; total_cents: number; created_at: number };
+
+const app = new Hono<{ Bindings: Env }>();
+
+app.get("/customers/:id/orders", async (c) => {
+  const { results } = await c.env.DB.prepare(
+    `SELECT id, status, total_cents, created_at
+       FROM orders
+      WHERE customer_id = ?1
+      ORDER BY created_at DESC
+      LIMIT ?2`,
+  )
+    .bind(c.req.param("id"), 50)
+    .all<Order>();
+  return c.json(results);
+});
+
+app.get("/orders/:id", async (c) => {
+  const order = await c.env.DB.prepare("SELECT * FROM orders WHERE id = ?")
+    .bind(c.req.param("id"))
+    .first<Order>();
+  return order ? c.json(order) : c.notFound();
+});
+
+app.post("/orders", async (c) => {
+  const body = await c.req.json<{ customerId: string; totalCents: number }>();
+  const id = crypto.randomUUID();
+  const result = await c.env.DB.prepare(
+    "INSERT INTO orders (id, customer_id, status, total_cents) VALUES (?, ?, 'pending', ?)",
+  )
+    .bind(id, body.customerId, body.totalCents)
+    .run();
+  return c.json({ id, rowsWritten: result.meta.rows_written }, 201);
+});
+
+export default app;
+```
+
+| Method | Returns | Use for |
+|---|---|---|
+| `.first<T>()` | first row or `null` | lookups by key |
+| `.first("col")` | a single column value | `SELECT count(*)` |
+| `.all<T>()` | `{ results, meta }` | lists |
+| `.run()` | `{ success, meta }` | INSERT, UPDATE, DELETE |
+| `.raw()` | arrays of values (optionally with column names) | compact output, large result sets |
+| `db.batch([...])` | array of results | several statements atomically |
+| `db.exec(sql)` | summary | one-off DDL or scripts (no bindings; avoid in request paths) |
+
+`meta` includes `rows_read`, `rows_written`, `duration` and `served_by`, which are invaluable for spotting expensive queries, since you are billed per row read.
+
+<Callout type="warning" title="Always bind parameters">
+Never interpolate user input into SQL strings. `prepare(...).bind(...)` sends values separately, preventing SQL injection. Statement objects can be reused with different bindings.
+</Callout>
+
+## Transactions with batch
+
+D1 does not expose interactive `BEGIN ... COMMIT` from a Worker (a transaction cannot span network round trips on a single-threaded database without blocking everyone). Instead, `batch()` sends several statements that run **sequentially in one implicit transaction**: if any fails, all are rolled back.
+
+```ts
+async function placeOrder(env: Env, orderId: string, customerId: string, items: { sku: string; qty: number }[]) {
+  const stmts = [
+    env.DB.prepare("INSERT INTO orders (id, customer_id, status, total_cents) VALUES (?, ?, 'pending', 0)")
+      .bind(orderId, customerId),
+    ...items.flatMap((i) => [
+      env.DB.prepare("INSERT INTO order_items (order_id, sku, qty) VALUES (?, ?, ?)").bind(orderId, i.sku, i.qty),
+      // conditional update: fails the CHECK constraint if stock would go negative
+      env.DB.prepare("UPDATE inventory SET stock = stock - ? WHERE sku = ?").bind(i.qty, i.sku),
+    ]),
+    env.DB.prepare(
+      `UPDATE orders SET total_cents =
+         (SELECT SUM(oi.qty * p.price_cents) FROM order_items oi JOIN products p ON p.sku = oi.sku WHERE oi.order_id = ?1)
+       WHERE id = ?1`,
+    ).bind(orderId),
+  ];
+  return env.DB.batch(stmts); // all or nothing
+}
+```
+
+Because you cannot read-then-decide inside a transaction, push logic into SQL: `CHECK` constraints (for example `CHECK (stock >= 0)`), `INSERT ... ON CONFLICT DO UPDATE`, `UPDATE ... WHERE version = ?` for optimistic concurrency, and `RETURNING` clauses.
+
+```ts
+// optimistic concurrency: only update if nobody else changed it
+const res = await env.DB.prepare(
+  "UPDATE carts SET items = ?, version = version + 1 WHERE id = ? AND version = ? RETURNING version",
+).bind(JSON.stringify(items), cartId, expectedVersion).first<{ version: number }>();
+if (!res) throw new Error("conflict, reload and retry");
+```
+
+When you truly need interactive transactions or per-entity serialised logic, a [Durable Object with its own SQLite storage](/cloudflare/durable-objects-and-stateful-edge) is the tool.
+
+## Indexes and query plans
+
+```bash
+npx wrangler d1 execute shop --remote --command \
+  "EXPLAIN QUERY PLAN SELECT * FROM orders WHERE customer_id = 'c1' ORDER BY created_at DESC"
+# good: SEARCH orders USING INDEX idx_orders_customer_created (customer_id=?)
+# bad:  SCAN orders   followed by USE TEMP B-TREE FOR ORDER BY
+```
+
+Rows read is both a performance and cost metric. A query that returns 10 rows but scans 1,000,000 is billed for a million reads. Watch `meta.rows_read` and D1's query insights in the dashboard (or `wrangler d1 insights`) to find the worst offenders.
+
+Useful SQLite features in D1:
+
+- JSON functions: `json_extract(data, '$.color')`, generated columns with indexes on JSON paths.
+- FTS5 virtual tables for full-text search.
+- `STRICT` tables to enforce column types.
+- `RETURNING` on INSERT/UPDATE/DELETE.
+
+## Read replication and the Sessions API
+
+Because writes go to a single primary, users far away pay latency for every query. **Read replication** creates read-only replicas in other regions. Replicas lag the primary slightly, so to keep consistency D1 provides the **Sessions API**: a session tracks a *bookmark* (a position in the write log) and guarantees that queries within the session see all writes the session has already observed (sequential consistency, including read-your-writes).
+
+```ts
+export default {
+  async fetch(request, env): Promise<Response> {
+    // continue from the client's last bookmark, or start fresh
+    const bookmark = request.headers.get("x-d1-bookmark") ?? "first-unconstrained";
+    const session = env.DB.withSession(bookmark);
+
+    const products = await session.prepare("SELECT * FROM products LIMIT 20").all();
+
+    const response = Response.json(products.results);
+    // send the latest bookmark back so the client's next request is at least this fresh
+    response.headers.set("x-d1-bookmark", session.getBookmark() ?? "");
+    return response;
+  },
+} satisfies ExportedHandler<Env>;
+```
+
+Use `"first-primary"` when the first query must see the very latest data (for example right after a write by another system). Read replication must be enabled per database; check the docs for current status and configuration.
+
+## Time Travel and backups
+
+D1 keeps a continuous history so you can restore a database to any point in the retention window (check the current window for your plan):
+
+```bash
+npx wrangler d1 time-travel info shop
+npx wrangler d1 time-travel restore shop --timestamp=2026-12-18T09:30:00Z
+npx wrangler d1 export shop --remote --output=shop-backup.sql   # logical dump for offsite copies
+```
+
+Restoring replaces the database contents in place. Practise it before you need it, and export periodically to [R2](/cloudflare/r2-object-storage) (a cron-triggered Worker or CI job) if you need retention beyond the Time Travel window.
+
+## Drizzle ORM
+
+Raw SQL is fine, but a typed query builder helps in larger apps. Drizzle has first-class D1 support:
+
+```ts title="src/schema.ts"
+import { sqliteTable, text, integer, index } from "drizzle-orm/sqlite-core";
+
+export const orders = sqliteTable(
+  "orders",
+  {
+    id: text("id").primaryKey(),
+    customerId: text("customer_id").notNull(),
+    status: text("status", { enum: ["pending", "paid", "shipped", "cancelled"] }).notNull(),
+    totalCents: integer("total_cents").notNull(),
+    createdAt: integer("created_at", { mode: "timestamp" }).notNull(),
+  },
+  (t) => [index("idx_orders_customer_created").on(t.customerId, t.createdAt)],
+);
+```
+
+```ts title="src/index.ts"
+import { drizzle } from "drizzle-orm/d1";
+import { desc, eq } from "drizzle-orm";
+import { orders } from "./schema";
+
+export default {
+  async fetch(request, env): Promise<Response> {
+    const db = drizzle(env.DB);
+    const customerId = new URL(request.url).searchParams.get("customer") ?? "";
+    const rows = await db
+      .select()
+      .from(orders)
+      .where(eq(orders.customerId, customerId))
+      .orderBy(desc(orders.createdAt))
+      .limit(50);
+    return Response.json(rows);
+  },
+} satisfies ExportedHandler<Env>;
+```
+
+`drizzle-kit generate` produces SQL migration files you can apply with `wrangler d1 migrations apply`. Prisma also supports D1 via a driver adapter.
+
+## Multi-tenant designs
+
+| Design | Pros | Cons |
+|---|---|---|
+| One database, `tenant_id` column | simple; cross-tenant analytics easy | one hot tenant slows everyone; size cap shared |
+| Database per tenant | isolation, independent size and throughput, easy deletion and per-tenant restore | migrations must run across many databases; bindings are static |
+
+For database-per-tenant at scale, bindings in config are impractical, so teams either use the D1 REST API from a control plane, or move to [Durable Objects](/cloudflare/durable-objects-and-stateful-edge) where each object has its own SQLite database and is addressed dynamically by name. That latter pattern ("one SQLite per user/tenant/document") is increasingly common.
+
+## Limits to plan around
+
+Check the current D1 limits page for exact numbers; the ones that shape design are:
+
+- maximum database size and number of databases per account;
+- maximum rows/bytes per query result and SQL statement length;
+- per-query duration limit;
+- single-threaded execution per database (throughput = 1 / average query time).
+
+## Pitfalls
+
+- Missing indexes cause full scans that cost money and block other queries.
+- Large `IN (...)` lists or huge batches can exceed statement limits; chunk them.
+- `db.exec` in request handlers: it is for scripts, not hot paths.
+- Assuming interactive transactions exist; design with `batch` and conditional SQL.
+- Running migrations after deploying the code that needs them.
+- Storing large blobs in rows; put files in R2 and store the key.
+
+<KeyPoints>
+- D1 is managed SQLite: real SQL, a primary per database, billed by rows read/written and storage.
+- Queries are serialised per database, so fast indexed queries are essential; scale out with many databases.
+- Use `prepare().bind()` with `first`, `all`, `run`, `raw`; `batch` runs statements atomically.
+- No interactive transactions: use constraints, upserts, `RETURNING` and optimistic concurrency, or Durable Objects.
+- Migrations are numbered SQL files applied with Wrangler; keep them backward compatible and apply before deploy.
+- Read replication plus the Sessions API (bookmarks) gives low-latency reads with read-your-writes.
+- Time Travel restores to a point in time; also export backups to R2.
+- Drizzle offers typed queries and migration generation for D1.
+</KeyPoints>
+
+<Interview>
+<QA q="Why does a slow query in D1 affect other users more than in Postgres?" level="medium">
+Each D1 database executes queries one at a time like SQLite. A slow query occupies the database and every other query waits behind it, whereas Postgres runs many queries concurrently across backends. Hence the emphasis on indexes, small queries and splitting data across many databases.
+</QA>
+<QA q="How do you do a transaction in D1 from a Worker?" level="medium">
+Use `env.DB.batch([...])`, which executes the prepared statements sequentially inside one transaction and rolls back if any fails. Since you cannot branch on intermediate results, encode logic in SQL with CHECK constraints, conditional WHERE clauses, upserts and RETURNING, or move the logic to a Durable Object.
+</QA>
+<QA q="What problem does the Sessions API solve?" level="hard">
+With read replicas, a read might hit a replica that has not yet applied a write the user just made. A session carries a bookmark representing the latest point it has seen; D1 ensures subsequent queries in that session are served from a replica at least that up to date or from the primary, giving read-your-writes and monotonic reads while still using nearby replicas.
+</QA>
+<QA q="You are billed for 50 million rows read per day but return far fewer rows. How do you investigate?" level="medium">
+Check D1 query insights or `meta.rows_read` per query to find statements whose rows read greatly exceed rows returned, run EXPLAIN QUERY PLAN to see table scans or temp B-trees, then add composite indexes matching the WHERE and ORDER BY clauses, avoid `SELECT count(*)` over large tables on hot paths, and cache aggregate results.
+</QA>
+<QA q="When would you choose database-per-tenant on D1?" level="hard">
+When tenants need isolation (noisy neighbours, data residency, easy deletion or restore per tenant) and each tenant's data fits comfortably under the size limit. The cost is operational: migrations must be rolled out to every database and bindings are static, so you manage databases via the API or use Durable Objects with embedded SQLite for dynamic addressing.
+</QA>
+</Interview>

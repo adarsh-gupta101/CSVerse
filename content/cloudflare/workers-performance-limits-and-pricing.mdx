@@ -1,0 +1,281 @@
+---
+title: "Workers Performance, Limits and Pricing"
+description: "How Workers actually run and what they cost: isolates and cold starts, CPU time versus wall time, the limits that bite (CPU, memory, subrequests, script size, connections), configuring CPU limits, Smart Placement, caching with the Cache API, waitUntil, streaming, bundle size, how the Workers paid plan and storage products are billed, and a method for estimating and controlling cost."
+difficulty: intermediate
+tags: [cloudflare, workers, performance, limits, pricing, cpu time, smart placement]
+---
+
+Workers feel unlimited until you hit a limit in production. Most surprises fall into three buckets: **CPU time**, **subrequests and connections**, and **bills that grow from the wrong metric**. This lesson explains how Workers execute, which limits matter and why they exist, how to make Workers fast, and how to reason about cost.
+
+<Callout type="warning" title="Numbers change: check the docs">
+Cloudflare revises limits, free allocations and prices regularly, and they differ between the Free and Paid plans. This lesson explains *what* is limited and billed and *how* to design around it. Before you size a system, read the current "Limits" and "Pricing" pages for Workers and each storage product.
+</Callout>
+
+## How a Worker runs
+
+Workers run on V8 **isolates**, not containers or VMs. One runtime process hosts many isolates, each a lightweight sandbox with its own heap. Starting an isolate takes milliseconds, and Cloudflare often starts loading your script during the TLS handshake, so cold starts are usually not noticeable.
+
+Consequences:
+
+- **No per-request process**: the same isolate may handle many requests. Global variables persist between requests on that isolate, but you cannot rely on it (isolates are evicted at any time, and there are many of them worldwide).
+- **No Node.js by default**: the runtime implements web standards (`fetch`, `Request`, `Response`, Streams, Web Crypto). With the `nodejs_compat` flag you get many Node APIs (`node:buffer`, `node:crypto`, `node:stream`, `AsyncLocalStorage`, and more), but not everything.
+- **Your code runs near the user** by default, in whichever data center received the request.
+
+See [Workers fundamentals](/cloudflare/cloudflare-workers-fundamentals) for the programming model.
+
+## CPU time versus wall time
+
+This is the most misunderstood part of Workers.
+
+- **CPU time** is the time your code is actually executing on the CPU: parsing JSON, rendering HTML, hashing, running regexes.
+- **Wall time** (duration) is total elapsed time including waiting on `fetch`, D1, KV, R2 or AI calls.
+
+Waiting on I/O does **not** use CPU time. A Worker that calls an API taking two seconds and then returns uses maybe a few milliseconds of CPU.
+
+```ts
+export default {
+  async fetch(req, env) {
+    const res = await fetch("https://slow-api.example.com/report"); // waits ~2s, ~0 CPU
+    const data = await res.json();                                  // CPU: parsing
+    const html = renderReport(data);                                // CPU: rendering
+    return new Response(html, { headers: { "content-type": "text/html" } });
+  },
+} satisfies ExportedHandler<Env>;
+```
+
+The Paid plan bills on CPU time (not wall time) for standard Workers, which makes I/O-heavy apps cheap. The Free plan has a very small CPU budget per request; the Paid plan has a much larger default and you can raise the per-invocation limit in config:
+
+```jsonc title="wrangler.jsonc"
+{
+  "limits": { "cpu_ms": 50000 }  // raise (or lower) the CPU limit per invocation on Paid
+}
+```
+
+Lowering `cpu_ms` is also useful: it caps the damage from an accidental infinite loop or a pathological input.
+
+### When CPU time runs out
+
+The request fails with an "exceeded CPU time limit" error (error 1102 on the client for HTTP). Common causes:
+
+- Parsing or serializing very large JSON documents.
+- Image or PDF processing in JavaScript (use [Images](/cloudflare/images-stream-and-media-delivery) instead).
+- Catastrophic regex backtracking on user input.
+- Crypto in pure JavaScript instead of Web Crypto (`crypto.subtle` is native and fast).
+- Rendering large pages synchronously instead of streaming.
+
+Find hot spots with the DevTools profiler in `wrangler dev` (press `d` to open DevTools) and with CPU time metrics in the dashboard and [Workers Logs](/cloudflare/observability-logs-analytics-and-logpush).
+
+## The limits that matter
+
+| Limit | What it means | Design response |
+|---|---|---|
+| CPU time per invocation | Code execution time, not waiting | Stream, offload heavy work, raise `cpu_ms` on Paid |
+| Memory per isolate | Heap size is limited (on the order of 128 MB) | Stream large bodies; never buffer huge files |
+| Subrequests per invocation | `fetch` calls and binding calls count | Batch (D1 `batch`, KV bulk), move fan-out to Queues |
+| Simultaneous open connections | Concurrent outgoing connections per invocation | Limit concurrency with a small pool |
+| Script size (compressed) | Bundle size after compression | Trim dependencies, lazy-load, split Workers |
+| Request body size | Depends on plan | Upload large files directly to R2 with presigned URLs |
+| Environment variables and secrets | Count and size | Keep config in KV or D1 if large |
+| Duration for Cron, Queues, Workflows | Longer wall time than HTTP | Use these for long background work |
+
+Storage products have their own limits: KV value size and write rate per key, D1 database size and per-query limits, Durable Object storage per object and throughput per object, Queue message size and batch size, Vectorize index size. Read each product's limits page when you design with it.
+
+### Memory: stream, don't buffer
+
+```ts
+// Bad: loads the whole object into memory
+const obj = await env.BUCKET.get(key);
+const body = await obj!.arrayBuffer();
+return new Response(body);
+
+// Good: streams through without buffering
+const obj = await env.BUCKET.get(key);
+if (!obj) return new Response("Not found", { status: 404 });
+return new Response(obj.body, {
+  headers: { "content-type": obj.httpMetadata?.contentType ?? "application/octet-stream" },
+});
+```
+
+### Subrequests: batch and fan out
+
+```ts
+// Bad: one D1 round trip per row
+for (const item of items) {
+  await env.DB.prepare("INSERT INTO items (id, name) VALUES (?, ?)").bind(item.id, item.name).run();
+}
+
+// Good: one round trip
+await env.DB.batch(
+  items.map((i) => env.DB.prepare("INSERT INTO items (id, name) VALUES (?, ?)").bind(i.id, i.name)),
+);
+```
+
+If you need to call an API for 10,000 users, don't do it in one request. Send messages to a [Queue](/cloudflare/queues-cron-triggers-and-workflows) and let consumers process batches, or use a Workflow for long multi-step jobs.
+
+## Making Workers fast
+
+### 1. Cache aggressively
+
+The fastest Worker is one that doesn't have to do work. Use the Cache API (per data center) for computed responses:
+
+```ts
+export default {
+  async fetch(request, env, ctx): Promise<Response> {
+    if (request.method !== "GET") return handle(request, env);
+
+    const cache = caches.default;
+    const cacheKey = new Request(new URL(request.url).toString(), request);
+    let response = await cache.match(cacheKey);
+    if (response) return response;
+
+    response = await handle(request, env);
+    if (response.ok) {
+      response = new Response(response.body, response);
+      response.headers.set("Cache-Control", "public, max-age=60");
+      ctx.waitUntil(cache.put(cacheKey, response.clone()));
+    }
+    return response;
+  },
+} satisfies ExportedHandler<Env>;
+```
+
+- `caches.default` is local to each data center, not global. For global data, use [KV](/cloudflare/workers-kv) (eventually consistent, read-optimized) or put cacheable responses behind the CDN with [cache rules](/cloudflare/cdn-caching-and-cache-rules).
+- For `fetch` to origins, use `cf: { cacheTtl, cacheEverything }` or cache rules instead of manual caching.
+- Never cache responses that vary per user unless the key includes the user.
+
+### 2. Use waitUntil for work the user doesn't wait for
+
+```ts
+ctx.waitUntil(env.ANALYTICS.writeDataPoint({ blobs: [path], doubles: [1] }));
+ctx.waitUntil(fetch(webhookUrl, { method: "POST", body: JSON.stringify(event) }));
+return response; // sent immediately; background work continues
+```
+
+Logging, analytics, cache writes and non-critical webhooks belong here. For work that must not be lost, use a Queue instead: `waitUntil` has a time bound after the response and is not retried.
+
+### 3. Run independent I/O in parallel
+
+```ts
+const [user, prefs, flags] = await Promise.all([
+  env.DB.prepare("SELECT * FROM users WHERE id = ?").bind(id).first(),
+  env.KV.get(`prefs:${id}`, "json"),
+  env.FLAGS.get("all", "json"),
+]);
+```
+
+Three sequential awaits cost three round trips; `Promise.all` costs roughly the slowest one.
+
+### 4. Smart Placement
+
+By default, the Worker runs near the user. If it makes several round trips to a database in one region (say, Postgres in Frankfurt), running in Sydney means every query crosses the planet. **Smart Placement** analyzes your Worker's subrequests and runs it closer to its backend when that reduces total latency:
+
+```jsonc title="wrangler.jsonc"
+{
+  "placement": { "mode": "smart" }
+}
+```
+
+A common architecture: a front Worker (near the user) handles caching, auth and static assets, and calls a back-end Worker with Smart Placement via a [service binding](/cloudflare/cloudflare-workers-fundamentals) for database-heavy work. Combine with [Hyperdrive](/cloudflare/hyperdrive-and-connecting-to-databases), which pools connections and can cache queries, and with D1 read replication for read-heavy apps.
+
+### 5. Stream responses
+
+Send the first bytes as early as possible. `HTMLRewriter` transforms HTML as a stream; `TransformStream` lets you write a response progressively; AI responses can stream tokens. Streaming improves time-to-first-byte and avoids buffering large bodies in memory.
+
+### 6. Keep the bundle small
+
+Big bundles take longer to load into an isolate and can hit the script size limit. Check with `npx wrangler deploy --dry-run --outdir dist` and inspect sizes. Avoid heavy dependencies (full date libraries, large SDKs) when a few lines of web-standard code would do. Lightweight routers like Hono are popular on Workers for this reason.
+
+### 7. Initialize once per isolate, carefully
+
+Top-level code runs once per isolate. It is a good place for constant setup (compiled regexes, parsed static config). It is **not** a place for per-request data or for I/O: you cannot make `fetch` calls at global scope, and anything mutable in globals may leak between requests of different users.
+
+## How billing works
+
+Workers billing has a few moving parts. Exact prices and included amounts change, so this table describes *what* is metered:
+
+| Product | Typically billed on |
+|---|---|
+| Workers (Paid plan) | A monthly base fee, plus requests and CPU time beyond included amounts |
+| Static assets | Requests for static assets are generally free; requests that invoke the Worker are billed |
+| KV | Reads, writes, deletes, lists and stored GB |
+| D1 | Rows read, rows written, and stored GB |
+| R2 | Stored GB-month, Class A (writes, lists) and Class B (reads) operations; **no egress fees** |
+| Durable Objects | Requests, duration (GB-seconds while active), and storage operations and storage |
+| Queues | Operations (write, read, delete per message chunk) |
+| Workers AI | "Neurons" (a unit of GPU compute), with a free daily allocation |
+| Vectorize | Queried and stored vector dimensions |
+| Logs, Logpush, Analytics Engine | Events or data points beyond included amounts |
+
+Some cost lessons that come up again and again:
+
+<Steps>
+
+1. **D1 bills rows read, not queries.** A query without an index that scans a 1-million-row table reads a million rows, every time. Add indexes and check `meta.rows_read` in query results.
+2. **Durable Objects bill duration while in memory.** Use the WebSocket Hibernation API and avoid timers so idle objects are evicted. See [real-time patterns](/cloudflare/realtime-websockets-and-durable-object-patterns).
+3. **KV writes are much more expensive than reads.** KV is for read-heavy data. Counters and frequently updated values belong in Durable Objects or D1.
+4. **R2 has no egress fees**, which often makes it far cheaper than other object stores for serving large files. Operations still cost, so cache public objects with a custom domain and the CDN.
+5. **Requests that never reach your Worker are free** for Workers billing: cached CDN responses, and static assets served directly. Caching saves money, not only latency.
+6. **Bots count.** A crawler hammering an uncached endpoint generates billable requests and D1 reads. Use [WAF](/cloudflare/waf-and-managed-rulesets), [bot management](/cloudflare/bot-management-and-turnstile) and rate limits in front of expensive routes.
+
+</Steps>
+
+### Estimating cost
+
+Build a simple model per route instead of guessing:
+
+```
+monthly cost ≈ requests × (Worker request price
+                + avg CPU ms × CPU price
+                + avg D1 rows read × row-read price
+                + avg KV reads × KV read price ...)
+               + storage (GB × price)
+               + base plan fee
+```
+
+Get averages from real data: Workers analytics (requests, CPU time percentiles), D1 query metrics (rows read and written), and [GraphQL Analytics](/cloudflare/observability-logs-analytics-and-logpush). Then plug in current prices from the pricing pages. Set billing notifications in the dashboard so an unexpected spike pages someone.
+
+## Plans and enterprise features
+
+- **Free**: great for learning and small projects, with tight daily request limits and small CPU budgets.
+- **Paid (Workers Paid)**: the baseline for production: higher limits, configurable CPU time, Durable Objects, Queues and more.
+- **Enterprise**: contract pricing, higher limits on request, support, and features like Logpush for all datasets on some products.
+
+Limits listed as "can be raised" in the docs are often increased via a support request on Paid or Enterprise plans.
+
+## Performance checklist
+
+- Measure first: CPU time p50/p99, wall time, subrequest count, cache hit ratio.
+- Cache computed responses; set correct `Cache-Control`; use cache rules for origin content.
+- Parallelize independent I/O; batch database writes.
+- Stream large bodies and HTML; never buffer big files.
+- Move heavy or long work to Queues, Workflows or Cron.
+- Use Smart Placement or a back-end Worker near your database; use Hyperdrive for Postgres and MySQL.
+- Keep bundles small; prefer web-standard APIs and native Web Crypto.
+- Cap CPU with `limits.cpu_ms`; validate input sizes; protect expensive routes from bots.
+
+<KeyPoints>
+- Workers run in V8 isolates with near-zero cold starts; globals persist per isolate but must not hold per-request state.
+- CPU time counts only code execution; waiting on I/O is free of CPU time, and the Paid plan bills CPU, not wall time.
+- Key limits: CPU per invocation, memory per isolate, subrequests, connections, script size, request body size. Check current values.
+- Speed up with caching, `waitUntil`, `Promise.all`, streaming, Smart Placement and small bundles.
+- Cost traps: D1 rows read without indexes, Durable Objects that never hibernate, KV used for writes, unprotected endpoints hammered by bots.
+- Model cost per route from real metrics and current pricing; set billing alerts.
+</KeyPoints>
+
+<Interview>
+<QA q="What's the difference between CPU time and wall time in Workers, and why does it matter?" level="easy">
+CPU time is the time your code actually runs; wall time includes waiting on network and storage calls. Waiting on I/O does not count as CPU time, and standard Workers on the Paid plan are billed and limited on CPU time. So an I/O-bound Worker that waits seconds for an API costs little, while one doing heavy parsing or crypto in JavaScript can hit the CPU limit quickly.
+</QA>
+<QA q="Why do Workers have almost no cold starts compared to containers or Lambda?" level="medium">
+They run as V8 isolates inside an already-running runtime process, so starting one means creating a sandboxed heap and loading the script, which takes milliseconds, instead of booting a container or VM and a language runtime. Cloudflare can also begin loading the Worker during the TLS handshake, hiding most of the remaining startup.
+</QA>
+<QA q="Your Worker is slow for users in Asia but your database is in us-east. What do you do?" level="medium">
+The Worker runs near the user and makes several round trips across the Pacific per request. Enable Smart Placement or split into a front Worker near the user and a back-end Worker placed near the database via a service binding, reduce round trips by batching queries, use Hyperdrive to pool connections and cache reads, add read replicas or D1 read replication, and cache responses at the edge where possible.
+</QA>
+<QA q="A D1-backed app's bill jumped. How do you investigate?" level="hard">
+D1 bills rows read and written, so look at query metrics for which statements read the most rows. Usually a missing index causes full table scans on a hot query, or an endpoint is being hit by bots or a client retry loop. Add indexes and check `rows_read` in query meta, cache hot reads in KV or the Cache API, add WAF or rate limiting on the route, and set billing alerts to catch it earlier next time.
+</QA>
+<QA q="When should you use ctx.waitUntil versus a Queue?" level="medium">
+`waitUntil` extends the invocation after the response for best-effort background work like analytics, logging and cache writes; it has a time limit and no retries. A Queue durably stores the message and retries delivery with dead-letter support, so use it for work that must eventually happen, such as sending emails, processing uploads or syncing data.
+</QA>
+</Interview>

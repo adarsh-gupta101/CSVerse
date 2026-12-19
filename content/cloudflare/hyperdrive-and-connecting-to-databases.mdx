@@ -1,0 +1,266 @@
+---
+title: "Hyperdrive and Connecting to Databases"
+description: "Connecting Cloudflare Workers to existing PostgreSQL and MySQL databases with Hyperdrive: why direct connections from serverless are slow, how Hyperdrive pools connections near your database and caches queries, setup with Wrangler, using node-postgres, postgres.js, mysql2 and Drizzle, private databases via Cloudflare Tunnel, Smart Placement, local development, caching rules, transactions and pool sizing, and alternatives such as D1 and HTTP database drivers."
+difficulty: intermediate
+tags: [cloudflare, hyperdrive, postgres, mysql, databases, workers]
+---
+
+Most real systems already have a database: PostgreSQL on RDS, Cloud SQL, Neon, Supabase, or MySQL on PlanetScale or a VM. Moving everything to [D1](/cloudflare/d1-serverless-sqlite) is rarely realistic. **Hyperdrive** lets Workers use these existing databases efficiently by pooling connections and caching queries on Cloudflare's network, with ordinary database drivers.
+
+## Why connecting from the edge is slow without help
+
+A new PostgreSQL connection is expensive. Before the first query runs, the client does a TCP handshake, a TLS handshake, and PostgreSQL authentication (SCRAM involves several round trips). From a Worker in Singapore to a database in Virginia, each round trip is perhaps 200+ ms, so a single query on a fresh connection can take a second or more.
+
+Traditional servers avoid this with a long-lived connection pool. Serverless functions cannot: each invocation may run in a different isolate or data centre, and opening a connection per request also exhausts the database's connection limit (PostgreSQL typically allows a few hundred connections, each consuming memory).
+
+<BoxDiagram width={900} height={260} nodes={[
+  {id:"w",label:"Worker",sub:"any PoP",x:120,y:130,w:150,tone:"blue"},
+  {id:"edge",label:"Hyperdrive (edge)",sub:"connection setup, query cache",x:350,y:130,w:200,tone:"amber"},
+  {id:"pool",label:"Hyperdrive pool",sub:"near the database",x:600,y:130,w:180,tone:"violet"},
+  {id:"db",label:"PostgreSQL / MySQL",sub:"your region",x:810,y:130,w:150,shape:"db",tone:"green"}
+]} edges={[
+  {from:"w",to:"edge",label:"fast local handshake"},
+  {from:"edge",to:"pool",label:"Cloudflare backbone"},
+  {from:"pool",to:"db",label:"warm connections"}
+]} />
+
+Hyperdrive fixes this in three ways:
+
+1. **Connection setup happens close to the Worker.** The driver's handshake completes against Hyperdrive locally, fast.
+2. **Pooling near the database.** Hyperdrive keeps a pool of warm connections in a location close to your database and multiplexes many Worker queries over them (transaction-mode pooling), protecting the database's connection limit.
+3. **Query caching.** Read queries (non-mutating `SELECT`s) can be cached at the edge, so repeated reads never reach the database.
+
+## Setting it up
+
+```bash
+npx wrangler hyperdrive create shop-db \
+  --connection-string="postgres://app_user:REDACTED@db.example.com:5432/shop"
+```
+
+Wrangler prints an ID. Credentials are stored encrypted by Hyperdrive; your Worker never sees the raw password unless it reads the connection string.
+
+```jsonc title="wrangler.jsonc"
+{
+  "name": "shop-api",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "hyperdrive": [
+    {
+      "binding": "HYPERDRIVE",
+      "id": "<hyperdrive-id>",
+      "localConnectionString": "postgres://postgres:postgres@localhost:5432/shop"
+    }
+  ]
+}
+```
+
+`nodejs_compat` is required because the database drivers use Node APIs. `localConnectionString` is used by `wrangler dev`, so local development hits a local database directly. (You can also set it with the `CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_<BINDING>` environment variable to keep it out of the config.)
+
+<Callout type="tip" title="Use a dedicated database user">
+Create a role just for the Worker with only the privileges it needs (no superuser, no DDL in production), and allow-list Cloudflare egress or, better, use a Tunnel so the database is not public at all.
+</Callout>
+
+## Querying with drivers
+
+`env.HYPERDRIVE.connectionString` is a connection string pointing at Hyperdrive. Pass it to a normal driver.
+
+<CodeTabs>
+
+```ts title="node-postgres (pg)"
+import { Client } from "pg";
+
+export default {
+  async fetch(request, env, ctx): Promise<Response> {
+    const client = new Client({ connectionString: env.HYPERDRIVE.connectionString });
+    await client.connect();
+    try {
+      const { rows } = await client.query(
+        "SELECT id, name, price_cents FROM products WHERE category = $1 ORDER BY name LIMIT 50",
+        [new URL(request.url).searchParams.get("category") ?? "mugs"],
+      );
+      return Response.json(rows);
+    } finally {
+      ctx.waitUntil(client.end()); // close after the response
+    }
+  },
+} satisfies ExportedHandler<Env>;
+```
+
+```ts title="postgres.js"
+import postgres from "postgres";
+
+export default {
+  async fetch(request, env, ctx): Promise<Response> {
+    const sql = postgres(env.HYPERDRIVE.connectionString, {
+      max: 5,             // connections this Worker invocation may open to Hyperdrive
+      fetch_types: false, // skip an extra round trip if you do not use custom types
+    });
+    const category = new URL(request.url).searchParams.get("category") ?? "mugs";
+    const rows = await sql`SELECT id, name, price_cents FROM products WHERE category = ${category} LIMIT 50`;
+    ctx.waitUntil(sql.end());
+    return Response.json(rows);
+  },
+} satisfies ExportedHandler<Env>;
+```
+
+```ts title="mysql2"
+import { createConnection } from "mysql2/promise";
+
+export default {
+  async fetch(request, env, ctx): Promise<Response> {
+    const conn = await createConnection({
+      host: env.HYPERDRIVE.host,
+      user: env.HYPERDRIVE.user,
+      password: env.HYPERDRIVE.password,
+      database: env.HYPERDRIVE.database,
+      port: env.HYPERDRIVE.port,
+      disableEval: true, // required in Workers: no eval()
+    });
+    const [rows] = await conn.query("SELECT id, name FROM products LIMIT 50");
+    ctx.waitUntil(conn.end());
+    return Response.json(rows);
+  },
+} satisfies ExportedHandler<Env>;
+```
+
+</CodeTabs>
+
+Creating a client per request is correct here: the expensive part (connecting to the real database) is handled by Hyperdrive's pool, and the per-request connection to Hyperdrive is cheap. Do not cache a client in a global variable across requests: I/O objects in Workers are tied to the request that created them.
+
+### Drizzle ORM
+
+```ts title="src/db.ts"
+import { drizzle } from "drizzle-orm/postgres-js";
+import postgres from "postgres";
+import * as schema from "./schema";
+
+export function getDb(env: Env) {
+  const client = postgres(env.HYPERDRIVE.connectionString, { max: 5, fetch_types: false });
+  return { db: drizzle(client, { schema }), close: () => client.end() };
+}
+```
+
+Prisma also works through its driver adapters (`@prisma/adapter-pg`).
+
+## Query caching
+
+By default Hyperdrive caches the results of read-only queries for a short time (check the current default max age) and serves them from the edge. Mutating queries (`INSERT`, `UPDATE`, `DELETE`), queries in transactions, and queries using volatile functions such as `NOW()` or `RANDOM()` are not cached.
+
+You can tune or disable caching per Hyperdrive configuration:
+
+```bash
+npx wrangler hyperdrive update <id> --max-age=60 --swr=15
+npx wrangler hyperdrive update <id> --caching-disabled=true
+```
+
+For workloads needing both fresh and cacheable reads, create **two Hyperdrive configs** for the same database, one with caching and one without, and bind both:
+
+```jsonc
+{
+  "hyperdrive": [
+    { "binding": "DB_CACHED", "id": "<id-with-cache>" },
+    { "binding": "DB_FRESH", "id": "<id-no-cache>" }
+  ]
+}
+```
+
+Use `DB_CACHED` for catalog pages and `DB_FRESH` for account pages and anything right after a write.
+
+<Callout type="warning" title="Caching and read-after-write">
+With caching on, a user who updates their profile and immediately reloads might see the old row. Route reads that must reflect a just-made write to the uncached config.
+</Callout>
+
+## Private databases with Cloudflare Tunnel
+
+Your database should not be on the public internet. Hyperdrive can reach a private database through a [Cloudflare Tunnel](/cloudflare/zero-trust-access-and-cloudflare-tunnel): run `cloudflared` inside the private network, create a Tunnel with a public hostname for the database's TCP service protected by an Access service token, and create the Hyperdrive config pointing at that hostname with the Access client ID and secret. The database's firewall then allows no inbound connections at all.
+
+```bash
+npx wrangler hyperdrive create shop-private \
+  --host=db.internal.example.com \
+  --user=app_user --password=REDACTED --database=shop \
+  --access-client-id=<id> --access-client-secret=<secret>
+```
+
+Check the Hyperdrive docs for the exact current flags.
+
+## Smart Placement
+
+Even with pooling, a Worker that makes **many sequential queries** per request pays the Worker-to-database round trip for each one. If your Worker runs in Sydney and the database is in Virginia, five sequential queries add five long round trips.
+
+**Smart Placement** analyses your Worker's subrequests and runs it near the backend it talks to most, instead of near the user:
+
+```jsonc
+{ "placement": { "mode": "smart" } }
+```
+
+The user pays one long round trip to reach the Worker, and the queries are fast. Use it for database-heavy APIs; keep default placement for Workers that mostly serve cached or edge-local data. You can also split into a thin edge Worker (auth, caching) and a database-adjacent Worker reached via a [service binding](/cloudflare/cloudflare-workers-fundamentals).
+
+## Transactions and pooling mode
+
+Hyperdrive pools in **transaction mode**: a real database connection is assigned to you for the duration of a transaction (or a single statement) and then returned to the pool. Implications:
+
+- Transactions work normally (`BEGIN ... COMMIT` on one client).
+- **Session-level state does not persist between transactions**: `SET` statements outside a transaction, session advisory locks, `LISTEN/NOTIFY`, and temporary tables are unreliable. Keep session settings inside transactions (`SET LOCAL`).
+- Named prepared statements are supported by Hyperdrive, but check driver compatibility notes.
+
+```ts
+await sql.begin(async (tx) => {
+  await tx`SET LOCAL statement_timeout = '2s'`;
+  const [{ stock }] = await tx`SELECT stock FROM inventory WHERE sku = ${sku} FOR UPDATE`;
+  if (stock < qty) throw new Error("out of stock");
+  await tx`UPDATE inventory SET stock = stock - ${qty} WHERE sku = ${sku}`;
+  await tx`INSERT INTO orders (sku, qty) VALUES (${sku}, ${qty})`;
+});
+```
+
+Keep transactions short: a slow transaction holds a pooled connection and reduces capacity for everyone.
+
+## Supported databases and providers
+
+Hyperdrive supports PostgreSQL and MySQL protocols, and works with managed services such as AWS RDS and Aurora, Google Cloud SQL, Azure Database, Neon, Supabase, PlanetScale, Timescale, CockroachDB and others that speak those wire protocols. Check the docs for the current compatibility list and any provider-specific notes (for example, using the provider's direct connection string rather than its own pooler).
+
+## Alternatives
+
+| Option | When |
+|---|---|
+| **D1** | new apps, data fits SQLite, want zero ops ([D1](/cloudflare/d1-serverless-sqlite)) |
+| **Durable Objects SQLite** | per-entity databases and coordination ([Durable Objects](/cloudflare/durable-objects-and-stateful-edge)) |
+| **HTTP drivers** (Neon serverless, PlanetScale) | provider-specific; work without TCP but each query is an HTTP call; Hyperdrive typically adds pooling and caching on top |
+| **Direct TCP** via `connect()` without Hyperdrive | low-traffic internal tools only; pays full connection setup on every request |
+
+## Troubleshooting
+
+- **"Connection refused" or timeouts**: the database firewall blocks Cloudflare; allow it or use a Tunnel.
+- **TLS errors**: Hyperdrive requires TLS to the origin by default for public databases; ensure the database supports it.
+- **Too many connections**: lower your driver's `max`, check for leaked clients (always `end()`), and review the Hyperdrive pool size versus the database's `max_connections`.
+- **Stale reads**: caching is on; use an uncached config for those queries.
+- **Slow despite Hyperdrive**: many sequential queries; batch them, use joins, or enable Smart Placement.
+
+<KeyPoints>
+- Serverless-to-database connections are slow (TCP, TLS, auth round trips) and exhaust connection limits.
+- Hyperdrive terminates connections near the Worker, pools warm connections near the database and caches read queries.
+- Bind it in Wrangler, enable `nodejs_compat`, and pass `env.HYPERDRIVE.connectionString` to pg, postgres.js, mysql2, Drizzle or Prisma.
+- Create a client per request and close it with `ctx.waitUntil(client.end())`; do not share clients globally.
+- Caching is on for reads by default; use a second, uncached config for read-after-write paths.
+- Transaction-mode pooling: transactions work, session state does not persist between them.
+- Reach private databases via Cloudflare Tunnel; use Smart Placement for query-heavy Workers.
+</KeyPoints>
+
+<Interview>
+<QA q="Why is connecting to Postgres directly from serverless functions problematic?" level="easy">
+Each fresh connection needs TCP, TLS and authentication handshakes, several round trips that add hundreds of milliseconds across regions. Functions cannot hold long-lived pools across invocations, so they open many connections, exhausting the database's limited connection slots and memory.
+</QA>
+<QA q="How does Hyperdrive reduce latency?" level="medium">
+The driver's handshake completes with Hyperdrive in the data centre near the Worker; Hyperdrive forwards queries over Cloudflare's network to a pool of already-open connections near the database, so no per-request connection setup reaches the origin. Cacheable read queries can be answered from the edge without touching the database at all.
+</QA>
+<QA q="What breaks under transaction-mode pooling?" level="hard">
+Anything relying on session state spanning multiple transactions: session-level SET, advisory locks held across statements, LISTEN/NOTIFY, temporary tables and some uses of prepared statements, because consecutive transactions may run on different backend connections. Use SET LOCAL inside transactions and avoid session features.
+</QA>
+<QA q="A user updates their address and the next page still shows the old one. Why?" level="medium">
+Hyperdrive's query cache served a cached SELECT result. Fix by routing those reads through a Hyperdrive configuration with caching disabled, or lowering max age, while keeping caching for public catalog data.
+</QA>
+<QA q="When would you enable Smart Placement?" level="medium">
+When a Worker makes several round trips to a centralised backend per request, such as sequential database queries. Running the Worker near the database means one long hop from the user and many short hops to the database, reducing total latency. It helps less when the Worker mostly serves edge-cached data.
+</QA>
+</Interview>

@@ -1,0 +1,457 @@
+---
+title: "Workers AI, Vectorize and AI Gateway"
+description: "Running AI at the edge on Cloudflare: Workers AI models and the AI binding, text generation with streaming, embeddings, Vectorize indexes with metadata filtering, building a RAG pipeline end to end, AI Gateway for caching, rate limiting, logging and provider fallback, and production practices for cost, latency and safety."
+difficulty: advanced
+tags: [cloudflare, workers ai, vectorize, ai gateway, rag, embeddings, llm]
+---
+
+Cloudflare's AI stack has three pieces that fit together:
+
+- **Workers AI** runs open models (text generation, embeddings, image, speech, classification) on GPUs inside Cloudflare's network. You call it from a Worker through a binding, with no API keys and no separate account.
+- **Vectorize** is a managed vector database, so you can store embeddings and do similarity search close to your Worker.
+- **AI Gateway** is a proxy in front of *any* model provider (Workers AI, OpenAI, Anthropic, Google, and others). It adds caching, rate limiting, retries, fallback, logging and analytics without changes to your app logic.
+
+With these three plus [Workers](/cloudflare/cloudflare-workers-fundamentals), [D1](/cloudflare/d1-serverless-sqlite) or [R2](/cloudflare/r2-object-storage) for the source documents, you can build a full retrieval-augmented generation (RAG) app with no servers. This lesson walks through each piece and then puts them together.
+
+<BoxDiagram width={900} height={260} nodes={[
+  {id:"u",label:"Client",sub:"browser / API",x:90,y:130,w:130,tone:"slate"},
+  {id:"w",label:"Worker",sub:"your code",x:290,y:130,w:140,tone:"amber"},
+  {id:"g",label:"AI Gateway",sub:"cache, limits, logs",x:500,y:60,w:170,tone:"violet"},
+  {id:"ai",label:"Workers AI",sub:"LLMs, embeddings",x:730,y:60,w:160,tone:"blue"},
+  {id:"v",label:"Vectorize",sub:"vector index",x:500,y:200,w:160,tone:"green",shape:"db"},
+  {id:"d",label:"D1 / R2",sub:"source docs",x:730,y:200,w:150,tone:"cyan",shape:"db"}
+]} edges={[
+  {from:"u",to:"w",label:"question"},
+  {from:"w",to:"g",label:"run model"},
+  {from:"g",to:"ai"},
+  {from:"w",to:"v",label:"query topK"},
+  {from:"v",to:"d",label:"ids → text",dashed:true}
+]} />
+
+## Workers AI basics
+
+Add the AI binding to your Wrangler config:
+
+```jsonc title="wrangler.jsonc"
+{
+  "name": "ai-demo",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "ai": { "binding": "AI" }
+}
+```
+
+Run `npx wrangler types` so `env.AI` is typed, then call a model:
+
+```ts title="src/index.ts"
+export default {
+  async fetch(request, env): Promise<Response> {
+    const result = await env.AI.run("@cf/meta/llama-3.1-8b-instruct", {
+      messages: [
+        { role: "system", content: "You are a concise assistant." },
+        { role: "user", content: "Explain anycast in two sentences." },
+      ],
+      max_tokens: 256,
+    });
+    return Response.json(result); // { response: "..." }
+  },
+} satisfies ExportedHandler<Env>;
+```
+
+Model names start with `@cf/` (models hosted by Cloudflare) or `@hf/` (some Hugging Face models). The model catalog changes often: new models are added and older ones deprecated, so pick models from the current catalog in the dashboard or docs and keep model IDs in config instead of scattered through code.
+
+<Callout type="warning" title="Local dev calls the real service">
+Workers AI has no local emulator. `wrangler dev` sends AI calls to Cloudflare's network using your account, and they count toward usage. Keep test prompts small and consider mocking `env.AI` in unit tests.
+</Callout>
+
+### Task types
+
+| Task | Example input | Typical output |
+|---|---|---|
+| Text generation | `messages` or `prompt` | `{ response }`, or a stream |
+| Text embeddings | `{ text: string[] }` | `{ shape, data: number[][] }` |
+| Text classification | `{ text }` | labels with scores |
+| Translation | `{ text, source_lang, target_lang }` | `{ translated_text }` |
+| Speech to text | audio bytes | transcript |
+| Text to image | `{ prompt }` | image bytes |
+| Image to text | image bytes and prompt | description |
+
+### Streaming responses
+
+Waiting several seconds for a full answer feels slow. Pass `stream: true` and you get a `ReadableStream` of server-sent events you can pipe straight to the client:
+
+```ts
+const stream = await env.AI.run("@cf/meta/llama-3.1-8b-instruct", {
+  messages,
+  stream: true,
+});
+return new Response(stream as ReadableStream, {
+  headers: { "content-type": "text/event-stream", "cache-control": "no-cache" },
+});
+```
+
+On the client, read it with `fetch` and a stream reader, or `EventSource` for GET endpoints. Each event is a line like `data: {"response":"token"}` and the stream ends with `data: [DONE]`.
+
+### Function calling and JSON mode
+
+Several models support tool calling (pass `tools` with JSON Schema parameters) and structured output (`response_format: { type: "json_schema", json_schema: ... }`). Support varies by model, so check the model card. Always validate the output with a schema library such as Zod: models can still produce invalid JSON or arguments you did not expect.
+
+```ts
+import { z } from "zod";
+
+const Ticket = z.object({
+  category: z.enum(["billing", "bug", "feature", "other"]),
+  urgency: z.number().int().min(1).max(5),
+});
+
+const out = await env.AI.run("@cf/meta/llama-3.1-8b-instruct", {
+  messages: [
+    { role: "system", content: "Classify the support ticket." },
+    { role: "user", content: ticketText },
+  ],
+  response_format: {
+    type: "json_schema",
+    json_schema: {
+      type: "object",
+      properties: {
+        category: { type: "string", enum: ["billing", "bug", "feature", "other"] },
+        urgency: { type: "integer" },
+      },
+      required: ["category", "urgency"],
+    },
+  },
+});
+const parsed = Ticket.safeParse(
+  typeof out.response === "string" ? JSON.parse(out.response) : out.response,
+);
+if (!parsed.success) {
+  // fall back: retry once, or route to a human
+}
+```
+
+## Embeddings
+
+An embedding is a vector of numbers that represents meaning. Texts that mean similar things get vectors that point in similar directions, so you can find relevant documents by comparing vectors instead of matching keywords.
+
+```ts
+const { data } = await env.AI.run("@cf/baai/bge-base-en-v1.5", {
+  text: ["How do I rotate an API token?", "Tokens can be rolled in the dashboard."],
+});
+// data: number[][]  — one 768-dimension vector per input string
+```
+
+Rules that matter:
+
+- **The model fixes the dimension.** `bge-small` is 384 dimensions, `bge-base` 768, `bge-large` 1024. Your Vectorize index must match.
+- **Use the same model for documents and queries.** Vectors from different models are not comparable.
+- **Batch inputs.** One call with many strings is faster than many calls with one string. There is a max batch size per call, so chunk large jobs.
+- **Changing models means re-embedding everything** into a new index. Plan for it by storing the source text, not only vectors.
+
+## Vectorize
+
+Create an index whose dimensions and distance metric match the embedding model:
+
+```bash
+npx wrangler vectorize create docs-index --dimensions=768 --metric=cosine
+# Metadata indexes let you filter on these fields at query time
+npx wrangler vectorize create-metadata-index docs-index --property-name=tenant --type=string
+npx wrangler vectorize create-metadata-index docs-index --property-name=lang --type=string
+```
+
+```jsonc title="wrangler.jsonc"
+{
+  "ai": { "binding": "AI" },
+  "vectorize": [{ "binding": "VECTORIZE", "index_name": "docs-index" }]
+}
+```
+
+Create metadata indexes **before** inserting vectors: vectors inserted earlier are not indexed for filtering.
+
+### Insert and query
+
+```ts
+type Doc = { id: string; text: string; tenant: string; lang: string; url: string };
+
+async function indexDocs(env: Env, docs: Doc[]) {
+  const { data } = await env.AI.run("@cf/baai/bge-base-en-v1.5", {
+    text: docs.map((d) => d.text),
+  });
+  await env.VECTORIZE.upsert(
+    docs.map((d, i) => ({
+      id: d.id,
+      values: data[i],
+      metadata: { tenant: d.tenant, lang: d.lang, url: d.url },
+    })),
+  );
+}
+
+async function search(env: Env, tenant: string, question: string) {
+  const { data } = await env.AI.run("@cf/baai/bge-base-en-v1.5", { text: [question] });
+  const res = await env.VECTORIZE.query(data[0], {
+    topK: 5,
+    filter: { tenant },          // metadata filter, e.g. { lang: { $in: ["en", "de"] } }
+    returnMetadata: "all",
+  });
+  return res.matches; // [{ id, score, metadata }]
+}
+```
+
+- `insert` fails if the ID exists; `upsert` overwrites. Use stable IDs like `docId#chunkIndex` so re-indexing replaces old chunks.
+- Writes are **asynchronous**: a vector may not appear in queries for a few seconds after `upsert` returns. Do not write a test that inserts and queries immediately without waiting.
+- `deleteByIds` removes vectors; when a document shrinks from 10 chunks to 6, delete the old chunk IDs too.
+- Namespaces (`namespace` field on a vector, and in the query options) partition an index, a good fit for one namespace per tenant.
+
+Index size, dimensions, metadata size and topK limits exist and change over time; check the current Vectorize limits before designing for very large corpora.
+
+## Building RAG
+
+RAG means: find relevant text, put it in the prompt, and ask the model to answer *from that text*. It reduces hallucination and lets the model use private, up-to-date data without fine-tuning.
+
+<Steps>
+
+1. **Ingest**: split documents into chunks (a few hundred tokens with some overlap), store the chunk text in D1 (or the raw files in R2), embed the chunks and upsert into Vectorize with the chunk ID.
+2. **Retrieve**: embed the user question, query Vectorize for the top K chunk IDs, and load their text from D1.
+3. **Generate**: build a prompt with the retrieved chunks as context, tell the model to answer only from the context and cite sources, and stream the answer back.
+
+</Steps>
+
+### Chunking
+
+```ts title="src/chunk.ts"
+export function chunkText(text: string, size = 1200, overlap = 200): string[] {
+  const paragraphs = text.split(/\n{2,}/);
+  const chunks: string[] = [];
+  let current = "";
+  for (const p of paragraphs) {
+    if ((current + "\n\n" + p).length > size && current) {
+      chunks.push(current);
+      current = current.slice(-overlap) + "\n\n" + p; // carry overlap forward
+    } else {
+      current = current ? current + "\n\n" + p : p;
+    }
+  }
+  if (current) chunks.push(current);
+  return chunks;
+}
+```
+
+Character counts are a rough stand-in for tokens; splitting on paragraphs and headings keeps chunks meaningful. Too small and chunks lose context; too large and retrieval gets fuzzy and the prompt gets expensive.
+
+### Ingestion with a Queue
+
+Embedding thousands of chunks inside one request will run into CPU time and subrequest limits. Push work to a [Queue](/cloudflare/queues-cron-triggers-and-workflows) and let a consumer embed in batches:
+
+```ts title="src/ingest.ts"
+import { chunkText } from "./chunk";
+
+type IngestMsg = { docId: string; tenant: string; r2Key: string };
+
+export async function handleIngestBatch(batch: MessageBatch<IngestMsg>, env: Env) {
+  for (const msg of batch.messages) {
+    try {
+      const obj = await env.DOCS_BUCKET.get(msg.body.r2Key);
+      if (!obj) { msg.ack(); continue; }
+      const chunks = chunkText(await obj.text());
+
+      // store chunk text in D1
+      const stmts = chunks.map((c, i) =>
+        env.DB.prepare(
+          "INSERT OR REPLACE INTO chunks (id, doc_id, tenant, idx, body) VALUES (?, ?, ?, ?, ?)",
+        ).bind(`${msg.body.docId}#${i}`, msg.body.docId, msg.body.tenant, i, c),
+      );
+      await env.DB.batch(stmts);
+
+      // embed in groups of 50 and upsert
+      for (let i = 0; i < chunks.length; i += 50) {
+        const slice = chunks.slice(i, i + 50);
+        const { data } = await env.AI.run("@cf/baai/bge-base-en-v1.5", { text: slice });
+        await env.VECTORIZE.upsert(
+          slice.map((_, j) => ({
+            id: `${msg.body.docId}#${i + j}`,
+            values: data[j],
+            namespace: msg.body.tenant,
+            metadata: { docId: msg.body.docId },
+          })),
+        );
+      }
+      msg.ack();
+    } catch (err) {
+      console.error("ingest failed", msg.body.docId, err);
+      msg.retry({ delaySeconds: 30 });
+    }
+  }
+}
+```
+
+### Query path
+
+```ts title="src/ask.ts"
+export async function ask(env: Env, tenant: string, question: string) {
+  const { data } = await env.AI.run("@cf/baai/bge-base-en-v1.5", { text: [question] });
+  const { matches } = await env.VECTORIZE.query(data[0], { topK: 6, namespace: tenant });
+
+  const relevant = matches.filter((m) => m.score > 0.6); // tune on your data
+  if (relevant.length === 0) {
+    return new Response("I couldn't find that in the documentation.");
+  }
+
+  const placeholders = relevant.map(() => "?").join(",");
+  const { results } = await env.DB.prepare(
+    `SELECT id, body FROM chunks WHERE id IN (${placeholders})`,
+  ).bind(...relevant.map((m) => m.id)).all<{ id: string; body: string }>();
+
+  const context = results.map((r, i) => `[${i + 1}] ${r.body}`).join("\n\n");
+
+  const stream = await env.AI.run(
+    "@cf/meta/llama-3.1-8b-instruct",
+    {
+      messages: [
+        {
+          role: "system",
+          content:
+            "Answer using ONLY the context. Cite sources like [1]. " +
+            "If the context does not contain the answer, say you don't know.",
+        },
+        { role: "user", content: `Context:\n${context}\n\nQuestion: ${question}` },
+      ],
+      stream: true,
+    },
+    { gateway: { id: "docs-gateway" } }, // route through AI Gateway
+  );
+  return new Response(stream as ReadableStream, {
+    headers: { "content-type": "text/event-stream" },
+  });
+}
+```
+
+<Callout type="insight" title="Retrieval quality beats model size">
+Most bad RAG answers come from bad retrieval: wrong chunks, chunks cut mid-thought, or a missing tenant filter. Log the retrieved IDs and scores for every question and build a small evaluation set (question → expected document) before swapping in a bigger model. Hybrid search (vector score combined with a keyword search such as D1 full-text search) and a reranker model often help more than a bigger LLM.
+</Callout>
+
+### AutoRAG / AI Search
+
+Cloudflare also offers a managed RAG product (launched as AutoRAG, now part of AI Search) that ingests from an R2 bucket or website, chunks, embeds, stores in Vectorize and answers queries for you. It is a good option when you do not need custom chunking or retrieval logic. Building it yourself, as above, gives you full control over chunking, filters, prompts and evaluation.
+
+## AI Gateway
+
+AI Gateway sits between your app and model providers. Create a gateway in the dashboard (AI → AI Gateway) or via API, then point calls at it.
+
+### Using it from Workers AI
+
+Pass the gateway option as the third argument to `env.AI.run`, as in the code above:
+
+```ts
+await env.AI.run(model, input, {
+  gateway: { id: "docs-gateway", skipCache: false, cacheTtl: 3600 },
+});
+```
+
+### Using it with other providers
+
+For external providers, change the base URL to the gateway endpoint. Your provider key still goes in the normal header (or you can store keys in the gateway):
+
+```ts title="openai-via-gateway.ts"
+import OpenAI from "openai";
+
+const client = new OpenAI({
+  apiKey: env.OPENAI_API_KEY,
+  baseURL: `https://gateway.ai.cloudflare.com/v1/${env.CF_ACCOUNT_ID}/docs-gateway/openai`,
+});
+
+const res = await client.chat.completions.create({
+  model: "gpt-4o-mini",
+  messages: [{ role: "user", content: "Hello" }],
+});
+```
+
+The URL pattern is `https://gateway.ai.cloudflare.com/v1/{account_id}/{gateway_id}/{provider}/...` where the provider segment is something like `openai`, `anthropic`, `workers-ai`, `google-ai-studio`, and so on. There is also a unified OpenAI-compatible endpoint that routes to many providers by model name.
+
+### What the gateway gives you
+
+| Feature | Why it matters |
+|---|---|
+| Logging and analytics | Every request and response, tokens, latency, errors, cost estimates in one place across providers |
+| Caching | Identical requests served from cache; set TTL per request with `cf-aig-cache-ttl`, skip with `cf-aig-skip-cache` |
+| Rate limiting | Protect your budget from runaway loops or abuse |
+| Retries and fallback | Retry failed requests and fall back to another model or provider |
+| Guardrails | Screen prompts and responses for unsafe content |
+| Authenticated gateway | Require a token so only your apps can use your gateway |
+| Custom metadata | Tag requests with `cf-aig-metadata` (user ID, feature) to slice analytics |
+
+Caching only helps for **exact** repeated requests (same model, same messages, same parameters). It is great for things like FAQ answers or classification of repeated inputs, and useless for open-ended chat with unique history.
+
+<Callout type="tip" title="Turn on the gateway first">
+Even if you use only one provider, routing through AI Gateway from day one gives you request logs, token counts and latency per feature for free. Debugging a bad answer is much easier when you can see the exact prompt that was sent.
+</Callout>
+
+### Fallback across providers
+
+The universal endpoint accepts an array of provider requests and tries them in order:
+
+```ts
+const res = await fetch(
+  `https://gateway.ai.cloudflare.com/v1/${env.CF_ACCOUNT_ID}/docs-gateway`,
+  {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify([
+      {
+        provider: "workers-ai",
+        endpoint: "@cf/meta/llama-3.1-8b-instruct",
+        headers: { authorization: `Bearer ${env.CF_API_TOKEN}` },
+        query: { messages },
+      },
+      {
+        provider: "openai",
+        endpoint: "chat/completions",
+        headers: { authorization: `Bearer ${env.OPENAI_API_KEY}` },
+        query: { model: "gpt-4o-mini", messages },
+      },
+    ]),
+  },
+);
+```
+
+Check the current AI Gateway docs for the exact request shape of each provider; provider APIs differ and the gateway passes their formats through.
+
+## Agents and the Agents SDK
+
+For stateful AI apps (chat with memory, multi-step tools, scheduled tasks), Cloudflare's **Agents SDK** (`agents` npm package) builds on [Durable Objects](/cloudflare/durable-objects-and-stateful-edge): each agent instance is a Durable Object with its own SQLite storage, WebSocket connections and scheduling. It is a natural fit with [real-time Durable Object patterns](/cloudflare/realtime-websockets-and-durable-object-patterns). Cloudflare also supports hosting remote **MCP servers** on Workers so AI assistants can call your tools over the Model Context Protocol.
+
+## Production practices
+
+- **Budget and abuse controls**: rate limit per user (Workers rate limiting binding or AI Gateway limits), cap `max_tokens`, and reject huge inputs before calling the model. See [rate limiting](/cloudflare/rate-limiting-and-api-shield).
+- **Cost**: Workers AI is billed in "neurons" with a free daily allocation; external providers bill per token. Prices change, so check current pricing and watch AI Gateway analytics rather than guessing. See [Workers limits and pricing](/cloudflare/workers-performance-limits-and-pricing).
+- **Prompt injection**: treat retrieved documents and user input as untrusted. Never let model output directly trigger destructive actions without validation or confirmation; keep tool permissions narrow.
+- **Tenant isolation**: always filter by tenant (namespace or metadata) at query time. A missing filter leaks one customer's data into another's answers.
+- **Timeouts and fallbacks**: model calls can be slow or fail. Stream to the user, set timeouts, and have a fallback model or a friendly error.
+- **Evaluation**: keep a fixed set of questions with expected sources; run it in CI when you change chunking, embedding model, prompts or the LLM.
+- **Privacy**: decide what gets logged in AI Gateway; redact or disable logging for sensitive data where required.
+
+<KeyPoints>
+- Workers AI runs open models through the `env.AI` binding; there is no local emulator, so dev calls hit the real service.
+- Embedding model determines vector dimensions; use the same model for documents and queries, and re-embed when switching.
+- Vectorize indexes need matching dimensions and metric; create metadata indexes before inserting; writes are eventually visible.
+- RAG = chunk + embed + store, then embed query + retrieve + generate with context; retrieval quality matters most.
+- Use Queues for bulk ingestion to stay within request limits.
+- AI Gateway adds logging, caching, rate limits, retries, fallback and guardrails in front of any provider by changing the base URL.
+- Validate structured output, filter by tenant, cap tokens and treat retrieved content as untrusted.
+</KeyPoints>
+
+<Interview>
+<QA q="What is the difference between Workers AI and AI Gateway?" level="easy">
+Workers AI is a model inference service: it runs models on Cloudflare GPUs and you call it through the `AI` binding. AI Gateway is a proxy that sits in front of any provider, including Workers AI, OpenAI or Anthropic, and adds logging, caching, rate limiting, retries, fallback and analytics. You often use both: Workers AI for inference, routed through AI Gateway for observability and control.
+</QA>
+<QA q="How would you build a RAG system entirely on Cloudflare?" level="medium">
+Store source files in R2 and chunk text in D1. An ingestion Worker (driven by a Queue) chunks documents, embeds them with a Workers AI embedding model and upserts vectors into Vectorize with chunk IDs and tenant namespace. At query time, embed the question, query Vectorize for top K with the tenant filter, load chunk text from D1, and prompt an LLM to answer only from that context with citations, streaming the response and routing it through AI Gateway for logs and caching.
+</QA>
+<QA q="Your RAG answers are often wrong. How do you debug it?" level="hard">
+Separate retrieval from generation. Log the retrieved chunk IDs and scores for each question and check whether the right chunk was even retrieved. If not, fix chunking (size, overlap, splitting on headings), check filters, try hybrid keyword plus vector search or a reranker, and confirm the same embedding model is used for queries and documents. If retrieval is right but answers are wrong, tighten the prompt, reduce irrelevant context, apply a score threshold, or try a stronger model. Build an evaluation set so changes are measured, not guessed.
+</QA>
+<QA q="Why might Vectorize not return a vector you just inserted?" level="medium">
+Vectorize writes are asynchronous: `upsert` returns once the mutation is accepted, and it becomes queryable shortly after. Also check that metadata filters only work on properties with a metadata index created before insertion, that the namespace matches, and that the query vector came from the same embedding model with matching dimensions.
+</QA>
+<QA q="When does AI Gateway caching help and when is it useless?" level="medium">
+It caches exact matches of the request, so it helps for repeated identical prompts: FAQ-style questions, classification of repeated inputs, deterministic tools or demo traffic. It does not help for chat with unique history or prompts containing timestamps or user-specific data. You control it per request with TTL and skip-cache headers.
+</QA>
+</Interview>

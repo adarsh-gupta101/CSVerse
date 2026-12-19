@@ -1,0 +1,391 @@
+---
+title: "Real-Time WebSockets and Durable Object Patterns"
+description: "Building real-time apps on Cloudflare: WebSockets in Workers, why Durable Objects are the coordination point, the WebSocket Hibernation API, attachments and tags, broadcasting, alarms, SQLite-backed storage, sharding patterns (per-room, per-user, fan-out), rate limiting, presence, reconnection, and the pitfalls of single-threaded objects."
+difficulty: advanced
+tags: [cloudflare, durable objects, websockets, realtime, hibernation, alarms]
+---
+
+A plain [Worker](/cloudflare/cloudflare-workers-fundamentals) is stateless: each request may land on a different machine in a different city. That is perfect for HTTP APIs but hard for real-time features like chat, multiplayer cursors, live dashboards or collaborative editing, where many clients must see the **same** state in order.
+
+[Durable Objects](/cloudflare/durable-objects-and-stateful-edge) solve this. Each object has a unique ID, runs in exactly one place at a time, processes events one at a time, and has its own durable storage. Route every client in a chat room to the same object and you get a natural coordination point: it holds the WebSocket connections, keeps state, and broadcasts updates.
+
+This lesson covers the patterns that matter in production.
+
+<BoxDiagram width={900} height={260} nodes={[
+  {id:"c1",label:"Client A",x:90,y:60,w:120,tone:"slate"},
+  {id:"c2",label:"Client B",x:90,y:130,w:120,tone:"slate"},
+  {id:"c3",label:"Client C",x:90,y:200,w:120,tone:"slate"},
+  {id:"w",label:"Worker",sub:"auth, routing",x:330,y:130,w:150,tone:"amber"},
+  {id:"do",label:"ChatRoom DO",sub:"idFromName(room)",x:580,y:130,w:180,tone:"violet"},
+  {id:"s",label:"SQLite storage",sub:"messages, state",x:800,y:130,w:150,tone:"green",shape:"db"}
+]} edges={[
+  {from:"c1",to:"w",label:"wss"},
+  {from:"c2",to:"w"},
+  {from:"c3",to:"w"},
+  {from:"w",to:"do",label:"stub.fetch(upgrade)"},
+  {from:"do",to:"s"}
+]} />
+
+## WebSockets in a Worker
+
+A Worker accepts a WebSocket by creating a `WebSocketPair`, keeping one end and returning the other in a `101` response:
+
+```ts title="src/echo.ts"
+export default {
+  async fetch(request): Promise<Response> {
+    if (request.headers.get("Upgrade") !== "websocket") {
+      return new Response("Expected WebSocket", { status: 426 });
+    }
+    const pair = new WebSocketPair();
+    const [client, server] = Object.values(pair);
+    server.accept();
+    server.addEventListener("message", (e) => server.send(`echo: ${e.data}`));
+    return new Response(null, { status: 101, webSocket: client });
+  },
+};
+```
+
+This works, but every connection lives on whatever machine received it. Two users in the same room are probably connected to different Workers in different cities with no shared memory. You need one place that sees all connections: a Durable Object.
+
+## A chat room with the Hibernation API
+
+Durable Objects support two WebSocket styles:
+
+- **Standard** (`server.accept()` plus event listeners): the object stays in memory as long as any socket is open, and you pay duration charges the whole time.
+- **Hibernatable** (`this.ctx.acceptWebSocket(server)`): Cloudflare keeps the connections open at the edge while the object is evicted from memory when idle. When a message arrives, the object is woken up and its `webSocketMessage` handler is called. You pay far less for idle connections.
+
+Use the Hibernation API for almost everything.
+
+```jsonc title="wrangler.jsonc"
+{
+  "name": "chat",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "durable_objects": {
+    "bindings": [{ "name": "CHAT_ROOM", "class_name": "ChatRoom" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["ChatRoom"] }]
+}
+```
+
+```ts title="src/index.ts"
+import { DurableObject } from "cloudflare:workers";
+
+type Session = { userId: string; name: string; joinedAt: number };
+
+export class ChatRoom extends DurableObject<Env> {
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    // Runs on every wake-up, including after hibernation: keep it cheap.
+    ctx.blockConcurrencyWhile(async () => {
+      this.ctx.storage.sql.exec(`
+        CREATE TABLE IF NOT EXISTS messages (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          user_id TEXT NOT NULL,
+          name TEXT NOT NULL,
+          body TEXT NOT NULL,
+          ts INTEGER NOT NULL
+        )`);
+    });
+    // Auto-respond to pings without waking the object.
+    ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
+  }
+
+  async fetch(request: Request): Promise<Response> {
+    const userId = request.headers.get("x-user-id")!;
+    const name = request.headers.get("x-user-name") ?? "anon";
+
+    const pair = new WebSocketPair();
+    const [client, server] = Object.values(pair);
+
+    // Tags let you find sockets later; the attachment survives hibernation.
+    this.ctx.acceptWebSocket(server, [`user:${userId}`]);
+    server.serializeAttachment({ userId, name, joinedAt: Date.now() } satisfies Session);
+
+    // Send recent history to the new client.
+    const history = this.ctx.storage.sql
+      .exec("SELECT name, body, ts FROM messages ORDER BY id DESC LIMIT 50")
+      .toArray()
+      .reverse();
+    server.send(JSON.stringify({ type: "history", messages: history }));
+
+    this.broadcast({ type: "join", name }, server);
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  async webSocketMessage(ws: WebSocket, raw: string | ArrayBuffer) {
+    const session = ws.deserializeAttachment() as Session;
+    let msg: { type: string; body?: string };
+    try {
+      msg = JSON.parse(typeof raw === "string" ? raw : new TextDecoder().decode(raw));
+    } catch {
+      ws.send(JSON.stringify({ type: "error", error: "invalid JSON" }));
+      return;
+    }
+
+    if (msg.type === "message" && msg.body) {
+      const body = msg.body.slice(0, 2000);
+      const ts = Date.now();
+      this.ctx.storage.sql.exec(
+        "INSERT INTO messages (user_id, name, body, ts) VALUES (?, ?, ?, ?)",
+        session.userId, session.name, body, ts,
+      );
+      this.broadcast({ type: "message", name: session.name, body, ts });
+    }
+  }
+
+  async webSocketClose(ws: WebSocket, code: number, reason: string, wasClean: boolean) {
+    const session = ws.deserializeAttachment() as Session;
+    this.broadcast({ type: "leave", name: session.name }, ws);
+  }
+
+  async webSocketError(ws: WebSocket, error: unknown) {
+    console.error("socket error", error);
+  }
+
+  private broadcast(payload: unknown, except?: WebSocket) {
+    const data = JSON.stringify(payload);
+    for (const ws of this.ctx.getWebSockets()) {
+      if (ws === except) continue;
+      try {
+        ws.send(data);
+      } catch {
+        // socket already closing; ignore
+      }
+    }
+  }
+}
+
+export default {
+  async fetch(request, env): Promise<Response> {
+    const url = new URL(request.url);
+    const match = url.pathname.match(/^\/rooms\/([\w-]{1,64})\/ws$/);
+    if (!match) return new Response("Not found", { status: 404 });
+    if (request.headers.get("Upgrade") !== "websocket") {
+      return new Response("Expected WebSocket", { status: 426 });
+    }
+
+    // Authenticate in the stateless Worker, before touching the DO.
+    const user = await authenticate(request, env);
+    if (!user) return new Response("Unauthorized", { status: 401 });
+
+    const stub = env.CHAT_ROOM.getByName(match[1]);
+    const headers = new Headers(request.headers);
+    headers.set("x-user-id", user.id);
+    headers.set("x-user-name", user.name);
+    return stub.fetch(new Request(request, { headers }));
+  },
+} satisfies ExportedHandler<Env>;
+
+async function authenticate(request: Request, env: Env) {
+  // e.g. verify a short-lived JWT from ?token= (browsers can't set headers on WebSocket)
+  const token = new URL(request.url).searchParams.get("token");
+  if (!token) return null;
+  return { id: "u_123", name: "Ada" }; // replace with real verification
+}
+```
+
+Key points in this code:
+
+- **In-memory state is lost on hibernation.** Anything you need per connection goes into `serializeAttachment` (small, structured-cloneable) or into storage. Do not keep a `Map` of sessions in a class field and expect it to survive.
+- **The constructor runs on every wake-up.** Keep it to cheap setup like `CREATE TABLE IF NOT EXISTS`.
+- `this.ctx.getWebSockets(tag?)` returns all accepted sockets (optionally filtered by tag), even after waking from hibernation.
+- **Auto-response** handles heartbeat pings at the edge without waking the object.
+- `getByName(name)` is shorthand for `get(idFromName(name))`. The same name always maps to the same object.
+
+<Callout type="warning" title="Do not add a setInterval">
+Timers like `setInterval` keep the object awake and stop hibernation. Use **alarms** for scheduled work, and auto-responses for heartbeats.
+</Callout>
+
+### Client side
+
+```ts title="client.ts"
+function connect(room: string, token: string, onMsg: (m: any) => void) {
+  let retry = 0;
+  let ws: WebSocket;
+
+  const open = () => {
+    ws = new WebSocket(`wss://chat.example.com/rooms/${room}/ws?token=${token}`);
+    ws.onopen = () => { retry = 0; };
+    ws.onmessage = (e) => { if (e.data !== "pong") onMsg(JSON.parse(e.data)); };
+    ws.onclose = () => {
+      const delay = Math.min(30_000, 500 * 2 ** retry++) * (0.5 + Math.random());
+      setTimeout(open, delay); // exponential backoff with jitter
+    };
+  };
+  open();
+  setInterval(() => ws?.readyState === WebSocket.OPEN && ws.send("ping"), 30_000);
+  return { send: (body: string) => ws.send(JSON.stringify({ type: "message", body })) };
+}
+```
+
+Connections drop: deploys restart objects, networks change, phones sleep. Every real-time client needs **reconnect with backoff and jitter**, and the server should send enough state on connect (history, a snapshot, or "everything since sequence N") so a reconnecting client catches up.
+
+## Alarms
+
+An alarm wakes the object at a future time and calls `alarm()`. Each object has at most one alarm scheduled; set it again to change it. Alarms are retried automatically if the handler throws.
+
+```ts
+export class Auction extends DurableObject<Env> {
+  async start(endsAt: number) {
+    await this.ctx.storage.put("endsAt", endsAt);
+    await this.ctx.storage.setAlarm(endsAt);
+  }
+
+  async alarm() {
+    const winner = await this.ctx.storage.get<string>("highestBidder");
+    await this.ctx.storage.put("closed", true);
+    for (const ws of this.ctx.getWebSockets()) {
+      ws.send(JSON.stringify({ type: "closed", winner }));
+    }
+    // Hand off side effects (emails, payments) to a Queue.
+    await this.env.EVENTS.send({ type: "auction.closed", id: this.ctx.id.toString(), winner });
+  }
+}
+```
+
+Uses: room cleanup after everyone leaves, batching writes (flush every few seconds), timeouts (a game turn expires), TTL expiry for data in the object, and periodic sync to an external database.
+
+## RPC between Worker and object
+
+Besides `fetch`, Durable Objects expose public methods as **RPC**: call them directly on the stub.
+
+```ts
+export class Counter extends DurableObject<Env> {
+  async increment(by = 1): Promise<number> {
+    const value = ((await this.ctx.storage.get<number>("v")) ?? 0) + by;
+    await this.ctx.storage.put("v", value);
+    return value;
+  }
+}
+
+// in the Worker
+const n = await env.COUNTER.getByName("page:/home").increment();
+```
+
+RPC is cleaner than building URLs and parsing JSON. Use `fetch` only where you need a real HTTP request, such as WebSocket upgrades.
+
+## Input and output gates: why this is safe
+
+A Durable Object processes events on a single thread. While it awaits storage, the runtime uses **input gates** to stop other events from interleaving in ways that break consistency, and **output gates** to hold outgoing messages until pending writes are durable. So the counter above is correct without locks: two concurrent `increment` calls cannot both read the same value.
+
+The exception is `fetch()` to external services: while awaiting an outside call, other events *can* run. If you read state, call an API, then write, another request may have changed state in between. Re-read after the await, or use `blockConcurrencyWhile` for short critical sections.
+
+## Sharding patterns
+
+One object is single-threaded, so it has a throughput ceiling. Design so no single object gets too hot.
+
+| Pattern | Object per | Example |
+|---|---|---|
+| Per entity | room, document, game, cart | `idFromName("room:general")` |
+| Per user | user or session | rate limiter, notifications inbox |
+| Sharded counter | N shards of one logical thing | `likes:post42:shard7`, sum shards on read |
+| Fan-out tree | hub object plus child broadcasters | a live event with huge audiences |
+| Coordinator | one object assigns work | leader election, lock service |
+
+### Fan-out for large audiences
+
+A room with tens of thousands of viewers is too much for one object to broadcast to. Split it:
+
+```ts
+// Viewers connect to one of N shard objects; the hub pushes each update to all shards.
+const shard = hash(userId) % 32;
+const stub = env.LIVE.getByName(`event:${eventId}:shard:${shard}`);
+
+// Hub object, on new update:
+await Promise.all(
+  Array.from({ length: 32 }, (_, i) =>
+    this.env.LIVE.getByName(`event:${eventId}:shard:${i}`).publish(update),
+  ),
+);
+```
+
+Each shard broadcasts to its own subset. Publishers write to the hub, which fans out.
+
+### Location hints and jurisdictions
+
+An object is created near the first request that touches it. You can give a `locationHint` (for example `"weur"` or `"enam"`) when getting the stub, and for data residency you can create namespaces restricted to a jurisdiction such as the EU:
+
+```ts
+const id = env.CHAT_ROOM.jurisdiction("eu").idFromName("room:berlin");
+const stub = env.CHAT_ROOM.get(id, { locationHint: "weur" });
+```
+
+## Presence, typing indicators and cursors
+
+- **Presence**: the set of sockets *is* the presence list. On join and leave, broadcast; on connect, send the current list built from `getWebSockets()` attachments.
+- **Typing indicators and cursors**: high-frequency, low-value. Do not store them; broadcast only, and throttle on the client (for example, at most 10 to 20 updates per second). Coalesce on the server if needed.
+- **Ordering**: one object gives you a single ordering of events. Stamp each message with a sequence number so clients can detect gaps and request a resync.
+
+## Rate limiting and abuse
+
+A single client spamming messages can exhaust the object's CPU and everyone else's experience. Track per-socket rates in the attachment or memory and close abusive sockets:
+
+```ts
+const now = Date.now();
+const s = ws.deserializeAttachment() as Session & { tokens?: number; last?: number };
+const tokens = Math.min(10, (s.tokens ?? 10) + ((now - (s.last ?? now)) / 1000) * 5);
+if (tokens < 1) {
+  ws.close(1008, "rate limited");
+  return;
+}
+ws.serializeAttachment({ ...s, tokens: tokens - 1, last: now });
+```
+
+Also limit message size, connections per user and connections per room. See [rate limiting and API Shield](/cloudflare/rate-limiting-and-api-shield) for edge-level controls.
+
+## Persisting beyond the object
+
+Durable Object storage is the source of truth for the object, but you often want data elsewhere: analytics, search, or a central database. Options:
+
+- Send events to a [Queue](/cloudflare/queues-cron-triggers-and-workflows) and write them to D1, R2 or an external database in a consumer.
+- Batch with an alarm and flush to [D1](/cloudflare/d1-serverless-sqlite) every few seconds.
+- Use [Hyperdrive](/cloudflare/hyperdrive-and-connecting-to-databases) for writes to Postgres.
+
+Keep the hot path inside the object fast; push slow side effects out.
+
+## Alternatives
+
+- **Server-Sent Events** from a Worker or Durable Object are simpler when only the server pushes (live dashboards, notifications).
+- **Cloudflare Realtime** (formerly Calls) provides WebRTC SFU and TURN for audio and video; Durable Objects can do signalling.
+- **PartyKit**, now part of Cloudflare, offers a higher-level framework for real-time rooms on Durable Objects.
+- The **Agents SDK** gives you a Durable Object with built-in WebSocket state sync for AI agents, covered in [Workers AI](/cloudflare/workers-ai-vectorize-and-ai-gateway).
+
+For a broader view of real-time protocols see [real-time APIs](/architecture/realtime-apis-websockets-sse-and-webhooks).
+
+## Pitfalls checklist
+
+- Keeping session data in class fields with hibernation: lost on eviction. Use attachments or storage.
+- Using `setInterval` or long-running promises: prevents hibernation and costs money.
+- Doing auth inside the object: fine, but cheaper to reject bad requests in the stateless Worker first.
+- One global object for everything ("the lobby"): becomes a bottleneck. Shard.
+- Not handling deploys: a new version restarts objects and disconnects sockets. Clients must reconnect and resync.
+- Forgetting migrations: renaming or deleting a class needs a `renamed_classes` or `deleted_classes` migration, or deploys fail.
+- Big attachments: they are size-limited; store large state in storage and keep only IDs in the attachment.
+
+<KeyPoints>
+- Workers are stateless; route all clients of one room to the same Durable Object to coordinate them.
+- Use the Hibernation API (`ctx.acceptWebSocket`, `webSocketMessage`, `webSocketClose`) so idle connections don't keep objects in memory.
+- Per-connection state goes in `serializeAttachment` or storage; the constructor reruns on each wake.
+- Alarms replace timers; auto-responses handle heartbeats without waking the object.
+- Input and output gates make storage operations safe without locks, but external fetches can interleave.
+- Shard hot objects (sharded counters, fan-out trees); authenticate in the Worker; clients reconnect with backoff and resync.
+</KeyPoints>
+
+<Interview>
+<QA q="Why can't you build a chat room with plain Workers?" level="easy">
+Workers are stateless and each connection may be handled by a different instance in a different location, with no shared memory. Clients in the same room would not see each other's messages without an external coordination point. A Durable Object gives one addressable, single-threaded instance that all clients of that room connect to, so it can hold the sockets and broadcast.
+</QA>
+<QA q="What does the WebSocket Hibernation API do and what does it change in your code?" level="medium">
+It lets Cloudflare keep client WebSocket connections open while evicting the idle Durable Object from memory, waking it only when a message or close event arrives. You accept sockets with `ctx.acceptWebSocket` and implement `webSocketMessage`, `webSocketClose` and `webSocketError` handlers instead of event listeners. Because memory is lost when hibernated, per-connection data must live in `serializeAttachment` or storage, and you find sockets with `ctx.getWebSockets()`.
+</QA>
+<QA q="How do Durable Objects avoid race conditions without locks?" level="hard">
+Each object runs single-threaded, and the runtime uses input gates so that while the object awaits its own storage operations no other event is delivered, and output gates so responses and messages aren't released until writes are confirmed durable. That makes read-modify-write on storage atomic. External `fetch` calls do not hold the input gate, so state can change across them; re-read state afterwards or use `blockConcurrencyWhile` for a critical section.
+</QA>
+<QA q="How would you scale a live event with 100,000 viewers?" level="hard">
+Don't put all sockets in one object. Shard viewers across N broadcaster objects by hashing user ID, and have a hub object that receives publishes and fans out to each shard via RPC, and each shard broadcasts to its own sockets. Use hibernation for idle viewers, keep messages small, throttle high-frequency updates, and make clients reconnect with jitter so a deploy doesn't create a thundering herd.
+</QA>
+<QA q="What are alarms used for?" level="medium">
+An alarm schedules the object to wake at a specific time and run `alarm()`, with automatic retries on failure. They're used for timeouts, cleanup of idle rooms, periodic flushes to a database, expiring data, and scheduled game or auction events, replacing timers that would prevent hibernation.
+</QA>
+</Interview>

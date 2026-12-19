@@ -1,0 +1,595 @@
+---
+title: "Project: Build a Full-Stack App on Workers"
+description: "A hands-on build of a production-shaped bookmarking app entirely on Cloudflare: Hono API on Workers with static assets, D1 schema and migrations, session auth with KV, file uploads to R2, background link previews with Queues, rate limiting, a Durable Object live feed, tests with Vitest in workerd, environments, CI deploy and observability."
+difficulty: advanced
+tags: [cloudflare, workers, project, hono, d1, r2, kv, queues, durable objects]
+---
+
+This project ties the track together. You'll build **Linkshelf**, a bookmarking app where users save links, attach files, see automatic link previews, and watch a live feed of new links in their team. It uses:
+
+| Need | Product | Lesson |
+|---|---|---|
+| API and frontend hosting | Workers + static assets | [Workers fundamentals](/cloudflare/cloudflare-workers-fundamentals) |
+| Relational data | D1 | [D1](/cloudflare/d1-serverless-sqlite) |
+| Sessions | KV | [Workers KV](/cloudflare/workers-kv) |
+| File uploads | R2 | [R2](/cloudflare/r2-object-storage) |
+| Background jobs | Queues | [Queues and Workflows](/cloudflare/queues-cron-triggers-and-workflows) |
+| Live updates | Durable Objects | [Real-time patterns](/cloudflare/realtime-websockets-and-durable-object-patterns) |
+| Abuse protection | Rate limiting binding | [Rate limiting](/cloudflare/rate-limiting-and-api-shield) |
+| Deploys | Wrangler + GitHub Actions | [Terraform and CI/CD](/cloudflare/cloudflare-with-terraform-and-ci-cd) |
+
+<BoxDiagram width={900} height={300} nodes={[
+  {id:"b",label:"Browser",sub:"SPA + WebSocket",x:90,y:150,w:140,tone:"slate"},
+  {id:"w",label:"Worker (Hono)",sub:"API + assets",x:320,y:150,w:170,tone:"amber"},
+  {id:"d1",label:"D1",sub:"users, links",x:560,y:50,w:120,tone:"green",shape:"db"},
+  {id:"kv",label:"KV",sub:"sessions",x:560,y:130,w:120,tone:"cyan",shape:"db"},
+  {id:"r2",label:"R2",sub:"attachments",x:560,y:210,w:120,tone:"blue",shape:"db"},
+  {id:"q",label:"Queue",sub:"previews",x:760,y:90,w:120,tone:"violet"},
+  {id:"do",label:"TeamFeed DO",sub:"live feed",x:760,y:230,w:140,tone:"rose"}
+]} edges={[
+  {from:"b",to:"w",label:"HTTPS / WSS"},
+  {from:"w",to:"d1"},
+  {from:"w",to:"kv"},
+  {from:"w",to:"r2"},
+  {from:"w",to:"q",label:"send"},
+  {from:"w",to:"do",label:"RPC"},
+  {from:"q",to:"d1",label:"consumer",dashed:true}
+]} />
+
+## 1. Scaffold
+
+```bash
+npm create cloudflare@latest linkshelf -- --type=hello-world --lang=ts
+cd linkshelf
+npm i hono zod
+npm i -D @cloudflare/vitest-pool-workers vitest
+
+npx wrangler d1 create linkshelf-db
+npx wrangler kv namespace create SESSIONS
+npx wrangler r2 bucket create linkshelf-files
+npx wrangler queues create link-previews
+npx wrangler queues create link-previews-dlq
+```
+
+Each `create` command prints an ID or name; put them in the config.
+
+```jsonc title="wrangler.jsonc"
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "linkshelf",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": { "enabled": true },
+
+  "assets": { "directory": "./public", "binding": "ASSETS", "not_found_handling": "single-page-application", "run_worker_first": ["/api/*"] },
+
+  "d1_databases": [{ "binding": "DB", "database_name": "linkshelf-db", "database_id": "<id>", "migrations_dir": "migrations" }],
+  "kv_namespaces": [{ "binding": "SESSIONS", "id": "<id>" }],
+  "r2_buckets": [{ "binding": "FILES", "bucket_name": "linkshelf-files" }],
+
+  "queues": {
+    "producers": [{ "binding": "PREVIEWS", "queue": "link-previews" }],
+    "consumers": [{ "queue": "link-previews", "max_batch_size": 10, "max_retries": 3, "dead_letter_queue": "link-previews-dlq" }]
+  },
+
+  "durable_objects": { "bindings": [{ "name": "TEAM_FEED", "class_name": "TeamFeed" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["TeamFeed"] }],
+
+  "ratelimits": [{ "name": "WRITE_LIMITER", "namespace_id": "1001", "simple": { "limit": 30, "period": 60 } }]
+}
+```
+
+Run `npx wrangler types` to generate the `Env` interface from this config. Re-run it whenever bindings change. `run_worker_first` sends `/api/*` to the Worker and lets everything else be served from static assets directly, which is faster and doesn't bill as a Worker invocation.
+
+## 2. Database schema
+
+```sql title="migrations/0001_init.sql"
+CREATE TABLE users (
+  id TEXT PRIMARY KEY,
+  email TEXT NOT NULL UNIQUE,
+  password_hash TEXT NOT NULL,
+  team_id TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE links (
+  id TEXT PRIMARY KEY,
+  team_id TEXT NOT NULL,
+  user_id TEXT NOT NULL REFERENCES users(id),
+  url TEXT NOT NULL,
+  title TEXT,
+  description TEXT,
+  image_url TEXT,
+  attachment_key TEXT,
+  status TEXT NOT NULL DEFAULT 'pending',  -- pending | ready | failed
+  created_at INTEGER NOT NULL
+);
+
+CREATE INDEX idx_links_team_created ON links (team_id, created_at DESC);
+```
+
+```bash
+npx wrangler d1 migrations apply linkshelf-db --local
+npx wrangler d1 migrations apply linkshelf-db --remote
+```
+
+The `(team_id, created_at DESC)` index matters: the main query lists a team's newest links. Without it, every page load scans the table and you pay for every row read.
+
+## 3. App skeleton with Hono
+
+```ts title="src/index.ts"
+import { Hono } from "hono";
+import { auth } from "./auth";
+import { links } from "./links";
+import { files } from "./files";
+import { handlePreviewBatch } from "./previews";
+export { TeamFeed } from "./feed";
+
+export type AppEnv = { Bindings: Env; Variables: { userId: string; teamId: string } };
+
+const app = new Hono<AppEnv>();
+
+app.onError((err, c) => {
+  console.error(JSON.stringify({ msg: "unhandled", error: err.message, ray: c.req.header("cf-ray") }));
+  return c.json({ error: "internal_error" }, 500);
+});
+
+app.route("/api/auth", auth);
+app.route("/api/links", links);
+app.route("/api/files", files);
+
+app.get("/api/health", (c) => c.json({ ok: true }));
+
+export default {
+  fetch: app.fetch,
+  queue: handlePreviewBatch,
+} satisfies ExportedHandler<Env, PreviewJob>;
+
+export type PreviewJob = { linkId: string; teamId: string; url: string };
+```
+
+## 4. Authentication with sessions in KV
+
+Passwords are hashed with PBKDF2 through Web Crypto (native, fast, no dependencies). Sessions are random IDs stored in KV with a TTL and sent as an `HttpOnly` cookie.
+
+```ts title="src/crypto.ts"
+const enc = new TextEncoder();
+const ITER = 100_000;
+
+export async function hashPassword(password: string): Promise<string> {
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const key = await crypto.subtle.importKey("raw", enc.encode(password), "PBKDF2", false, ["deriveBits"]);
+  const bits = await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt, iterations: ITER }, key, 256);
+  return `${btoa(String.fromCharCode(...salt))}.${btoa(String.fromCharCode(...new Uint8Array(bits)))}`;
+}
+
+export async function verifyPassword(password: string, stored: string): Promise<boolean> {
+  const [saltB64, hashB64] = stored.split(".");
+  const salt = Uint8Array.from(atob(saltB64), (ch) => ch.charCodeAt(0));
+  const key = await crypto.subtle.importKey("raw", enc.encode(password), "PBKDF2", false, ["deriveBits"]);
+  const bits = new Uint8Array(
+    await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt, iterations: ITER }, key, 256),
+  );
+  const expected = Uint8Array.from(atob(hashB64), (ch) => ch.charCodeAt(0));
+  if (bits.length !== expected.length) return false;
+  let diff = 0;
+  for (let i = 0; i < bits.length; i++) diff |= bits[i] ^ expected[i]; // constant-time compare
+  return diff === 0;
+}
+```
+
+```ts title="src/auth.ts"
+import { Hono } from "hono";
+import { getCookie, setCookie, deleteCookie } from "hono/cookie";
+import { createMiddleware } from "hono/factory";
+import { z } from "zod";
+import type { AppEnv } from "./index";
+import { hashPassword, verifyPassword } from "./crypto";
+
+const SESSION_TTL = 60 * 60 * 24 * 7;
+const Creds = z.object({ email: z.string().email(), password: z.string().min(10).max(200) });
+
+export const auth = new Hono<AppEnv>();
+
+auth.post("/signup", async (c) => {
+  const parsed = Creds.safeParse(await c.req.json().catch(() => null));
+  if (!parsed.success) return c.json({ error: "invalid_input" }, 400);
+  const { email, password } = parsed.data;
+
+  const id = crypto.randomUUID();
+  const teamId = crypto.randomUUID(); // simple: one team per signup
+  try {
+    await c.env.DB.prepare(
+      "INSERT INTO users (id, email, password_hash, team_id, created_at) VALUES (?, ?, ?, ?, ?)",
+    ).bind(id, email.toLowerCase(), await hashPassword(password), teamId, Date.now()).run();
+  } catch {
+    return c.json({ error: "email_taken" }, 409);
+  }
+  await startSession(c, id, teamId);
+  return c.json({ id }, 201);
+});
+
+auth.post("/login", async (c) => {
+  const parsed = Creds.safeParse(await c.req.json().catch(() => null));
+  if (!parsed.success) return c.json({ error: "invalid_input" }, 400);
+  const user = await c.env.DB.prepare("SELECT id, team_id, password_hash FROM users WHERE email = ?")
+    .bind(parsed.data.email.toLowerCase())
+    .first<{ id: string; team_id: string; password_hash: string }>();
+  if (!user || !(await verifyPassword(parsed.data.password, user.password_hash))) {
+    return c.json({ error: "invalid_credentials" }, 401);
+  }
+  await startSession(c, user.id, user.team_id);
+  return c.json({ id: user.id });
+});
+
+auth.post("/logout", async (c) => {
+  const sid = getCookie(c, "sid");
+  if (sid) await c.env.SESSIONS.delete(`s:${sid}`);
+  deleteCookie(c, "sid", { path: "/" });
+  return c.body(null, 204);
+});
+
+async function startSession(c: any, userId: string, teamId: string) {
+  const sid = crypto.randomUUID() + crypto.randomUUID();
+  await c.env.SESSIONS.put(`s:${sid}`, JSON.stringify({ userId, teamId }), { expirationTtl: SESSION_TTL });
+  setCookie(c, "sid", sid, { httpOnly: true, secure: true, sameSite: "Lax", path: "/", maxAge: SESSION_TTL });
+}
+
+export const requireUser = createMiddleware<AppEnv>(async (c, next) => {
+  const sid = getCookie(c, "sid");
+  const raw = sid ? await c.env.SESSIONS.get<{ userId: string; teamId: string }>(`s:${sid}`, "json") : null;
+  if (!raw) return c.json({ error: "unauthorized" }, 401);
+  c.set("userId", raw.userId);
+  c.set("teamId", raw.teamId);
+  await next();
+});
+```
+
+<Callout type="insight" title="Why KV works for sessions, with a caveat">
+Sessions are read on every request and written rarely, the access pattern KV is built for. But KV is eventually consistent across locations: a logout may take time to be visible everywhere, and a session created in one location might briefly be missing in another. For strict revocation, use a Durable Object or D1 for session state, or short-lived signed tokens plus a revocation list. Also apply a rate limit to login to slow down password guessing.
+</Callout>
+
+## 5. Links API with rate limiting and background previews
+
+```ts title="src/links.ts"
+import { Hono } from "hono";
+import { z } from "zod";
+import type { AppEnv } from "./index";
+import { requireUser } from "./auth";
+
+const NewLink = z.object({
+  url: z.string().url().refine((u) => /^https?:\/\//.test(u), "http(s) only"),
+  attachmentKey: z.string().max(200).optional(),
+});
+
+export const links = new Hono<AppEnv>();
+links.use("*", requireUser);
+
+links.get("/", async (c) => {
+  const before = Number(c.req.query("before") ?? Date.now() + 1);
+  const { results } = await c.env.DB.prepare(
+    `SELECT id, url, title, description, image_url, attachment_key, status, created_at
+     FROM links WHERE team_id = ? AND created_at < ?
+     ORDER BY created_at DESC LIMIT 30`,
+  ).bind(c.get("teamId"), before).all();
+  return c.json({ links: results });
+});
+
+links.post("/", async (c) => {
+  const { success } = await c.env.WRITE_LIMITER.limit({ key: c.get("userId") });
+  if (!success) return c.json({ error: "rate_limited" }, 429);
+
+  const parsed = NewLink.safeParse(await c.req.json().catch(() => null));
+  if (!parsed.success) return c.json({ error: "invalid_input", issues: parsed.error.issues }, 400);
+
+  const link = {
+    id: crypto.randomUUID(),
+    teamId: c.get("teamId"),
+    url: parsed.data.url,
+    createdAt: Date.now(),
+  };
+  await c.env.DB.prepare(
+    "INSERT INTO links (id, team_id, user_id, url, attachment_key, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+  ).bind(link.id, link.teamId, c.get("userId"), link.url, parsed.data.attachmentKey ?? null, link.createdAt).run();
+
+  await c.env.PREVIEWS.send({ linkId: link.id, teamId: link.teamId, url: link.url });
+
+  c.executionCtx.waitUntil(
+    c.env.TEAM_FEED.getByName(link.teamId).publish({ type: "link.created", link }),
+  );
+  return c.json(link, 201);
+});
+
+links.delete("/:id", async (c) => {
+  const res = await c.env.DB.prepare("DELETE FROM links WHERE id = ? AND team_id = ? RETURNING attachment_key")
+    .bind(c.req.param("id"), c.get("teamId"))
+    .first<{ attachment_key: string | null }>();
+  if (!res) return c.json({ error: "not_found" }, 404);
+  if (res.attachment_key) c.executionCtx.waitUntil(c.env.FILES.delete(res.attachment_key));
+  return c.body(null, 204);
+});
+```
+
+Every query filters by `team_id` from the session, never from the request body. That one rule prevents most authorization bugs in multi-tenant apps.
+
+### Preview consumer
+
+Fetching a remote page to extract a title is slow and can fail, so it belongs in a queue consumer, not the request path:
+
+```ts title="src/previews.ts"
+import type { PreviewJob } from "./index";
+
+export async function handlePreviewBatch(batch: MessageBatch<PreviewJob>, env: Env) {
+  for (const msg of batch.messages) {
+    const { linkId, teamId, url } = msg.body;
+    try {
+      const meta = await extractMeta(url);
+      await env.DB.prepare(
+        "UPDATE links SET title = ?, description = ?, image_url = ?, status = 'ready' WHERE id = ?",
+      ).bind(meta.title, meta.description, meta.image, linkId).run();
+      await env.TEAM_FEED.getByName(teamId).publish({ type: "link.ready", linkId, ...meta });
+      msg.ack();
+    } catch (err) {
+      console.warn(JSON.stringify({ msg: "preview failed", linkId, attempt: msg.attempts, error: String(err) }));
+      if (msg.attempts >= 3) {
+        await env.DB.prepare("UPDATE links SET status = 'failed' WHERE id = ?").bind(linkId).run();
+        msg.ack(); // give up gracefully; DLQ also catches unacked failures
+      } else {
+        msg.retry({ delaySeconds: 10 * msg.attempts });
+      }
+    }
+  }
+}
+
+async function extractMeta(url: string) {
+  const res = await fetch(url, {
+    headers: { "user-agent": "LinkshelfPreviewBot/1.0" },
+    redirect: "follow",
+    signal: AbortSignal.timeout(8000),
+  });
+  if (!res.ok || !res.headers.get("content-type")?.includes("text/html")) {
+    return { title: null, description: null, image: null };
+  }
+  const meta: { title: string | null; description: string | null; image: string | null } =
+    { title: null, description: null, image: null };
+
+  await new HTMLRewriter()
+    .on("title", { text(t) { meta.title = ((meta.title ?? "") + t.text).slice(0, 300); } })
+    .on('meta[property="og:title"]', { element(e) { meta.title = e.getAttribute("content"); } })
+    .on('meta[name="description"], meta[property="og:description"]', {
+      element(e) { meta.description ??= e.getAttribute("content")?.slice(0, 500) ?? null; },
+    })
+    .on('meta[property="og:image"]', { element(e) { meta.image = e.getAttribute("content"); } })
+    .transform(res)
+    .arrayBuffer(); // drive the stream to completion
+
+  return meta;
+}
+```
+
+`HTMLRewriter` parses HTML as a stream, so the Worker never builds a DOM. The `AbortSignal.timeout` stops slow sites from holding the consumer.
+
+<Callout type="warning" title="Server-side fetch of user URLs">
+Fetching arbitrary user-supplied URLs is a server-side request forgery risk in traditional infrastructure. Workers can't reach your private network unless you connect it (for example through Tunnel or VPC services), which limits the blast radius, but still validate schemes, cap response sizes and timeouts, and never forward internal credentials on these requests.
+</Callout>
+
+## 6. File uploads to R2
+
+Small files can stream through the Worker straight into R2 without buffering:
+
+```ts title="src/files.ts"
+import { Hono } from "hono";
+import type { AppEnv } from "./index";
+import { requireUser } from "./auth";
+
+const MAX_BYTES = 10 * 1024 * 1024;
+const ALLOWED = new Set(["image/png", "image/jpeg", "image/webp", "application/pdf"]);
+
+export const files = new Hono<AppEnv>();
+files.use("*", requireUser);
+
+files.put("/", async (c) => {
+  const type = c.req.header("content-type") ?? "";
+  const length = Number(c.req.header("content-length") ?? 0);
+  if (!ALLOWED.has(type)) return c.json({ error: "unsupported_type" }, 415);
+  if (!length || length > MAX_BYTES) return c.json({ error: "too_large" }, 413);
+
+  const key = `${c.get("teamId")}/${crypto.randomUUID()}`;
+  await c.env.FILES.put(key, c.req.raw.body, { httpMetadata: { contentType: type } });
+  return c.json({ key }, 201);
+});
+
+files.get("/:team/:id", async (c) => {
+  if (c.req.param("team") !== c.get("teamId")) return c.json({ error: "not_found" }, 404);
+  const obj = await c.env.FILES.get(`${c.req.param("team")}/${c.req.param("id")}`);
+  if (!obj) return c.json({ error: "not_found" }, 404);
+  return new Response(obj.body, {
+    headers: {
+      "content-type": obj.httpMetadata?.contentType ?? "application/octet-stream",
+      "cache-control": "private, max-age=3600",
+      "content-disposition": "inline",
+      "x-content-type-options": "nosniff",
+    },
+  });
+});
+```
+
+For large files, generate presigned URLs with R2's S3-compatible API so the browser uploads directly to R2 and the Worker never handles the bytes. The key is prefixed with the team ID and checked on read, so users can't read other teams' files by guessing keys.
+
+## 7. Live feed with a Durable Object
+
+```ts title="src/feed.ts"
+import { DurableObject } from "cloudflare:workers";
+
+export class TeamFeed extends DurableObject<Env> {
+  async fetch(request: Request): Promise<Response> {
+    const pair = new WebSocketPair();
+    const [client, server] = Object.values(pair);
+    this.ctx.acceptWebSocket(server);
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  async publish(event: unknown): Promise<void> {
+    const data = JSON.stringify(event);
+    for (const ws of this.ctx.getWebSockets()) {
+      try { ws.send(data); } catch { /* closing */ }
+    }
+  }
+
+  async webSocketMessage(ws: WebSocket, msg: string | ArrayBuffer) {
+    if (msg === "ping") ws.send("pong");
+  }
+
+  async webSocketClose(ws: WebSocket, code: number) {
+    ws.close(code, "bye");
+  }
+}
+```
+
+Add the upgrade route in `src/links.ts` (or its own router), authenticating with the session cookie, which browsers send automatically on same-origin WebSocket requests:
+
+```ts
+links.get("/feed", async (c) => {
+  if (c.req.header("upgrade") !== "websocket") return c.json({ error: "expected_websocket" }, 426);
+  return c.env.TEAM_FEED.getByName(c.get("teamId")).fetch(c.req.raw);
+});
+```
+
+One object per team: all of a team's sockets meet in one place, and the hibernation API keeps idle teams cheap.
+
+## 8. Frontend
+
+Put the built SPA in `public/` (any framework: React with Vite, Svelte, or plain HTML). It calls `/api/*` on the same origin, so cookies just work and there is no CORS to configure. A minimal live feed client:
+
+```ts title="frontend/src/feed.ts"
+export function subscribe(onEvent: (e: any) => void) {
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  let ws: WebSocket, retry = 0;
+  const open = () => {
+    ws = new WebSocket(`${proto}://${location.host}/api/links/feed`);
+    ws.onopen = () => (retry = 0);
+    ws.onmessage = (m) => m.data !== "pong" && onEvent(JSON.parse(m.data));
+    ws.onclose = () => setTimeout(open, Math.min(30000, 500 * 2 ** retry++));
+  };
+  open();
+}
+```
+
+For larger apps, a framework with first-class Workers support (React Router, Astro, Next.js through the OpenNext adapter, SvelteKit, Nuxt) can render on the server in the same Worker. See [Pages and full-stack apps](/cloudflare/cloudflare-pages-and-full-stack-apps).
+
+## 9. Tests
+
+```ts title="vitest.config.ts"
+import { defineWorkersConfig, readD1Migrations } from "@cloudflare/vitest-pool-workers/config";
+
+export default defineWorkersConfig(async () => {
+  const migrations = await readD1Migrations("./migrations");
+  return {
+    test: {
+      setupFiles: ["./test/apply-migrations.ts"],
+      poolOptions: {
+        workers: {
+          wrangler: { configPath: "./wrangler.jsonc" },
+          miniflare: { bindings: { TEST_MIGRATIONS: migrations } },
+        },
+      },
+    },
+  };
+});
+```
+
+```ts title="test/apply-migrations.ts"
+import { applyD1Migrations, env } from "cloudflare:test";
+await applyD1Migrations(env.DB, env.TEST_MIGRATIONS);
+```
+
+```ts title="test/links.test.ts"
+import { SELF } from "cloudflare:test";
+import { describe, it, expect } from "vitest";
+
+async function signup() {
+  const res = await SELF.fetch("https://app.test/api/auth/signup", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ email: `u${crypto.randomUUID()}@x.dev`, password: "correct horse battery" }),
+  });
+  return res.headers.get("set-cookie")!.split(";")[0];
+}
+
+describe("links", () => {
+  it("requires auth", async () => {
+    const res = await SELF.fetch("https://app.test/api/links");
+    expect(res.status).toBe(401);
+  });
+
+  it("creates and lists a link scoped to the team", async () => {
+    const cookie = await signup();
+    const created = await SELF.fetch("https://app.test/api/links", {
+      method: "POST",
+      headers: { cookie, "content-type": "application/json" },
+      body: JSON.stringify({ url: "https://developers.cloudflare.com" }),
+    });
+    expect(created.status).toBe(201);
+
+    const list = await SELF.fetch("https://app.test/api/links", { headers: { cookie } });
+    const { links } = await list.json<{ links: { url: string }[] }>();
+    expect(links.map((l) => l.url)).toContain("https://developers.cloudflare.com");
+
+    const other = await signup();
+    const otherList = await SELF.fetch("https://app.test/api/links", { headers: { cookie: other } });
+    expect((await otherList.json<{ links: unknown[] }>()).links).toHaveLength(0); // tenant isolation
+  });
+});
+```
+
+Tests run in workerd with local D1, KV, R2, Queues and Durable Objects, so they exercise the real APIs. The tenant isolation test is the most valuable one in the suite.
+
+## 10. Environments, deploy and operations
+
+<Steps>
+
+1. Add a `staging` environment in `wrangler.jsonc` with its own D1, KV, R2 and queue bindings (bindings are not inherited by environments).
+2. Set secrets per environment with `wrangler secret put NAME --env staging` (for example, keys for an email provider).
+3. Wire the GitHub Actions pipeline from the [CI/CD lesson](/cloudflare/cloudflare-with-terraform-and-ci-cd): type check, tests, preview versions per PR, then `d1 migrations apply --remote` and `deploy` on main.
+4. Attach a custom domain (`linkshelf.example.com`) in the Worker settings or with `routes` and `custom_domain: true`.
+5. Turn on WAF managed rules and a rate limiting rule on `/api/auth/*` at the zone level for defense in depth.
+6. Watch Workers Logs, queue backlog and DLQ depth, D1 rows read, and error rates. Set notifications. See [observability](/cloudflare/observability-logs-analytics-and-logpush).
+
+</Steps>
+
+## Extensions
+
+- **Search**: add D1 full-text search (FTS5) over titles and descriptions, or semantic search by embedding previews into Vectorize as in [Workers AI and Vectorize](/cloudflare/workers-ai-vectorize-and-ai-gateway).
+- **Summaries**: have the preview consumer ask Workers AI for a one-sentence summary.
+- **Scheduled cleanup**: a Cron Trigger that deletes R2 objects no longer referenced by any link.
+- **Durable workflows**: move multi-step processing (fetch, screenshot, summarize, notify) into a Workflow for step-level retries.
+- **Access**: protect an admin dashboard with [Cloudflare Access](/cloudflare/zero-trust-access-and-cloudflare-tunnel) instead of building admin auth.
+
+<KeyPoints>
+- One Worker serves the SPA from static assets and the API with Hono; `run_worker_first` limits Worker invocations to `/api/*`.
+- D1 holds relational data with migrations and indexes tuned to the main queries; every query is scoped by the session's team.
+- KV fits read-heavy sessions but is eventually consistent; rate-limit writes and logins.
+- Slow, failure-prone work (link previews) goes to a Queue with retries and a dead-letter queue.
+- R2 stores attachments streamed without buffering; keys are prefixed by tenant and checked on read.
+- A Durable Object per team broadcasts live events using WebSocket hibernation.
+- Tests run in workerd with real bindings, including a tenant-isolation test; CI deploys with migrations and gradual rollouts.
+</KeyPoints>
+
+<Interview>
+<QA q="Why use a Queue for link previews instead of fetching in the request?" level="easy">
+Fetching a third-party page is slow and unreliable. Doing it inline would make every save slow and fail when the remote site fails. A Queue decouples it: the request returns immediately, the consumer retries with backoff, failures end in a dead-letter queue, and status updates are pushed to clients through the live feed when ready.
+</QA>
+<QA q="How does this design keep tenants isolated?" level="medium">
+The team ID comes from the server-side session, never from client input; every D1 query includes `team_id = ?`; R2 keys are prefixed with the team ID and checked on read; Durable Objects are addressed per team so feeds don't mix; and a test asserts one team can't see another's links.
+</QA>
+<QA q="What are the trade-offs of storing sessions in KV?" level="medium">
+KV is cheap and fast for read-heavy data replicated globally, which suits sessions. But it's eventually consistent, so logouts and revocations take time to propagate and a new session may briefly be missing in another location, and writes are relatively expensive and limited per key. For immediate revocation, use a Durable Object or D1, or short-lived tokens with a revocation check.
+</QA>
+<QA q="How would you handle uploads of 2 GB videos in this app?" level="hard">
+Don't stream them through the Worker. Have the API issue a presigned PUT URL or multipart upload against R2's S3-compatible endpoint for a tenant-prefixed key, let the browser upload directly, then notify the API (or use R2 event notifications to a Queue) to record and process the file. Consider Stream for video encoding and delivery.
+</QA>
+<QA q="Which metrics would you watch after launch?" level="medium">
+Request error rates and latency per route, Worker CPU time, D1 rows read per query (to catch missing indexes), queue backlog, retry counts and dead-letter depth, rate-limiter rejections, Durable Object connection counts, R2 operation counts, and billing usage notifications.
+</QA>
+</Interview>

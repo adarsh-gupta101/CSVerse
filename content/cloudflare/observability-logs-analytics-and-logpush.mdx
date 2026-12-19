@@ -1,0 +1,305 @@
+---
+title: "Observability: Logs, Analytics and Logpush"
+description: "Seeing what happens on Cloudflare: zone analytics and Security Events, Workers Logs and wrangler tail, structured logging, Tail Workers, traces, Workers Analytics Engine for custom metrics, the GraphQL Analytics API, Logpush jobs to R2, S3 and SIEMs, Logpull and Instant Logs, notifications and health alerts, and how to debug real incidents with CF-Ray IDs."
+difficulty: intermediate
+tags: [cloudflare, observability, logging, logpush, analytics, graphql, workers logs]
+---
+
+Cloudflare sits in front of your origin and often runs your code, so it sees every request: who sent it, which rule matched, whether it was cached, how long the origin took, and what your Worker logged. Using that data well is the difference between "the site is slow, no idea why" and "the cache hit ratio dropped after yesterday's deploy because a new query string is busting the cache key".
+
+This lesson covers the observability toolbox from quick dashboards to full log pipelines.
+
+| Tool | Answers | Latency |
+|---|---|---|
+| Dashboard analytics | Traffic, cache ratio, threats, status codes | Minutes |
+| Security Events | Which WAF, bot or rate-limit rule acted, and why | Near real time |
+| Workers Logs | What your Worker logged, errors, CPU time | Near real time, retained for a period |
+| `wrangler tail` | Live stream from a Worker | Real time |
+| Tail Workers | Process every Worker's events with your own code | Real time |
+| Workers Analytics Engine | Custom metrics you write, queried with SQL | Seconds |
+| GraphQL Analytics API | Aggregated analytics for automation and dashboards | Minutes |
+| Logpush | Every request log shipped to your storage or SIEM | Batches within minutes |
+| Instant Logs | Live HTTP request log stream for a zone | Real time |
+
+## Dashboard analytics
+
+Start here. For a zone:
+
+- **Traffic analytics**: requests, bandwidth, unique visitors, status codes, countries, top paths, and the cached versus uncached split. Filter by host, path, status, country, or ASN.
+- **Cache analytics**: hit ratio, cache status (HIT, MISS, EXPIRED, BYPASS, DYNAMIC), and the top uncached paths, which tell you what to fix in [cache rules](/cloudflare/cdn-caching-and-cache-rules).
+- **Security Events**: each request a security product acted on, with the rule ID, action (block, challenge, log), and request details. This is where you debug "why was I blocked?" and tune false positives in the [WAF](/cloudflare/waf-and-managed-rulesets).
+- **Web Analytics**: privacy-friendly real user metrics (page views, Core Web Vitals) via a JS beacon, without cookies.
+
+<Callout type="tip" title="The CF-Ray ID is your request ID">
+Every response through Cloudflare carries a `CF-Ray` header, such as `8f2a1c3b4d5e6f70-FRA` (the suffix is the data center). Error pages show it too. Ask users for it, search for it in Security Events and logs, and log it in your origin and Workers. It ties one user's complaint to one exact request across every system.
+</Callout>
+
+## Workers Logs
+
+Enable observability in Wrangler and everything your Worker writes with `console.log` (plus invocation metadata: status, CPU time, wall time, errors) is stored and searchable in the dashboard:
+
+```jsonc title="wrangler.jsonc"
+{
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1 // 1 = 100%; lower it for very high-traffic Workers
+  }
+}
+```
+
+### Log structured JSON
+
+Workers Logs indexes fields from JSON objects, so you can filter by `userId` or `route` instead of grepping strings:
+
+```ts title="src/log.ts"
+type Level = "debug" | "info" | "warn" | "error";
+
+export function makeLogger(request: Request) {
+  const base = {
+    ray: request.headers.get("cf-ray"),
+    method: request.method,
+    path: new URL(request.url).pathname,
+    colo: (request.cf?.colo as string) ?? undefined,
+  };
+  const log = (level: Level, msg: string, extra: Record<string, unknown> = {}) =>
+    console[level === "debug" ? "log" : level](JSON.stringify({ level, msg, ...base, ...extra }));
+  return {
+    info: (m: string, e?: Record<string, unknown>) => log("info", m, e),
+    warn: (m: string, e?: Record<string, unknown>) => log("warn", m, e),
+    error: (m: string, e?: Record<string, unknown>) => log("error", m, e),
+  };
+}
+```
+
+```ts title="src/index.ts"
+import { makeLogger } from "./log";
+
+export default {
+  async fetch(request, env, ctx): Promise<Response> {
+    const log = makeLogger(request);
+    const start = Date.now();
+    try {
+      const res = await route(request, env, ctx);
+      log.info("request", { status: res.status, ms: Date.now() - start });
+      return res;
+    } catch (err) {
+      log.error("unhandled", {
+        error: err instanceof Error ? err.message : String(err),
+        stack: err instanceof Error ? err.stack : undefined,
+      });
+      return new Response("Internal error", { status: 500 });
+    }
+  },
+} satisfies ExportedHandler<Env>;
+```
+
+Practices:
+
+- Never log secrets, tokens, full request bodies or personal data you don't need.
+- One summary line per request plus error lines beats dozens of debug lines; it keeps volume and cost down.
+- Lower `head_sampling_rate` on very busy Workers. Sampling is per invocation, so a sampled request keeps all its logs.
+
+Workers can also emit **traces** (automatic spans for fetch and binding calls) and export logs and traces to OpenTelemetry-compatible destinations configured in the dashboard. Feature availability evolves; check the current observability docs. For background on tracing, see [OpenTelemetry and distributed tracing](/cicd-tools/opentelemetry-and-distributed-tracing).
+
+### wrangler tail
+
+For live debugging:
+
+```bash
+npx wrangler tail                       # all events for the Worker
+npx wrangler tail --env production --status error
+npx wrangler tail --search "checkout" --format pretty
+npx wrangler tail --ip self             # only your own requests
+```
+
+Tail is sampled under very high load and is not a log archive. Use it while reproducing an issue.
+
+## Tail Workers
+
+A **Tail Worker** receives the events (logs, exceptions, request metadata, outcome) of other Workers after they finish, and can do whatever you want with them: forward to a log vendor, count errors, alert.
+
+```jsonc title="producer wrangler.jsonc"
+{
+  "name": "app-api",
+  "tail_consumers": [{ "service": "log-forwarder" }]
+}
+```
+
+```ts title="log-forwarder/src/index.ts"
+export default {
+  async tail(events: TraceItem[], env: Env, ctx: ExecutionContext) {
+    const errors = events.filter(
+      (e) => e.outcome !== "ok" || e.exceptions.length > 0,
+    );
+    if (errors.length === 0) return;
+
+    const lines = errors.map((e) => ({
+      script: e.scriptName,
+      outcome: e.outcome,
+      url: (e.event as TraceItemFetchEventInfo | null)?.request?.url,
+      exceptions: e.exceptions.map((x) => `${x.name}: ${x.message}`),
+      logs: e.logs.slice(-5).map((l) => l.message),
+      ts: e.eventTimestamp,
+    }));
+
+    ctx.waitUntil(
+      fetch(env.LOG_ENDPOINT, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${env.LOG_TOKEN}` },
+        body: JSON.stringify(lines),
+      }),
+    );
+  },
+};
+```
+
+Tail Workers run outside the request path, so a slow log vendor never slows down users.
+
+## Workers Analytics Engine: custom metrics
+
+Logs answer "what happened to this request". Metrics answer "how many, how fast, trending how". **Workers Analytics Engine** lets you write high-cardinality data points from a Worker for very little overhead and query them with SQL.
+
+```jsonc title="wrangler.jsonc"
+{
+  "analytics_engine_datasets": [{ "binding": "METRICS", "dataset": "api_metrics" }]
+}
+```
+
+```ts
+env.METRICS.writeDataPoint({
+  indexes: [customerId],                        // sampling key (one index)
+  blobs: [routeName, String(res.status), (request.cf?.country as string) ?? ""],
+  doubles: [Date.now() - start, 1],             // latency ms, count
+});
+```
+
+`writeDataPoint` is non-blocking and doesn't need awaiting. Query with the SQL API:
+
+```bash
+curl -s "https://api.cloudflare.com/client/v4/accounts/$ACCOUNT_ID/analytics_engine/sql" \
+  -H "Authorization: Bearer $CF_API_TOKEN" \
+  --data "
+    SELECT blob1 AS route,
+           SUM(_sample_interval) AS requests,
+           quantileWeighted(0.95)(double1, _sample_interval) AS p95_ms
+    FROM api_metrics
+    WHERE timestamp > NOW() - INTERVAL '1' HOUR
+    GROUP BY route
+    ORDER BY requests DESC"
+```
+
+Analytics Engine samples at high volumes, so always weight by `_sample_interval` when counting or averaging. Typical uses: per-customer usage for billing, per-route latency, feature usage, and dashboards in Grafana via its SQL API.
+
+## GraphQL Analytics API
+
+The same data behind the dashboard is available from one GraphQL endpoint, useful for reports, custom dashboards and automated checks:
+
+```bash
+curl -s https://api.cloudflare.com/client/v4/graphql \
+  -H "Authorization: Bearer $CF_API_TOKEN" \
+  -H "Content-Type: application/json" \
+  --data @- <<'EOF'
+{
+  "query": "query ($zone: String!, $since: Time!, $until: Time!) { viewer { zones(filter: {zoneTag: $zone}) { httpRequestsAdaptiveGroups(limit: 10, filter: {datetime_geq: $since, datetime_lt: $until, edgeResponseStatus_geq: 500}, orderBy: [count_DESC]) { count dimensions { clientRequestPath edgeResponseStatus } } } } }",
+  "variables": { "zone": "ZONE_ID", "since": "2026-12-18T00:00:00Z", "until": "2026-12-19T00:00:00Z" }
+}
+EOF
+```
+
+This query returns the top paths producing 5xx errors in the last day. Datasets exist for HTTP requests, firewall events, Workers invocations, load balancer health, and more; explore them with the GraphQL schema. Retention and query time windows depend on plan, so check them when you build reports.
+
+## Logpush: every request to your storage
+
+Dashboards aggregate; sometimes you need **every request** for forensics, compliance, or joining with your own data. Logpush ships logs in batches to a destination.
+
+Datasets include:
+
+- **HTTP requests** (zone): client IP, method, host, path, status, cache status, origin response time, WAF action, bot score, CF-Ray, TLS version, and many more fields.
+- **Firewall events** (zone): security actions.
+- **Workers trace events** (account): Worker invocations with logs and exceptions.
+- **DNS logs**, **Spectrum events**, **Zero Trust** (Access requests, Gateway DNS/HTTP/network, audit logs), and others.
+
+Destinations include R2, Amazon S3, Google Cloud Storage, Azure Blob, Datadog, Splunk, Elastic, New Relic, Sumo Logic, and any HTTPS endpoint.
+
+```hcl title="infra/logpush.tf"
+resource "cloudflare_logpush_job" "http_to_r2" {
+  zone_id          = cloudflare_zone.main.id
+  name             = "http-requests-to-r2"
+  dataset          = "http_requests"
+  destination_conf = "r2://cf-logs/http/{DATE}?account-id=${var.account_id}&access-key-id=${var.r2_key_id}&secret-access-key=${var.r2_secret}"
+  enabled          = true
+  output_options = {
+    field_names      = ["RayID", "EdgeStartTimestamp", "ClientIP", "ClientRequestHost", "ClientRequestMethod",
+                        "ClientRequestURI", "EdgeResponseStatus", "CacheCacheStatus", "OriginResponseDurationMs",
+                        "SecurityAction", "BotScore", "ClientCountry"]
+    timestamp_format = "rfc3339"
+  }
+  filter = jsonencode({
+    where = { key = "EdgeResponseStatus", operator = "geq", value = 400 }
+  })
+}
+```
+
+Choose fields deliberately (fewer fields means smaller, cheaper logs), use filters and sampling for very high-traffic zones, and know that some datasets and features need specific plans. Check the field list in the docs; field names differ by dataset. Pass the R2 secret through a variable marked `sensitive`, or create the job in the dashboard, so it doesn't sit in plain text in your code.
+
+### Querying logs in R2
+
+Logs land as gzipped NDJSON files by date. Query them with R2 SQL or a lakehouse engine, or load them into ClickHouse, BigQuery or a SIEM. Set lifecycle rules on the bucket to delete old logs according to your retention policy.
+
+### Instant Logs and Logpull
+
+- **Instant Logs** streams live HTTP request logs for a zone in the dashboard or CLI with filters. Great during an incident ("show me all 5xx for /checkout right now").
+- **Logpull** is an older API to download recent logs on Enterprise; Logpush is the recommended approach.
+
+## Notifications and health checks
+
+Configure **Notifications** (dashboard → Notifications) to email, PagerDuty or webhooks on:
+
+- Origin error rate spikes (5xx from origin)
+- DDoS attacks detected and mitigated
+- Health check and load balancer pool status changes ([load balancing](/cloudflare/load-balancing-and-health-checks-on-cloudflare))
+- SSL certificate events, Workers errors, Logpush job failures, billing usage thresholds
+
+Send webhooks to your incident tool so Cloudflare signals land next to your other alerts.
+
+## Debugging real incidents
+
+**"Users see 5xx errors"**
+1. Look at the error page or headers: a Cloudflare-branded 52x (520 to 527) means Cloudflare couldn't get a good response from the origin; a plain 500 usually came from your origin or Worker.
+2. In analytics, split 5xx by origin versus edge, and by data center and path.
+3. 520: origin returned something empty or invalid. 521: origin refused the connection (down, or firewall blocking Cloudflare IPs). 522: connection timed out. 524: origin took too long after connecting. 525/526: TLS handshake or certificate problems with the origin (check [SSL mode](/cloudflare/ssl-tls-modes-and-certificates-on-cloudflare)).
+4. For Workers: 1101 is a thrown exception, 1102 is CPU or memory limit exceeded. Look in Workers Logs.
+
+**"The site got slow"**
+Check cache hit ratio first (did a deploy add a cache-busting query string or `Set-Cookie` header?), then origin response time in Logpush or analytics, then Worker CPU and wall time percentiles.
+
+**"A customer says they're blocked"**
+Get their CF-Ray or IP and time, search Security Events, identify the rule, and add a skip or exception rather than turning the rule off globally.
+
+<KeyPoints>
+- CF-Ray IDs connect a user's report to exact requests across Cloudflare, Workers and your origin.
+- Enable `observability` in Wrangler for Workers Logs; log structured JSON with the Ray ID; sample on busy Workers.
+- `wrangler tail` is for live debugging; Tail Workers process events off the request path and forward them anywhere.
+- Workers Analytics Engine stores custom high-cardinality metrics queried with SQL; weight by `_sample_interval`.
+- The GraphQL Analytics API exposes dashboard data for automation.
+- Logpush ships full request, firewall, Workers and Zero Trust logs to R2, cloud storage or SIEMs; choose fields and filters.
+- Know the 52x and 110x error codes and set notifications for origin errors, DDoS and health checks.
+</KeyPoints>
+
+<Interview>
+<QA q="A user reports a 522 error. What does it mean and how do you debug it?" level="medium">
+522 means Cloudflare could not complete a TCP connection to the origin in time. Typical causes are the origin being down or overloaded, a firewall or security group not allowing Cloudflare IP ranges, wrong origin IP in DNS, or network issues. Check origin health and load, confirm the DNS record points to the right IP, allow Cloudflare's IP ranges or use Cloudflare Tunnel, and check analytics for which data centers and times are affected.
+</QA>
+<QA q="How would you get every HTTP request log into your SIEM?" level="easy">
+Create a Logpush job for the zone's HTTP requests dataset (plus firewall events) with the fields you need and a destination such as Splunk, Datadog, an S3 or R2 bucket the SIEM ingests from, or an HTTPS endpoint. Add filters or sampling for cost, monitor job health with notifications, and set retention on the destination.
+</QA>
+<QA q="What is a Tail Worker and why use one instead of logging to a vendor inside your Worker?" level="medium">
+A Tail Worker receives the logs, exceptions and outcome of other Workers after their invocations complete. Forwarding logs from there keeps the slow network call to the log vendor out of the request path, centralizes logic for all producer Workers, and still captures events when the producer crashed.
+</QA>
+<QA q="When would you use Workers Analytics Engine rather than logs?" level="medium">
+For metrics you want to aggregate over time with high-cardinality dimensions, like per-customer request counts, per-route latency percentiles or feature usage. Writes are cheap and non-blocking and you query with SQL. Logs are for inspecting individual events. Because Analytics Engine samples at high volume, queries must weight by the sample interval.
+</QA>
+<QA q="The site got slower after a deploy but origin metrics look the same. Where do you look?" level="hard">
+Check the cache hit ratio and top uncached paths: a new query parameter, a `Set-Cookie` or `Cache-Control: private` header, or a changed cache rule can turn hits into misses, sending more traffic to the origin. Then check Worker CPU and wall time percentiles and subrequest counts if a Worker changed, and compare by data center. Logpush fields like cache status and origin response duration confirm which.
+</QA>
+</Interview>

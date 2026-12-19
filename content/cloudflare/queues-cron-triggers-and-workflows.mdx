@@ -1,0 +1,361 @@
+---
+title: "Queues, Cron Triggers and Workflows"
+description: "Background and scheduled work on Cloudflare: Queues producers and consumers, batching, acknowledgements, retries with delays, dead letter queues, concurrency and pull consumers; Cron Triggers with the scheduled handler; and Workflows for durable multi-step execution with step.do, retries, step.sleep and waitForEvent. Includes idempotency, choosing between them, and production patterns."
+difficulty: intermediate
+tags: [cloudflare, queues, cron, workflows, background jobs, workers]
+---
+
+A Worker's `fetch` handler should respond fast. Sending emails, resizing images, calling slow third-party APIs, syncing data and running nightly reports belong elsewhere. Cloudflare gives you three tools for that:
+
+- **Queues**: durable message queues with producers and consumer Workers, for asynchronous, at-least-once processing.
+- **Cron Triggers**: run a Worker on a schedule.
+- **Workflows**: durable, multi-step executions that survive failures, can sleep for days and wait for external events.
+
+`ctx.waitUntil` (see [Workers fundamentals](/cloudflare/cloudflare-workers-fundamentals)) is only for best-effort work after a response. For anything that must happen, use one of these. The general theory of queues, delivery semantics and idempotency is covered in [messaging fundamentals](/messaging/messaging-fundamentals) and [outbox, inbox and idempotency](/messaging/messaging-patterns-outbox-inbox-and-idempotency).
+
+## Queues
+
+<BoxDiagram width={900} height={240} nodes={[
+  {id:"p",label:"Producer Worker",sub:"env.QUEUE.send()",x:130,y:120,w:180,tone:"blue"},
+  {id:"q",label:"Queue",sub:"durable, batched",x:400,y:120,w:160,tone:"amber"},
+  {id:"c",label:"Consumer Worker",sub:"queue(batch)",x:650,y:120,w:180,tone:"green"},
+  {id:"d",label:"Dead letter queue",sub:"after max retries",x:650,y:210,w:180,tone:"rose"}
+]} edges={[
+  {from:"p",to:"q",label:"send"},
+  {from:"q",to:"c",label:"batch"},
+  {from:"c",to:"d",label:"failed",dashed:true}
+]} />
+
+### Setup
+
+```bash
+npx wrangler queues create order-events
+npx wrangler queues create order-events-dlq
+```
+
+```jsonc title="wrangler.jsonc"
+{
+  "name": "orders",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "queues": {
+    "producers": [{ "binding": "ORDER_EVENTS", "queue": "order-events" }],
+    "consumers": [
+      {
+        "queue": "order-events",
+        "max_batch_size": 25,
+        "max_batch_timeout": 5,
+        "max_retries": 5,
+        "dead_letter_queue": "order-events-dlq",
+        "retry_delay": 30
+      }
+    ]
+  }
+}
+```
+
+The producer and consumer can be the same Worker (as here) or different Workers.
+
+### Producing
+
+```ts title="src/index.ts"
+type OrderEvent =
+  | { type: "order.created"; orderId: string; email: string }
+  | { type: "order.shipped"; orderId: string; tracking: string };
+
+export default {
+  async fetch(request, env): Promise<Response> {
+    const orderId = crypto.randomUUID();
+    // ... insert order into D1 ...
+
+    await env.ORDER_EVENTS.send({ type: "order.created", orderId, email: "a@example.com" });
+
+    // or many at once, optionally delayed
+    await env.ORDER_EVENTS.sendBatch([
+      { body: { type: "order.created", orderId, email: "a@example.com" } },
+      { body: { type: "order.shipped", orderId, tracking: "1Z..." }, delaySeconds: 600 },
+    ]);
+
+    return Response.json({ orderId }, { status: 202 });
+  },
+
+  async queue(batch, env): Promise<void> {
+    for (const msg of batch.messages) {
+      try {
+        await handle(msg.body, env);
+        msg.ack();                                   // done, do not redeliver
+      } catch (err) {
+        console.error({ id: msg.id, attempts: msg.attempts, err: String(err) });
+        msg.retry({ delaySeconds: Math.min(300, 2 ** msg.attempts * 10) }); // backoff
+      }
+    }
+  },
+} satisfies ExportedHandler<Env, OrderEvent>;
+
+async function handle(evt: OrderEvent, env: Env) {
+  switch (evt.type) {
+    case "order.created":
+      await sendEmail(env, evt.email, `Order ${evt.orderId} received`);
+      break;
+    case "order.shipped":
+      // ...
+      break;
+  }
+}
+
+async function sendEmail(env: Env, to: string, subject: string) {
+  const res = await fetch("https://api.email-provider.example/send", {
+    method: "POST",
+    headers: { authorization: `Bearer ${env.EMAIL_API_KEY}`, "content-type": "application/json" },
+    body: JSON.stringify({ to, subject }),
+  });
+  if (!res.ok) throw new Error(`email ${res.status}`);
+}
+```
+
+Messages can be any structured-cloneable value (JSON by default; you can choose `contentType` on send). There is a per-message size limit; for big payloads put the data in [R2](/cloudflare/r2-object-storage) or [D1](/cloudflare/d1-serverless-sqlite) and send a reference.
+
+### Delivery semantics
+
+- **At-least-once.** A message may be delivered more than once (for example if the consumer crashes after doing the work but before acking). Consumers must be **idempotent**.
+- **Batch outcome.** If the `queue` handler throws, the whole batch is retried unless messages were explicitly acked. Use per-message `ack()` / `retry()` so one bad message does not cause the others to be reprocessed. `batch.ackAll()` and `batch.retryAll()` exist too.
+- **Retries and DLQ.** After `max_retries` failed attempts a message goes to the dead letter queue (if configured) or is dropped. Always configure a DLQ in production and alert on its depth.
+- **Ordering** is not guaranteed. If you need per-entity ordering, route through a [Durable Object](/cloudflare/durable-objects-and-stateful-edge) or include versions and ignore stale events.
+
+### Idempotent consumers
+
+```ts
+async function handleOnce(env: Env, msgId: string, work: () => Promise<void>) {
+  // INSERT fails on duplicate: we have already processed this message
+  const res = await env.DB.prepare(
+    "INSERT INTO processed_messages (id, at) VALUES (?, unixepoch()) ON CONFLICT DO NOTHING",
+  ).bind(msgId).run();
+  if (res.meta.changes === 0) return; // duplicate
+  await work();
+}
+```
+
+Better still, use a business key (`orderId + event type`) rather than the transport message ID, and make the side effect itself idempotent (most payment and email APIs accept an idempotency key).
+
+### Consumer scaling
+
+Consumers autoscale concurrent invocations based on backlog, up to a configurable `max_concurrency`. Lower it to protect a fragile downstream API (for example a third party that allows 10 requests per second). Batch size and timeout trade latency for efficiency: larger batches mean fewer invocations and can be written to a database in one statement.
+
+### Pull consumers
+
+Instead of a Worker consumer, a queue can use an **HTTP pull consumer**: any service (a container, a VM in another cloud) pulls messages over the REST API and acks them. Useful when processing must happen outside Workers, for example GPU jobs or legacy systems.
+
+### Event sources
+
+Queues also receive platform events: [R2 event notifications](/cloudflare/r2-object-storage) and other event subscriptions. That makes Queues the glue for event-driven designs on Cloudflare.
+
+## Cron Triggers
+
+A Cron Trigger invokes a Worker's `scheduled` handler on a cron schedule (UTC):
+
+```jsonc title="wrangler.jsonc"
+{
+  "triggers": {
+    "crons": ["*/5 * * * *", "0 3 * * *", "0 9 * * MON"]
+  }
+}
+```
+
+```ts title="src/index.ts"
+export default {
+  async fetch() {
+    return new Response("ok");
+  },
+
+  async scheduled(controller, env, ctx): Promise<void> {
+    switch (controller.cron) {
+      case "*/5 * * * *":
+        ctx.waitUntil(checkUptime(env));
+        break;
+      case "0 3 * * *":
+        await nightlyCleanup(env);
+        break;
+      case "0 9 * * MON":
+        await env.ORDER_EVENTS.send({ type: "report.weekly", at: controller.scheduledTime } as never);
+        break;
+    }
+  },
+} satisfies ExportedHandler<Env>;
+
+async function nightlyCleanup(env: Env) {
+  await env.DB.prepare("DELETE FROM sessions WHERE expires_at < unixepoch()").run();
+}
+
+async function checkUptime(env: Env) {
+  const res = await fetch("https://api.example.com/health");
+  if (!res.ok) console.error("health check failed", res.status);
+}
+```
+
+Test locally with `npx wrangler dev --test-scheduled` then `curl "http://localhost:8787/__scheduled?cron=0+3+*+*+*"`.
+
+Practices:
+
+- Keep cron handlers short. A scheduled invocation has CPU and duration limits (check current limits). For big jobs, have cron **fan out** work into a Queue: enumerate items and `sendBatch` them, letting consumers process in parallel.
+- Cron runs are not guaranteed to be exactly once or perfectly on time; make them idempotent and tolerant of skipped or duplicated runs.
+- For per-entity timers (expire this session in 30 minutes), use [Durable Object alarms](/cloudflare/durable-objects-and-stateful-edge) instead of scanning tables with cron.
+
+## Workflows
+
+Queues handle single steps well, but many business processes are multi-step: charge the card, reserve stock, wait for the warehouse to confirm, send an email, wait three days, ask for a review. Hand-rolling this with queues and state tables is error-prone. **Workflows** is Cloudflare's durable execution engine (similar in spirit to Temporal or AWS Step Functions, but written as plain TypeScript):
+
+- Each `step.do` result is persisted. If the Workflow fails or the machine dies, it resumes from the last completed step instead of starting over.
+- Steps retry automatically with configurable backoff.
+- `step.sleep` and `step.sleepUntil` pause for seconds or months without consuming compute.
+- `step.waitForEvent` pauses until an external event (a webhook, an approval) is sent to that instance.
+
+```ts title="src/workflows/onboarding.ts"
+import { WorkflowEntrypoint, WorkflowStep, type WorkflowEvent } from "cloudflare:workers";
+import { NonRetryableError } from "cloudflare:workflows";
+
+type Params = { userId: string; email: string };
+
+export class OnboardingWorkflow extends WorkflowEntrypoint<Env, Params> {
+  async run(event: WorkflowEvent<Params>, step: WorkflowStep) {
+    const { userId, email } = event.payload;
+
+    const account = await step.do(
+      "create billing account",
+      { retries: { limit: 5, delay: "10 seconds", backoff: "exponential" }, timeout: "1 minute" },
+      async () => {
+        const res = await fetch("https://billing.example.com/accounts", {
+          method: "POST",
+          headers: { "idempotency-key": `onboard-${userId}` },
+          body: JSON.stringify({ userId }),
+        });
+        if (res.status === 400) throw new NonRetryableError("invalid user");
+        if (!res.ok) throw new Error(`billing ${res.status}`); // retried
+        return (await res.json()) as { accountId: string };
+      },
+    );
+
+    await step.do("send welcome email", async () => {
+      await sendWelcome(this.env, email);
+    });
+
+    // wait (durably) for the user to verify their email, up to 7 days
+    const verified = await step
+      .waitForEvent<{ at: number }>("email verified", { type: "email-verified", timeout: "7 days" })
+      .then(() => true)
+      .catch(() => false);
+
+    if (!verified) {
+      await step.do("send reminder", async () => sendReminder(this.env, email));
+      return { status: "unverified" };
+    }
+
+    await step.sleep("wait before tips email", "3 days");
+    await step.do("send tips", async () => sendTips(this.env, email));
+
+    return { status: "done", accountId: account.accountId };
+  }
+}
+
+async function sendWelcome(env: Env, email: string) { /* ... */ }
+async function sendReminder(env: Env, email: string) { /* ... */ }
+async function sendTips(env: Env, email: string) { /* ... */ }
+```
+
+```jsonc title="wrangler.jsonc"
+{
+  "workflows": [
+    { "name": "onboarding", "binding": "ONBOARDING", "class_name": "OnboardingWorkflow" }
+  ]
+}
+```
+
+```ts title="src/index.ts"
+export { OnboardingWorkflow } from "./workflows/onboarding";
+
+export default {
+  async fetch(request, env): Promise<Response> {
+    const url = new URL(request.url);
+
+    if (url.pathname === "/signup") {
+      const { userId, email } = await request.json<{ userId: string; email: string }>();
+      const instance = await env.ONBOARDING.create({ id: `onboard-${userId}`, params: { userId, email } });
+      return Response.json({ instanceId: instance.id });
+    }
+
+    if (url.pathname === "/verify") {
+      const userId = url.searchParams.get("user")!;
+      const instance = await env.ONBOARDING.get(`onboard-${userId}`);
+      await instance.sendEvent({ type: "email-verified", payload: { at: Date.now() } });
+      return new Response("verified");
+    }
+
+    if (url.pathname === "/status") {
+      const instance = await env.ONBOARDING.get(url.searchParams.get("id")!);
+      return Response.json(await instance.status()); // { status: "running" | "complete" | "errored" | ..., output }
+    }
+
+    return new Response("Not found", { status: 404 });
+  },
+} satisfies ExportedHandler<Env>;
+```
+
+### Rules for correct Workflows
+
+- **Side effects only inside `step.do`.** Code outside steps re-runs every time the Workflow resumes. A `fetch` or `Math.random()` outside a step produces duplicate calls and non-determinism.
+- **Steps must be idempotent.** A step may run more than once if it fails after doing the work but before its result is saved. Use idempotency keys with external APIs.
+- **Step names must be stable and unique** within a run; they are the keys for persisted results. Do not generate names from timestamps.
+- **Return serialisable values** from steps, and keep them small (there are limits on step result size; store big data in R2).
+- Use `NonRetryableError` for permanent failures so retries are not wasted.
+
+Manage instances with `wrangler workflows list`, `wrangler workflows instances describe onboarding <id>`, and pause, resume or terminate from the CLI or dashboard, which also shows each step's status and output.
+
+## Choosing the right tool
+
+| Need | Use |
+|---|---|
+| Respond now, do one async task reliably (email, webhook, thumbnail) | Queues |
+| Smooth bursts, protect a slow downstream with limited concurrency | Queues |
+| Run something every N minutes or nightly | Cron Trigger (fan out to Queues if big) |
+| Multi-step process with retries, long waits, human approval | Workflows |
+| Timer per entity (session expiry, reminders per user) | Durable Object alarms, or Workflow `sleep` |
+| Fire-and-forget logging after response | `ctx.waitUntil` |
+| Ordered processing per key | Durable Object as the serialisation point |
+
+<Callout type="insight" title="Combine them">
+A common production shape: the API Worker writes to D1 and sends an event to a Queue; the consumer starts a Workflow per order; the Workflow handles payment, fulfilment and notifications with retries; a nightly Cron reconciles anything stuck and reports metrics. Each tool does what it is best at.
+</Callout>
+
+## Observability
+
+- Queue dashboards show backlog, throughput, retries and consumer concurrency. Alert on growing backlog and on any messages in the DLQ.
+- Log structured fields (message ID, attempts, business keys) in consumers.
+- Workflows provide per-instance step history; surface failed instances to an operations channel.
+- See [observability, logs, analytics and Logpush](/cloudflare/observability-logs-analytics-and-logpush).
+
+<KeyPoints>
+- Use Queues for durable asynchronous work: `send`/`sendBatch` from producers, `queue(batch)` consumers with per-message `ack()` and `retry()`.
+- Delivery is at-least-once and unordered; make consumers idempotent and always configure a dead letter queue.
+- Tune batch size, timeout and `max_concurrency` to balance latency and protect downstream services.
+- Cron Triggers call `scheduled()` on a UTC schedule; keep them short and fan out big jobs to Queues.
+- Workflows provide durable multi-step execution: `step.do` with retries, `step.sleep`, `step.waitForEvent`, and resume after failure.
+- Put all side effects inside steps, keep step names stable and steps idempotent.
+- Combine Queues, Workflows, Cron and Durable Object alarms according to the shape of the work.
+</KeyPoints>
+
+<Interview>
+<QA q="Why must Queue consumers be idempotent?" level="easy">
+Delivery is at-least-once: a consumer can do the work and crash or time out before acknowledging, and the message is redelivered. Without idempotency (dedup table, idempotency keys, upserts), side effects like charges or emails happen twice.
+</QA>
+<QA q="One message in a batch of 25 keeps failing. What happens and how do you handle it?" level="medium">
+If the handler throws, the whole batch is retried, reprocessing the 24 good messages. Instead, ack each message after successful processing and call retry on the failing one, with backoff via delaySeconds. After max_retries the poison message moves to the dead letter queue, where you alert and inspect it.
+</QA>
+<QA q="When would you use Workflows rather than chaining Queues?" level="medium">
+When a process has several dependent steps, needs per-step retries, long waits (days), or external events like approvals. Workflows persist each step's result and resume after failure, giving a readable, linear TypeScript definition instead of state scattered across queues and tables.
+</QA>
+<QA q="Why should a Workflow not call fetch outside a step?" level="hard">
+The run function is replayed when the instance resumes after sleeps, waits or failures; completed steps return their stored results, but code outside steps executes again. A fetch outside a step would repeat on every replay and could return different values, breaking determinism and causing duplicate side effects.
+</QA>
+<QA q="How would you process ten million records nightly on Cloudflare?" level="hard">
+A Cron Trigger starts the job and enumerates work in chunks (by ID ranges or keys), sending messages in batches to a Queue; consumers with tuned batch size and concurrency process each chunk idempotently, writing results to D1 or R2; failures retry and land in a DLQ. Alternatively, a Workflow can orchestrate the chunks with checkpointing. Track progress and alert on backlog.
+</QA>
+</Interview>

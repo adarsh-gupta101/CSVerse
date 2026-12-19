@@ -1,0 +1,353 @@
+---
+title: "Durable Objects and the Stateful Edge"
+description: "Durable Objects explained: single-threaded, globally unique objects with their own strongly consistent storage. Covers the actor model, naming and IDs, RPC from Workers, SQLite-backed storage and the key-value API, input/output gates and why there are no races, alarms, the WebSocket Hibernation API, location hints and jurisdictions, migrations, and patterns such as rate limiters, counters, per-user databases and coordination."
+difficulty: advanced
+tags: [cloudflare, durable objects, actors, websockets, sqlite, consistency]
+---
+
+Workers are stateless and run everywhere at once. That is great until you need **coordination**: an exact counter, a lock, a chat room where every message is seen in the same order, a collaborative document, a rate limit that is correct. **Durable Objects** (DOs) solve this. A Durable Object is an instance of a class you write, identified by a unique ID, that exists in exactly one place in the world at a time, processes requests one at a time, and has its own private, strongly consistent storage.
+
+If you know the **actor model** (Erlang processes, Akka, Orleans grains), a DO is a virtual actor with durable state. This lesson builds on [Workers fundamentals](/cloudflare/cloudflare-workers-fundamentals); for WebSocket-heavy designs continue with [realtime and Durable Object patterns](/cloudflare/realtime-websockets-and-durable-object-patterns).
+
+## The model
+
+<BoxDiagram width={900} height={280} nodes={[
+  {id:"w1",label:"Worker (Paris)",sub:"room 'design'",x:130,y:60,w:170,tone:"blue"},
+  {id:"w2",label:"Worker (NYC)",sub:"room 'design'",x:130,y:140,w:170,tone:"blue"},
+  {id:"w3",label:"Worker (Tokyo)",sub:"room 'sales'",x:130,y:220,w:170,tone:"blue"},
+  {id:"d1",label:"DO: room 'design'",sub:"one instance, one thread",x:500,y:100,w:220,tone:"violet"},
+  {id:"d2",label:"DO: room 'sales'",sub:"elsewhere",x:500,y:220,w:220,tone:"violet"},
+  {id:"s1",label:"SQLite storage",sub:"co-located",x:790,y:100,w:160,shape:"db",tone:"amber"},
+  {id:"s2",label:"SQLite storage",sub:"co-located",x:790,y:220,w:160,shape:"db",tone:"amber"}
+]} edges={[
+  {from:"w1",to:"d1"},
+  {from:"w2",to:"d1"},
+  {from:"w3",to:"d2"},
+  {from:"d1",to:"s1"},
+  {from:"d2",to:"s2"}
+]} />
+
+Key properties:
+
+- **Global uniqueness.** For a given ID there is at most one live instance. All requests for that ID, from anywhere, are routed to it.
+- **Single-threaded.** An object handles one event at a time (with careful interleaving at `await` points, discussed below). No locks needed for in-memory state.
+- **Co-located storage.** Each object has its own storage on the same machine, so reads and writes are fast (often sub-millisecond) and strongly consistent.
+- **On demand.** Objects are created on first use and evicted from memory when idle; state in storage persists. You can have millions of them.
+- **Placement.** An object is created near the first request that uses it (or a location hint) and stays there.
+
+The scaling model is the inverse of a database: instead of one big store handling everything, you create **one object per unit of coordination**: per chat room, per document, per user, per tenant, per rate-limit key. Each is limited in throughput (one thread), but there is no limit on how many you have.
+
+## Defining a Durable Object
+
+```ts title="src/counter.ts"
+import { DurableObject } from "cloudflare:workers";
+
+export class Counter extends DurableObject<Env> {
+  // RPC method: callable directly from a Worker via a stub
+  async increment(by = 1): Promise<number> {
+    const current = (await this.ctx.storage.get<number>("value")) ?? 0;
+    const next = current + by;
+    await this.ctx.storage.put("value", next);
+    return next;
+  }
+
+  async get(): Promise<number> {
+    return (await this.ctx.storage.get<number>("value")) ?? 0;
+  }
+}
+```
+
+```ts title="src/index.ts"
+export { Counter } from "./counter";
+
+export default {
+  async fetch(request, env): Promise<Response> {
+    const url = new URL(request.url);
+    const name = url.searchParams.get("name") ?? "global";
+
+    // same name -> same ID -> same object, anywhere in the world
+    const id = env.COUNTER.idFromName(name);
+    const stub = env.COUNTER.get(id);
+
+    const value = url.pathname === "/inc" ? await stub.increment() : await stub.get();
+    return Response.json({ name, value });
+  },
+} satisfies ExportedHandler<Env>;
+```
+
+```jsonc title="wrangler.jsonc"
+{
+  "name": "counter-app",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "durable_objects": {
+    "bindings": [{ "name": "COUNTER", "class_name": "Counter" }]
+  },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["Counter"] }
+  ]
+}
+```
+
+The `migrations` block tells Cloudflare about class lifecycle: `new_sqlite_classes` creates a class with SQLite-backed storage (the recommended backend for new classes), and later migrations can `renamed_classes` or `deleted_classes`. Migrations are applied on deploy and the tags must be appended in order, never edited.
+
+### IDs
+
+| Method | Use |
+|---|---|
+| `idFromName("room-42")` | deterministic: the same name always maps to the same object; the common choice |
+| `newUniqueId()` | random ID for a new entity; store `id.toString()` somewhere to find it again |
+| `idFromString(hex)` | reconstruct a stored unique ID |
+
+Newer runtimes also offer `env.COUNTER.getByName(name)` as a shorthand for `get(idFromName(name))`.
+
+### RPC vs fetch
+
+Objects can expose public methods called via RPC (shown above) or implement `fetch(request)` and be called with `stub.fetch(request)`. Use RPC for typed internal calls; use `fetch` when you need to forward HTTP, especially WebSocket upgrades.
+
+## Storage
+
+### SQLite API
+
+SQLite-backed objects get a full embedded SQL database via `this.ctx.storage.sql`. Each object effectively has its own SQLite database: a powerful way to build "one database per user/tenant/document" designs that would be awkward with [D1](/cloudflare/d1-serverless-sqlite).
+
+```ts title="src/inbox.ts"
+import { DurableObject } from "cloudflare:workers";
+
+type Message = { id: number; sender: string; body: string; sent_at: number };
+
+export class Inbox extends DurableObject<Env> {
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    // runs when the object is loaded into memory; keep it cheap and idempotent
+    ctx.blockConcurrencyWhile(async () => {
+      this.ctx.storage.sql.exec(`
+        CREATE TABLE IF NOT EXISTS messages (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          sender TEXT NOT NULL,
+          body TEXT NOT NULL,
+          sent_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_sent ON messages(sent_at);
+      `);
+    });
+  }
+
+  async send(sender: string, body: string): Promise<number> {
+    const row = this.ctx.storage.sql
+      .exec<{ id: number }>(
+        "INSERT INTO messages (sender, body, sent_at) VALUES (?, ?, ?) RETURNING id",
+        sender, body, Date.now(),
+      )
+      .one();
+    return row.id;
+  }
+
+  async recent(limit = 50): Promise<Message[]> {
+    return this.ctx.storage.sql
+      .exec<Message>("SELECT * FROM messages ORDER BY sent_at DESC LIMIT ?", limit)
+      .toArray();
+  }
+}
+```
+
+`sql.exec` is **synchronous**: storage lives on the same machine, so there is no network hop to await. Writes are durably committed before the object's output (a response) is released to the outside world.
+
+### Key-value API
+
+`this.ctx.storage.get/put/delete/list` work on both backends and accept single keys or batches:
+
+```ts
+await this.ctx.storage.put({ "cfg:limit": 100, "cfg:window": 60 });
+const map = await this.ctx.storage.get(["cfg:limit", "cfg:window"]);
+const items = await this.ctx.storage.list({ prefix: "session:", limit: 100 });
+await this.ctx.storage.transaction(async (txn) => {
+  const n = (await txn.get<number>("n")) ?? 0;
+  await txn.put("n", n + 1);
+});
+```
+
+On SQLite-backed objects, `ctx.storage.transactionSync(() => ...)` wraps synchronous SQL in a transaction. Point-in-time recovery for SQLite-backed objects is also available; check the docs.
+
+## Why there are no races: input and output gates
+
+A DO is single-threaded, but your methods `await` things, and other events could interleave at those points. The runtime mitigates the classic problems with two mechanisms:
+
+- **Input gates**: while a storage operation is in flight, no new events (requests, messages) are delivered to the object. So the read-modify-write in `increment()` above cannot interleave with another `increment()`.
+- **Output gates**: outgoing messages (responses, fetches) are held until pending storage writes are confirmed durable. Clients never see an acknowledgment for a write that could be lost.
+
+This makes the naive code correct. However, awaiting **external I/O** (a `fetch()` to another service) does open the gate, so another request can run in the middle:
+
+```ts
+// RACE: another request can run during the fetch
+async reserve(seat: string) {
+  const taken = await this.ctx.storage.get<boolean>(seat);
+  if (taken) return false;
+  await fetch("https://payments.example.com/hold");   // gate opens here
+  await this.ctx.storage.put(seat, true);              // two callers may both reach this
+  return true;
+}
+
+// FIX: claim first, then do external I/O, compensating on failure
+async reserveSafe(seat: string) {
+  if (await this.ctx.storage.get<boolean>(seat)) return false;
+  await this.ctx.storage.put(seat, true);              // no external await before this
+  const ok = (await fetch("https://payments.example.com/hold")).ok;
+  if (!ok) await this.ctx.storage.delete(seat);
+  return ok;
+}
+```
+
+`ctx.blockConcurrencyWhile(fn)` blocks all other events until `fn` completes, useful for initialisation. Do not use it around slow external calls in hot paths; it stalls the object.
+
+## Alarms
+
+Each object can schedule one **alarm**, a wake-up at a future time that invokes `alarm()`. Alarms are durable and retried on failure, making them ideal for per-object timers: session expiry, batching, delayed jobs, cleanup.
+
+```ts title="src/batcher.ts"
+import { DurableObject } from "cloudflare:workers";
+
+export class EventBatcher extends DurableObject<Env> {
+  async add(event: unknown) {
+    this.ctx.storage.sql.exec(
+      "CREATE TABLE IF NOT EXISTS buf (id INTEGER PRIMARY KEY, data TEXT)",
+    );
+    this.ctx.storage.sql.exec("INSERT INTO buf (data) VALUES (?)", JSON.stringify(event));
+    if ((await this.ctx.storage.getAlarm()) === null) {
+      await this.ctx.storage.setAlarm(Date.now() + 10_000); // flush in 10 s
+    }
+  }
+
+  async alarm() {
+    const rows = this.ctx.storage.sql.exec<{ id: number; data: string }>("SELECT * FROM buf").toArray();
+    if (rows.length === 0) return;
+    await fetch("https://analytics.example.com/bulk", {
+      method: "POST",
+      body: JSON.stringify(rows.map((r) => JSON.parse(r.data))),
+    });
+    // throwing above would retry the alarm automatically
+    this.ctx.storage.sql.exec("DELETE FROM buf WHERE id <= ?", rows[rows.length - 1].id);
+  }
+}
+```
+
+## WebSockets and hibernation
+
+Because one object can be the meeting point for many clients, DOs are the standard way to build chat, multiplayer and live collaboration on Cloudflare. The **WebSocket Hibernation API** lets an object hold many open connections while being evicted from memory when idle, so you are not billed for duration while nobody is talking.
+
+```ts title="src/room.ts"
+import { DurableObject } from "cloudflare:workers";
+
+export class ChatRoom extends DurableObject<Env> {
+  async fetch(request: Request): Promise<Response> {
+    if (request.headers.get("upgrade") !== "websocket") {
+      return new Response("Expected WebSocket", { status: 426 });
+    }
+    const { 0: client, 1: server } = new WebSocketPair();
+    const user = new URL(request.url).searchParams.get("user") ?? "anon";
+
+    // accept via the runtime (not server.accept()) so the object can hibernate
+    this.ctx.acceptWebSocket(server, [user]);
+    server.serializeAttachment({ user, joinedAt: Date.now() });
+
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer) {
+    const { user } = ws.deserializeAttachment() as { user: string };
+    const payload = JSON.stringify({ user, text: String(message), at: Date.now() });
+    for (const peer of this.ctx.getWebSockets()) peer.send(payload);
+  }
+
+  async webSocketClose(ws: WebSocket, code: number, reason: string) {
+    ws.close(code, reason);
+  }
+}
+```
+
+The Worker forwards the upgrade: `return env.ROOMS.get(env.ROOMS.idFromName(roomId)).fetch(request);`. In-memory fields are lost on hibernation, so keep per-connection data in attachments and durable data in storage. More patterns in [realtime WebSockets and Durable Object patterns](/cloudflare/realtime-websockets-and-durable-object-patterns).
+
+## Placement, hints and jurisdictions
+
+An object is created near the first request. You can steer this:
+
+```ts
+const id = env.ROOMS.idFromName("eu-standup");
+const stub = env.ROOMS.get(id, { locationHint: "weur" });        // best-effort hint
+const euNs = env.ROOMS.jurisdiction("eu");                      // guarantee: stays in the EU
+const euStub = euNs.get(euNs.idFromName("tenant-42"));
+```
+
+Objects do not move after creation, so a room created by a user in Sydney stays in Australia even if later used mostly from Europe. Pick names and hints deliberately.
+
+## Common patterns
+
+| Pattern | Object per | Why DO |
+|---|---|---|
+| Exact rate limiter | API key or IP | serialised counters, sliding windows in storage |
+| Counters, likes, inventory | item | atomic updates without database contention |
+| Chat room, game lobby, document | room/document | ordering, fan-out, WebSockets |
+| Per-user or per-tenant database | user/tenant | dynamic SQLite DB addressed by name |
+| Distributed lock / leader election | resource | single owner by construction |
+| Session store | session | strong read-after-write, unlike KV |
+| Workflow or saga coordinator | job | state machine with alarms (or use [Workflows](/cloudflare/queues-cron-triggers-and-workflows)) |
+
+Example: a sliding-window rate limiter.
+
+```ts title="src/limiter.ts"
+import { DurableObject } from "cloudflare:workers";
+
+export class RateLimiter extends DurableObject<Env> {
+  async check(limit: number, windowMs: number): Promise<{ allowed: boolean; remaining: number }> {
+    const now = Date.now();
+    const hits = ((await this.ctx.storage.get<number[]>("hits")) ?? []).filter((t) => t > now - windowMs);
+    const allowed = hits.length < limit;
+    if (allowed) hits.push(now);
+    await this.ctx.storage.put("hits", hits);
+    return { allowed, remaining: Math.max(0, limit - hits.length) };
+  }
+}
+
+// in the Worker
+// const { allowed } = await env.LIMITER.get(env.LIMITER.idFromName(ip)).check(100, 60_000);
+```
+
+## Anti-patterns
+
+- **One global object for everything.** A single DO handles one request at a time; a global "app state" object becomes a bottleneck. Shard by a natural key, or by hashing into N shards for global aggregates.
+- **Long external calls inside objects** that need high throughput; they open input gates and extend latency for queued requests.
+- **Treating memory as storage.** Objects are evicted; persist anything that matters.
+- **Huge single values.** Prefer many rows or keys; there are per-value and per-object storage limits (check current limits).
+- **Editing old migration tags.** Always append new ones.
+
+## Pricing
+
+DOs are billed by requests, duration (wall-clock time while active in memory, which hibernation reduces), and storage reads, writes and stored data. Check the current pricing page; the hibernation API and short-lived activity keep costs low. See [Workers performance, limits and pricing](/cloudflare/workers-performance-limits-and-pricing).
+
+<KeyPoints>
+- A Durable Object is a globally unique, single-threaded instance with private, strongly consistent, co-located storage.
+- Create one object per unit of coordination (room, user, document, key); scale by count, not by size.
+- Address with `idFromName` (deterministic) or `newUniqueId`; call via typed RPC stubs or `fetch`.
+- SQLite-backed storage gives each object its own SQL database with synchronous `sql.exec`; declare classes with `new_sqlite_classes` migrations.
+- Input and output gates prevent races around storage, but external `fetch` calls allow interleaving.
+- Alarms provide durable per-object timers; the Hibernation API keeps many WebSockets open cheaply.
+- Use location hints and jurisdictions for placement and residency; avoid single global hot objects.
+</KeyPoints>
+
+<Interview>
+<QA q="What problem do Durable Objects solve that Workers and KV cannot?" level="easy">
+Coordination and strong consistency. Workers are stateless and run in many places simultaneously, and KV is eventually consistent. A Durable Object guarantees a single instance per ID with serialised execution and transactional storage, so counters, locks, chat ordering and sessions are correct.
+</QA>
+<QA q="How do Durable Objects scale if each one is single-threaded?" level="medium">
+Horizontally by number: you model the system so each object owns a small piece of state (a room, user or key) and create as many objects as needed, spread across machines and locations. Throughput per object is limited, so global aggregates are sharded across several objects and combined.
+</QA>
+<QA q="Explain input and output gates." level="hard">
+Input gates stop new events from being delivered to an object while it awaits its own storage operations, preventing interleavings in read-modify-write sequences. Output gates hold outgoing messages until all prior storage writes are durably committed, so no client ever observes a result based on a write that might be lost. External I/O like fetch is not covered by input gates, so other requests can interleave there.
+</QA>
+<QA q="Why use the WebSocket Hibernation API?" level="medium">
+Without it, an object holding WebSockets stays in memory and accrues duration charges even when idle. With `ctx.acceptWebSocket`, the runtime keeps connections open while the object is evicted, waking it only to handle `webSocketMessage` or `webSocketClose`, which dramatically lowers cost for chat-like workloads. Per-connection state must live in attachments or storage.
+</QA>
+<QA q="Design a global like-counter for a viral post with millions of likes per minute." level="hard">
+A single object per post would bottleneck. Shard: route each like to one of N objects for that post (hash user ID modulo N), each maintaining a partial count; periodically (alarm) or on read, sum the shards, and cache the total in KV or the Cache API for display. Dedup per user can live in the shard that owns that user.
+</QA>
+</Interview>

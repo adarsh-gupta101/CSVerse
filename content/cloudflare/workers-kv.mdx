@@ -1,0 +1,271 @@
+---
+title: "Workers KV"
+description: "Workers KV in depth: a globally distributed, eventually consistent key-value store for read-heavy data. Covers the binding API (get, put, delete, list, getWithMetadata), value types, expiration and TTLs, cacheTtl, the consistency model and why writes take time to propagate, key design, bulk operations, common use cases like config, sessions and feature flags, and when to choose D1, Durable Objects or R2 instead."
+difficulty: intermediate
+tags: [cloudflare, workers, kv, key-value, caching, edge]
+---
+
+**Workers KV** is a key-value store replicated across Cloudflare's network. Reads of popular keys are served from a cache in the data centre nearest the user, so they are very fast. Writes go to central storage and propagate outward, which makes KV **eventually consistent**. That one trade-off decides when KV is the right tool: it is excellent for data that is read constantly and changes rarely, and the wrong choice for counters, inventories or anything that needs read-your-writes across locations.
+
+This lesson assumes you know [Workers fundamentals](/cloudflare/cloudflare-workers-fundamentals) and [Wrangler](/cloudflare/wrangler-local-dev-and-deployment).
+
+## How KV works
+
+<BoxDiagram width={900} height={280} nodes={[
+  {id:"w1",label:"Worker in London",sub:"get('flags')",x:130,y:70,w:180,tone:"blue"},
+  {id:"w2",label:"Worker in Sydney",sub:"put('flags')",x:130,y:210,w:180,tone:"blue"},
+  {id:"c1",label:"Local cache (LHR)",sub:"hot keys",x:420,y:70,w:180,tone:"cyan"},
+  {id:"c2",label:"Local cache (SYD)",sub:"hot keys",x:420,y:210,w:180,tone:"cyan"},
+  {id:"s",label:"Central storage",sub:"source of truth",x:730,y:140,w:180,shape:"db",tone:"amber"}
+]} edges={[
+  {from:"w1",to:"c1"},
+  {from:"c1",to:"s",label:"miss",dashed:true},
+  {from:"w2",to:"c2"},
+  {from:"c2",to:"s",label:"write"}
+]} />
+
+- A **read** checks the local data centre's cache. On a hit it returns immediately; on a miss it fetches from regional tiers or central storage and caches the result.
+- A **write** lands in central storage. Other locations that already cached the old value keep serving it until their cached copy expires (by default around 60 seconds, configurable with `cacheTtl` on reads).
+- The writing location typically sees its own write quickly, but this is not a guarantee you should build correctness on.
+
+So the practical rule: **a write may take up to a minute or more to be visible everywhere.** Check the docs for current consistency details and write rate limits (there is a limit on writes per second to the *same key*).
+
+## Setup
+
+```bash
+npx wrangler kv namespace create CONFIG
+npx wrangler kv namespace create CONFIG --preview   # optional separate namespace for remote dev
+```
+
+```jsonc title="wrangler.jsonc"
+{
+  "name": "edge-config",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "kv_namespaces": [{ "binding": "CONFIG", "id": "<namespace-id>" }]
+}
+```
+
+After `npx wrangler types`, `env.CONFIG` is a `KVNamespace`.
+
+## The API
+
+```ts title="src/index.ts"
+interface FeatureFlags {
+  newCheckout: boolean;
+  bannerText?: string;
+}
+
+export default {
+  async fetch(request, env, ctx): Promise<Response> {
+    const url = new URL(request.url);
+
+    // Read as text (default), json, arrayBuffer or stream
+    const flags = await env.CONFIG.get<FeatureFlags>("flags", { type: "json", cacheTtl: 300 });
+
+    if (url.pathname === "/admin/flags" && request.method === "PUT") {
+      const body = await request.json<FeatureFlags>();
+      await env.CONFIG.put("flags", JSON.stringify(body));
+      return new Response("saved (propagates within about a minute)", { status: 202 });
+    }
+
+    return Response.json(flags ?? { newCheckout: false });
+  },
+} satisfies ExportedHandler<Env>;
+```
+
+The full surface:
+
+| Method | Purpose |
+|---|---|
+| `get(key, type or options)` | Read a value as `"text"`, `"json"`, `"arrayBuffer"` or `"stream"`; returns `null` if missing |
+| `get([k1, k2, ...])` | Bulk read of many keys in one call (returns a Map), in recent runtimes |
+| `getWithMetadata(key, opts)` | Value plus the metadata object stored with it |
+| `put(key, value, opts)` | Write a string, ArrayBuffer or ReadableStream with optional `expiration`, `expirationTtl`, `metadata` |
+| `delete(key)` | Remove a key (also eventually consistent) |
+| `list({ prefix, limit, cursor })` | Enumerate keys (names, expiration and metadata, not values) |
+
+### Expiration
+
+```ts
+// expire 1 hour from now (relative seconds; minimum is 60)
+await env.CONFIG.put(`otp:${userId}`, code, { expirationTtl: 3600 });
+
+// expire at an absolute UNIX timestamp in seconds
+await env.CONFIG.put("promo", "BLACKFRIDAY", { expiration: 1767225600 });
+```
+
+Expired keys disappear automatically, so KV is a convenient place for short-lived caches. Remember that a delete or expiry, like a write, can take time to be seen everywhere.
+
+### Metadata
+
+Each key can carry a small JSON metadata object (size-limited; check current limits). `list()` returns metadata without reading values, which is useful for building indexes:
+
+```ts
+await env.CONFIG.put(`page:${slug}`, html, {
+  metadata: { title, updatedAt: Date.now(), contentType: "text/html" },
+});
+
+const { value, metadata } = await env.CONFIG.getWithMetadata<{ contentType: string }>(
+  `page:${slug}`,
+  { type: "stream" },
+);
+if (value) {
+  return new Response(value, { headers: { "content-type": metadata?.contentType ?? "text/plain" } });
+}
+```
+
+### Listing with cursors
+
+`list` returns keys in lexicographic order, a page at a time:
+
+```ts
+async function allKeys(ns: KVNamespace, prefix: string) {
+  const keys: string[] = [];
+  let cursor: string | undefined;
+  do {
+    const page = await ns.list({ prefix, cursor });
+    keys.push(...page.keys.map((k) => k.name));
+    cursor = page.list_complete ? undefined : page.cursor;
+  } while (cursor);
+  return keys;
+}
+```
+
+Listing is also eventually consistent, and it is relatively expensive. Do not list on every request; maintain an index key or use [D1](/cloudflare/d1-serverless-sqlite) when you need queries.
+
+## cacheTtl: tuning freshness vs speed
+
+`cacheTtl` (minimum 60 seconds; check current docs) controls how long a read result stays in the local cache:
+
+- **Higher** `cacheTtl` means more cache hits, lower latency, less load, and slower propagation of updates.
+- **Lower** means fresher data but more trips to central storage for keys that are not hot.
+
+For a feature-flag document read on every request, `cacheTtl: 300` is reasonable if a five-minute rollout delay is acceptable. For a session token you just wrote, keep the default.
+
+## Key design
+
+KV has no queries, only key lookups and prefix listing, so the key *is* your index.
+
+- Use prefixes as namespaces: `user:123:profile`, `session:abc`, `cfg:pricing`.
+- Store a whole document under one key when it is read together, rather than many small keys requiring many reads.
+- Embed version or locale in the key to make updates atomic: write `site:v42:*`, then flip a pointer key `site:current` to `v42`. Readers see either the old or new set, never a mix (eventually).
+- Avoid hot write keys. Many writes per second to one key (a global counter) hits the per-key write rate limit. Counters belong in a [Durable Object](/cloudflare/durable-objects-and-stateful-edge).
+
+## Bulk operations
+
+For seeding or migrations, use Wrangler's bulk commands or the REST API rather than thousands of Worker writes:
+
+```bash
+npx wrangler kv key put --binding CONFIG "flags" '{"newCheckout":true}' --remote
+npx wrangler kv key get --binding CONFIG "flags" --remote
+npx wrangler kv key list --binding CONFIG --prefix "user:" --remote
+npx wrangler kv bulk put --binding CONFIG data.json --remote   # [{ "key": "...", "value": "...", "expiration_ttl": 3600 }]
+npx wrangler kv bulk delete --binding CONFIG keys.json --remote
+```
+
+## Good uses for KV
+
+| Use case | Why KV fits |
+|---|---|
+| Feature flags and runtime config | read on every request, change rarely |
+| Redirect maps and URL shorteners | huge read ratio, tolerate propagation delay |
+| Rendered HTML / API response cache | global cache you control, with expiry |
+| Allow/deny lists (API keys, IP lists) | read-heavy; brief staleness acceptable |
+| Session tokens | write once, read many; but see caution below |
+| Static asset manifests, A/B variants | small documents read globally |
+
+<Callout type="warning" title="Sessions and read-after-write">
+A user logs in, you write `session:abc` and redirect. Their next request hits a different data centre that cached a "not found" for that key a moment ago, and they appear logged out. Mitigations: use signed, stateless cookies (JWT or HMAC) and only use KV for revocation lists; or keep session state in a Durable Object; or read with the default short cacheTtl and accept rare glitches. Negative lookups are cached too.
+</Callout>
+
+## When not to use KV
+
+| Need | Use instead |
+|---|---|
+| Strong consistency, atomic increments, locking | [Durable Objects](/cloudflare/durable-objects-and-stateful-edge) |
+| Relational queries, filters, joins, transactions | [D1](/cloudflare/d1-serverless-sqlite) |
+| Large files (images, video, backups) | [R2](/cloudflare/r2-object-storage) |
+| A per-data-centre cache of HTTP responses | the Cache API (see [fundamentals](/cloudflare/cloudflare-workers-fundamentals)) |
+| Existing Postgres/MySQL | [Hyperdrive](/cloudflare/hyperdrive-and-connecting-to-databases) |
+
+## Pattern: KV as a read-through cache for an origin API
+
+```ts title="src/products.ts"
+const TTL_SECONDS = 600;
+
+async function getProduct(env: Env, ctx: ExecutionContext, id: string) {
+  const key = `product:v1:${id}`;
+  const cached = await env.CONFIG.get(key, { type: "json", cacheTtl: 60 });
+  if (cached) return cached;
+
+  const res = await fetch(`https://api.internal.example.com/products/${id}`, {
+    headers: { authorization: `Bearer ${env.ORIGIN_TOKEN}` },
+  });
+  if (!res.ok) throw new Error(`origin ${res.status}`);
+  const product = await res.json();
+
+  // write in the background; the user does not wait
+  ctx.waitUntil(env.CONFIG.put(key, JSON.stringify(product), { expirationTtl: TTL_SECONDS }));
+  return product;
+}
+```
+
+Bumping `v1` to `v2` in the key prefix invalidates everything instantly without deleting anything; old keys simply expire.
+
+## Pattern: stale-while-revalidate with metadata
+
+```ts
+interface Meta { fetchedAt: number }
+const FRESH_MS = 60_000;
+
+async function swr(env: Env, ctx: ExecutionContext, key: string, load: () => Promise<string>) {
+  const { value, metadata } = await env.CONFIG.getWithMetadata<Meta>(key);
+  if (value && metadata && Date.now() - metadata.fetchedAt < FRESH_MS) return value;
+
+  if (value) {
+    // serve stale immediately, refresh in background
+    ctx.waitUntil(load().then((v) => env.CONFIG.put(key, v, { metadata: { fetchedAt: Date.now() } })));
+    return value;
+  }
+  const fresh = await load();
+  ctx.waitUntil(env.CONFIG.put(key, fresh, { metadata: { fetchedAt: Date.now() } }));
+  return fresh;
+}
+```
+
+## Pricing and limits
+
+KV is billed by reads, writes, deletes, lists and stored data, with a free allowance. Writes are priced much higher than reads, which reinforces the read-heavy design. Value size, key size, metadata size and per-key write rates all have limits. Check the current KV limits and pricing pages rather than hard-coding assumptions; see also [Workers performance, limits and pricing](/cloudflare/workers-performance-limits-and-pricing).
+
+## Testing locally
+
+`wrangler dev` and the Vitest Workers pool give you a local KV implementation. Note that local KV is immediately consistent, so tests will not reveal propagation bugs. Reason about consistency in design reviews, not just tests.
+
+<KeyPoints>
+- KV is a globally replicated, eventually consistent key-value store optimised for reads.
+- Reads come from local caches; writes go to central storage and take time (around a minute by default) to propagate.
+- API: `get` (text/json/arrayBuffer/stream), `put` with `expirationTtl`/`expiration`/`metadata`, `delete`, `list` with cursors, `getWithMetadata`.
+- `cacheTtl` trades freshness for latency; negative lookups are cached too.
+- Design keys with prefixes and versions; avoid hot write keys.
+- Great for config, flags, redirects, caches and allowlists; use Durable Objects for consistency, D1 for queries, R2 for large blobs.
+- Check current pricing and limits; writes cost much more than reads.
+</KeyPoints>
+
+<Interview>
+<QA q="What consistency model does Workers KV offer and what does it imply?" level="easy">
+Eventual consistency. Writes go to central storage, and other locations may serve cached old values until their cache expires, typically up to about a minute. You cannot rely on read-after-write across locations, atomic updates or counters; KV suits data that is read often and written rarely.
+</QA>
+<QA q="How would you implement a global rate limiter? Would you use KV?" level="medium">
+Not KV: concurrent increments race and are eventually consistent, and per-key write limits would be hit. Use the Workers rate limiting binding or Cloudflare rate limiting rules for simple cases, or a Durable Object per key (user or IP) which serialises updates and gives exact counts.
+</QA>
+<QA q="How do you invalidate a large set of KV-cached entries at once?" level="medium">
+Version the key prefix (for example `product:v3:id`) and bump the version in configuration; new reads miss and repopulate while old keys expire via TTL. Alternatively keep a pointer key to the current version. Listing and deleting thousands of keys is slow and also eventually consistent.
+</QA>
+<QA q="Users report being logged out right after logging in. Sessions are in KV. Why?" level="hard">
+After writing the session, the next request may hit another location that had cached a null for that key (negative caching) or has not received the write yet. Fixes: use signed stateless cookies with KV only for revocation, store sessions in a Durable Object for strong consistency, or at minimum avoid reading the key before it is written and keep cacheTtl low.
+</QA>
+<QA q="Why is cacheTtl useful and what is the trade-off?" level="medium">
+It extends how long a read result stays cached in the local data centre, increasing hit rates and reducing latency for keys that are not continuously hot. The trade-off is staleness: updates take up to cacheTtl to be seen in locations that already cached the value.
+</QA>
+</Interview>
