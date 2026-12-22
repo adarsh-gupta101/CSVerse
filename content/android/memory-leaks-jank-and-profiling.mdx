@@ -1,0 +1,219 @@
+---
+title: "Memory Leaks, Jank and Profiling"
+description: "Diagnosing Android runtime performance: the memory model (Java heap, native, graphics), common leak patterns, LeakCanary and heap dumps, OutOfMemoryError causes, frame rendering and jank, the Android Studio profilers, Perfetto system traces, JankStats, ANR diagnosis with traces, StrictMode, battery and network profiling, and production monitoring with Android vitals."
+difficulty: advanced
+tags: [android, performance, memory leaks, jank, profiling, perfetto]
+---
+
+Once an app works, the next problems are that it gets slow, stutters, drains battery or crashes with `OutOfMemoryError` after twenty minutes of use. These are diagnosed with tools, not guesses. This lesson covers memory, rendering and ANRs, with the profiling workflow for each. Compose-specific rendering tuning is in [Compose performance](/android/compose-performance-and-stability).
+
+## Android memory model
+
+| Region | Contains | Limit |
+|---|---|---|
+| Java/Kotlin heap | Objects managed by ART's GC | Per-app heap limit (`ActivityManager.memoryClass`, often 256-512 MB on modern phones; `largeHeap` raises it, rarely a good idea) |
+| Native heap | C/C++ allocations, many bitmaps (pixel data on API 26+), SQLite, libraries | Bounded by device RAM and the low memory killer |
+| Graphics | GPU textures, surfaces | Device dependent |
+| Code | DEX, OAT, .so mappings | — |
+
+`OutOfMemoryError` is thrown when the Java heap cannot satisfy an allocation. Native memory overuse instead gets the process killed by lmkd, often silently. Both appear in `adb shell dumpsys meminfo <package>`:
+
+```
+                   Pss  Private  ...
+  Native Heap    48211    48120
+  Dalvik Heap    31502    31440
+  Graphics       22104    22104
+  TOTAL PSS     142318
+```
+
+## Memory leaks
+
+A leak on a garbage-collected runtime means an object that is no longer needed is still **reachable** from a GC root. On Android, the expensive leaks are Activities, Fragments and Views, because each holds a whole view hierarchy, bitmaps and the window.
+
+| Pattern | Why it leaks | Fix |
+|---|---|---|
+| Singleton or static field holding Activity/View | Outlives the activity | Use application context; avoid static UI refs |
+| Inner class / anonymous listener registered globally and not unregistered | Implicit reference to outer Activity | Unregister in matching lifecycle callback; `DisposableEffect` in Compose |
+| Long-running coroutine/thread capturing Activity | Runs past onDestroy | Use lifecycle scopes; never `GlobalScope` |
+| `Handler.postDelayed` with Runnable referencing Activity | Message queue holds it | Remove callbacks in onDestroy; use coroutines |
+| Fragment view binding not cleared | Fragment outlives view | Null binding in `onDestroyView` |
+| ViewModel holding View or Context | ViewModel outlives activity | Never store UI refs in ViewModels |
+| Caches without bounds | Unbounded growth (not a leak strictly, same effect) | `LruCache`, size limits |
+| Unclosed resources (Cursor, streams) | Native memory, file descriptors | `use { }` |
+
+### LeakCanary
+
+LeakCanary detects leaks automatically in debug builds:
+
+```kotlin
+dependencies { debugImplementation(libs.leakcanary.android) }
+```
+
+No code needed. When a destroyed Activity, Fragment, View or ViewModel is still retained after GC, LeakCanary dumps the heap, analyzes it, and shows the **leak trace**: the reference chain from a GC root to the leaked object:
+
+```
+┬───
+│ GC Root: Static field
+├─ com.example.SessionManager class
+│    ↓ static SessionManager.listener
+├─ com.example.ProfileActivity$1 instance (anonymous listener)
+│    ↓ ProfileActivity$1.this$0
+╰→ com.example.ProfileActivity instance
+     Leaking: YES (Activity#mDestroyed is true)
+```
+
+Fix the reference marked as the suspect (here, unregister the listener in `onDestroy` or use a weak/lifecycle-aware listener). Run LeakCanary in debug and QA builds; it can also run in UI tests (`leakcanary-android-instrumentation`) to fail tests on leaks.
+
+### Heap dumps in Android Studio
+
+Memory Profiler can record a heap dump and allocation tracking:
+
+- Filter by "Activity/Fragment Leaks" to find destroyed but retained instances.
+- Sort by **retained size** to find what holds the most memory.
+- Inspect Bitmaps: dimensions reveal images decoded larger than displayed (see [Coil](/android/image-loading-with-coil)).
+- Allocation tracking during scrolling reveals churn: many short-lived allocations per frame that cause frequent GC.
+
+## Rendering and jank
+
+At 60 Hz each frame has 16.6 ms; at 120 Hz, 8.3 ms. A frame that misses its deadline is **jank**, visible as stutter. Work per frame:
+
+1. Input handling and animations on the UI thread.
+2. Measure, layout, draw recording (Compose: composition, layout, draw).
+3. RenderThread syncs and issues GPU commands.
+4. GPU renders; SurfaceFlinger composites.
+
+Causes of jank:
+
+| Cause | Diagnosis |
+|---|---|
+| Main thread doing I/O or heavy computation | Long slices of your code in trace; StrictMode |
+| Excessive recomposition / layout | Recomposition counts; layout passes in trace |
+| Large bitmaps decoded or uploaded on the fly | `decodeBitmap`, texture uploads in RenderThread |
+| GC pauses from allocation churn | GC events coinciding with long frames |
+| Lock contention with background threads | `Lock contention on...` slices |
+| Binder calls on main thread | `binder transaction` slices |
+| Overdraw (Views) | Debug GPU overdraw developer option |
+
+### Profiling workflow
+
+<Steps>
+
+1. Reproduce on a release (`benchmark`) build with a Baseline Profile on a real mid-range device.
+2. Record a **System Trace** (Android Studio CPU profiler or Perfetto UI at ui.perfetto.dev) during the janky interaction.
+3. In the trace, find the **Frames** track: red or yellow frames missed the deadline.
+4. Inspect the main thread and RenderThread for those frames; expand slices like `Choreographer#doFrame`, `Recomposer:recompose`, `traversal`, `draw`.
+5. Add custom `trace("name") { }` sections around suspect code to make it visible.
+6. Fix, then quantify the improvement with Macrobenchmark `FrameTimingMetric` (frame duration percentiles, frame overrun).
+
+</Steps>
+
+```bash
+# Capture a Perfetto trace from the command line (10 s)
+adb shell perfetto -o /data/misc/perfetto-traces/trace.pftrace -t 10s sched freq idle am wm gfx view binder_driver hal dalvik input res memory
+adb pull /data/misc/perfetto-traces/trace.pftrace
+```
+
+### JankStats in production
+
+```kotlin
+class MainActivity : ComponentActivity() {
+    private lateinit var jankStats: JankStats
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        jankStats = JankStats.createAndTrack(window) { frame ->
+            if (frame.isJank) analytics.logJank(frame.frameDurationUiNanos, frame.states)
+        }
+    }
+}
+// Tag UI state so jank reports say where it happened
+PerformanceMetricsState.getHolderForHierarchy(view).state?.putState("screen", "feed")
+```
+
+Aggregate on the server rather than logging every frame.
+
+## ANRs
+
+An ANR occurs when the main thread does not respond to input within 5 seconds, or a broadcast receiver or service exceeds its timeout. Android vitals has a "bad behavior" threshold for user-perceived ANR rate (check current thresholds); exceeding it reduces Play visibility.
+
+Diagnosing:
+
+- Play Console and crash reporters show the **main thread stack** at ANR time.
+- Locally: `adb bugreport` includes `/data/anr/traces` with all thread stacks.
+- Android 11+ `ApplicationExitInfo` lets your app read previous exit reasons (ANR, low memory kill, crash) on next launch and upload them:
+
+```kotlin
+val am = getSystemService(ActivityManager::class.java)
+am.getHistoricalProcessExitReasons(packageName, 0, 10).forEach { info ->
+    if (info.reason == ApplicationExitInfo.REASON_ANR) {
+        val trace = info.traceInputStream?.bufferedReader()?.readText()
+        crashReporter.logAnr(trace)
+    }
+}
+```
+
+Common ANR causes: disk I/O on main thread (SharedPreferences `apply` waits, database), synchronous network, deadlocks between main and background threads, slow `BroadcastReceiver.onReceive`, slow `Application.onCreate` during a broadcast-triggered start, and heavy Binder calls to busy system services.
+
+## StrictMode
+
+```kotlin
+if (BuildConfig.DEBUG) {
+    StrictMode.setThreadPolicy(StrictMode.ThreadPolicy.Builder()
+        .detectDiskReads().detectDiskWrites().detectNetwork().detectCustomSlowCalls()
+        .penaltyLog().build())
+    StrictMode.setVmPolicy(StrictMode.VmPolicy.Builder()
+        .detectLeakedClosableObjects().detectActivityLeaks().detectLeakedRegistrationObjects()
+        .detectUnsafeIntentLaunch()       // API 31
+        .penaltyLog().build())
+}
+```
+
+It catches main-thread I/O and unclosed resources early. Some violations come from libraries or the framework; triage rather than crash on every one.
+
+## Battery and network
+
+- **Power Profiler** (Android Studio, on supported devices) shows energy per subsystem.
+- **Battery Historian** with `adb bugreport` visualizes wake locks, jobs, alarms and radio activity.
+- **Network Inspector** shows requests, payload sizes and timing.
+- Android vitals flags excessive wake locks, excessive wakeups and stuck partial wake locks.
+
+Common drains: wake locks held too long, frequent periodic work, polling instead of push, GPS at high accuracy when not needed, keeping WebSockets open in background.
+
+## Production monitoring
+
+| Signal | Source |
+|---|---|
+| Crash rate, ANR rate | Android vitals, Crashlytics, Sentry |
+| Startup times | Android vitals, APM |
+| Slow and frozen frames | Android vitals, JankStats, APM |
+| Exit reasons (LMK kills, ANRs) | `ApplicationExitInfo` |
+| Memory pressure | `onTrimMemory` events, custom metrics |
+
+Cross-platform observability is covered in [crash reporting and mobile observability](/mobile/crash-reporting-and-mobile-observability).
+
+<KeyPoints>
+- Android memory spans the Java heap, native heap and graphics; OutOfMemoryError is a Java heap failure while native overuse leads to lmkd kills.
+- Leaks are objects still reachable from GC roots; leaked Activities and Views are the most expensive.
+- LeakCanary detects retained Activities, Fragments, Views and ViewModels in debug builds and shows the reference chain.
+- Jank is missing the frame deadline; diagnose with system traces on release builds and quantify with FrameTimingMetric.
+- JankStats and ApplicationExitInfo bring jank and ANR data from production.
+- ANRs come from main-thread I/O, deadlocks, slow receivers and blocking Binder calls; StrictMode catches many early.
+- Monitor crash, ANR, startup and frame metrics in Android vitals and APM tools.
+</KeyPoints>
+
+<Interview>
+<QA q="How does a memory leak happen in a garbage-collected language?" level="easy">
+An object that the app no longer needs remains reachable through a chain of references from a GC root, such as a static field or a running thread, so the garbage collector cannot reclaim it. Leaked Activities are especially costly because they hold entire view hierarchies.
+</QA>
+<QA q="How does LeakCanary detect leaks?" level="medium">
+It watches objects that should be garbage collected, such as destroyed Activities, Fragment views and cleared ViewModels, using weak references. If they are still retained after forcing GC, it dumps the heap, analyzes it with Shark and reports the shortest strong reference path from a GC root to the leaked object.
+</QA>
+<QA q="What is jank and how do you investigate it?" level="medium">
+Jank is a frame that misses its display deadline, causing visible stutter. Reproduce on a release build on a real device, record a system trace, find long frames and inspect what the main thread and RenderThread were doing, add trace sections, fix, and verify with Macrobenchmark frame metrics.
+</QA>
+<QA q="What are common causes of ANRs?" level="medium">
+Disk or network I/O on the main thread, waiting on locks held by background threads, deadlocks, slow BroadcastReceiver onReceive, long Application.onCreate during component start, and synchronous Binder calls to slow processes.
+</QA>
+<QA q="Your app is killed in the background frequently without crashes. How do you find out why?" level="hard">
+Use ApplicationExitInfo on the next launch to read exit reasons such as low memory kills, ANRs or excessive resource use. Check memory usage with dumpsys meminfo and heap and native profiling for high footprint, reduce caches in onTrimMemory, and verify that the app restores correctly from process death since some kills are normal.
+</QA>
+</Interview>

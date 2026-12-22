@@ -1,0 +1,417 @@
+---
+title: "Hands-On Project: Build a Full Observability Stack"
+description: "A step-by-step project that builds a complete open-source observability stack with Docker Compose: an instrumented Python and Go microservice pair using OpenTelemetry, an OpenTelemetry Collector, Prometheus with exemplars and alert rules, Alertmanager, Loki, Tempo with span metrics, Pyroscope, and Grafana provisioned as code with correlated data sources, then load generation, failure injection and a guided investigation from alert to root cause."
+difficulty: intermediate
+tags: [project, opentelemetry, prometheus, grafana, loki, tempo, docker compose]
+---
+
+This project ties the track together. You will run two small services that call each other, instrument them with OpenTelemetry, send all signals through a Collector into Prometheus, Loki, Tempo and Pyroscope, provision Grafana with linked data sources, define alerts, inject a failure and debug it from alert to root cause. Everything runs locally with Docker Compose.
+
+## Architecture
+
+```text
+ k6 load ─▶ frontend (Python/Flask) ──HTTP──▶ inventory (Go) ──▶ (simulated DB latency)
+              │ OTLP                           │ OTLP
+              └──────────────┬─────────────────┘
+                             ▼
+                 OpenTelemetry Collector (spanmetrics, servicegraph)
+          ┌──────────────┬───────────────┬───────────────┐
+          ▼              ▼               ▼               ▼
+     Prometheus        Loki            Tempo         (Pyroscope via SDK)
+   (+ rules → Alertmanager)
+          └──────────────┴───────┬───────┴───────────────┘
+                                 ▼
+                              Grafana
+```
+
+## Step 1: project layout
+
+```text
+obs-project/
+├── docker-compose.yml
+├── otel-collector.yaml
+├── prometheus/{prometheus.yml, rules.yml}
+├── alertmanager.yml
+├── tempo.yaml
+├── grafana/provisioning/{datasources/ds.yaml, dashboards/dash.yaml}
+├── grafana/dashboards/service-overview.json
+├── frontend/{app.py, requirements.txt, Dockerfile}
+├── inventory/{main.go, go.mod, Dockerfile}
+└── load.js
+```
+
+## Step 2: the services
+
+**frontend/app.py** (auto-instrumented by `opentelemetry-instrument`, plus manual enrichment and JSON logs):
+
+```python
+import logging, os, random, time, json, requests
+from flask import Flask, jsonify
+from opentelemetry import trace, metrics
+
+app = Flask(__name__)
+tracer = trace.get_tracer("frontend")
+meter = metrics.get_meter("frontend")
+orders = meter.create_counter("orders.placed", unit="{order}")
+
+class JsonFormatter(logging.Formatter):
+    def format(self, r):
+        ctx = trace.get_current_span().get_span_context()
+        return json.dumps({"ts": self.formatTime(r), "level": r.levelname.lower(),
+                           "msg": r.getMessage(), "service": "frontend",
+                           "trace_id": format(ctx.trace_id, "032x") if ctx.is_valid else None})
+
+h = logging.StreamHandler(); h.setFormatter(JsonFormatter())
+log = logging.getLogger("frontend"); log.addHandler(h); log.setLevel(logging.INFO)
+INVENTORY = os.environ.get("INVENTORY_URL", "http://inventory:8081")
+
+@app.get("/checkout")
+def checkout():
+    span = trace.get_current_span()
+    tier = random.choice(["free", "pro", "enterprise"])
+    span.set_attribute("app.customer_tier", tier)
+    with tracer.start_as_current_span("price.calculate"):
+        time.sleep(random.uniform(0.005, 0.02))
+    r = requests.get(f"{INVENTORY}/reserve", timeout=2)
+    if r.status_code != 200:
+        log.error("reserve failed status=%s", r.status_code)
+        return jsonify(error="inventory"), 502
+    orders.add(1, {"app.customer_tier": tier})
+    log.info("order placed")
+    return jsonify(ok=True)
+```
+
+```text
+# frontend/requirements.txt
+flask
+requests
+opentelemetry-distro
+opentelemetry-exporter-otlp
+opentelemetry-instrumentation-flask
+opentelemetry-instrumentation-requests
+```
+
+```dockerfile
+# frontend/Dockerfile
+FROM python:3.12-slim
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install -r requirements.txt
+COPY app.py .
+CMD ["opentelemetry-instrument", "flask", "--app", "app", "run", "--host", "0.0.0.0", "--port", "8080"]
+```
+
+**inventory/main.go** (manual OTel with `otelhttp`, a failure switch controlled by an env var or endpoint):
+
+```go
+package main
+
+import (
+	"context"
+	"log/slog"
+	"math/rand"
+	"net/http"
+	"os"
+	"sync/atomic"
+	"time"
+
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
+	"go.opentelemetry.io/otel/propagation"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+)
+
+var slowMode atomic.Bool
+
+func main() {
+	ctx := context.Background()
+	exp, _ := otlptracehttp.New(ctx)
+	tp := sdktrace.NewTracerProvider(sdktrace.WithBatcher(exp))
+	defer tp.Shutdown(ctx)
+	otel.SetTracerProvider(tp)
+	otel.SetTextMapPropagator(propagation.TraceContext{})
+	tracer := otel.Tracer("inventory")
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil)).With("service", "inventory")
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/reserve", func(w http.ResponseWriter, r *http.Request) {
+		_, span := tracer.Start(r.Context(), "db.query reserve_stock")
+		span.SetAttributes(attribute.String("db.system.name", "postgresql"))
+		d := time.Duration(5+rand.Intn(20)) * time.Millisecond
+		if slowMode.Load() {
+			d += 800 * time.Millisecond // injected regression
+		}
+		time.Sleep(d)
+		span.End()
+		if slowMode.Load() && rand.Intn(10) == 0 {
+			logger.Error("lock timeout on stock table", "trace_id", span.SpanContext().TraceID().String())
+			http.Error(w, "lock timeout", http.StatusInternalServerError)
+			return
+		}
+		w.Write([]byte("ok"))
+	})
+	mux.HandleFunc("/chaos/slow", func(w http.ResponseWriter, r *http.Request) {
+		slowMode.Store(r.URL.Query().Get("on") == "true")
+	})
+	http.ListenAndServe(":8081", otelhttp.NewHandler(mux, "inventory"))
+}
+```
+
+(Add `go.mod` with the OTel modules and a two-stage Dockerfile: `golang:1.23` build, `gcr.io/distroless/static` runtime.)
+
+## Step 3: the Collector
+
+```yaml
+# otel-collector.yaml
+receivers:
+  otlp:
+    protocols: { grpc: { endpoint: 0.0.0.0:4317 }, http: { endpoint: 0.0.0.0:4318 } }
+processors:
+  memory_limiter: { check_interval: 1s, limit_mib: 400 }
+  batch: {}
+connectors:
+  spanmetrics:
+    histogram: { explicit: { buckets: [10ms, 50ms, 100ms, 250ms, 500ms, 1s, 2s] } }
+    exemplars: { enabled: true }
+  servicegraph: {}
+exporters:
+  otlp/tempo: { endpoint: tempo:4317, tls: { insecure: true } }
+  prometheusremotewrite:
+    endpoint: http://prometheus:9090/api/v1/write
+    resource_to_telemetry_conversion: { enabled: true }
+  otlphttp/loki: { endpoint: http://loki:3100/otlp }
+service:
+  pipelines:
+    traces:  { receivers: [otlp], processors: [memory_limiter, batch], exporters: [otlp/tempo, spanmetrics, servicegraph] }
+    metrics: { receivers: [otlp, spanmetrics, servicegraph], processors: [memory_limiter, batch], exporters: [prometheusremotewrite] }
+    logs:    { receivers: [otlp], processors: [memory_limiter, batch], exporters: [otlphttp/loki] }
+```
+
+Container stdout logs from the Go service can be collected by adding a `filelog` receiver or by running Alloy; for simplicity the Python service exports logs via OTLP (`OTEL_LOGS_EXPORTER=otlp`, `OTEL_PYTHON_LOGGING_AUTO_INSTRUMENTATION_ENABLED=true`).
+
+## Step 4: Prometheus, rules and Alertmanager
+
+```yaml
+# prometheus/prometheus.yml
+global: { scrape_interval: 15s, evaluation_interval: 15s }
+rule_files: [/etc/prometheus/rules.yml]
+alerting:
+  alertmanagers: [{ static_configs: [{ targets: ["alertmanager:9093"] }] }]
+scrape_configs:
+  - job_name: otel-collector
+    static_configs: [{ targets: ["otel-collector:8888"] }]
+```
+
+```yaml
+# prometheus/rules.yml  (span metric names may vary slightly by Collector version; check in Explore)
+groups:
+  - name: services
+    rules:
+      - record: service:calls:rate1m
+        expr: sum by (service_name) (rate(traces_span_metrics_calls_total{span_kind="SPAN_KIND_SERVER"}[1m]))
+      - record: service:errors:ratio_rate1m
+        expr: |
+          sum by (service_name) (rate(traces_span_metrics_calls_total{span_kind="SPAN_KIND_SERVER",status_code="STATUS_CODE_ERROR"}[1m]))
+          / service:calls:rate1m
+      - alert: HighLatencyP95
+        expr: |
+          histogram_quantile(0.95, sum by (service_name, le)
+            (rate(traces_span_metrics_duration_milliseconds_bucket{span_kind="SPAN_KIND_SERVER"}[2m]))) > 500
+        for: 2m
+        labels: { severity: page }
+        annotations:
+          summary: "{{ $labels.service_name }} p95 latency above 500ms"
+          runbook_url: "https://example.com/runbooks/latency"
+      - alert: HighErrorRatio
+        expr: service:errors:ratio_rate1m > 0.05
+        for: 2m
+        labels: { severity: page }
+        annotations:
+          summary: "{{ $labels.service_name }} error ratio {{ $value | humanizePercentage }}"
+```
+
+```yaml
+# alertmanager.yml
+route: { receiver: webhook, group_by: [alertname, service_name], group_wait: 10s }
+receivers:
+  - name: webhook
+    webhook_configs: [{ url: "http://webhook-logger:8080/" }]   # or a Slack incoming webhook
+```
+
+## Step 5: Tempo and Grafana provisioning
+
+Use the Tempo config from the [Tempo lesson](/observability/grafana-tempo-and-traceql) with local storage. Grafana data sources:
+
+```yaml
+# grafana/provisioning/datasources/ds.yaml
+apiVersion: 1
+datasources:
+  - name: Prometheus
+    uid: prom
+    type: prometheus
+    url: http://prometheus:9090
+    isDefault: true
+    jsonData:
+      exemplarTraceIdDestinations: [{ name: trace_id, datasourceUid: tempo }]
+  - name: Tempo
+    uid: tempo
+    type: tempo
+    url: http://tempo:3200
+    jsonData:
+      tracesToLogsV2: { datasourceUid: loki, filterByTraceID: true, spanStartTimeShift: "-5m", spanEndTimeShift: "5m" }
+      serviceMap: { datasourceUid: prom }
+      nodeGraph: { enabled: true }
+  - name: Loki
+    uid: loki
+    type: loki
+    url: http://loki:3100
+    jsonData:
+      derivedFields:
+        - name: TraceID
+          matcherRegex: '"trace_id":"(\w+)"'
+          url: "$${__value.raw}"
+          datasourceUid: tempo
+  - name: Pyroscope
+    uid: pyro
+    type: grafana-pyroscope-datasource
+    url: http://pyroscope:4040
+```
+
+## Step 6: Docker Compose
+
+```yaml
+services:
+  frontend:
+    build: ./frontend
+    ports: ["8080:8080"]
+    environment:
+      OTEL_SERVICE_NAME: frontend
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
+      OTEL_EXPORTER_OTLP_PROTOCOL: http/protobuf
+      OTEL_LOGS_EXPORTER: otlp
+      OTEL_PYTHON_LOGGING_AUTO_INSTRUMENTATION_ENABLED: "true"
+      OTEL_METRIC_EXPORT_INTERVAL: "15000"
+    depends_on: [inventory, otel-collector]
+  inventory:
+    build: ./inventory
+    ports: ["8081:8081"]
+    environment:
+      OTEL_SERVICE_NAME: inventory
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:latest
+    command: ["--config=/etc/otelcol/config.yaml"]
+    volumes: ["./otel-collector.yaml:/etc/otelcol/config.yaml"]
+  prometheus:
+    image: prom/prometheus:latest
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --web.enable-remote-write-receiver
+      - --enable-feature=exemplar-storage
+    volumes: ["./prometheus:/etc/prometheus"]
+    ports: ["9090:9090"]
+  alertmanager:
+    image: prom/alertmanager:latest
+    volumes: ["./alertmanager.yml:/etc/alertmanager/alertmanager.yml"]
+    ports: ["9093:9093"]
+  loki:
+    image: grafana/loki:latest
+    command: ["-config.file=/etc/loki/local-config.yaml"]
+  tempo:
+    image: grafana/tempo:latest
+    command: ["-config.file=/etc/tempo.yaml"]
+    volumes: ["./tempo.yaml:/etc/tempo.yaml"]
+  pyroscope:
+    image: grafana/pyroscope:latest
+    ports: ["4040:4040"]
+  grafana:
+    image: grafana/grafana:latest
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning
+      - ./grafana/dashboards:/var/lib/grafana/dashboards
+    ports: ["3000:3000"]
+```
+
+Pin image versions in real use; `latest` is used here for brevity. Check that the Loki default config accepts OTLP (`allow_structured_metadata` is enabled by default in Loki 3.x).
+
+```bash
+docker compose up -d --build
+curl localhost:8080/checkout
+```
+
+## Step 7: generate load
+
+```js
+// load.js
+import http from "k6/http";
+import { sleep } from "k6";
+export const options = { vus: 20, duration: "30m" };
+export default function () { http.get("http://localhost:8080/checkout"); sleep(0.2); }
+```
+
+```bash
+k6 run load.js
+```
+
+## Step 8: verify each signal
+
+<Steps>
+
+1. **Prometheus** (`localhost:9090`): Status → Targets shows the Collector up; query `traces_span_metrics_calls_total` and confirm both services.
+2. **Grafana → Explore → Tempo:** search `{ resource.service.name = "frontend" }`; open a trace showing frontend → inventory with the `db.query` span.
+3. **Service graph:** Tempo data source → Service Graph tab shows frontend → inventory.
+4. **Loki:** `{service_name="frontend"} | json` shows logs; click the TraceID derived field to open the trace.
+5. **Exemplars:** in a Prometheus latency panel with exemplars enabled, dots link to traces.
+6. **Dashboard:** build or import a service overview with RED panels from span metrics, using a `service_name` variable.
+
+</Steps>
+
+Optional: add the Pyroscope Python SDK to the frontend and the Go SDK to inventory, then use "Profiles" from a span.
+
+## Step 9: inject a failure and investigate
+
+```bash
+curl "localhost:8081/chaos/slow?on=true"
+```
+
+Expected investigation path:
+
+1. Within a few minutes **HighLatencyP95** fires for both services (frontend inherits inventory's latency), then **HighErrorRatio** for inventory and frontend (502s). Alertmanager groups them by alertname and service.
+2. The dashboard shows p95 jumping from about 30 ms to over 800 ms; annotations (if you add one from the chaos endpoint) mark the change.
+3. Clicking an exemplar opens a trace: `inventory` SERVER span is about 830 ms, nearly all in `db.query reserve_stock`. Frontend's own work is unchanged. Root service: inventory.
+4. From the error span, trace-to-logs shows `lock timeout on stock table`.
+5. TraceQL confirms scope: `{ resource.service.name = "inventory" && duration > 500ms } | rate()` spikes; `{ span.app.customer_tier = "enterprise" && duration > 500ms }` shows all tiers are affected (not segment-specific).
+6. Mitigate: `curl "localhost:8081/chaos/slow?on=false"`; alerts resolve after the `for` window and Alertmanager sends resolved notifications.
+
+## Extensions
+
+- Add **tail sampling** to the Collector (keep errors and slow traces, 10% of the rest) and confirm span metrics remain accurate because the connector runs before sampling.
+- Add **SLO burn-rate** rules for the frontend (99.5% success over 30 days) and compare their behavior to the static alerts.
+- Add a **blackbox exporter** probe and a k6 synthetic check.
+- Move the stack to Kubernetes with kube-prometheus-stack, the OpenTelemetry Operator and the Loki/Tempo Helm charts (see [Kubernetes monitoring](/observability/kubernetes-monitoring-kube-prometheus-stack)).
+- Swap the backend: point the Collector at a vendor (Datadog, Honeycomb, New Relic, Instana, Dynatrace all accept OTLP) without changing service code.
+- Write Grafonnet or Foundation SDK code for the dashboard and Terraform for alert rules.
+
+<KeyPoints>
+- A complete open-source stack combines OpenTelemetry instrumentation, a Collector, Prometheus, Alertmanager, Loki, Tempo, Pyroscope and Grafana.
+- The Collector's spanmetrics and servicegraph connectors produce RED metrics and service maps from traces.
+- Provisioned Grafana data sources link exemplars to traces, traces to logs and logs back to traces.
+- Recording and alerting rules on span metrics drive latency and error alerts routed by Alertmanager.
+- Load generation and failure injection make the stack observable and testable end to end.
+- A methodical investigation moves from alert to dashboard to exemplar trace to logs to root cause and mitigation.
+- Because instrumentation is OpenTelemetry, backends can be swapped by changing Collector exporters.
+</KeyPoints>
+
+<Interview>
+<QA q="Why route telemetry through a Collector in this project instead of exporting directly to each backend?" level="easy">The Collector centralizes batching and retries, generates span metrics and service graphs, and fans out to Prometheus, Loki and Tempo, so services only know one OTLP endpoint.</QA>
+<QA q="How does clicking an exemplar open a trace?" level="medium">The span metrics carry exemplars with trace IDs, Prometheus stores them with exemplar storage enabled, and the Grafana Prometheus data source maps the trace_id exemplar label to the Tempo data source.</QA>
+<QA q="Why does the frontend latency alert fire when only inventory was slowed?" level="medium">The frontend calls inventory synchronously, so its server latency includes inventory's latency; the trace shows the time spent in the downstream call, identifying inventory as the source.</QA>
+<QA q="How would you make sure span metrics stay accurate if you add tail sampling?" level="medium">Keep the spanmetrics connector consuming the unsampled traces pipeline and apply tail sampling only in the pipeline that exports to Tempo, or in a later tier.</QA>
+<QA q="What would change to run this on Kubernetes?" level="hard">Deploy kube-prometheus-stack, the OpenTelemetry Operator for Collectors and auto-instrumentation injection, Loki and Tempo via Helm with object storage, use ServiceMonitors and PrometheusRules, collect pod logs with a DaemonSet agent and provision Grafana via sidecars or the Grafana Operator.</QA>
+<QA q="How could you switch this stack to a commercial vendor?" level="easy">Replace or add an exporter in the Collector pointing at the vendor's OTLP endpoint with its credentials; application instrumentation stays unchanged.</QA>
+</Interview>

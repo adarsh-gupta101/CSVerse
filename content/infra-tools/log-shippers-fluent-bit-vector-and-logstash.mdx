@@ -1,0 +1,313 @@
+---
+title: "Log Shippers: Fluent Bit, Vector and Logstash"
+description: "Collecting, parsing, enriching and routing logs with Fluent Bit, Fluentd, Vector and Logstash: agent versus aggregator topologies, Kubernetes DaemonSet collection, parsers and multiline handling, Kubernetes metadata enrichment, buffering and backpressure, delivery guarantees, routing to Elasticsearch, Loki, S3 and Kafka, VRL transforms, performance comparisons and production pitfalls."
+difficulty: intermediate
+tags: [logging, fluent bit, vector, logstash, fluentd, kubernetes, observability]
+---
+
+Applications write logs to stdout or files. Something has to tail them, parse them into structured events, attach context (pod, namespace, host), buffer them during outages and deliver them to storage such as Elasticsearch, Loki, S3 or a SaaS. That something is a **log shipper**. This lesson covers the four you will meet most: **Fluent Bit**, **Fluentd**, **Vector** and **Logstash**. For the storage and query side, see [logging with ELK and Loki](/cicd-tools/logging-with-elk-and-loki).
+
+## Topologies
+
+```text
+Agent only:        [node agent] ----------------------------> backend
+Agent+aggregator:  [node agent] --> [aggregator tier] --> backends (ES, S3, Kafka)
+Agent+Kafka:       [node agent] --> Kafka --> [consumers/Logstash] --> backends
+```
+
+- **Agent** (DaemonSet or host service): lightweight, close to the source, does tailing and light parsing.
+- **Aggregator**: centralized tier for heavy transforms, fan-out, credentials, and batching to backends.
+- **Kafka in the middle**: durable buffer decoupling producers from backends, replay on failure.
+
+Small clusters ship directly from agents. Large organizations use an aggregator or Kafka so backend outages and credential rotation do not touch every node.
+
+## The tools
+
+| Tool | Language | Footprint | Typical role |
+|------|----------|-----------|--------------|
+| Fluent Bit | C | Very small (a few MB) | Node agent, edge, Kubernetes default |
+| Fluentd | Ruby + C | Moderate | Aggregator with large plugin ecosystem |
+| Vector | Rust | Small, high throughput | Agent and aggregator, VRL transforms |
+| Logstash | JVM | Large (JVM heap) | Aggregator in Elastic stacks, rich filters |
+
+Fluent Bit and Fluentd are CNCF graduated projects. Vector is maintained by Datadog. Logstash is part of the Elastic Stack; Elastic Agent / Beats (Filebeat) are Elastic's lighter-weight shippers.
+
+## Kubernetes log collection basics
+
+Container runtimes write stdout/stderr to `/var/log/pods/<ns>_<pod>_<uid>/<container>/N.log` (symlinked from `/var/log/containers/`) in the CRI format:
+
+```text
+2026-12-01T10:00:00.123456789Z stdout F {"level":"info","msg":"order created","order_id":42}
+```
+
+The `F` or `P` flag marks full or partial lines; runtimes split lines longer than 16 KB. A shipper DaemonSet mounts `/var/log` read-only, tails these files, parses the CRI wrapper, reassembles partial lines, then parses the application payload.
+
+## Fluent Bit
+
+Fluent Bit's pipeline: **input -> parser -> filter -> buffer -> router -> output**. Configuration is classic INI-style or YAML.
+
+```yaml
+# fluent-bit.yaml
+service:
+  flush: 1
+  log_level: info
+  http_server: on            # metrics at :2020/api/v2/metrics/prometheus
+  storage.path: /var/fluent-bit/state
+  storage.sync: normal
+  storage.backlog.mem_limit: 50M
+
+pipeline:
+  inputs:
+    - name: tail
+      path: /var/log/containers/*.log
+      exclude_path: /var/log/containers/*fluent-bit*.log
+      multiline.parser: cri
+      tag: kube.*
+      db: /var/fluent-bit/state/tail.db
+      mem_buf_limit: 50MB
+      storage.type: filesystem
+      skip_long_lines: on
+
+  filters:
+    - name: kubernetes
+      match: kube.*
+      merge_log: on              # parse JSON in "log" field into top-level keys
+      keep_log: off
+      k8s-logging.parser: on     # honor fluentbit.io/parser pod annotation
+      k8s-logging.exclude: on    # honor fluentbit.io/exclude annotation
+      labels: on
+      annotations: off
+    - name: grep
+      match: kube.*
+      exclude: $kubernetes['namespace_name'] ^(kube-system)$
+    - name: modify
+      match: kube.*
+      add: cluster prod-eu-1
+
+  outputs:
+    - name: es
+      match: kube.*
+      host: es.logging.svc
+      port: 9200
+      logstash_format: on
+      logstash_prefix: k8s
+      suppress_type_name: on
+      tls: on
+      http_user: fluentbit
+      http_passwd: ${ES_PASSWORD}
+      retry_limit: false
+      storage.total_limit_size: 5G
+    - name: loki
+      match: kube.*
+      host: loki-gateway.logging.svc
+      port: 80
+      labels: job=fluent-bit, namespace=$kubernetes['namespace_name'], app=$kubernetes['labels']['app']
+```
+
+Key points:
+
+- `db` stores file offsets so restarts resume rather than re-send or skip.
+- `storage.type: filesystem` buffers chunks on disk when outputs are down; memory-only buffering pauses input (and can lose data on file rotation) when `mem_buf_limit` is hit.
+- The kubernetes filter queries the API server (or kubelet with `use_kubelet: on` for large clusters, reducing API load).
+- Multiline parsers handle Java stack traces and Go panics:
+
+```yaml
+parsers:
+  - name: java_multiline
+    type: regex
+multiline_parsers:
+  - name: java_multiline
+    type: regex
+    flush_timeout: 1000
+    rules:
+      - { state: start_state, regex: '/^\d{4}-\d{2}-\d{2}/', next_state: cont }
+      - { state: cont, regex: '/^\s+(at|\.\.\.|Caused by)/', next_state: cont }
+```
+
+Better still: have applications log single-line JSON so multiline parsing is unnecessary.
+
+## Fluentd
+
+Fluentd uses tags and `<match>` blocks, with hundreds of community plugins. It is common as an aggregator receiving from Fluent Bit via the `forward` protocol:
+
+```xml
+<source>
+  @type forward
+  port 24224
+</source>
+
+<filter kube.**>
+  @type record_transformer
+  <record>
+    env production
+  </record>
+</filter>
+
+<match kube.**>
+  @type copy
+  <store>
+    @type s3
+    s3_bucket acme-logs-archive
+    path logs/%Y/%m/%d/
+    <buffer time>
+      @type file
+      path /var/log/fluentd/s3
+      timekey 3600
+      chunk_limit_size 64m
+    </buffer>
+  </store>
+  <store>
+    @type opensearch
+    host opensearch.logging.svc
+    <buffer>
+      @type file
+      path /var/log/fluentd/os
+      flush_interval 5s
+      retry_forever true
+    </buffer>
+  </store>
+</match>
+```
+
+## Vector
+
+Vector models pipelines as **sources -> transforms -> sinks** with a strongly typed event model and **VRL** (Vector Remap Language) for transformations.
+
+```yaml
+# vector.yaml
+sources:
+  k8s:
+    type: kubernetes_logs
+
+transforms:
+  parse:
+    type: remap
+    inputs: [k8s]
+    source: |
+      parsed, err = parse_json(.message)
+      if err == null {
+        . = merge(., parsed)
+        del(.message)
+      }
+      .cluster = "prod-eu-1"
+      if exists(.password) { .password = "[REDACTED]" }
+      .level = downcase(string(.level) ?? "info")
+
+  drop_debug:
+    type: filter
+    inputs: [parse]
+    condition: '.level != "debug"'
+
+  errors_only:
+    type: filter
+    inputs: [parse]
+    condition: '.level == "error"'
+
+sinks:
+  loki:
+    type: loki
+    inputs: [drop_debug]
+    endpoint: http://loki-gateway.logging.svc
+    encoding: { codec: json }
+    labels:
+      namespace: "{{ kubernetes.pod_namespace }}"
+      app: "{{ kubernetes.pod_labels.app }}"
+    buffer: { type: disk, max_size: 2147483648, when_full: block }
+  s3_archive:
+    type: aws_s3
+    inputs: [parse]
+    bucket: acme-logs-archive
+    key_prefix: "date=%F/"
+    compression: zstd
+    encoding: { codec: json }
+  errors_to_kafka:
+    type: kafka
+    inputs: [errors_only]
+    bootstrap_servers: kafka:9092
+    topic: app-errors
+    encoding: { codec: json }
+```
+
+Vector strengths: very high throughput per core, end-to-end acknowledgements (`acknowledgements.enabled: true`) so sources only advance after sinks confirm, `vector tap` for live debugging, and `vector test` for unit testing VRL transforms. It can also convert logs to metrics (`log_to_metric`).
+
+## Logstash
+
+Logstash pipelines are **input -> filter -> output**, with Grok as the signature filter for unstructured text:
+
+```ruby
+input {
+  beats { port => 5044 }
+  kafka { bootstrap_servers => "kafka:9092" topics => ["app-logs"] codec => json }
+}
+filter {
+  if [service] == "nginx" {
+    grok { match => { "message" => "%{COMBINEDAPACHELOG}" } }
+    date { match => ["timestamp", "dd/MMM/yyyy:HH:mm:ss Z"] }
+    geoip { source => "clientip" }
+    useragent { source => "agent" target => "ua" }
+  }
+  mutate { remove_field => ["password"] }
+}
+output {
+  elasticsearch {
+    hosts => ["https://es:9200"]
+    data_stream => true
+    user => "logstash_writer"
+    password => "${ES_PW}"
+  }
+}
+```
+
+Use **persistent queues** (`queue.type: persisted`) for at-least-once delivery across restarts, and a **dead letter queue** for events Elasticsearch rejects (mapping conflicts). Logstash is powerful but JVM-heavy; run it as an aggregator, not on every node.
+
+## Reliability: buffering, backpressure, delivery
+
+| Concern | Fluent Bit | Vector | Logstash |
+|---------|-----------|--------|----------|
+| Disk buffering | `storage.type filesystem` | `buffer.type disk` | Persistent queue |
+| Backpressure | Pauses inputs at limits | `when_full: block` or `drop_newest` | Queue full blocks inputs |
+| Delivery | At-least-once with retries | At-least-once with end-to-end acks | At-least-once with PQ |
+| Offset tracking | tail `db` | Checkpoints in data_dir | sincedb / Kafka offsets |
+
+At-least-once means duplicates are possible after retries; backends or pipelines can deduplicate with an event ID if needed.
+
+<Callout type="warning" title="Log rotation and lost lines">
+If a shipper falls behind and the kubelet rotates and deletes container log files (default 10 MB, 5 files per container, tunable via `containerLogMaxSize`), unread lines are lost forever. Size buffers and throughput for peak, and alert on shipper lag and dropped records.
+</Callout>
+
+## Cost and noise control
+
+- Drop debug logs and health check access logs at the agent.
+- Sample high-volume info logs where acceptable.
+- Route: full fidelity to cheap object storage, a filtered subset to expensive indexed search.
+- Keep Loki labels low cardinality (namespace, app, level), never request IDs.
+- Redact secrets and PII in the shipper so they never reach storage.
+
+## Choosing
+
+- **Fluent Bit**: default Kubernetes agent, tiny footprint, good built-in outputs.
+- **Vector**: when you want one tool for agent and aggregator, powerful typed transforms and high throughput.
+- **Fluentd**: aggregator when you need a specific plugin.
+- **Logstash**: Elastic-centric aggregators with Grok-heavy parsing.
+- **OpenTelemetry Collector**: increasingly used for logs too (filelog receiver), unifying logs, metrics and traces in one agent.
+
+Monitor the shippers themselves: input/output record rates, retries, dropped records, buffer usage and memory.
+
+<KeyPoints>
+- Log shippers tail, parse, enrich, buffer and route logs from sources to backends.
+- Agents run per node; aggregators or Kafka centralize heavy processing, fan-out and buffering.
+- Kubernetes container logs use the CRI format with partial-line markers; shippers must reassemble and parse them.
+- Fluent Bit is a tiny C agent with filesystem buffering and Kubernetes metadata enrichment.
+- Vector uses typed events and VRL, with disk buffers and end-to-end acknowledgements.
+- Logstash offers Grok and rich filters with persistent and dead letter queues, best as an aggregator.
+- Size buffers for peak, watch for rotation-induced loss, drop noise early and redact sensitive data in the pipeline.
+</KeyPoints>
+
+<Interview>
+<QA q="Why use an aggregator tier instead of shipping directly from agents?" level="medium">It centralizes heavy parsing, credentials and fan-out, batches efficiently to backends, absorbs backend outages with durable buffers, and lets you change routing without redeploying every node agent.</QA>
+<QA q="How do you avoid losing logs when the backend is down?" level="medium">Enable disk buffering (Fluent Bit filesystem storage, Vector disk buffers, Logstash persistent queues), size buffers for expected outages, use retries, and ensure throughput exceeds rotation so files are not deleted before being read.</QA>
+<QA q="How are multiline stack traces handled?" level="medium">Multiline parsers group lines by start and continuation regexes with a flush timeout; better is for applications to emit single-line structured JSON with the stack trace in a field.</QA>
+<QA q="Fluent Bit versus Logstash on every node?" level="easy">Fluent Bit uses a few megabytes of memory and is written in C; Logstash runs on the JVM with large heaps. Fluent Bit belongs on nodes; Logstash, if used, belongs in an aggregator tier.</QA>
+<QA q="What does at-least-once delivery imply for log pipelines?" level="medium">Retries after failures can produce duplicates; if exactness matters, attach event IDs and deduplicate downstream.</QA>
+<QA q="Why should Loki labels avoid request IDs?" level="medium">Each unique label combination creates a stream; high-cardinality labels create millions of tiny streams that degrade ingestion and queries. Keep such values in the log line and filter at query time.</QA>
+</Interview>

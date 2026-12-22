@@ -1,0 +1,235 @@
+---
+title: "High Availability with Patroni"
+description: "Building highly available PostgreSQL with Patroni: why failover needs consensus, the DCS leader lock in etcd, Consul or Kubernetes, patroni.yml configuration, bootstrap and replica creation, automatic failover and switchover with patronictl, synchronous mode and data-loss trade-offs, routing clients with HAProxy, VIPs or libpq multi-host strings, fencing and split brain, watchdog, Kubernetes operators, and managed alternatives."
+difficulty: advanced
+tags: [postgresql, high availability, patroni, etcd, failover, haproxy, kubernetes]
+---
+
+PostgreSQL ships with excellent replication but no built-in automatic failover. If the primary dies, something must decide which standby becomes the new primary, promote it, stop the old one from accepting writes if it comes back, and redirect clients. Doing this safely is a distributed-systems problem. **Patroni**, originally from Zalando, is the de facto open-source answer. Background on replication is in [streaming and logical replication](/sql/streaming-and-logical-replication) and [replication](/databases/replication).
+
+## Why failover is hard
+
+A naive script, "if the primary does not answer pings for 10 seconds, promote the replica", fails badly:
+
+- A **network partition** makes the primary unreachable from the script but still reachable from some application servers. Now two primaries accept writes: **split brain**. Reconciling diverged data is often impossible.
+- Two replicas might both decide to promote.
+- The script host itself is a single point of failure.
+
+The fix is to make "who is primary" a decision stored in a strongly consistent system that requires a majority to agree, and to make each PostgreSQL node demote itself if it cannot prove it still holds that role.
+
+## Patroni architecture
+
+```
+             +-----------------------------+
+             |  DCS: etcd / Consul / ZK /  |
+             |  Kubernetes API (3-5 nodes) |
+             +--------------+--------------+
+                 leader key | TTL 30s
+       +--------------------+--------------------+
+       |                    |                    |
++------+------+      +------+------+      +------+------+
+| Patroni     |      | Patroni     |      | Patroni     |
+| PostgreSQL  |----->| PostgreSQL  |      | PostgreSQL  |
+|  PRIMARY    |      |  replica    |<-----|  replica    |
++-------------+      +-------------+      +-------------+
+       ^ REST API :8008 health checks
+       |
+  HAProxy / VIP / DNS  <---- applications
+```
+
+- A **Patroni agent** runs beside each PostgreSQL instance and manages it entirely (starting, stopping, configuring, promoting).
+- The **distributed configuration store (DCS)**, typically a 3- or 5-node etcd cluster, holds a **leader key** with a TTL, plus cluster membership and dynamic configuration.
+- The primary's Patroni renews the leader key every `loop_wait` seconds. If renewal fails (because the node is down, or partitioned away from the etcd majority), the key expires after `ttl`.
+- When the key expires, replicas race to acquire it; the DCS's compare-and-set guarantees exactly one wins. Patroni prefers the healthiest replica (least lag, not tagged `nofailover`).
+- A primary that cannot renew its key **demotes itself** to read-only. That self-fencing is what prevents split brain.
+
+## Configuration
+
+```yaml
+# /etc/patroni/patroni.yml on node pg1
+scope: shop-cluster
+name: pg1
+
+restapi:
+  listen: 0.0.0.0:8008
+  connect_address: 10.0.0.11:8008
+
+etcd3:
+  hosts: 10.0.0.21:2379,10.0.0.22:2379,10.0.0.23:2379
+
+bootstrap:
+  dcs:
+    ttl: 30
+    loop_wait: 10
+    retry_timeout: 10
+    maximum_lag_on_failover: 1048576   # bytes; replicas further behind are not eligible
+    synchronous_mode: false
+    postgresql:
+      use_pg_rewind: true
+      parameters:
+        wal_level: replica
+        hot_standby: "on"
+        max_wal_senders: 10
+        max_replication_slots: 10
+        wal_log_hints: "on"
+        archive_mode: "on"
+        archive_command: "pgbackrest --stanza=shop archive-push %p"
+  initdb:
+    - encoding: UTF8
+    - data-checksums
+
+postgresql:
+  listen: 0.0.0.0:5432
+  connect_address: 10.0.0.11:5432
+  data_dir: /var/lib/postgresql/17/main
+  bin_dir: /usr/lib/postgresql/17/bin
+  authentication:
+    replication: {username: replicator, password: "secret"}
+    superuser:   {username: postgres,   password: "secret"}
+  create_replica_methods: [pgbackrest, basebackup]
+  pgbackrest:
+    command: pgbackrest --stanza=shop --delta restore
+    keep_data: true
+    no_params: true
+
+watchdog:
+  mode: automatic
+  device: /dev/watchdog
+
+tags:
+  nofailover: false
+  noloadbalance: false
+```
+
+Settings under `bootstrap.dcs` are written to the DCS once and become **dynamic configuration** shared by the cluster. Change them later with `patronictl edit-config`, not by editing the file. Patroni writes `postgresql.conf` itself; do not edit it by hand.
+
+The first node to start finds no cluster in the DCS, runs `initdb`, and takes the leader key. Others create replicas by `pg_basebackup` or by restoring from pgBackRest (much faster for large databases and lighter on the primary).
+
+## Operating with patronictl
+
+```bash
+patronictl -c /etc/patroni/patroni.yml list
+# + Cluster: shop-cluster ------+---------+-----------+----+-----------+
+# | Member | Host      | Role    | State     | TL | Lag in MB |
+# | pg1    | 10.0.0.11 | Leader  | running   |  3 |           |
+# | pg2    | 10.0.0.12 | Replica | streaming |  3 |         0 |
+# | pg3    | 10.0.0.13 | Replica | streaming |  3 |         0 |
+
+patronictl switchover --leader pg1 --candidate pg2   # planned, graceful
+patronictl failover --candidate pg3                   # forced
+patronictl restart shop-cluster pg2                   # rolling restarts
+patronictl reinit shop-cluster pg3                    # rebuild a broken replica
+patronictl pause / resume                             # maintenance mode
+patronictl edit-config                                # dynamic settings
+```
+
+A **switchover** is planned: the primary is cleanly shut down after replicas catch up, so no data is lost, and clients see a few seconds of errors. A **failover** happens when the primary is gone. **Pause mode** stops Patroni from taking automatic actions, useful during manual maintenance.
+
+After failover, the old primary may have WAL the new primary never received. With `use_pg_rewind: true`, Patroni runs `pg_rewind` to rewind its divergent changes and rejoin it as a replica (requires `wal_log_hints` or data checksums). Otherwise it must be reinitialized.
+
+## Synchronous replication and data loss
+
+With asynchronous replication, a failover can lose transactions the primary committed but had not yet shipped. `maximum_lag_on_failover` bounds this but does not remove it.
+
+```yaml
+synchronous_mode: true
+synchronous_mode_strict: false
+synchronous_node_count: 1
+```
+
+In `synchronous_mode`, Patroni manages `synchronous_standby_names` and only allows failover to a standby known to be synchronous, so acknowledged commits are never lost. The cost is commit latency (a round trip to the standby). If no synchronous standby is available, non-strict mode falls back to async to stay writable; **strict** mode refuses writes instead, choosing consistency over availability.
+
+| Mode | Data loss on failover | Write availability | Latency |
+|---|---|---|---|
+| Async | Possible (bounded by lag) | Highest | Lowest |
+| Sync (non-strict) | None while a sync standby exists | High | +RTT |
+| Sync strict | None | Lower | +RTT |
+
+## Routing clients
+
+Applications must always reach the current primary.
+
+**HAProxy with REST health checks.** Patroni's REST API answers `GET /primary` with 200 only on the leader and `GET /replica` with 200 only on healthy replicas.
+
+```
+listen primary
+    bind *:5000
+    option httpchk GET /primary
+    http-check expect status 200
+    default-server inter 3s fall 3 rise 2 on-marked-down shutdown-sessions
+    server pg1 10.0.0.11:5432 check port 8008
+    server pg2 10.0.0.12:5432 check port 8008
+    server pg3 10.0.0.13:5432 check port 8008
+
+listen replicas
+    bind *:5001
+    balance roundrobin
+    option httpchk GET /replica?lag=10MB
+    server pg1 10.0.0.11:5432 check port 8008
+    server pg2 10.0.0.12:5432 check port 8008
+    server pg3 10.0.0.13:5432 check port 8008
+```
+
+`shutdown-sessions` cuts connections to a demoted node so clients reconnect to the new primary. Run HAProxy redundantly (keepalived VIP, or on each app host).
+
+**Other options:**
+
+- **libpq multi-host strings:** `postgresql://pg1,pg2,pg3/shop?target_session_attrs=read-write` makes the driver try hosts until it finds a writable one. Supported by libpq-based drivers, JDBC (`targetServerType=primary`), and others.
+- **vip-manager:** moves a virtual IP to whichever node holds the leader key.
+- **Callbacks or Consul DNS** for service discovery.
+- **PgBouncer** in front of HAProxy for pooling; see [connection pooling with PgBouncer](/sql/connection-pooling-with-pgbouncer).
+
+## Fencing and the watchdog
+
+Self-demotion relies on Patroni running. If the Patroni process hangs but PostgreSQL keeps running, the node could keep accepting writes after its key expired. The Linux **watchdog** closes this gap: Patroni must ping `/dev/watchdog` regularly; if it stops, the kernel reboots the machine before the leader TTL can expire. Enable it (`softdog` module at minimum) in production.
+
+## The DCS itself
+
+- Run 3 or 5 etcd members in separate failure domains; a majority must be up for any leader changes.
+- If the DCS loses quorum, the primary cannot renew its key. Patroni 2.x+ supports `failsafe_mode`, which lets the primary keep running if it can reach all members via the REST API, avoiding a full outage caused purely by DCS trouble.
+- etcd is sensitive to disk latency; give it fast disks.
+- Never put etcd on only the same hosts as PostgreSQL in a two-node setup; two nodes can never form a majority after one fails. Three locations are the minimum for automatic failover across sites.
+
+## Kubernetes
+
+On Kubernetes, Patroni can use the Kubernetes API itself as the DCS (Endpoints or ConfigMaps). Operators package this:
+
+| Operator | Notes |
+|---|---|
+| Zalando postgres-operator | Patroni + Spilo image, WAL-G backups |
+| Crunchy PGO | Patroni + pgBackRest, PgBouncer |
+| CloudNativePG | Does **not** use Patroni; its own controller manages failover via the Kubernetes API, Barman Cloud backups |
+| StackGres | Patroni-based, with a web console |
+
+## Managed alternatives
+
+RDS Multi-AZ, Aurora, Cloud SQL HA, AlloyDB and Azure Flexible Server provide failover without running Patroni. Failover times, replica read options and costs differ; check current documentation. Self-managed Patroni gives full control (extensions, versions, cost) at the price of operating etcd, backups and upgrades yourself.
+
+## Testing failover
+
+HA that has never failed over is not HA. Regularly:
+
+- Kill PostgreSQL (`kill -9` the postmaster) and verify promotion time and client reconnection.
+- Partition the primary from etcd with `iptables` and confirm it demotes.
+- Do planned switchovers during business hours with monitoring.
+- Measure application error rates during the event; tune connection pool retry and timeout settings accordingly.
+
+<KeyPoints>
+- PostgreSQL has replication but not automatic failover; Patroni adds it using a consensus store.
+- A leader key with a TTL in etcd, Consul, ZooKeeper or the Kubernetes API decides the primary; compare-and-set ensures only one winner.
+- A primary that cannot renew its key demotes itself, and the watchdog reboots a node whose Patroni hangs, preventing split brain.
+- Switchover is planned and lossless; failover with async replication can lose recent commits unless synchronous_mode is used.
+- Route clients with HAProxy health checks against Patroni's REST API, VIPs, or libpq target_session_attrs.
+- use_pg_rewind lets a failed primary rejoin as a replica without a full rebuild.
+- Run the DCS in at least three failure domains and rehearse failovers regularly.
+</KeyPoints>
+
+<Interview>
+<QA q="What problem does Patroni solve?" level="easy">It automates PostgreSQL high availability: it manages each instance, elects a primary using a distributed consensus store, promotes a replica when the primary fails, reconfigures the others to follow it, and exposes health endpoints for routing, all while preventing two primaries from accepting writes.</QA>
+<QA q="How does Patroni prevent split brain?" level="hard">Leadership is a key with a TTL in a strongly consistent DCS. Only the holder may be primary, and acquisition uses compare-and-set so only one node wins. A primary that cannot renew the key (for example, partitioned from the etcd majority) demotes itself before the TTL lets anyone else take over, and the watchdog reboots the node if Patroni itself hangs.</QA>
+<QA q="What is the difference between switchover and failover?" level="easy">A switchover is planned: the current primary is shut down cleanly after the candidate is caught up, so no data is lost. A failover happens because the primary is unavailable; the best replica is promoted, and with asynchronous replication some recently committed transactions may be lost.</QA>
+<QA q="How would you guarantee zero data loss on failover, and what does it cost?" level="medium">Enable synchronous_mode so commits wait for at least one synchronous standby and Patroni only fails over to such a standby. It adds commit latency equal to the network round trip and, in strict mode, makes the cluster refuse writes when no synchronous standby is available.</QA>
+<QA q="How do applications find the new primary after failover?" level="medium">Commonly through HAProxy checking each node's Patroni REST endpoint /primary, a virtual IP moved by vip-manager, DNS from Consul, or multi-host connection strings with target_session_attrs=read-write. Applications also need retry logic because in-flight connections break during the switch.</QA>
+<QA q="Why is a two-node etcd or two-site setup a problem?" level="medium">Consensus needs a majority. With two members, losing either leaves one, which is not a majority, so no leader changes can happen and the cluster cannot fail over. A third member in a separate failure domain is required.</QA>
+<QA q="What does pg_rewind do in a Patroni cluster?" level="hard">After failover, the old primary may contain WAL that diverged from the new timeline. pg_rewind compares it with the new primary, copies back changed blocks and rewinds it to the divergence point so it can rejoin as a replica without a full base backup. It requires wal_log_hints or data checksums.</QA>
+</Interview>

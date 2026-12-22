@@ -1,0 +1,221 @@
+---
+title: "Background Execution and Tasks"
+description: "Doing work when the app is not on screen: the limits of background execution on iOS, finishing work with beginBackgroundTask, BackgroundTasks framework app refresh and processing tasks, BGContinuedProcessingTask, background URLSession transfers, silent push notifications, background modes for audio, location and VoIP, scheduling realities and how the system decides, testing background tasks in the debugger, and battery-conscious design."
+difficulty: advanced
+tags: [ios, background tasks, bgtaskscheduler, urlsession, battery]
+---
+
+iOS deliberately limits what apps can do in the background. A suspended app uses no CPU, which is a major reason iPhones get good battery life. Instead of running arbitrary background threads, apps request specific kinds of background time, and the **system decides** when to grant it based on battery, network, usage patterns and user settings.
+
+## The options
+
+| Mechanism | Purpose | Duration |
+|---|---|---|
+| `beginBackgroundTask` | Finish work started in the foreground | ~30 seconds (not guaranteed) |
+| `BGAppRefreshTask` | Fetch fresh content periodically | ~30 seconds, scheduled opportunistically |
+| `BGProcessingTask` | Heavy maintenance (database cleanup, ML training) | Minutes, usually while charging and idle |
+| `BGContinuedProcessingTask` (iOS 26) | Continue a user-started task like an export with system progress UI | As needed, user-visible |
+| Background `URLSession` | Uploads and downloads | Until complete, even if app is terminated |
+| Silent push (`content-available`) | Server signals new data | ~30 seconds, throttled |
+| Background modes | Audio playback, location, VoIP, Bluetooth, external accessories | While the activity continues |
+
+## Finishing foreground work
+
+When the user leaves mid-save or mid-upload, ask for extra time:
+
+```swift
+@MainActor
+func saveAndUpload(_ draft: Draft) {
+    var taskID: UIBackgroundTaskIdentifier = .invalid
+    taskID = UIApplication.shared.beginBackgroundTask(withName: "upload-draft") {
+        // Expiration handler: time is up; clean up quickly
+        UIApplication.shared.endBackgroundTask(taskID)
+        taskID = .invalid
+    }
+
+    Task {
+        defer {
+            UIApplication.shared.endBackgroundTask(taskID)
+            taskID = .invalid
+        }
+        try? await uploader.upload(draft)
+    }
+}
+```
+
+Always end the task, both on completion and in the expiration handler. Failing to end it gets the app terminated and counts against it. Do not rely on a specific duration; check `UIApplication.shared.backgroundTimeRemaining` only for diagnostics.
+
+## BackgroundTasks framework
+
+### Setup
+
+1. Enable **Background Modes** capability: "Background fetch" for refresh tasks and "Background processing" for processing tasks.
+2. Add identifiers to Info.plist under `BGTaskSchedulerPermittedIdentifiers` (e.g. `com.example.news.refresh`).
+3. Register handlers **before the app finishes launching**.
+4. Submit requests to schedule work.
+
+### SwiftUI
+
+```swift
+import BackgroundTasks
+import SwiftUI
+
+@main
+struct NewsApp: App {
+    @Environment(\.scenePhase) private var phase
+
+    var body: some Scene {
+        WindowGroup { ContentView() }
+            .onChange(of: phase) { _, newPhase in
+                if newPhase == .background { scheduleRefresh() }
+            }
+            .backgroundTask(.appRefresh("com.example.news.refresh")) {
+                scheduleRefresh()                     // schedule the next one first
+                await NewsStore.shared.refreshHeadlines()
+            }
+    }
+}
+
+func scheduleRefresh() {
+    let request = BGAppRefreshTaskRequest(identifier: "com.example.news.refresh")
+    request.earliestBeginDate = Date(timeIntervalSinceNow: 30 * 60)  // no earlier than 30 min
+    do { try BGTaskScheduler.shared.submit(request) }
+    catch { print("Could not schedule refresh: \(error)") }
+}
+```
+
+The `.backgroundTask` modifier runs your async closure when the system launches the app for the task; cancellation of the Swift task signals expiration.
+
+### UIKit-style registration
+
+```swift
+BGTaskScheduler.shared.register(forTaskWithIdentifier: "com.example.news.cleanup", using: nil) { task in
+    let processing = task as! BGProcessingTask
+    let work = Task {
+        do {
+            try await Database.shared.vacuumAndPrune()
+            processing.setTaskCompleted(success: true)
+        } catch {
+            processing.setTaskCompleted(success: false)
+        }
+    }
+    processing.expirationHandler = { work.cancel() }
+}
+
+let request = BGProcessingTaskRequest(identifier: "com.example.news.cleanup")
+request.requiresExternalPower = true
+request.requiresNetworkConnectivity = false
+try? BGTaskScheduler.shared.submit(request)
+```
+
+### How the system schedules
+
+`earliestBeginDate` is a lower bound, not a schedule. The system learns when the user typically opens the app and tries to run refresh shortly before. Tasks may run hours later or not at all if:
+
+- the user rarely uses the app,
+- Low Power Mode is on,
+- the user disabled Background App Refresh for the app,
+- the user force-quit the app from the app switcher (background launches are generally suppressed until the user opens it again).
+
+Design so the app works correctly if background tasks never run: refresh on foreground too.
+
+## Background URLSession
+
+For large transfers, hand the work to the system's `nsurlsessiond` daemon:
+
+```swift
+final class BackgroundTransfers: NSObject, URLSessionDownloadDelegate {
+    static let shared = BackgroundTransfers()
+    var completionHandler: (() -> Void)?
+
+    lazy var session: URLSession = {
+        let config = URLSessionConfiguration.background(withIdentifier: "com.example.podcasts.downloads")
+        config.isDiscretionary = true            // let the system pick good conditions (Wi-Fi, charging)
+        config.sessionSendsLaunchEvents = true
+        return URLSession(configuration: config, delegate: self, delegateQueue: nil)
+    }()
+
+    func download(_ url: URL) {
+        let task = session.downloadTask(with: url)
+        task.earliestBeginDate = .now
+        task.countOfBytesClientExpectsToReceive = 50_000_000
+        task.resume()
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+        let dest = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent(downloadTask.originalRequest!.url!.lastPathComponent)
+        try? FileManager.default.removeItem(at: dest)
+        try? FileManager.default.moveItem(at: location, to: dest)   // must move before returning
+    }
+
+    func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
+        DispatchQueue.main.async { self.completionHandler?(); self.completionHandler = nil }
+    }
+}
+
+// AppDelegate
+func application(_ application: UIApplication, handleEventsForBackgroundURLSession identifier: String,
+                 completionHandler: @escaping () -> Void) {
+    BackgroundTransfers.shared.completionHandler = completionHandler
+    _ = BackgroundTransfers.shared.session   // recreate session with same identifier to receive events
+}
+```
+
+Rules: background sessions require delegates (no async/await convenience methods or completion handlers), only upload-from-file and download tasks are supported for full background behavior, and the system relaunches the app when transfers finish. SwiftUI offers `.backgroundTask(.urlSession("id"))`.
+
+## Silent push notifications
+
+A push with `"content-available": 1` and no alert wakes the app in the background for about 30 seconds:
+
+```json
+{ "aps": { "content-available": 1 }, "feedVersion": 42 }
+```
+
+Send with `apns-push-type: background` and `apns-priority: 5`. Silent pushes are **throttled** (Apple suggests no more than a few per hour) and not delivered if the user force-quit the app. Treat them as hints, not guaranteed delivery. Details in [push notifications](/ios/push-notifications).
+
+## Background modes
+
+Continuous background execution is allowed only for specific use cases declared in capabilities, and App Review checks you actually need them:
+
+- **Audio, AirPlay and Picture in Picture**: playing audible content.
+- **Location updates**: navigation and fitness. Prefer significant-change monitoring, region monitoring or `CLMonitor` where possible; continuous GPS drains battery.
+- **Voice over IP**: with PushKit and CallKit.
+- **Bluetooth LE**: communicating with accessories.
+- **Live Activities** update via push rather than background execution; see [widgets and Live Activities](/ios/widgets-and-live-activities).
+
+## Testing background tasks
+
+Background tasks won't run on demand. In the debugger, pause the app after submitting a request and run:
+
+```
+e -l objc -- (void)[[BGTaskScheduler sharedScheduler] _simulateLaunchForTaskWithIdentifier:@"com.example.news.refresh"]
+e -l objc -- (void)[[BGTaskScheduler sharedScheduler] _simulateExpirationForTaskWithIdentifier:@"com.example.news.refresh"]
+```
+
+Then resume. Test the expiration path as carefully as success. Xcode's Debug menu can also simulate background fetch, and the Energy Log in Instruments shows background activity costs.
+
+## Battery-conscious design
+
+- Batch network requests; radios stay powered for seconds after each transfer (the "tail" energy cost).
+- Mark downloads discretionary when not urgent.
+- Use push instead of polling.
+- Keep refresh handlers fast and complete them promptly; the system rewards well-behaved apps with more opportunities.
+
+<KeyPoints>
+- iOS suspends apps quickly and grants background time only through specific mechanisms the system controls.
+- `beginBackgroundTask` finishes foreground work; always end it on completion and expiration.
+- BGAppRefreshTask and BGProcessingTask need capabilities, Info.plist identifiers, early registration and submitted requests.
+- `earliestBeginDate` is a minimum; the system schedules based on usage, power and settings, and may never run tasks.
+- Background URLSession transfers run in a system daemon and survive app termination, requiring delegates.
+- Silent pushes are throttled hints; continuous background modes are limited to audio, location, VoIP and accessories.
+- Simulate launches and expirations in the debugger; design apps to work even when background tasks do not run.
+</KeyPoints>
+
+<Interview>
+<QA q="Can an iOS app run a background thread indefinitely?" level="easy">No. After entering the background, the app is suspended within seconds unless it uses a sanctioned mechanism: a finite background task, scheduled BackgroundTasks, background URLSession transfers, silent push, or a declared background mode such as audio or location.</QA>
+<QA q="Why might a BGAppRefreshTask not run when expected?" level="medium">earliestBeginDate is only a lower bound. The system schedules based on app usage patterns, battery, Low Power Mode, network and whether Background App Refresh is enabled; force-quitting the app also suppresses background launches. Tasks may run much later or not at all.</QA>
+<QA q="How do background URLSession downloads work if the app is terminated?" level="hard">The transfer is performed by a system daemon. When it finishes, the system relaunches the app in the background and calls handleEventsForBackgroundURLSession. The app recreates a session with the same identifier, receives delegate callbacks, moves downloaded files, and then calls the stored completion handler.</QA>
+<QA q="What must you do in a background task's expiration handler?" level="medium">Stop or cancel work quickly, save any partial state, and mark the task complete (endBackgroundTask or setTaskCompleted). Failing to do so in time results in the app being terminated and may reduce future background opportunities.</QA>
+<QA q="Why prefer push over polling for fresh data?" level="medium">Polling wakes the radio repeatedly even when nothing changed, wasting battery, and background polling is not reliably allowed. Push lets the server notify only when data changes, and iOS manages delivery efficiently.</QA>
+</Interview>

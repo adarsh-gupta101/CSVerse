@@ -1,0 +1,191 @@
+---
+title: "Sorting and Aggregation Algorithms"
+description: "How databases sort and group data larger than memory: external merge sort with run generation, replacement selection, k-way merging and pass-count math, top-N heap sort for ORDER BY LIMIT, using indexes to avoid sorts, hash aggregation and spilling, sort-based and streaming aggregation, partial and final two-phase aggregation, DISTINCT and approximate aggregates like HyperLogLog, and window function execution."
+difficulty: advanced
+tags: [database internals, sorting, external sort, aggregation, hash aggregate, hyperloglog]
+---
+
+Sorting and grouping are everywhere: ORDER BY, GROUP BY, DISTINCT, UNION, merge joins, index builds, window functions. The challenge is doing them on data that does not fit in memory, with minimal I/O and good CPU efficiency.
+
+## External merge sort
+
+With N pages of data and B buffer pages:
+
+<Steps>
+1. **Run generation (pass 0):** read B pages at a time, sort them in memory, write each as a sorted **run**. This produces ceil(N/B) runs.
+2. **Merge passes:** merge B - 1 runs at a time (one input buffer per run, one output buffer) using a min-heap, producing longer runs.
+3. Repeat until one run remains.
+</Steps>
+
+Number of passes: 1 + ceil(log base (B-1) of ceil(N/B)). Each pass reads and writes every page, so I/O cost is 2N × passes (the final pass may stream to the consumer without writing).
+
+| Data (N pages, 8 KiB) | Memory B | Runs | Passes |
+|---|---|---|---|
+| 1 GB (131K) | 64 MB (8K pages) | 16 | 2 |
+| 100 GB (13M) | 64 MB | 1,600 | 2 |
+| 100 GB | 4 MB (512 pages) | 25,600 | 3 |
+
+With realistic memory, almost every sort finishes in **two passes**. Memory beyond the square root of the data size barely helps the pass count.
+
+```python
+import heapq, pickle, tempfile
+
+def external_sort(iterable, key, run_size=100_000):
+    runs = []
+    buf = []
+    for item in iterable:
+        buf.append(item)
+        if len(buf) >= run_size:
+            runs.append(_write_run(sorted(buf, key=key))); buf = []
+    if buf: runs.append(_write_run(sorted(buf, key=key)))
+    yield from heapq.merge(*(_read_run(r) for r in runs), key=key)
+
+def _write_run(items):
+    f = tempfile.TemporaryFile()
+    for it in items: pickle.dump(it, f)
+    f.seek(0); return f
+
+def _read_run(f):
+    while True:
+        try: yield pickle.load(f)
+        except EOFError: return
+```
+
+### Replacement selection
+
+Instead of sorting fixed chunks, keep a heap of B pages; output the smallest key that is at least the last key output, and replace it with the next input. Keys smaller than the last output are tagged for the next run. On random input, runs average **2B** long, halving the number of runs; on nearly sorted input, a single run may result. PostgreSQL used replacement selection for a while, then switched back to quicksorting chunks (v9.6) because cache-friendly quicksort was faster on modern CPUs.
+
+### CPU efficiency
+
+- Sort (key prefix, pointer) pairs rather than whole tuples; use **normalized keys** (memcomparable byte prefixes) so comparisons are `memcmp` or integer compares.
+- Radix sort on normalized keys can beat comparison sorts (DuckDB uses radix sort for its sort operator).
+- Use large sequential I/O and double buffering (prefetch the next block of each run while merging).
+- Parallel sorting: each thread sorts its morsels, then a parallel merge (merge path partitioning).
+
+PostgreSQL's `work_mem` controls sort memory per sort node:
+
+```
+Sort  (actual time=1520..1910 rows=5000000)
+  Sort Key: created_at
+  Sort Method: external merge  Disk: 187520kB
+```
+
+`external merge` means it spilled; `quicksort Memory: ...` means in-memory; `top-N heapsort` means a LIMIT optimization.
+
+## Top-N: ORDER BY ... LIMIT k
+
+Sorting everything to return 10 rows is wasteful. Keep a bounded heap of size k: for each input row, if it beats the heap's worst, replace it. O(n log k) time, O(k) memory, no spill.
+
+```python
+import heapq
+def top_n(rows, k, key):
+    return heapq.nsmallest(k, rows, key=key)
+```
+
+Even better: an index on the sort key lets the engine read rows in order and stop after k, with no sort at all. This is why `ORDER BY created_at DESC LIMIT 20` with an index on `created_at` is instant on any table size.
+
+## Avoiding sorts
+
+Optimizers track **interesting orders**:
+
+- Index scans produce rows in index order.
+- Merge joins produce output ordered by the join key.
+- Incremental sort (PostgreSQL 13+): if input is sorted by `(a)` and you need `(a, b)`, sort each group of equal `a` separately, allowing early output and small memory.
+
+## Aggregation
+
+### Hash aggregation
+
+Build a hash table keyed by the GROUP BY columns with running aggregate states (count, sum, min, max; avg as sum and count).
+
+```python
+def hash_agg(rows, key, val):
+    groups = {}
+    for r in rows:
+        k = key(r); s = groups.setdefault(k, [0, 0])
+        s[0] += 1; s[1] += val(r)
+    return {k: (c, total, total / c) for k, (c, total) in groups.items()}
+```
+
+Memory is proportional to the number of **groups**, not rows. If groups exceed memory:
+
+- **Spill by partitioning:** hash rows into partitions on disk, aggregate each partition separately (like Grace hash join). PostgreSQL 13+ spills hash aggregates (`Batches` and `Disk Usage` in EXPLAIN ANALYZE); before that it would exceed work_mem, so the planner avoided hash aggregates when estimated groups were too many.
+- **Fall back to sort-based aggregation.**
+
+### Sort (group) aggregation
+
+Sort by the grouping key, then scan once, emitting each group when the key changes. Uses little memory beyond the sort; produces ordered output. If input is already sorted (index), it becomes a **streaming aggregate**: no sort, no hash table, constant memory, and output can begin immediately.
+
+| | Hash aggregate | Sort aggregate |
+|---|---|---|
+| Input requirement | None | Sorted on group key (or sort first) |
+| Memory | Proportional to groups | Small (after sort) |
+| Output order | Arbitrary | Sorted |
+| Best for | Few groups, unsorted input | Many groups, pre-sorted input, ordered output |
+
+### Two-phase (partial/final) aggregation
+
+In parallel and distributed engines, each worker aggregates its own data into partial states; partial states are then shuffled by group key (or gathered) and merged. Aggregates must be **decomposable**: sum and count merge by addition, avg via (sum, count), min/max trivially. Median and exact distinct counts are not cheaply decomposable.
+
+```
+Finalize GroupAggregate
+  -> Gather Merge (workers 4)
+       -> Sort
+            -> Partial HashAggregate
+                 -> Parallel Seq Scan
+```
+
+High-cardinality partial aggregation can be counterproductive (little reduction); adaptive engines detect low reduction and switch partial aggregation off.
+
+### DISTINCT
+
+`SELECT DISTINCT` is aggregation with no aggregates: hash or sort. `count(DISTINCT x)` is harder: per group you need a set of seen values. Engines rewrite it as a two-level aggregation (group by key and x first, then count), or use specialized operators.
+
+## Approximate aggregates
+
+For very large data, exact distinct counts and percentiles are expensive. Sketches give bounded error with tiny memory:
+
+- **HyperLogLog** (distinct count): hash each value, use some bits to pick one of m registers and keep the maximum count of leading zeros seen. With m = 16,384 registers (12 KB), standard error is about 0.8%. HLL sketches merge by taking register-wise max, so they are decomposable. Redis `PFADD`/`PFCOUNT`, BigQuery `APPROX_COUNT_DISTINCT`, PostgreSQL `postgresql-hll` extension, Druid, ClickHouse `uniq`.
+- **t-digest and KLL** (quantiles): mergeable summaries for p50/p99. ClickHouse `quantileTDigest`, Apache DataSketches.
+- **Count-min sketch** (frequency of heavy hitters).
+
+```sql
+-- BigQuery / Trino style
+SELECT approx_distinct(user_id), approx_percentile(latency_ms, 0.99) FROM events;
+```
+
+## Window functions
+
+Window functions (`ROW_NUMBER() OVER (PARTITION BY c ORDER BY t)`) are executed by:
+
+<Steps>
+1. Sorting (or hash partitioning then sorting) by partition keys and order keys.
+2. Scanning each partition, maintaining frame state.
+</Steps>
+
+Frames like `ROWS BETWEEN 6 PRECEDING AND CURRENT ROW` for moving sums use incremental add/remove; for non-invertible aggregates (min/max over frames) engines use **segment trees** (as in Leis et al., "Efficient Processing of Window Functions in Analytical SQL Queries", implemented in HyPer and DuckDB) to answer each frame in O(log n). Multiple window functions with compatible orderings share one sort.
+
+## Practical tuning
+
+- Watch for `external merge` sorts and hash aggregates with batches in EXPLAIN ANALYZE; raise `work_mem` for that query or session (`SET LOCAL work_mem = '256MB'`), not globally, since each sort node in each connection can use it.
+- Add indexes matching ORDER BY or GROUP BY to make sorts disappear.
+- Use `LIMIT` with indexed ordering for pagination; prefer keyset pagination (`WHERE (created_at, id) < (...)`) over large OFFSETs, which sort and discard.
+- For dashboards over huge data, consider approximate aggregates or pre-aggregated rollups.
+
+<KeyPoints>
+- External merge sort creates sorted runs then k-way merges them; with reasonable memory nearly every sort takes two passes.
+- Replacement selection produces runs about twice memory size; modern engines often prefer cache-friendly quicksort or radix sort on normalized keys.
+- Top-N queries use a bounded heap, or an index in sort order to avoid sorting entirely.
+- Hash aggregation needs memory proportional to groups and spills by partitioning; sort aggregation streams over sorted input.
+- Parallel and distributed engines use partial then final aggregation over decomposable aggregates.
+- HyperLogLog, t-digest and count-min sketches give mergeable approximate answers with tiny memory.
+- Window functions sort by partition and order keys; segment trees accelerate complex frames.
+</KeyPoints>
+
+<Interview>
+<QA q="How does external merge sort work and how many passes does it need?" level="medium">It sorts memory-sized chunks into runs, then repeatedly merges up to B minus 1 runs at a time with a heap until one run remains. Passes equal one plus the ceiling of log base B minus 1 of the number of runs; with typical memory, data of hundreds of gigabytes sorts in two passes.</QA>
+<QA q="How can ORDER BY created_at DESC LIMIT 20 be fast on a billion-row table?" level="easy">With an index on created_at, the engine scans the index backward in order and stops after 20 rows, never sorting. Without an index, a top-N heap of size 20 still avoids a full sort, but requires scanning the whole table.</QA>
+<QA q="When would the optimizer choose sort aggregation over hash aggregation?" level="medium">When the input is already sorted on the group key, when ordered output is needed, or when the number of groups is too large for the hash table to fit in memory, where sorting spills more gracefully.</QA>
+<QA q="What is two-phase aggregation?" level="medium">Each worker computes partial aggregate states over its portion of data, then partial states are combined by group key in a final phase. It requires decomposable aggregates, such as computing average from partial sums and counts.</QA>
+<QA q="How does HyperLogLog estimate distinct counts?" level="hard">Each value is hashed; part of the hash selects a register and the rest's count of leading zeros is recorded as a maximum per register. Long runs of zeros are rare, so the maxima indicate cardinality, combined with a harmonic mean and bias correction. Sketches merge by taking register-wise maxima.</QA>
+</Interview>

@@ -1,0 +1,187 @@
+---
+title: "Mixed Precision Training"
+description: "Training with lower-precision numbers safely: floating point formats (FP32, TF32, FP16, BF16, FP8), why lower precision is faster, autocast and which ops stay in FP32, master weights, loss scaling and GradScaler for FP16, why BF16 usually needs no scaling, FP8 training with per-tensor and block scaling, numerical pitfalls, and measuring the speedup."
+difficulty: intermediate
+tags: [mixed precision, bf16, fp16, fp8, autocast, tensor cores]
+---
+
+Modern GPUs perform matrix multiplications many times faster in 16-bit or 8-bit precision than in 32-bit, and lower precision halves or quarters memory traffic. Mixed precision training uses low precision where it is safe and full precision where it matters, giving large speedups with essentially no loss in accuracy. For the hardware side, see [tensor cores and mixed precision](/cpu-gpu/tensor-cores-and-mixed-precision).
+
+## Floating point formats
+
+A float has a sign bit, exponent bits (range) and mantissa bits (precision).
+
+| Format | Bits | Exponent | Mantissa | Max value | Notes |
+|---|---|---|---|---|---|
+| FP32 | 32 | 8 | 23 | ~3.4e38 | Default |
+| TF32 | 19 (stored as 32) | 8 | 10 | ~3.4e38 | Tensor core matmul mode on Ampere+ |
+| FP16 | 16 | 5 | 10 | 65,504 | Narrow range; underflow below ~6e-8 |
+| BF16 | 16 | 8 | 7 | ~3.4e38 | Same range as FP32, less precision |
+| FP8 E4M3 | 8 | 4 | 3 | 448 | Forward activations and weights |
+| FP8 E5M2 | 8 | 5 | 2 | 57,344 | Gradients (more range) |
+| FP4 / MX formats | 4-8 | varies | varies | with block scales | Newest hardware; mostly inference, emerging training |
+
+```python
+import torch
+for dt in [torch.float32, torch.float16, torch.bfloat16]:
+    fi = torch.finfo(dt)
+    print(dt, "max", fi.max, "eps", fi.eps, "tiny", fi.tiny)
+print(torch.tensor(1.0, dtype=torch.bfloat16) + 0.001)   # 1.0: below bf16 precision
+print(torch.tensor(70000.0, dtype=torch.float16))         # inf: overflow
+```
+
+Two failure modes follow: **overflow** (values above max become inf) and **underflow** (tiny values such as small gradients become zero). FP16 suffers both because of its 5-bit exponent; BF16 has FP32's range but coarse precision (about 3 significant decimal digits).
+
+## Why lower precision is faster
+
+1. **Tensor core throughput**: BF16/FP16 matmuls run at many times FP32 throughput; FP8 doubles it again on supporting hardware. Check your GPU's datasheet for exact figures.
+2. **Memory bandwidth**: half the bytes to move for activations and weights, which speeds up memory-bound ops (elementwise, normalization).
+3. **Memory capacity**: activations take half the space, allowing bigger batches or models.
+
+## The mixed precision recipe
+
+Micikevicius et al. (2017) established the approach:
+
+1. Keep an **FP32 master copy** of weights; optimizer updates happen in FP32, so small updates are not lost to rounding (a BF16 weight of 1.0 cannot absorb an update of 0.0001).
+2. Run forward and backward matmuls and convolutions in **FP16/BF16**.
+3. Keep numerically sensitive ops in **FP32**: softmax, log, exp, reductions, normalization statistics, loss.
+4. With FP16, use **loss scaling** to prevent gradient underflow.
+
+## autocast
+
+PyTorch automates step 2 and 3 with `torch.autocast`, which casts inputs per operation according to an op list:
+
+```python
+model = model.cuda()                      # parameters stay FP32 (master weights)
+opt = torch.optim.AdamW(model.parameters(), lr=3e-4)
+
+for x, y in loader:
+    x, y = x.cuda(), y.cuda()
+    with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+        logits = model(x)                 # linear/conv/matmul in bf16
+        loss = F.cross_entropy(logits, y) # autocast runs this in fp32
+    loss.backward()                       # backward ops use the same dtypes as forward
+    opt.step(); opt.zero_grad(set_to_none=True)
+```
+
+- Ops like `linear`, `conv`, `matmul`, `bmm`, `scaled_dot_product_attention` run in low precision.
+- Ops like `softmax`, `log_softmax`, `layer_norm`, `cross_entropy`, `sum`, `exp` run in FP32.
+- Do not call `.half()` on the whole model for training; let autocast choose per op.
+- Call `backward()` outside the autocast context.
+
+## FP16 and loss scaling
+
+Gradients of activations are often tiny (1e-8 and smaller) and underflow to zero in FP16. **Loss scaling** multiplies the loss by a large factor $S$ (for example 65,536) before backward, shifting gradients into FP16's representable range, then divides gradients by $S$ before the optimizer step. **Dynamic loss scaling** starts high, halves $S$ whenever infs or NaNs appear (skipping that step), and grows it periodically after a run of clean steps.
+
+```python
+scaler = torch.amp.GradScaler("cuda")
+for x, y in loader:
+    with torch.autocast("cuda", dtype=torch.float16):
+        loss = F.cross_entropy(model(x.cuda()), y.cuda())
+    scaler.scale(loss).backward()
+    scaler.unscale_(opt)                                   # before clipping
+    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+    scaler.step(opt)                                       # skips step if grads are inf/NaN
+    scaler.update()
+    opt.zero_grad(set_to_none=True)
+```
+
+## BF16: usually no scaling needed
+
+BF16 has the same exponent range as FP32, so gradients rarely underflow and loss scaling is unnecessary. It is the default for training on A100, H100, newer GPUs and TPUs. Its lower precision is rarely a problem for training thanks to FP32 master weights and accumulation. Use FP16 only on hardware without BF16 support (pre-Ampere NVIDIA GPUs such as V100 or T4).
+
+| | FP16 | BF16 |
+|---|---|---|
+| Range | Narrow; overflow and underflow risk | FP32-like |
+| Precision | Better | Worse |
+| Loss scaling | Required | Not needed |
+| Hardware | Volta+ | Ampere+, TPUs, recent AMD |
+
+## TF32
+
+On Ampere and later, FP32 matmuls can use TF32 tensor cores (10-bit mantissa) for a large speedup with negligible accuracy impact in most deep learning workloads:
+
+```python
+torch.backends.cuda.matmul.allow_tf32 = True
+torch.backends.cudnn.allow_tf32 = True
+# or: torch.set_float32_matmul_precision("high")
+```
+
+## FP8 training
+
+Hopper (H100) and newer GPUs support FP8 matmuls at roughly twice BF16 throughput. FP8's tiny range requires **scaling factors**:
+
+- **Per-tensor scaling**: track the maximum absolute value (amax), often with a history window ("delayed scaling"), and scale each tensor into FP8 range before casting.
+- **Finer-grained scaling**: per-block or per-tile scales (for example 1×128 or 128×128 blocks), or **microscaling (MX) formats** where small blocks of 32 elements share a scale, handle outliers much better. Large public training runs (for example DeepSeek-V3) reported success with fine-grained FP8.
+- E4M3 for forward weights and activations, E5M2 (more range) often for gradients.
+- Master weights, optimizer states and sensitive ops stay in higher precision; FP8 is mainly for the big GEMMs.
+
+```python
+# NVIDIA Transformer Engine sketch
+import transformer_engine.pytorch as te
+from transformer_engine.common.recipe import DelayedScaling, Format
+recipe = DelayedScaling(fp8_format=Format.HYBRID, amax_history_len=16, amax_compute_algo="max")
+layer = te.Linear(4096, 4096, bias=False).cuda()
+with te.fp8_autocast(enabled=True, fp8_recipe=recipe):
+    y = layer(x)
+```
+
+`torchao` offers FP8 training for standard PyTorch modules (`convert_to_float8_training`). APIs change frequently; check current docs. FP8 gains are largest for big matmuls (large hidden sizes); small models may see little benefit.
+
+## Numerical pitfalls
+
+- **Softmax and attention logits**: compute in FP32 or use fused kernels (FlashAttention keeps accumulators in FP32).
+- **Large reductions**: summing millions of BF16 values loses precision; accumulate in FP32.
+- **Loss computation**: cast logits to FP32 before cross-entropy over large vocabularies.
+- **Normalization**: RMSNorm/LayerNorm statistics in FP32.
+- **Optimizer epsilon**: Adam's 1e-8 is below FP16's smallest normal; keep optimizer math in FP32.
+- **Pure BF16 training** (no FP32 master weights) can stall when updates are smaller than BF16's resolution; techniques like stochastic rounding or Kahan summation mitigate this when memory forces it.
+- **Custom CUDA ops** may not support BF16; wrap them with `torch.autocast(enabled=False)` and cast inputs to FP32.
+
+## Memory accounting
+
+With FP32 master weights and AdamW: weights 4 bytes + gradients (often kept in FP32 or BF16, 2-4 bytes) + Adam m and v (8 bytes) + BF16 weight copy for compute (2 bytes, sometimes) ≈ 16 bytes per parameter. Activations shrink by half in BF16. See [GPU memory and training performance](/deep-learning/gpu-memory-and-training-performance).
+
+## Measuring
+
+```python
+import time
+def bench(dtype, steps=50):
+    torch.cuda.synchronize(); t = time.perf_counter()
+    for _ in range(steps):
+        with torch.autocast("cuda", dtype=dtype, enabled=dtype != torch.float32):
+            loss = model(x).float().mean()
+        loss.backward()
+    torch.cuda.synchronize(); return (time.perf_counter() - t) / steps
+print("fp32", bench(torch.float32), "bf16", bench(torch.bfloat16))
+```
+
+Expect 1.5-3x speedups for matmul-heavy models; less when bottlenecked by data loading or small kernels. Compare final validation metrics to confirm no accuracy loss.
+
+<KeyPoints>
+- Lower precision speeds training through faster tensor core math, less memory traffic and smaller activations.
+- FP16 has a narrow range that risks overflow and underflow; BF16 keeps FP32's range with less precision.
+- Mixed precision keeps FP32 master weights and sensitive ops in FP32 while matmuls run in BF16 or FP16.
+- torch.autocast selects precision per op; call backward outside it and avoid casting the whole model to half.
+- FP16 needs dynamic loss scaling via GradScaler; unscale before gradient clipping. BF16 usually needs no scaling.
+- Enable TF32 for FP32 matmuls on Ampere and newer.
+- FP8 training requires per-tensor or fine-grained block scaling and is most beneficial for large matmuls.
+</KeyPoints>
+
+<Interview>
+<QA q="Why is BF16 preferred over FP16 for training?" level="medium">
+BF16 has 8 exponent bits like FP32, so it represents the same range and gradients rarely overflow or underflow, removing the need for loss scaling. Its reduced precision is tolerable because master weights and accumulations remain in FP32.
+</QA>
+<QA q="What is loss scaling and why is it needed?" level="medium">
+In FP16, small gradient values underflow to zero. Multiplying the loss by a large factor scales all gradients up into FP16's representable range during backward; gradients are divided by the same factor before the optimizer step. Dynamic scaling adjusts the factor when overflows occur.
+</QA>
+<QA q="Why keep an FP32 master copy of weights?" level="medium">
+Updates are often much smaller than the weights. In 16-bit formats, adding a tiny update to a weight can round to no change at all, so learning stalls. Accumulating updates in FP32 preserves them.
+</QA>
+<QA q="Which operations should stay in FP32 under autocast?" level="easy">
+Numerically sensitive ones: softmax and log-softmax, exponentials and logs, loss functions, large reductions like sums and means, and normalization statistics.
+</QA>
+<QA q="Why does FP8 training need scaling factors, and why are fine-grained scales better?" level="hard">
+FP8 has a very small dynamic range, so tensors must be scaled so their values fit without overflow or excessive underflow. A single per-tensor scale is dominated by outliers, crushing most values toward zero; per-block scales adapt to local magnitudes and preserve precision better.
+</QA>
+</Interview>

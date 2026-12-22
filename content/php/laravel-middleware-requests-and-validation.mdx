@@ -234,6 +234,153 @@ if ($validator->fails()) {
 $data = $validator->validated();
 ```
 
+## How the middleware pipeline is built
+
+Laravel's `Pipeline` reduces the middleware array into nested closures. Conceptually:
+
+```php
+$pipeline = array_reduce(
+    array_reverse($middleware),
+    fn (Closure $next, string $mw) => fn (Request $req) => app($mw)->handle($req, $next),
+    fn (Request $req) => $router->dispatchToRoute($req),   // the core
+);
+
+$response = $pipeline($request);
+```
+
+Each middleware receives the request and a `$next` closure. Code before `$next($request)` runs on the way in; code after it runs on the way out with the response. This "onion" structure explains several behaviours:
+
+- A middleware that returns early (for example a redirect for guests) prevents everything inside it, including the controller, from running.
+- Global middleware runs before route matching, so it cannot read route parameters. Route middleware runs after matching.
+- Order matters: `StartSession` must run before anything that reads the session, and `SubstituteBindings` must run before middleware that expects bound models.
+
+```php
+// bootstrap/app.php
+->withMiddleware(function (Middleware $middleware) {
+    $middleware->append(AddRequestId::class);                 // global
+    $middleware->web(append: [HandleInertiaRequests::class]);
+    $middleware->api(prepend: [ForceJsonResponse::class]);
+    $middleware->alias(['tenant' => ResolveTenant::class]);
+    $middleware->priority([StartSession::class, ResolveTenant::class, SubstituteBindings::class]);
+    $middleware->trustProxies(at: '*', headers: Request::HEADER_X_FORWARDED_FOR | Request::HEADER_X_FORWARDED_PROTO);
+})
+```
+
+## Practical middleware examples
+
+```php
+final class AddRequestId
+{
+    public function handle(Request $request, Closure $next): Response
+    {
+        $id = $request->headers->get('X-Request-Id') ?: (string) Str::ulid();
+        Context::add('request_id', $id);          // attached to logs and queued jobs
+
+        $response = $next($request);
+        $response->headers->set('X-Request-Id', $id);
+        return $response;
+    }
+}
+
+final class EnsureUserHasRole
+{
+    public function handle(Request $request, Closure $next, string ...$roles): Response
+    {
+        abort_unless($request->user()?->hasAnyRole($roles), 403);
+        return $next($request);
+    }
+}
+
+// usage with parameters
+Route::middleware('role:admin,editor')->group(...);
+```
+
+`Context` (Laravel 11+) carries data through logs and into queued jobs dispatched during the request, so a request ID follows work across processes.
+
+## Trusted proxies and the real client IP
+
+Behind a load balancer, `$request->ip()` returns the balancer's address unless you trust it. `trustProxies` tells Symfony's request which forwarded headers to believe. Trusting `*` is acceptable only if the app is unreachable except through the proxy; otherwise clients can spoof `X-Forwarded-For` and bypass IP-based rate limits. The same setting makes `$request->secure()` and generated URLs use `https` when TLS terminates at the proxy.
+
+## Validation internals
+
+`$request->validate($rules)` creates a `Validator` that:
+
+1. Expands wildcard rules (`items.*.qty`) against the actual input.
+2. Runs each rule in order per attribute; `bail` stops at the first failure for that attribute.
+3. Skips most rules for absent attributes unless the rule is implicit (`required`, `accepted`, `required_if`, and so on).
+4. Collects messages, then throws `ValidationException` if any rule failed.
+5. Returns only the validated keys via `validated()` or `safe()`.
+
+Rules that touch the database (`unique`, `exists`) run queries. A form with an `exists` rule on 100 array items runs 100 queries; validate the IDs in bulk instead:
+
+```php
+$validated = $request->validate([
+    'items'              => ['required', 'array', 'max:100'],
+    'items.*.product_id' => ['required', 'integer', 'distinct'],
+    'items.*.qty'        => ['required', 'integer', 'between:1,50'],
+]);
+
+$ids = collect($validated['items'])->pluck('product_id');
+$found = Product::whereIn('id', $ids)->where('active', true)->pluck('id');
+if ($found->count() !== $ids->unique()->count()) {
+    throw ValidationException::withMessages(['items' => 'One or more products are unavailable.']);
+}
+```
+
+## Presence and emptiness rules
+
+These are the most misunderstood rules:
+
+| Rule | Field missing | Field present but empty | Notes |
+| --- | --- | --- | --- |
+| `required` | Fails | Fails | Empty string, null, empty array fail |
+| `present` | Fails | Passes | Must exist in input |
+| `filled` | Passes | Fails | If present, must not be empty |
+| `nullable` | Passes | Passes (null) | Allows null to skip other rules |
+| `sometimes` | Rules skipped | Rules run | Validate only if present |
+| `missing` | Passes | Fails | Must not be sent |
+| `prohibited` | Passes | Fails if non-empty | For fields a role may not set |
+
+Laravel's `ConvertEmptyStringsToNull` middleware turns `""` into `null`, so an optional string field without `nullable` fails `string` when the user leaves it blank. Add `nullable` to optional fields.
+
+## After hooks and complex rules
+
+```php
+class StoreBookingRequest extends FormRequest
+{
+    public function rules(): array
+    {
+        return [
+            'room_id'  => ['required', Rule::exists('rooms', 'id')->where('active', true)],
+            'start_at' => ['required', 'date', 'after:now'],
+            'end_at'   => ['required', 'date', 'after:start_at'],
+            'email'    => ['required', 'email:rfc,dns'],
+            'password' => ['sometimes', Password::min(12)->mixedCase()->numbers()->uncompromised()],
+        ];
+    }
+
+    public function after(): array
+    {
+        return [function (Validator $v) {
+            if (Booking::overlaps($this->room_id, $this->start_at, $this->end_at)) {
+                $v->errors()->add('start_at', 'The room is already booked for that time.');
+            }
+        }];
+    }
+
+    protected function prepareForValidation(): void
+    {
+        $this->merge(['email' => Str::lower(trim($this->email ?? ''))]);
+    }
+}
+```
+
+`prepareForValidation` normalizes input before rules run, `after` adds cross-field checks that depend on the database, and `passedValidation` can transform data afterwards.
+
+<Callout type="warning" title="Validation is not authorization or concurrency control">
+The overlap check above can pass for two simultaneous requests. Enforce invariants in the database too: an exclusion constraint on PostgreSQL, a unique index, or a row lock inside a transaction. Validation gives friendly messages; constraints give correctness.
+</Callout>
+
 <KeyPoints>
 - Middleware runs code before and after the controller; register globally, in groups, or by alias.
 - The `web` group provides sessions, cookies and CSRF; `api` is stateless with throttling.
@@ -250,4 +397,7 @@ $data = $validator->validated();
 <QA q="Why use form requests?" level="medium">They move validation rules, authorization and input preparation out of controllers into a dedicated class that runs before the controller, keeping controllers thin and making rules reusable and testable.</QA>
 <QA q="How do you validate a unique field on update?" level="medium">Use Rule::unique('table')->ignore($model) so the current record's own value does not count as a duplicate.</QA>
 <QA q="What is terminable middleware?" level="medium">Middleware with a terminate method that Laravel calls after the response has been sent to the client, useful for logging or metrics without delaying the user. It requires a SAPI that supports finishing the response early, like FPM.</QA>
+<QA q="Why can global middleware not read route parameters?" level="medium">Global middleware runs before the router matches the request to a route, so there are no route parameters or bound models yet. Middleware that needs them must be route or group middleware, which runs after matching.</QA>
+<QA q="What is the difference between required, present, filled and nullable?" level="medium">required needs the key present and non-empty; present needs the key but allows empty; filled allows the key to be absent but not empty when present; nullable allows null so other rules are skipped for null values.</QA>
+<QA q="Why is trusting all proxies risky?" level="hard">If the app can be reached directly, a client can send its own X-Forwarded-For header and the app will believe it, spoofing its IP to bypass rate limits, IP allowlists and audit logs. Only trust proxies you control, or ensure the app is reachable solely through them.</QA>
 </Interview>

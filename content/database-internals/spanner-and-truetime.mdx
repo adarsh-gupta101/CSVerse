@@ -1,0 +1,143 @@
+---
+title: "Spanner and TrueTime"
+description: "How Google Spanner provides globally distributed, externally consistent transactions: universes, zones, spanservers, splits and Paxos groups, the TrueTime API with bounded uncertainty from GPS and atomic clocks, commit wait, read-write transactions with 2PC over Paxos and wound-wait locking, lock-free snapshot reads at timestamps, safe time, schema design with interleaving and key choice, Cloud Spanner features, and how CockroachDB and YugabyteDB approximate TrueTime with hybrid logical clocks."
+difficulty: advanced
+tags: [database internals, spanner, truetime, external consistency, distributed sql, google]
+---
+
+Spanner (OSDI 2012) was the first system to offer **externally consistent** (strictly serializable) distributed transactions at global scale. Its key insight was that if you can bound clock uncertainty, you can use real time to order transactions across the planet. Spanner backs Google services such as Ads, Gmail metadata and Photos, and is offered publicly as Cloud Spanner.
+
+## Architecture
+
+- A **universe** (deployment) contains **zones** (units of physical isolation, roughly datacenters or parts of them).
+- Each zone has a **zonemaster** (assigns data to spanservers) and hundreds to thousands of **spanservers**.
+- Data is split into **splits** (formerly tablets/directories): contiguous key ranges, dynamically resharded by load and size.
+- Each split is replicated across zones/regions by a **Paxos group**. One replica is the **Paxos leader** with a long-lived lease (10 s by default).
+- Storage originally on Colossus (successor to GFS) using B-tree-like files plus a log; later moved to Ressi, a columnar-ish format.
+
+```
+       Paxos group for split [k1, k2)
+   +-----------+   +-----------+   +-----------+
+   | us-east   |   | us-central|   | us-west   |
+   | (leader)  |<->| replica   |<->| replica   |
+   | lock table|   |           |   |           |
+   | txn mgr   |   |           |   |           |
+   +-----------+   +-----------+   +-----------+
+```
+
+The leader also runs a **lock table** (for 2PL) and a **transaction manager** (for 2PC participation).
+
+## External consistency
+
+External consistency (strict serializability, linearizability for transactions): if transaction T1 commits before T2 starts (in real time), then T1's commit timestamp is less than T2's. Any snapshot read at a timestamp sees exactly the transactions with lower timestamps. This holds globally, even across machines that never communicate directly.
+
+Achieving it requires timestamps that respect real-time order, without a central timestamp server (a global bottleneck and latency problem for a planet-scale system).
+
+## TrueTime
+
+TrueTime exposes clock uncertainty explicitly:
+
+| Method | Returns |
+|---|---|
+| `TT.now()` | An interval `[earliest, latest]` guaranteed to contain absolute time |
+| `TT.after(t)` | True if t has definitely passed |
+| `TT.before(t)` | True if t has definitely not arrived |
+
+Implementation: each datacenter has **time masters** with GPS receivers and others with atomic clocks (different failure modes). Every machine polls several masters and computes an uncertainty bound ε that grows between syncs based on worst-case local drift (the 2012 paper reported ε typically 1-7 ms; later improvements reduced it). Machines whose clocks misbehave are evicted.
+
+## Commit wait
+
+When a read-write transaction commits:
+
+<Steps>
+1. The coordinator leader picks commit timestamp `s = TT.now().latest` (at least as large as any timestamp it has assigned and any prepare timestamps of participants).
+2. It **waits** until `TT.after(s)` is true, i.e. until absolute time has definitely passed s. This **commit wait** takes about 2ε on average.
+3. Only then does it release locks and make the commit visible.
+</Steps>
+
+Why it works: any transaction T2 that starts after T1's commit becomes visible starts at an absolute time later than s, so T2's own `TT.now().latest` is greater than s, giving T2 a larger timestamp. Commit wait overlaps with Paxos replication, so in practice it adds little latency when ε is small. The smaller the uncertainty, the cheaper external consistency becomes; this is why Google invested in clock hardware.
+
+## Read-write transactions
+
+<Steps>
+1. The client reads data by contacting the leaders of the relevant splits, acquiring **read locks** (Spanner uses pessimistic 2PL; deadlocks avoided with **wound-wait**).
+2. Writes are **buffered at the client** until commit (so reads within the transaction do not see its own writes in the original design; Cloud Spanner's DML handles this).
+3. At commit, the client chooses a **coordinator group** among the participants and sends commit messages to all leaders.
+4. Each non-coordinator participant leader acquires write locks, chooses a **prepare timestamp** greater than any timestamp it has assigned, logs a prepare record through Paxos, and notifies the coordinator.
+5. The coordinator acquires write locks, chooses commit timestamp s at least the max of prepare timestamps and its own `TT.now().latest`, logs commit through Paxos, performs commit wait, then tells the client and participants.
+6. Participants log the outcome via Paxos, apply writes at timestamp s, release locks.
+</Steps>
+
+Single-split transactions skip 2PC: the leader handles locks and commit directly.
+
+## Read-only and snapshot reads
+
+Spanner's reads do not need locks:
+
+- **Snapshot (stale) read at timestamp t:** any replica can serve it if its **safe time** `t_safe` is at least t. Safe time is the minimum of the Paxos safe time (highest applied write timestamp) and the transaction manager's safe time (below the prepare timestamp of any pending prepared transaction). Ideal for analytics and latency-sensitive reads that tolerate 10-15 s staleness.
+- **Strong read-only transaction:** assign timestamp `TT.now().latest` (or, for single-split, the last committed write timestamp via the leader), then read at that timestamp from a replica that has caught up. No locks, never blocks writers.
+- **Bounded staleness:** read at the latest timestamp a nearby replica can serve within a staleness bound.
+
+Because MVCC versions carry real-time-ordered timestamps, a snapshot read across hundreds of splits globally is consistent without coordination.
+
+## Schema design in Spanner
+
+**Primary key choice:** splits are ranges of primary keys, so monotonically increasing keys (timestamps, sequences) send all writes to one split. Recommended: UUIDv4, bit-reversed sequences (Cloud Spanner supports `bit_reversed_positive` sequences), or hashing a prefix.
+
+**Interleaving:** child tables can be physically co-located with parent rows, sharing the key prefix:
+
+```sql
+CREATE TABLE Singers (
+  SingerId INT64 NOT NULL,
+  Name STRING(1024),
+) PRIMARY KEY (SingerId);
+
+CREATE TABLE Albums (
+  SingerId INT64 NOT NULL,
+  AlbumId INT64 NOT NULL,
+  Title STRING(MAX),
+) PRIMARY KEY (SingerId, AlbumId),
+  INTERLEAVE IN PARENT Singers ON DELETE CASCADE;
+```
+
+A singer and their albums live in the same split, so joins and transactions on one singer stay single-split.
+
+## F1 and SQL
+
+Spanner started as a key-value store with a semi-relational model. F1 (Google's AdWords database, 2013) built a distributed SQL layer over it; later Spanner gained a full SQL query engine with distributed query execution (2017 SIGMOD paper "Spanner: Becoming a SQL System"). Cloud Spanner supports GoogleSQL and a PostgreSQL dialect interface, change streams, full-text search, vector search and graph queries; check current documentation for feature availability.
+
+## Approximating TrueTime without atomic clocks
+
+Most systems lack TrueTime hardware. Alternatives:
+
+- **Hybrid Logical Clocks (HLC)** (CockroachDB, YugabyteDB, MongoDB): a timestamp combining physical time and a logical counter, propagated in messages so causally related events are ordered. Without bounded uncertainty, they cannot guarantee external consistency for unrelated transactions; instead they assume a **maximum clock offset** (CockroachDB default 500 ms) and use **uncertainty intervals** to restart reads that might violate ordering. CockroachDB provides serializability plus linearizability for single keys, not full strict serializability across keys without causality tokens.
+- **Timestamp oracle** (TiDB PD, Percolator): a central service hands out timestamps. Simple and strictly ordered, at the cost of a round trip to the TSO (batched) and dependence on its availability.
+- **Cloud time services:** AWS Time Sync Service with microsecond-level accuracy and ClockBound (exposing error bounds like TrueTime) let systems such as Aurora DSQL use bounded-uncertainty clocks; check current AWS docs.
+
+## Trade-offs
+
+| Strength | Cost |
+|---|---|
+| Global strict serializability | Write latency includes cross-region Paxos and commit wait |
+| Lock-free consistent snapshot reads anywhere | Requires specialized time infrastructure |
+| Automatic resharding and failover | Schema must avoid hotspots; interleaving decisions are physical |
+| SQL with distributed execution | Expensive compared with single-region databases for small workloads |
+
+<KeyPoints>
+- Spanner partitions data into splits, each replicated by a Paxos group whose leader holds locks and coordinates transactions.
+- TrueTime returns an interval containing absolute time, backed by GPS and atomic clocks with small uncertainty.
+- Commit wait delays visibility until the commit timestamp has definitely passed, guaranteeing external consistency.
+- Read-write transactions use strict 2PL with wound-wait and 2PC across Paxos groups; single-split transactions skip 2PC.
+- Snapshot and strong read-only transactions are lock-free, served by replicas whose safe time covers the read timestamp.
+- Avoid monotonically increasing keys; interleave child tables to keep related data in one split.
+- HLC with maximum offset and uncertainty intervals, or timestamp oracles, approximate TrueTime in other systems.
+</KeyPoints>
+
+<Interview>
+<QA q="What is TrueTime?" level="medium">An API that returns the current time as an interval guaranteed to contain absolute time, implemented with GPS and atomic clock time masters in each datacenter. Its uncertainty bound is small, typically a few milliseconds.</QA>
+<QA q="Why does Spanner perform commit wait?" level="hard">To guarantee that the commit timestamp is in the past for everyone before the transaction becomes visible. Any transaction starting afterward will obtain a later timestamp, so timestamp order matches real-time order, giving external consistency.</QA>
+<QA q="How does Spanner serve consistent reads without locks?" level="medium">Every version has a timestamp. A read-only transaction picks a timestamp and reads at it from any replica whose safe time has advanced past it, so it sees exactly the transactions committed earlier, without acquiring locks or blocking writers.</QA>
+<QA q="Why should Spanner primary keys not be monotonically increasing?" level="easy">Data is split into contiguous key ranges, so increasing keys direct all inserts to the last split, creating a hotspot on one Paxos group. UUIDs, bit-reversed sequences or hashed prefixes distribute writes.</QA>
+<QA q="How does CockroachDB provide consistency without TrueTime?" level="hard">It uses hybrid logical clocks and assumes a maximum clock offset. Reads that encounter values within their uncertainty window restart at a higher timestamp, and nodes with excessive offset shut down. This provides serializability, but not the global strict serializability Spanner achieves with commit wait.</QA>
+<QA q="What is table interleaving?" level="medium">Physically storing child table rows together with their parent row by sharing the parent's key prefix, so a parent and its children reside in the same split, making joins and transactions on them local.</QA>
+</Interview>

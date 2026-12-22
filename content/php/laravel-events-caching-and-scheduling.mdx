@@ -216,6 +216,127 @@ php artisan schedule:test
 
 In Kubernetes, run `schedule:work` in one pod or a CronJob calling `schedule:run`, and keep `onOneServer` for safety.
 
+## Queued listeners and the transaction trap
+
+Listeners run synchronously unless they implement `ShouldQueue`. Queued listeners are serialized and pushed to the queue, which raises the same issue as jobs: if the event fires inside a database transaction, the worker may run before the commit and see no data.
+
+```php
+class SendOrderConfirmation implements ShouldQueue, ShouldHandleEventsAfterCommit
+{
+    public $queue = 'mail';
+    public $tries = 5;
+    public $backoff = [10, 60, 300];
+
+    public function handle(OrderPlaced $event): void
+    {
+        Mail::to($event->order->user)->send(new OrderConfirmed($event->order));
+    }
+
+    public function shouldQueue(OrderPlaced $event): bool
+    {
+        return $event->order->total_cents > 0;
+    }
+
+    public function failed(OrderPlaced $event, Throwable $e): void
+    {
+        Log::error('confirmation failed', ['order' => $event->order->id, 'error' => $e->getMessage()]);
+    }
+}
+```
+
+`ShouldHandleEventsAfterCommit` (or `ShouldDispatchAfterCommit` on the event) defers handling until the outer transaction commits, and drops it if the transaction rolls back.
+
+<Callout type="info" title="The outbox pattern">
+Even with after-commit dispatch, a crash between commit and queue push loses the event. When events must never be lost (payments, inventory), write an `outbox` row in the same transaction as the business change and have a worker publish outbox rows to the queue or broker. This is the transactional outbox pattern.
+</Callout>
+
+## Cache internals per driver
+
+| Driver | Storage | Tags | Locks | Notes |
+| --- | --- | --- | --- | --- |
+| `array` | PHP array for one request | Yes | Yes | Tests only |
+| `file` | Serialized files in `storage/framework/cache` | No | Yes | Single server only |
+| `database` | `cache` table | No | Yes | Simple, slower under load |
+| `redis` | Redis keys with TTL | Yes | Yes | Default choice for production |
+| `memcached` | Memcached | Yes | Yes | No persistence, LRU eviction |
+| `dynamodb` | DynamoDB table | No | Yes | Serverless (Vapor) |
+
+Values are `serialize()`d by default. Caching Eloquent models stores the full object graph including loaded relations, and a later code change to the model class can make old entries fail to unserialize. Cache arrays or DTOs, not models, for long-lived entries.
+
+## Cache patterns beyond remember()
+
+```php
+// Stale-while-revalidate: fresh for 5 min, may serve stale up to 15 min while refreshing
+$stats = Cache::flexible('dashboard:stats', [300, 900], fn () => Stats::compute());
+
+// Memoize within the request to avoid repeated Redis round trips
+$plan = Cache::memo()->remember("plan:{$user->id}", 600, fn () => $user->plan);
+
+// Increment counters atomically
+Cache::increment("rate:{$ip}");
+
+// Lock to prevent concurrent recomputation
+$value = Cache::lock('report:build', 120)->block(10, fn () => Report::build());
+```
+
+`Cache::flexible` returns the cached value immediately when it is within the stale window and recomputes it after the response is sent, which removes most stampedes on hot keys. Check that your Laravel version includes `flexible` and `memo` before using them.
+
+### Key design
+
+- Namespace keys: `tenant:{id}:product:{id}:v2`.
+- Include a version in the key when the value shape changes, instead of flushing everything.
+- Avoid `Cache::flush()` in production on a shared Redis: it wipes every key in the database, including sessions and queues if they share it. Use separate Redis databases or prefixes for cache, sessions and queues.
+- Add jitter to TTLs (`600 + random_int(0, 60)`) so keys written at the same time do not expire together.
+
+## Scheduling in production
+
+```php
+// routes/console.php
+use Illuminate\Support\Facades\Schedule;
+
+Schedule::command('reports:daily')
+    ->dailyAt('02:00')
+    ->timezone('Europe/Berlin')
+    ->onOneServer()
+    ->withoutOverlapping(expiresAt: 120)
+    ->runInBackground()
+    ->emailOutputOnFailure('ops@example.com')
+    ->pingOnSuccess(env('HEALTHCHECK_URL'));
+
+Schedule::job(new PruneStaleCarts)->hourly();
+Schedule::command('model:prune')->daily();
+Schedule::command('queue:prune-failed --hours=168')->daily();
+```
+
+| Option | Effect |
+| --- | --- |
+| `withoutOverlapping()` | Skips a run if the previous one still holds a lock |
+| `onOneServer()` | Only one server runs the task per tick (needs a shared lock store) |
+| `runInBackground()` | Spawns the command so slow tasks do not delay others scheduled at the same minute |
+| `evenInMaintenanceMode()` | Runs while the app is down |
+| `pingBefore` / `thenPing` | Dead man's switch monitoring |
+| `between('8:00', '17:00')` | Restrict to a time window |
+
+<Callout type="warning" title="Monitor the scheduler itself">
+If the cron entry is missing after a server rebuild, nothing runs and nothing complains. Use a heartbeat service (pinged by `pingOnSuccess`) that alerts when a ping does not arrive, and run `php artisan schedule:list` in deploy verification.
+</Callout>
+
+## Broadcasting with Reverb
+
+Laravel Reverb is a first-party WebSocket server speaking the Pusher protocol. The flow:
+
+1. Server code broadcasts an event implementing `ShouldBroadcast` (queued) or `ShouldBroadcastNow`.
+2. Reverb pushes it to subscribed clients over WebSockets.
+3. Laravel Echo on the client subscribes to public, private (`private-orders.42`) or presence channels.
+4. Private and presence channels call `/broadcasting/auth`, which runs the callback in `routes/channels.php`.
+
+```php
+// routes/channels.php
+Broadcast::channel('orders.{order}', fn (User $user, Order $order) => $user->id === $order->user_id);
+```
+
+Scale Reverb horizontally with Redis pub/sub (`REVERB_SCALING_ENABLED=true`) and terminate TLS at a load balancer that supports WebSocket upgrades.
+
 <KeyPoints>
 - Events decouple side effects; queue listeners for slow work and dispatch after commit.
 - Notifications send one message across channels like mail, database, SMS and Slack.
@@ -232,4 +353,7 @@ In Kubernetes, run `schedule:work` in one pod or a CronJob calling `schedule:run
 <QA q="How does Laravel's scheduler work?" level="easy">A single cron entry runs php artisan schedule:run every minute. The command evaluates the schedule defined in code and runs tasks that are due, with options for overlap prevention, single-server execution and hooks.</QA>
 <QA q="What does onOneServer require?" level="medium">A shared cache store that supports atomic locks, such as Redis, memcached, database or DynamoDB, used by all servers so only the first to acquire the lock runs the task.</QA>
 <QA q="Notifications vs mailables?" level="easy">A mailable represents a single email with full control over content and attachments. A notification represents a message that can be delivered over several channels, one of which can be mail, and is chosen per notifiable.</QA>
+<QA q="What is the transactional outbox pattern?" level="hard">Writing the event to an outbox table in the same database transaction as the state change, then having a separate process publish outbox rows to the queue and mark them sent. It guarantees the event is published if and only if the transaction commits, at the cost of at-least-once delivery that consumers must handle idempotently.</QA>
+<QA q="Why should you avoid caching Eloquent models for long periods?" level="medium">The cache stores a serialized object graph tied to the class definition and loaded relations. Code changes can break unserialization, stale relations are easy to miss and payloads are large. Caching plain arrays or DTOs is smaller and survives deploys.</QA>
+<QA q="How does Cache::flexible reduce stampedes?" level="medium">It serves a cached value during a stale window and refreshes it after the response is sent, so a hot key is never fully absent and only one deferred recomputation runs instead of many concurrent requests recomputing at once.</QA>
 </Interview>

@@ -1,0 +1,174 @@
+---
+title: "Column Stores and Compression"
+description: "How columnar databases are built: NSM, DSM and PAX layouts, late versus early materialization, tuple reconstruction, lightweight compression with dictionary, run-length, delta, frame-of-reference, bit-packing and FSST, operating directly on compressed data, zone maps and min/max pruning, sort keys and projections, handling updates with delta stores and LSM-like merges as in C-Store, Vertica, ClickHouse and DuckDB, and the Parquet and Arrow formats."
+difficulty: advanced
+tags: [database internals, column store, compression, olap, parquet, clickhouse, duckdb]
+---
+
+Analytical queries scan a few columns of billions of rows and aggregate. Row stores read every column of every row they touch, wasting most of the I/O and cache. **Column stores** store each column separately, read only what a query needs, and compress extremely well. Since C-Store (2005) and MonetDB, this design has taken over analytics: Vertica, Redshift, Snowflake, BigQuery, ClickHouse, DuckDB, Druid, Pinot, and the Parquet file format. The [databases track](/databases/olap-columnar-storage-and-data-warehouses) gives a user-level overview; this lesson covers internals.
+
+## Layouts
+
+- **NSM (N-ary Storage Model, row store):** all columns of a row together in a page. Great for fetching or updating whole rows.
+- **DSM (Decomposition Storage Model, column store):** each column stored contiguously, row i at position i in every column. Great for scans of few columns.
+- **PAX (Partition Attributes Across):** a page (or row group) holds a set of rows, but inside it each column is stored contiguously in a minipage. Row reconstruction stays local to one page, scans still read columns contiguously. Parquet row groups and ORC stripes are PAX at file scale.
+
+```
+NSM page:  [r1: id name country total][r2: id name country total]...
+DSM:       id:      [1 2 3 4 ...]
+           country: [IN US IN DE ...]
+           total:   [10 5 7 3 ...]
+PAX page:  [ids 1..1000][names 1..1000][countries 1..1000][totals 1..1000]
+```
+
+A query `SELECT country, sum(total) FROM orders GROUP BY country` on a 50-column table reads 2 of 50 columns: 25x less data before compression.
+
+## Tuple reconstruction and materialization
+
+Results eventually need rows. When to stitch columns back together?
+
+- **Early materialization:** reconstruct rows right after reading needed columns, then use row operators. Simple, but wastes work on rows that are later filtered out.
+- **Late materialization:** operate on columns and **position lists** (or selection vectors) as long as possible. Filter `country = 'IN'` produces positions; fetch `total` only at those positions; reconstruct rows only for the final output.
+
+Late materialization lets operators work on compressed columns and avoids fetching columns for rejected rows. Abadi et al. showed large gains in C-Store; modern vectorized engines do this naturally with selection vectors.
+
+## Lightweight compression
+
+Column values are of one type and often sorted or low-cardinality, so simple encodings achieve high ratios and are fast enough to decode at memory bandwidth, or not decode at all.
+
+| Encoding | Idea | Good for |
+|---|---|---|
+| **Dictionary** | Replace values with small integer codes; store the dictionary | Low/medium cardinality strings |
+| **Run-length (RLE)** | Store (value, run length) | Sorted or clustered columns |
+| **Delta** | Store differences between consecutive values | Timestamps, sorted IDs |
+| **Frame of reference (FOR)** | Store values minus a block minimum, in fewer bits | Values in a narrow range |
+| **Bit-packing** | Use exactly as many bits as the max value needs | Small integers, dictionary codes |
+| **Patched (PFOR)** | Bit-pack most values, store outliers separately | Mostly small with rare large values |
+| **FSST** | Fast static symbol table for strings: replace common substrings with 1-byte codes | URLs, emails, JSON strings |
+| **ALP / Chimp / Gorilla** | Float encodings exploiting decimal structure or XOR of consecutive values | Floats, metrics |
+
+```python
+def dictionary_encode(col):
+    d = {}; codes = [d.setdefault(v, len(d)) for v in col]
+    return list(d), codes
+
+def rle(col):
+    out = []
+    for v in col:
+        if out and out[-1][0] == v: out[-1][1] += 1
+        else: out.append([v, 1])
+    return out
+
+def delta_for(col):
+    base = col[0]; deltas = [b - a for a, b in zip(col, col[1:])]
+    width = max(deltas, default=0).bit_length()
+    return base, width, deltas            # bit-pack deltas into `width` bits each
+
+print(dictionary_encode(["IN", "US", "IN", "DE", "IN"]))   # (['IN','US','DE'], [0,1,0,2,0])
+print(rle(["IN", "IN", "IN", "US", "US"]))                  # [['IN',3], ['US',2]]
+print(delta_for([1700000000, 1700000001, 1700000003]))      # (1700000000, 2, [1, 2])
+```
+
+Encodings stack: dictionary encode strings, then bit-pack or RLE the codes. Heavyweight general compression (LZ4, ZSTD, Snappy) is often applied on top of encoded pages for cold data, trading CPU for size.
+
+Typical compression ratios in column stores: 5-10x versus raw, often more on sorted data, compared with 2-3x for row stores.
+
+## Operating on compressed data
+
+Some operators can run without decompressing:
+
+- **Equality filter on dictionary-encoded column:** look up `'IN'` in the dictionary once to get code 0, then compare integer codes. With bit-packed codes, SIMD compares dozens per instruction.
+- **Aggregation on RLE:** `sum` over a run is `value × length`; `count` per group is the sum of run lengths.
+- **Min/max on sorted or FOR blocks:** read from block headers.
+- **Order-preserving dictionaries** allow range predicates on codes.
+
+DuckDB, ClickHouse and Vertica execute many predicates on compressed vectors; DuckDB's vector types (constant, dictionary, sequence, flat) carry compression into execution.
+
+## Zone maps and data skipping
+
+Store min and max (and sometimes null count, bloom filters) for each block or row group. A query `WHERE ts >= '2026-12-01'` skips blocks whose max is earlier. Effectiveness depends on clustering: data sorted or partitioned by the filter column gives near-perfect skipping.
+
+- ClickHouse: the **sparse primary index** stores the first key of every granule (8,192 rows) and skips granules; plus data-skipping indexes (minmax, set, bloom_filter).
+- Parquet: min/max statistics per row group and per page (page index), optional bloom filters.
+- Snowflake: micro-partition metadata enables pruning; automatic clustering maintains it.
+- PostgreSQL BRIN: the same idea for heap tables.
+
+## Sort order and projections
+
+C-Store/Vertica store multiple **projections**: copies of (subsets of) columns sorted in different orders, so many queries find a projection sorted the way they need, enabling RLE and range scans. ClickHouse's `ORDER BY` key in MergeTree tables determines physical sort; choosing low-cardinality, frequently filtered columns first improves compression and skipping.
+
+```sql
+-- ClickHouse
+CREATE TABLE events (
+    tenant_id UInt32, event_date Date, event_type LowCardinality(String),
+    user_id UInt64, ts DateTime64(3), payload String CODEC(ZSTD(3))
+) ENGINE = MergeTree
+PARTITION BY toYYYYMM(event_date)
+ORDER BY (tenant_id, event_type, event_date, user_id);
+```
+
+`LowCardinality` is dictionary encoding; `CODEC(Delta, ZSTD)` or `CODEC(DoubleDelta)` and `Gorilla` for timestamps and metrics.
+
+## Handling updates
+
+Compressed, sorted columns are expensive to update in place. Column stores use a write-optimized buffer plus a read-optimized main store, essentially an LSM design:
+
+- **C-Store / Vertica:** a row-oriented **write store (WOS)** in memory, merged periodically by a tuple mover into the columnar **read store (ROS)**. (Newer Vertica writes directly to ROS containers.)
+- **ClickHouse MergeTree:** each INSERT creates an immutable **part** (sorted, columnar). Background merges combine parts, like LSM compaction. Updates and deletes were historically heavy "mutations" that rewrite parts; lightweight deletes mark rows in a mask; ReplacingMergeTree and CollapsingMergeTree resolve updates at merge time.
+- **SQL Server columnstore:** delta rowgroups (B-tree) accumulate inserts; a tuple mover compresses them into column segments; deletes are tracked in a delete bitmap.
+- **DuckDB:** row groups of ~122,880 rows with per-column segments; updates handled with MVCC version information stored in undo buffers and merged at checkpoint.
+- **Snowflake, lakehouse tables (Iceberg, Delta):** immutable files; updates rewrite files (copy-on-write) or write delete files merged on read (merge-on-read). See [table formats](/infra-internals/iceberg-delta-and-table-formats).
+
+Batch inserts are crucial everywhere: one row per INSERT creates tiny parts or delta rows and overwhelms merges.
+
+## Parquet and Arrow
+
+**Apache Parquet** is the on-disk columnar format of the data lake:
+
+```
+File: [row group 1: column chunk A (pages), column chunk B (pages), ...]
+      [row group 2: ...]
+      [footer: schema, row group metadata, column statistics, offsets]
+```
+
+Pages are encoded (dictionary, RLE/bit-packing hybrid, delta) and compressed (Snappy, ZSTD, LZ4). Readers fetch the footer, prune row groups by statistics, then read only needed column chunks. Nested data uses Dremel-style repetition and definition levels. See [Parquet and columnar file formats](/infra-internals/parquet-and-columnar-file-formats).
+
+**Apache Arrow** is the in-memory columnar format: fixed layouts for each type (validity bitmap, offsets, values), designed for zero-copy sharing between processes and languages. DuckDB, Polars, DataFusion, pandas 2.x and Spark exchange Arrow batches without serialization.
+
+```python
+import duckdb, pyarrow.parquet as pq
+duckdb.sql("""
+  COPY (SELECT * FROM range(10_000_000) t(id), (SELECT 'IN' AS country))
+  TO 'big.parquet' (FORMAT parquet, COMPRESSION zstd, ROW_GROUP_SIZE 1000000)
+""")
+meta = pq.ParquetFile("big.parquet").metadata
+print(meta.num_row_groups, meta.row_group(0).column(0).statistics)
+duckdb.sql("SELECT count(*) FROM 'big.parquet' WHERE id > 9_500_000").show()  # skips row groups
+```
+
+## When column stores lose
+
+- Point lookups and updates of whole rows (OLTP): many separate column reads per row.
+- High-rate single-row inserts.
+- `SELECT *` on wide tables: full reconstruction cost.
+
+**HTAP** systems combine both: TiDB's TiFlash (columnar replicas fed by Raft learners), SingleStore (row store plus columnstore), Oracle Database In-Memory (columnar copies in memory), SQL Server operational analytics, and PostgreSQL extensions such as columnar access methods.
+
+<KeyPoints>
+- Column stores read only queried columns; PAX keeps columns contiguous inside row groups or pages.
+- Late materialization works on position lists and selection vectors, reconstructing rows only at the end.
+- Lightweight encodings (dictionary, RLE, delta, frame of reference, bit-packing, FSST) compress well and decode fast; general compression stacks on top.
+- Many predicates and aggregates run directly on compressed data.
+- Zone maps and sparse indexes skip blocks; effectiveness depends on sort order and clustering.
+- Updates use write-optimized deltas merged into read-optimized columnar storage, an LSM-like pattern.
+- Parquet is the columnar file format; Arrow is the in-memory columnar format for zero-copy exchange.
+</KeyPoints>
+
+<Interview>
+<QA q="Why do column stores compress better than row stores?" level="easy">Each column holds values of one type with similar distributions, often sorted or low-cardinality, so encodings like dictionary, run-length, delta and bit-packing work well. Row pages interleave different types, limiting compression.</QA>
+<QA q="What is late materialization?" level="medium">Keeping data in columnar form and passing positions or selection vectors between operators, fetching additional columns only for rows that survive filters and reconstructing full rows only at the end. It avoids reading and decompressing data for rows that are discarded.</QA>
+<QA q="How do column stores handle updates?" level="medium">They buffer changes in a write-optimized structure, such as an in-memory row store, delta rowgroups or small immutable parts, and periodically merge them into compressed sorted column segments. Deletes are tracked with bitmaps or masks until merges remove them.</QA>
+<QA q="What is a zone map?" level="easy">Metadata storing min and max values, and sometimes null counts, for each block of a column. Queries skip blocks whose ranges cannot satisfy the predicate. It works best when data is sorted or clustered by the filtered column.</QA>
+<QA q="How would you choose the ORDER BY key for a ClickHouse MergeTree table?" level="hard">Put the columns most often used in filters first, preferring lower-cardinality columns earlier for better compression and granule skipping, such as tenant, then event type, then date, then a high-cardinality ID. The key determines sort order, primary index granules and compression.</QA>
+<QA q="What is the difference between Parquet and Arrow?" level="medium">Parquet is an on-disk columnar file format optimized for storage size and selective reads, with encoding, compression and statistics. Arrow is an in-memory columnar format optimized for fast processing and zero-copy sharing between processes and languages.</QA>
+</Interview>

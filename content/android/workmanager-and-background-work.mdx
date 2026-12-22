@@ -1,0 +1,282 @@
+---
+title: "WorkManager and Background Work"
+description: "Choosing the right background API on Android and using WorkManager in depth: one-time and periodic work, constraints, backoff and retries, unique work and chaining, input and output data, CoroutineWorker, expedited work, long-running workers with foreground info, observing progress, Hilt integration, testing workers, and how it builds on JobScheduler."
+difficulty: intermediate
+tags: [android, workmanager, background, jobs, scheduling]
+---
+
+Background work on Android is constrained for good reason: battery life. Since Android 8, apps cannot freely run services in the background, and Doze and App Standby Buckets defer work further (see [processes and process death](/android/processes-app-sandbox-and-process-death)). **WorkManager** is the Jetpack API for work that must run reliably, even if the app exits or the device restarts, while respecting those system rules.
+
+## Choosing the right tool
+
+| Work | Tool |
+|---|---|
+| Immediate, tied to the current screen (load data) | Coroutines in `viewModelScope` |
+| Must finish while the process lives, short (save a draft) | Application-scoped coroutine |
+| Deferrable, must eventually complete, even after reboot (sync, upload, cleanup) | **WorkManager** |
+| User-initiated, ongoing, user-visible (music, navigation, call, workout tracking) | Foreground service |
+| At an exact time (alarm clock, calendar reminder) | `AlarmManager` exact alarm (needs permission) |
+| Triggered by server | FCM message, which then enqueues work |
+| User-initiated data transfer (large download/upload) | User-initiated data transfer jobs (API 34+) or WorkManager long-running |
+
+## WorkManager basics
+
+```kotlin
+class CleanupWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, params) {
+    override suspend fun doWork(): Result {
+        val maxAgeDays = inputData.getInt("max_age_days", 30)
+        return try {
+            val deleted = AppDb.get(applicationContext).attachmentDao().deleteOlderThan(maxAgeDays)
+            Result.success(workDataOf("deleted" to deleted))
+        } catch (e: IOException) {
+            Result.retry()
+        }
+    }
+}
+
+val request = OneTimeWorkRequestBuilder<CleanupWorker>()
+    .setInputData(workDataOf("max_age_days" to 14))
+    .setConstraints(Constraints(requiresCharging = true, requiresDeviceIdle = true))
+    .build()
+
+WorkManager.getInstance(context).enqueue(request)
+```
+
+- `CoroutineWorker.doWork()` is a suspend function running on `Dispatchers.Default`. Use `Worker` for blocking code or `RxWorker` for Rx.
+- Return `Result.success()`, `Result.failure()` or `Result.retry()`.
+- Work is persisted in WorkManager's own Room database, so it survives process death and reboots.
+- A worker has a **10-minute** execution window; it is stopped (and `isStopped` becomes true, coroutine cancelled) after that, or when constraints are no longer met.
+
+## Constraints
+
+```kotlin
+val constraints = Constraints.Builder()
+    .setRequiredNetworkType(NetworkType.UNMETERED)   // CONNECTED, UNMETERED, NOT_ROAMING, METERED
+    .setRequiresBatteryNotLow(true)
+    .setRequiresStorageNotLow(true)
+    .setRequiresCharging(false)
+    .build()
+```
+
+Work will not start until all constraints are met, and is stopped (and retried later) if they stop being met.
+
+## Retries and backoff
+
+```kotlin
+OneTimeWorkRequestBuilder<UploadWorker>()
+    .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
+    .build()
+```
+
+`Result.retry()` reschedules with backoff (minimum 10 seconds, capped at 5 hours). Use `runAttemptCount` to give up eventually:
+
+```kotlin
+override suspend fun doWork(): Result = try {
+    upload(); Result.success()
+} catch (e: IOException) {
+    if (runAttemptCount < 5) Result.retry() else Result.failure()
+}
+```
+
+## Periodic work
+
+```kotlin
+val sync = PeriodicWorkRequestBuilder<SyncWorker>(repeatInterval = 6, repeatIntervalTimeUnit = TimeUnit.HOURS,
+        flexTimeInterval = 1, flexTimeIntervalUnit = TimeUnit.HOURS)
+    .setConstraints(Constraints(requiredNetworkType = NetworkType.CONNECTED))
+    .build()
+
+WorkManager.getInstance(context).enqueueUniquePeriodicWork(
+    "periodic-sync",
+    ExistingPeriodicWorkPolicy.UPDATE,    // keep schedule, update the request definition
+    sync,
+)
+```
+
+The minimum interval is **15 minutes**. Timing is approximate: the work runs once somewhere in each interval (within the flex window), subject to Doze and standby bucket limits. It is not a cron replacement.
+
+## Unique work
+
+Prevent duplicates when the same work might be enqueued from several places:
+
+```kotlin
+WorkManager.getInstance(context).enqueueUniqueWork(
+    "sync-now",
+    ExistingWorkPolicy.KEEP,     // KEEP, REPLACE, APPEND, APPEND_OR_REPLACE
+    OneTimeWorkRequestBuilder<SyncWorker>()
+        .setConstraints(Constraints(requiredNetworkType = NetworkType.CONNECTED))
+        .build(),
+)
+```
+
+| Policy | If work with that name is pending or running |
+|---|---|
+| `KEEP` | Ignore the new request |
+| `REPLACE` | Cancel existing, enqueue new |
+| `APPEND` | Run new after existing finishes (fails if existing fails) |
+| `APPEND_OR_REPLACE` | Append, but start a fresh chain if existing failed |
+
+`KEEP` is usually right for "sync now" triggers: if a sync is already pending, another is unnecessary.
+
+## Chaining
+
+```kotlin
+WorkManager.getInstance(context)
+    .beginUniqueWork("process-photo-$id", ExistingWorkPolicy.REPLACE, listOf(
+        OneTimeWorkRequestBuilder<CompressWorker>().setInputData(workDataOf("uri" to uri)).build(),
+        OneTimeWorkRequestBuilder<ExtractMetadataWorker>().setInputData(workDataOf("uri" to uri)).build(),
+    ))                                                   // these run in parallel
+    .then(OneTimeWorkRequestBuilder<UploadWorker>()
+        .setInputMerger(ArrayCreatingInputMerger::class.java)  // merge outputs of both
+        .build())
+    .then(OneTimeWorkRequestBuilder<NotifyWorker>().build())
+    .enqueue()
+```
+
+Outputs of one worker become inputs of the next. If a worker fails, dependents fail too. `Data` is limited to 10 KB; pass URIs or IDs, not payloads.
+
+## Expedited work
+
+For short, important work the user is waiting for (sending a message), request expedited execution:
+
+```kotlin
+OneTimeWorkRequestBuilder<SendMessageWorker>()
+    .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+    .build()
+```
+
+Expedited jobs start immediately subject to a per-app quota tied to the standby bucket. On Android 11 and lower, WorkManager runs them as a foreground service and requires `getForegroundInfo()` to supply a notification.
+
+## Long-running workers
+
+For work exceeding 10 minutes (large uploads), promote the worker to run inside a foreground service:
+
+```kotlin
+class BackupWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, params) {
+    override suspend fun doWork(): Result {
+        setForeground(createForegroundInfo(progress = 0))
+        files().forEachIndexed { i, f ->
+            uploadFile(f)
+            setProgress(workDataOf("progress" to i * 100 / total))
+            setForeground(createForegroundInfo(progress = i * 100 / total))
+        }
+        return Result.success()
+    }
+
+    private fun createForegroundInfo(progress: Int): ForegroundInfo {
+        val notification = NotificationCompat.Builder(applicationContext, "backup")
+            .setContentTitle("Backing up notes")
+            .setSmallIcon(R.drawable.ic_backup)
+            .setProgress(100, progress, false)
+            .setOngoing(true)
+            .addAction(R.drawable.ic_cancel, "Cancel",
+                WorkManager.getInstance(applicationContext).createCancelPendingIntent(id))
+            .build()
+        return ForegroundInfo(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+    }
+    override suspend fun getForegroundInfo() = createForegroundInfo(0)
+}
+```
+
+Declare the `foregroundServiceType` on WorkManager's `SystemForegroundService` in the manifest (merging `tools:node="merge"`) and the matching permission (`FOREGROUND_SERVICE_DATA_SYNC`). Note that Android 15 limits `dataSync` foreground services to 6 hours per day; check current limits.
+
+## Observing work
+
+```kotlin
+// In a ViewModel
+val backupProgress: StateFlow<Int?> = workManager
+    .getWorkInfosForUniqueWorkFlow("backup")
+    .map { infos -> infos.firstOrNull()?.let { if (it.state == WorkInfo.State.RUNNING) it.progress.getInt("progress", 0) else null } }
+    .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
+```
+
+States: `ENQUEUED`, `RUNNING`, `SUCCEEDED`, `FAILED`, `BLOCKED`, `CANCELLED`. `WorkInfo.stopReason` tells you why work was stopped (API 31+ data).
+
+Cancel with `cancelUniqueWork(name)`, `cancelAllWorkByTag(tag)` or `cancelWorkById(id)`.
+
+## Hilt integration and custom initialization
+
+```kotlin
+@HiltAndroidApp
+class App : Application(), Configuration.Provider {
+    @Inject lateinit var workerFactory: HiltWorkerFactory
+    override val workManagerConfiguration get() =
+        Configuration.Builder().setWorkerFactory(workerFactory).setMinimumLoggingLevel(Log.INFO).build()
+}
+```
+
+```xml
+<!-- Remove default initializer so the custom configuration is used -->
+<provider android:name="androidx.startup.InitializationProvider"
+    android:authorities="${applicationId}.androidx-startup" tools:node="merge">
+    <meta-data android:name="androidx.work.WorkManagerInitializer"
+        android:value="androidx.startup" tools:node="remove" />
+</provider>
+```
+
+On-demand initialization also improves startup: WorkManager initializes on first `getInstance` instead of in a ContentProvider at launch.
+
+## Under the hood
+
+WorkManager delegates scheduling to **JobScheduler** on API 23+ (with its own `GreedyScheduler` for unconstrained work while the process is alive). JobScheduler batches jobs across apps to minimize wake-ups. That is why WorkManager timing is approximate and why it is battery-friendly.
+
+Debug with:
+
+```bash
+adb shell dumpsys jobscheduler | grep -A20 com.example.app
+adb shell am broadcast -a "androidx.work.diagnostics.REQUEST_DIAGNOSTICS" -p com.example.app
+```
+
+## Testing workers
+
+```kotlin
+@RunWith(AndroidJUnit4::class)
+class CleanupWorkerTest {
+    @Test fun returnsSuccess() = runTest {
+        val worker = TestListenableWorkerBuilder<CleanupWorker>(ApplicationProvider.getApplicationContext())
+            .setInputData(workDataOf("max_age_days" to 1))
+            .build()
+        assertEquals(Result.success(workDataOf("deleted" to 0)), worker.doWork())
+    }
+
+    @Test fun constraintsDelayWork() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        WorkManagerTestInitHelper.initializeTestWorkManager(context, Configuration.Builder().setExecutor(SynchronousExecutor()).build())
+        val request = OneTimeWorkRequestBuilder<CleanupWorker>().setConstraints(Constraints(requiresCharging = true)).build()
+        val wm = WorkManager.getInstance(context)
+        wm.enqueue(request).result.get()
+        WorkManagerTestInitHelper.getTestDriver(context)!!.setAllConstraintsMet(request.id)
+        assertEquals(WorkInfo.State.SUCCEEDED, wm.getWorkInfoById(request.id).get()!!.state)
+    }
+}
+```
+
+For Hilt workers, pass a `WorkerFactory` to the test builder.
+
+<KeyPoints>
+- Use WorkManager for deferrable work that must complete reliably across process death and reboots; it respects Doze and standby buckets.
+- Workers return success, failure or retry; retries use linear or exponential backoff and runAttemptCount bounds attempts.
+- Constraints such as network type, charging and battery level gate execution.
+- Periodic work has a 15-minute minimum and approximate timing.
+- Use unique work with KEEP or REPLACE to avoid duplicates, and chains for multi-step pipelines with merged outputs.
+- Expedited work runs important short tasks quickly within a quota; long-running work uses setForeground with a typed foreground service.
+- Initialize WorkManager on demand with HiltWorkerFactory, and test with TestListenableWorkerBuilder and WorkManagerTestInitHelper.
+</KeyPoints>
+
+<Interview>
+<QA q="When should you use WorkManager instead of a coroutine?" level="easy">
+When the work must complete even if the user leaves the app, the process is killed or the device restarts, such as syncing or uploading. Coroutines are tied to a scope in a live process and are lost if the process dies.
+</QA>
+<QA q="Why is periodic work not exact?" level="medium">
+WorkManager uses JobScheduler, which batches jobs across apps and defers them during Doze and according to App Standby Buckets to save battery. Periodic work runs once within each interval, with a 15-minute minimum and a flex window, not at precise times.
+</QA>
+<QA q="What does ExistingWorkPolicy.KEEP do and when would you use it?" level="medium">
+If unique work with the same name is already enqueued or running, the new request is ignored. It suits sync-now triggers that may be fired from several places, since one pending sync covers them all.
+</QA>
+<QA q="How do you run work longer than 10 minutes?" level="hard">
+Call setForeground with ForegroundInfo, which runs the worker within WorkManager's foreground service with a notification and a foreground service type such as dataSync, declared in the manifest with the matching permission. Platform limits on certain foreground service types still apply.
+</QA>
+<QA q="How does WorkManager survive reboots?" level="medium">
+It persists work specs in its own Room database and registers for boot completed, rescheduling pending work with JobScheduler after the device restarts.
+</QA>
+</Interview>

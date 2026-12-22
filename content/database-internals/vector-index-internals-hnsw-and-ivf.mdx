@@ -1,0 +1,196 @@
+---
+title: "Vector Index Internals: HNSW, IVF and Quantization"
+description: "How approximate nearest neighbour search works inside vector databases: distance metrics, why exact search does not scale, recall versus latency, IVF with k-means clustering and nprobe, product quantization and IVF-PQ, scalar and binary quantization, HNSW graphs with layers, M and efConstruction/efSearch, DiskANN and Vamana for SSDs, filtered search, deletes and updates, pgvector, FAISS, and how Milvus, Qdrant, Weaviate and Pinecone build on these."
+difficulty: advanced
+tags: [database internals, vector database, hnsw, ivf, product quantization, ann, pgvector]
+---
+
+Embedding models turn text, images and audio into vectors of hundreds to thousands of dimensions, where semantic similarity becomes geometric closeness. Retrieval-augmented generation, recommendation and deduplication all need **nearest neighbour search** over millions to billions of such vectors in milliseconds. This lesson covers the index structures that make that possible. For usage-level material, see [vector databases and embeddings](/databases/vector-databases-and-embeddings) and [vector database internals](/infra-internals/vector-database-internals).
+
+## Distance metrics
+
+| Metric | Formula | Notes |
+|---|---|---|
+| Euclidean (L2) | sqrt(sum (a_i - b_i)²) | Common for image embeddings |
+| Inner product | sum a_i × b_i | Maximum inner product search (MIPS) |
+| Cosine | dot(a, b) / (norm a × norm b) | Equals inner product on normalized vectors |
+
+Most text embedding models expect cosine; normalizing vectors at insert time lets the engine use the faster inner product.
+
+## Why exact search does not scale
+
+Brute force compares the query with every vector: N × d multiply-adds. For 100 million 768-dimensional vectors, that is about 77 billion operations per query. SIMD and GPUs make brute force viable for up to a few million vectors, but beyond that we need **approximate nearest neighbour (ANN)** indexes, trading a little accuracy for orders-of-magnitude speed.
+
+Tree structures like k-d trees break down in high dimensions (the curse of dimensionality: almost all points are similarly far apart, so pruning fails). Modern ANN uses **clustering**, **graphs** and **quantization**.
+
+### Recall
+
+Quality is measured as **recall@k**: the fraction of the true k nearest neighbours that the index returns. Indexes expose knobs trading recall for latency; benchmarks (ann-benchmarks.com, big-ann-benchmarks) plot QPS against recall.
+
+## IVF: inverted file index
+
+<Steps>
+1. **Train:** run k-means on a sample to find `nlist` centroids (e.g. 4,096 for 10 million vectors; a common heuristic is about sqrt(N) to 4 × sqrt(N)).
+2. **Assign:** each vector goes into the posting list of its nearest centroid.
+3. **Search:** compare the query with all centroids, pick the `nprobe` closest, and scan only those lists.
+</Steps>
+
+```python
+import numpy as np, faiss
+d, n = 768, 200_000
+xb = np.random.rand(n, d).astype("float32"); faiss.normalize_L2(xb)
+quantizer = faiss.IndexFlatIP(d)
+index = faiss.IndexIVFFlat(quantizer, d, 1024, faiss.METRIC_INNER_PRODUCT)
+index.train(xb[:50_000]); index.add(xb)
+index.nprobe = 16                       # higher = better recall, slower
+xq = xb[:5]
+D, I = index.search(xq, 10)
+```
+
+Searching `nprobe/nlist` of the data (16/1024 = 1.6%) gives large speedups. Recall drops when a true neighbour lies in a cluster just outside the probed set (near cluster boundaries). IVF is memory-efficient, easy to shard, and builds quickly, but needs training and degrades if the data distribution drifts from the trained centroids.
+
+## Quantization
+
+Storing 1 billion 768-dim float32 vectors takes ~3 TB. Quantization compresses vectors so more fit in memory and distance computations are cheaper.
+
+### Scalar quantization (SQ)
+
+Map each float32 dimension to int8 (or float16) using per-dimension min/max: 4x smaller, small recall loss. Widely used (Qdrant, Milvus, pgvector `halfvec`, Lucene).
+
+### Binary quantization (BQ)
+
+Keep only the sign bit of each dimension: 32x smaller, distances via Hamming distance (XOR + popcount, extremely fast). Loses accuracy, so used as a first pass followed by **rescoring** the top candidates with full-precision vectors. Works well for high-dimensional embeddings from certain models.
+
+### Product quantization (PQ)
+
+Jégou et al. (2011):
+
+<Steps>
+1. Split each d-dimensional vector into m subvectors (e.g. 768 dims into 96 subvectors of 8 dims).
+2. For each subspace, run k-means with 256 centroids: a **codebook** per subspace.
+3. Encode each subvector as the 1-byte ID of its nearest centroid. A vector becomes m bytes (96 bytes instead of 3,072: 32x compression).
+4. **Asymmetric distance computation (ADC):** for a query, precompute a table of distances from each query subvector to all 256 centroids of its subspace (m × 256 entries). The distance to any encoded vector is then the sum of m table lookups.
+</Steps>
+
+**IVF-PQ** combines them: IVF narrows to a few lists, PQ codes (often of the residual vector minus its centroid) make scanning those lists fast and compact. This is the classic billion-scale configuration in FAISS. Optimized PQ (OPQ) rotates the space first to balance information across subspaces.
+
+## HNSW: hierarchical navigable small world graphs
+
+Malkov and Yashunin (2016). The most popular ANN index today (pgvector, Qdrant, Weaviate, Milvus, Elasticsearch/OpenSearch/Lucene, Redis, Chroma).
+
+### Structure
+
+- A **proximity graph**: each vector is a node connected to up to M neighbours (2M on the bottom layer).
+- **Hierarchy:** each node is assigned a maximum layer drawn from an exponentially decaying distribution (like a skip list). Layer 0 contains all nodes; higher layers contain exponentially fewer, with long-range links.
+
+```
+Layer 2:   A ------------------------- K
+Layer 1:   A ------ E ------- H ------ K ------ P
+Layer 0:   A-B-C-D-E-F-G-H-I-J-K-L-M-N-O-P-Q-R  (dense local links)
+```
+
+### Search
+
+```text
+search(q, k, ef):
+    ep = entry point (top layer)
+    for layer from top down to 1:
+        ep = greedy_search(q, ep, layer)        # move to the neighbour closest to q until no improvement
+    candidates = beam_search(q, ep, layer 0, ef) # keep the best ef candidates, expand them
+    return top k of candidates
+```
+
+Upper layers act as an express highway to the right region; layer 0 refines with a beam of size `ef` (efSearch). Search cost grows roughly logarithmically with N.
+
+### Insertion
+
+Pick the node's top layer; greedily descend to that layer; at each layer from there down, run a beam search with `efConstruction` to find candidates and connect to M of them using a **heuristic** that prefers diverse neighbours (skip a candidate if it is closer to an already chosen neighbour than to the new node), keeping the graph navigable. Prune neighbours' lists if they exceed the max degree.
+
+### Parameters
+
+| Parameter | Effect |
+|---|---|
+| `M` (e.g. 16-64) | Edges per node: higher improves recall and robustness, more memory and slower build |
+| `efConstruction` (e.g. 64-512) | Build-time beam width: higher gives a better graph, slower build |
+| `efSearch` (e.g. 40-400) | Query-time beam: the main recall/latency knob, must be at least k |
+
+### Trade-offs
+
+- Excellent recall/latency, no training, supports incremental inserts.
+- Memory heavy: vectors plus M × 2 to 4 bytes per link per node, all ideally in RAM.
+- **Deletes** are hard: removing nodes breaks connectivity, so most systems mark deletions (tombstones), filter them at query time, and periodically rebuild or repair neighbours.
+- Build is slower than IVF, and inserts take locks on neighbour lists.
+
+## DiskANN and Vamana
+
+For billion-scale data that does not fit in RAM, Microsoft's **DiskANN** (NeurIPS 2019) builds a single-layer **Vamana** graph with a pruning rule (parameter alpha) that keeps some long-range edges, giving short search paths. Full vectors and adjacency lists live on SSD; compressed PQ codes live in RAM to guide the search; each hop reads one 4 KiB SSD block. It reaches high recall with a few milliseconds of latency on a single machine. Used in Azure services, Milvus (DiskANN index), and pgvectorscale's StreamingDiskANN for PostgreSQL.
+
+## Filtered search
+
+Real queries combine similarity with filters: `WHERE tenant_id = 7 AND lang = 'en'`. Strategies:
+
+- **Post-filtering:** retrieve top-K' by vector, then filter. Fails with selective filters (few results survive). Must over-fetch.
+- **Pre-filtering:** compute matching IDs first, then brute-force among them (good for highly selective filters) or search the index skipping non-matching nodes.
+- **Filter-aware graph traversal:** traverse HNSW but only return matching nodes, still using non-matching nodes for navigation; can fail to find enough results when filters are very selective, since the graph may disconnect. Qdrant adds extra edges per payload value (filterable HNSW); Weaviate's ACORN-style approach expands neighbours of neighbours; pgvector 0.8 added iterative index scans that keep searching until enough rows pass the filter.
+- **Partitioning by filter key:** separate indexes per tenant (multi-tenancy collections).
+
+## Vector search in PostgreSQL: pgvector
+
+```sql
+CREATE EXTENSION vector;
+CREATE TABLE docs (id bigserial PRIMARY KEY, tenant int, body text, embedding vector(1536));
+
+-- HNSW index with cosine distance
+CREATE INDEX ON docs USING hnsw (embedding vector_cosine_ops) WITH (m = 16, ef_construction = 64);
+SET hnsw.ef_search = 100;
+SET hnsw.iterative_scan = relaxed_order;     -- pgvector 0.8+: keep scanning to satisfy filters
+
+SELECT id, body FROM docs
+WHERE tenant = 7
+ORDER BY embedding <=> $1          -- <-> L2, <#> negative inner product, <=> cosine
+LIMIT 10;
+
+-- IVFFlat alternative: build after loading data
+CREATE INDEX ON docs USING ivfflat (embedding vector_l2_ops) WITH (lists = 1000);
+SET ivfflat.probes = 20;
+```
+
+pgvector stores vectors in the heap like any column (TOASTed if large), and the HNSW index lives in PostgreSQL pages with WAL logging, so it gets transactions, replication and backups for free. `halfvec` (16-bit), `bit` with Hamming distance, and `sparsevec` reduce storage.
+
+## Vector database architectures
+
+| System | Index types | Architecture notes |
+|---|---|---|
+| FAISS (library) | Flat, IVF, PQ, HNSW, GPU indexes | Building block, not a database |
+| Milvus | HNSW, IVF variants, DiskANN, GPU (CAGRA) | Disaggregated: proxies, query/data nodes, object storage, log broker |
+| Qdrant | HNSW with payload-aware filtering, quantization | Rust, segments with WAL, sharding and replication |
+| Weaviate | HNSW, flat, dynamic; BQ/PQ | Go, hybrid BM25 + vector search |
+| Pinecone | Proprietary (serverless, object-storage based) | Managed; separation of storage and compute |
+| Elasticsearch / OpenSearch | Lucene HNSW, quantization | Vector search alongside full-text |
+| pgvector / pgvectorscale | HNSW, IVFFlat, StreamingDiskANN | Inside PostgreSQL |
+| LanceDB | IVF-PQ on Lance columnar files | Embedded, object storage friendly |
+
+Many vector databases are LSM-like: new vectors go into a mutable segment (searched by brute force or a small index), sealed segments get full indexes built in the background, segments are compacted to remove deletions, and results from all segments are merged.
+
+## Hybrid search
+
+Pure vector search misses exact keyword matches (product codes, names). **Hybrid search** runs BM25 full-text and vector search and fuses results, commonly with **Reciprocal Rank Fusion** (score = sum of 1 / (k + rank)), then optionally reranks the top candidates with a cross-encoder model.
+
+<KeyPoints>
+- ANN indexes trade a little recall for orders-of-magnitude speedups over brute force; measure recall@k versus latency.
+- IVF clusters vectors with k-means and scans only the nprobe nearest lists.
+- Scalar quantization gives 4x, binary 32x with rescoring, and product quantization encodes subvectors as codebook IDs with table-lookup distances.
+- HNSW builds a layered proximity graph; search descends greedily and refines with a beam of size efSearch; M and efConstruction control graph quality.
+- HNSW is memory-heavy and handles deletes with tombstones and rebuilds; DiskANN keeps a Vamana graph on SSD with PQ codes in RAM.
+- Filtered search needs pre-filtering, filter-aware traversal or iterative scans; post-filtering fails on selective filters.
+- pgvector brings HNSW and IVFFlat into PostgreSQL with transactions and replication; hybrid search fuses BM25 and vectors.
+</KeyPoints>
+
+<Interview>
+<QA q="Explain how HNSW search works." level="medium">The graph has layers, with the top layers containing few nodes and long links. Search starts at the entry point in the top layer and greedily moves to neighbours closer to the query, descending layer by layer. At the bottom layer it runs a beam search keeping the best efSearch candidates and returns the top k.</QA>
+<QA q="What do nlist and nprobe control in an IVF index?" level="easy">nlist is the number of k-means clusters the vectors are partitioned into. nprobe is how many of the nearest clusters are scanned at query time; increasing it improves recall at the cost of latency.</QA>
+<QA q="How does product quantization compute distances quickly?" level="hard">Vectors are split into subvectors, each encoded as the ID of the nearest centroid in a per-subspace codebook. For a query, a table of distances from each query subvector to every centroid is precomputed, and the distance to any encoded vector is the sum of table lookups by its codes.</QA>
+<QA q="Why is filtered vector search difficult?" level="hard">Post-filtering top results can leave too few matches when the filter is selective, while traversing a graph index only through matching nodes can disconnect the search. Solutions include pre-filtering with brute force for selective filters, filter-aware graph edges, iterative scanning, or partitioning indexes by the filter key.</QA>
+<QA q="When would you choose DiskANN over HNSW?" level="medium">When the dataset is too large to keep full vectors and graph in memory. DiskANN stores the graph and vectors on SSD with compressed codes in RAM, achieving high recall at a few milliseconds per query with far less memory.</QA>
+<QA q="How are deletes handled in HNSW indexes?" level="medium">Deleted nodes are usually marked with tombstones and skipped in results while still used for navigation, because physically removing them would break graph connectivity. Periodic repair of neighbour lists or full rebuilds reclaim space.</QA>
+</Interview>

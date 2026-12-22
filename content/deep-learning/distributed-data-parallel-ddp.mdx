@@ -1,0 +1,203 @@
+---
+title: "Distributed Data Parallel (DDP)"
+description: "Scaling training across GPUs with data parallelism: the idea of replicating models and averaging gradients, all-reduce and ring all-reduce costs, NCCL, launching with torchrun, process groups and ranks, a complete DDP training script, DistributedSampler, gradient bucketing and compute-communication overlap, no_sync for accumulation, SyncBatchNorm, multi-node setup, and common failures."
+difficulty: advanced
+tags: [distributed training, ddp, nccl, all-reduce, torchrun, pytorch]
+---
+
+When one GPU is too slow, the simplest way to scale is **data parallelism**: put a full copy of the model on every GPU, give each a different slice of the batch, and average the gradients so every copy takes the same update. PyTorch's `DistributedDataParallel` (DDP) does this efficiently and is the foundation for more advanced schemes like [FSDP](/deep-learning/fsdp-and-zero-sharding).
+
+## The idea
+
+With $W$ GPUs ("world size") and a per-GPU batch of $b$:
+
+1. Each GPU holds an identical model replica.
+2. Each computes forward and backward on its own $b$ examples.
+3. Gradients are **all-reduced** (summed, then divided by $W$) so every GPU has the gradient of the global batch $W \cdot b$.
+4. Each GPU applies the same optimizer step, so replicas stay identical.
+
+This is mathematically equivalent to training on one GPU with batch $W\cdot b$ (apart from BatchNorm statistics, which are per GPU unless synced). Remember to adjust the learning rate for the larger global batch (see [LR schedules](/deep-learning/learning-rate-schedules-and-warmup)).
+
+## Collective communication
+
+| Collective | Result |
+|---|---|
+| Broadcast | One rank's tensor copied to all |
+| All-reduce | Every rank gets the sum (or mean) of all ranks' tensors |
+| Reduce-scatter | Sum, then each rank keeps a different shard of the result |
+| All-gather | Every rank gets the concatenation of all ranks' shards |
+| All-to-all | Each rank sends a different chunk to every other rank (MoE) |
+
+All-reduce = reduce-scatter + all-gather. **Ring all-reduce** arranges GPUs in a ring; each sends and receives $2(W-1)/W$ times the tensor size in total, which is nearly constant as $W$ grows: bandwidth-optimal. NCCL (NVIDIA Collective Communications Library) implements ring and tree algorithms tuned to the topology (NVLink, NVSwitch, PCIe, InfiniBand). For interconnect details, see [multi-GPU and interconnects](/cpu-gpu/multi-gpu-and-interconnects).
+
+**Cost example**: a 1B-parameter model with BF16 gradients means 2 GB to all-reduce per step. At an effective 100 GB/s bus bandwidth, that is about 40 ms, which must overlap with backward compute to avoid slowing training.
+
+## Launching with torchrun
+
+`torchrun` starts one process per GPU and sets environment variables:
+
+| Variable | Meaning |
+|---|---|
+| `WORLD_SIZE` | Total processes |
+| `RANK` | Global process index |
+| `LOCAL_RANK` | Index on this node (which GPU to use) |
+| `MASTER_ADDR`, `MASTER_PORT` | Rendezvous endpoint |
+
+```bash
+# single node, 8 GPUs
+torchrun --standalone --nproc_per_node=8 train.py --epochs 10
+
+# two nodes (run on each node with its node_rank)
+torchrun --nnodes=2 --nproc_per_node=8 --node_rank=0 \
+         --rdzv_backend=c10d --rdzv_endpoint=10.0.0.1:29500 train.py
+```
+
+## A complete DDP script
+
+```python
+import os, torch, torch.distributed as dist, torch.nn.functional as F
+from torch.nn.parallel import DistributedDataParallel as DDP
+from torch.utils.data import DataLoader
+from torch.utils.data.distributed import DistributedSampler
+
+def setup():
+    dist.init_process_group(backend="nccl")
+    local_rank = int(os.environ["LOCAL_RANK"])
+    torch.cuda.set_device(local_rank)
+    return dist.get_rank(), local_rank, dist.get_world_size()
+
+def main():
+    rank, local_rank, world = setup()
+    torch.manual_seed(0)                                   # same init on all ranks (DDP also broadcasts)
+    model = build_model().cuda(local_rank)
+    model = DDP(model, device_ids=[local_rank])
+    opt = torch.optim.AdamW(model.parameters(), lr=3e-4 * world ** 0.5, fused=True)
+
+    ds = build_dataset()
+    sampler = DistributedSampler(ds, num_replicas=world, rank=rank, shuffle=True, drop_last=True)
+    loader = DataLoader(ds, batch_size=64, sampler=sampler, num_workers=8, pin_memory=True)
+
+    for epoch in range(10):
+        sampler.set_epoch(epoch)                           # different shuffle each epoch
+        model.train()
+        for x, y in loader:
+            x, y = x.cuda(non_blocking=True), y.cuda(non_blocking=True)
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                loss = F.cross_entropy(model(x), y)
+            opt.zero_grad(set_to_none=True)
+            loss.backward()                                # all-reduce happens here, overlapped
+            opt.step()
+
+        # average a metric across ranks
+        val = evaluate(model.module).cuda()
+        dist.all_reduce(val, op=dist.ReduceOp.AVG)
+        if rank == 0:                                      # log and save only on rank 0
+            print(epoch, val.item())
+            torch.save(model.module.state_dict(), "ckpt.pt")
+        dist.barrier()
+
+    dist.destroy_process_group()
+
+if __name__ == "__main__":
+    main()
+```
+
+Key points:
+
+- **One process per GPU**, not threads (the old `nn.DataParallel` used threads, is slower, and should not be used).
+- DDP **broadcasts parameters from rank 0** at construction so replicas start identical.
+- **DistributedSampler** gives each rank a disjoint shard; call `set_epoch` every epoch or every epoch reuses the same order.
+- Access the underlying model through `model.module` for saving and evaluation.
+- Only rank 0 writes logs and checkpoints; others wait at a barrier.
+
+## How DDP overlaps communication
+
+Naively, you would wait for backward to finish, then all-reduce everything. DDP instead groups parameters into **buckets** (default 25 MB) in roughly reverse order of use. As soon as all gradients in a bucket are computed during backward, DDP launches its all-reduce asynchronously while backward continues on earlier layers. By the time backward finishes, most communication is done.
+
+Tuning knobs:
+
+- `bucket_cap_mb`: larger buckets mean fewer, more efficient collectives but less overlap.
+- `gradient_as_bucket_view=True`: gradients share memory with buckets, saving a copy.
+- `static_graph=True`: enables optimizations when the set of used parameters does not change.
+- **Communication hooks**: compress gradients to BF16 or FP16 before all-reduce (`default_hooks.bf16_compress_hook`), or use PowerSGD low-rank compression, trading precision for bandwidth.
+
+## Gradient accumulation with no_sync
+
+When accumulating over micro-batches, all-reducing after every backward wastes bandwidth. Skip synchronization on all but the last micro-batch:
+
+```python
+from contextlib import nullcontext
+for i, (x, y) in enumerate(loader):
+    last = (i + 1) % accum == 0
+    ctx = nullcontext() if last else model.no_sync()
+    with ctx:
+        loss = F.cross_entropy(model(x.cuda()), y.cuda()) / accum
+        loss.backward()
+    if last:
+        opt.step(); opt.zero_grad(set_to_none=True)
+```
+
+## BatchNorm in DDP
+
+Each replica computes BatchNorm statistics over its local batch only. With small per-GPU batches, convert to **SyncBatchNorm**, which all-reduces statistics across ranks (at a communication cost):
+
+```python
+model = torch.nn.SyncBatchNorm.convert_sync_batchnorm(model)
+```
+
+## Unused parameters
+
+If some parameters do not receive gradients in a step (conditional branches, frozen parts used only sometimes), DDP waits forever for their buckets, then errors. Use `find_unused_parameters=True` (slower), or restructure so all parameters participate, or mark them `requires_grad=False`.
+
+## Limits of pure data parallelism
+
+Every GPU stores the full model, gradients and optimizer state: about 16 bytes per parameter. A 7B model needs about 112 GB per GPU, which does not fit on one 80 GB GPU. Beyond a few billion parameters you need **sharding** ([FSDP/ZeRO](/deep-learning/fsdp-and-zero-sharding)) and possibly [tensor and pipeline parallelism](/deep-learning/tensor-and-pipeline-parallelism). Also, the global batch grows with GPU count; beyond the critical batch size, adding GPUs stops reducing time-to-quality.
+
+## Multi-node essentials
+
+- Fast interconnect: InfiniBand or RoCE with GPUDirect RDMA; Ethernet without RDMA severely limits scaling.
+- Set `NCCL_DEBUG=INFO` to see which transport NCCL selected; check that it uses the expected network interfaces (`NCCL_SOCKET_IFNAME`, `NCCL_IB_HCA`).
+- Use a shared filesystem or object storage for data and checkpoints.
+- Use a scheduler (Slurm, Kubernetes with operators like Kubeflow Training or KubeRay) to launch `torchrun` on each node.
+- **Elastic training** (`torchrun --max-restarts`, `--nnodes=min:max`) restarts workers after failures and can change world size.
+
+## Common failures
+
+| Symptom | Likely cause |
+|---|---|
+| Hangs at start | Rendezvous misconfigured, firewall, wrong `MASTER_ADDR` |
+| Hangs mid-training | One rank took a different code path (skipped a collective, early break, different number of batches) |
+| NCCL timeout | A rank crashed or is far slower (data loader stall); collective mismatch |
+| Every rank sees the same data | Missing DistributedSampler or `set_epoch` |
+| Different results per rank | Non-identical init without DDP broadcast, rank-dependent randomness in model |
+| Slow scaling | Communication not overlapped, slow interconnect, small per-GPU batch |
+
+Every rank must call the same collectives in the same order. Make sure all ranks process the same number of batches (`drop_last=True`) and that conditional evaluation or logging does not include collectives on only some ranks.
+
+<KeyPoints>
+- Data parallelism replicates the model on each GPU, splits the batch, and all-reduces gradients so all replicas apply identical updates.
+- Ring all-reduce is bandwidth-optimal; NCCL implements collectives tuned to NVLink and InfiniBand topologies.
+- Launch one process per GPU with torchrun; use RANK, LOCAL_RANK and WORLD_SIZE, and avoid nn.DataParallel.
+- DistributedSampler shards data; call set_epoch each epoch; save and log only on rank 0.
+- DDP buckets gradients and overlaps all-reduce with backward; use no_sync during gradient accumulation.
+- Use SyncBatchNorm for small per-GPU batches and handle unused parameters explicitly.
+- Pure DDP replicates all state per GPU; large models need FSDP/ZeRO and model parallelism.
+</KeyPoints>
+
+<Interview>
+<QA q="How does DDP keep model replicas in sync?" level="easy">
+It broadcasts initial parameters from rank 0, then after each backward pass all-reduces gradients so every replica has the same averaged gradient. Since all apply the same optimizer step from the same state, parameters remain identical.
+</QA>
+<QA q="Why is ring all-reduce bandwidth-optimal?" level="medium">
+Each GPU sends and receives about 2(W-1)/W times the data size regardless of the number of GPUs, splitting the work evenly across all links. Total per-GPU traffic stays almost constant as the number of GPUs grows, unlike a parameter server whose bandwidth becomes a bottleneck.
+</QA>
+<QA q="How does DDP overlap communication with computation?" level="medium">
+It groups parameters into buckets ordered roughly by when their gradients become ready in backward. When a bucket's gradients are all computed, it launches an asynchronous all-reduce while backward continues computing gradients for earlier layers.
+</QA>
+<QA q="Why might DDP training hang midway through an epoch?" level="hard">
+Collectives require all ranks to participate in the same order. If one rank has more batches, takes a branch that skips a backward or collective, crashes, or stalls on data loading, the others block until an NCCL timeout. Use drop_last, consistent control flow, and debugging tools like NCCL_DEBUG and TORCH_DISTRIBUTED_DEBUG.
+</QA>
+<QA q="What is the purpose of model.no_sync()?" level="medium">
+During gradient accumulation it disables the gradient all-reduce for intermediate micro-batches, letting gradients accumulate locally, so communication happens only once on the final micro-batch before the optimizer step.
+</QA>
+</Interview>

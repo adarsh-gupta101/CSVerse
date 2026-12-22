@@ -1,0 +1,194 @@
+---
+title: "FSDP and ZeRO: Sharded Data Parallelism"
+description: "How to train models too large for one GPU's memory with data parallelism: ZeRO stages 1, 2 and 3 sharding optimizer states, gradients and parameters, communication costs versus DDP, PyTorch FSDP and FSDP2 (fully_shard) with wrapping policies, mixed precision and CPU offload, sharded checkpointing with torch.distributed.checkpoint, DeepSpeed configuration, HSDP for multi-node, and choosing settings."
+difficulty: advanced
+tags: [fsdp, zero, deepspeed, distributed training, sharding, pytorch]
+---
+
+[DDP](/deep-learning/distributed-data-parallel-ddp) replicates everything on every GPU, which wastes memory: with 64 GPUs, there are 64 identical copies of the optimizer state. **ZeRO** (Zero Redundancy Optimizer, from Microsoft's DeepSpeed) and PyTorch's **FSDP** (Fully Sharded Data Parallel) partition that state across GPUs, so memory per GPU shrinks as you add GPUs, while keeping the simplicity of data parallelism.
+
+## Memory per GPU under each scheme
+
+Recall mixed-precision AdamW needs about $2\Psi$ (BF16 params) $+ 2\Psi$ (BF16 grads) $+ 12\Psi$ (FP32 master weights, m, v) bytes for $\Psi$ parameters. With $N_d$ data-parallel GPUs:
+
+| Scheme | What is sharded | Memory per GPU |
+|---|---|---|
+| DDP | Nothing | $16\Psi$ |
+| ZeRO-1 | Optimizer states | $4\Psi + 12\Psi/N_d$ |
+| ZeRO-2 | + gradients | $2\Psi + 14\Psi/N_d$ |
+| ZeRO-3 / FSDP (full shard) | + parameters | $16\Psi/N_d$ |
+
+For a 7.5B model on 64 GPUs: DDP needs 120 GB per GPU; ZeRO-3 needs under 2 GB of model state per GPU (plus activations). That is the difference between impossible and easy.
+
+## How ZeRO-3 / FSDP works
+
+Each GPU permanently stores only its 1/$N_d$ shard of every parameter, gradient and optimizer state. Computation still needs full parameters, so they are gathered just in time:
+
+**Forward**, for each layer (FSDP unit):
+1. **All-gather** the layer's parameter shards so every GPU has the full layer.
+2. Compute the layer's forward on the local batch.
+3. **Free** the gathered parameters (keep only the shard).
+
+**Backward**, for each layer in reverse:
+1. All-gather the parameters again.
+2. Compute gradients.
+3. **Reduce-scatter** gradients: each GPU receives the summed gradient for its own shard only.
+4. Free the full parameters and full gradients.
+
+**Optimizer step**: each GPU updates only its shard with its shard of optimizer state. No extra communication.
+
+### Communication cost
+
+DDP's all-reduce moves about $2\Psi$ (reduce-scatter + all-gather). ZeRO-3 does an all-gather in forward, another in backward, and a reduce-scatter: about $3\Psi$, so **1.5x DDP's communication volume**. ZeRO-1 and ZeRO-2 have the same volume as DDP. With prefetching (gathering the next layer while computing the current one), this overhead is mostly hidden on fast interconnects.
+
+## PyTorch FSDP2: fully_shard
+
+PyTorch's current FSDP API (`fully_shard`, often called FSDP2) shards parameters as DTensors per module. You apply it to each transformer block and then to the root:
+
+```python
+import os, torch, torch.distributed as dist
+from torch.distributed.fsdp import fully_shard, MixedPrecisionPolicy, CPUOffloadPolicy
+
+dist.init_process_group("nccl")
+torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
+
+with torch.device("meta"):                     # build without allocating real memory
+    model = Transformer(cfg)
+
+mp = MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32)
+for block in model.layers:
+    fully_shard(block, mp_policy=mp)           # each block is one all-gather unit
+fully_shard(model, mp_policy=mp)               # root: embeddings, final norm, head
+
+model.to_empty(device="cuda")                  # allocate only local shards
+model.init_weights()                           # initialize shards (or load a checkpoint)
+
+opt = torch.optim.AdamW(model.parameters(), lr=3e-4, fused=True)
+for x, y in loader:
+    loss = model(x.cuda(), y.cuda())
+    loss.backward()
+    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)   # works on sharded grads
+    opt.step(); opt.zero_grad(set_to_none=True)
+```
+
+Notes:
+
+- **Wrapping granularity** determines peak memory: only one (or two, with prefetch) fully gathered unit exists at a time. Wrap each transformer block; wrapping the whole model as one unit would gather everything at once.
+- **Meta-device initialization** avoids materializing the full model on any single GPU or CPU.
+- **Mixed precision**: parameters are gathered in BF16 for compute; gradients reduced in FP32 for accuracy (or BF16 to save bandwidth); the sharded master weights stay FP32.
+- `reshard_after_forward=False` for the last blocks (or the root) avoids re-gathering parameters immediately in backward, trading memory for less communication (ZeRO-2-like behavior).
+- `CPUOffloadPolicy` keeps shards and optimizer steps on CPU for extreme memory savings at a large speed cost.
+- Combine with activation checkpointing per block and `torch.compile` per block.
+
+The older FSDP1 API (`FullyShardedDataParallel(model, auto_wrap_policy=...)`) is still widely seen in code; concepts are the same. Check the PyTorch docs for your version.
+
+## Checkpointing sharded models
+
+Gathering a 70B model onto one rank to save it is slow and may not fit. **Distributed checkpointing** saves each rank's shards in parallel and can reload onto a different number of GPUs (resharding):
+
+```python
+import torch.distributed.checkpoint as dcp
+from torch.distributed.checkpoint.state_dict import get_state_dict, set_state_dict
+
+model_sd, optim_sd = get_state_dict(model, opt)
+dcp.save({"model": model_sd, "optim": optim_sd}, checkpoint_id="ckpt/step_1000")
+
+# later, possibly with a different world size
+model_sd, optim_sd = get_state_dict(model, opt)
+dcp.load({"model": model_sd, "optim": optim_sd}, checkpoint_id="ckpt/step_1000")
+set_state_dict(model, opt, model_state_dict=model_sd, optim_state_dict=optim_sd)
+```
+
+`dcp.async_save` writes checkpoints in the background to minimize training stalls. To export a single consolidated file (for Hugging Face or inference), use full state dict options or offline conversion tools.
+
+## DeepSpeed ZeRO
+
+DeepSpeed implements ZeRO stages via a JSON config, and integrates with Hugging Face Trainer and Accelerate:
+
+```json
+{
+  "train_micro_batch_size_per_gpu": 4,
+  "gradient_accumulation_steps": 8,
+  "bf16": { "enabled": true },
+  "zero_optimization": {
+    "stage": 3,
+    "overlap_comm": true,
+    "contiguous_gradients": true,
+    "reduce_bucket_size": 5e8,
+    "stage3_prefetch_bucket_size": 5e8,
+    "stage3_param_persistence_threshold": 1e6,
+    "offload_optimizer": { "device": "none" },
+    "offload_param": { "device": "none" }
+  },
+  "gradient_clipping": 1.0
+}
+```
+
+```bash
+deepspeed --num_gpus 8 train.py --deepspeed ds_config.json
+# or with HF Accelerate: accelerate launch --config_file accelerate_ds.yaml train.py
+```
+
+**ZeRO-Offload** and **ZeRO-Infinity** move optimizer states and parameters to CPU RAM or NVMe, enabling fine-tuning of very large models on few GPUs at reduced speed.
+
+## HSDP: hybrid sharding for multi-node
+
+Full sharding across hundreds of GPUs means every all-gather crosses slow inter-node links. **Hybrid sharded data parallel (HSDP)** shards within a node (fast NVLink) and replicates across nodes, doing DDP-style all-reduce between node groups. You pass a 2D device mesh:
+
+```python
+from torch.distributed.device_mesh import init_device_mesh
+mesh = init_device_mesh("cuda", (num_nodes, 8), mesh_dim_names=("replicate", "shard"))
+for block in model.layers:
+    fully_shard(block, mesh=mesh)
+fully_shard(model, mesh=mesh)
+```
+
+This reduces cross-node traffic at the cost of more memory per GPU (shards are 1/8 rather than 1/N). It is also how FSDP composes with tensor parallelism in N-D parallel setups (see [tensor and pipeline parallelism](/deep-learning/tensor-and-pipeline-parallelism)).
+
+## Choosing a configuration
+
+| Situation | Recommendation |
+|---|---|
+| Model + optimizer fits on each GPU comfortably | DDP (simplest, least communication) |
+| Optimizer state is the problem | ZeRO-1/2 or FSDP with `reshard_after_forward=False` |
+| Model does not fit even in BF16 per GPU | FSDP full shard / ZeRO-3 |
+| Multi-node, slow inter-node links | HSDP |
+| Very few GPUs, huge model, speed not critical | ZeRO-Offload / FSDP CPU offload, or QLoRA |
+| Hundreds of billions of parameters, thousands of GPUs | FSDP/ZeRO combined with tensor, pipeline, context and expert parallelism |
+
+## Pitfalls
+
+- **Wrapping too coarsely**: peak memory stays high. Too finely: many small collectives with poor efficiency.
+- **Accessing parameters outside forward**: with sharding, `model.weight` is only a shard (a DTensor); use the proper APIs to gather full tensors for inspection.
+- **Gradient clipping** must compute the global norm across shards (PyTorch handles this with DTensor; custom code must all-reduce norms).
+- **Shared (tied) parameters** across FSDP units need care; put tied modules in the same unit.
+- **Checkpoint format differences** between FSDP state dict types; standardize on DCP.
+- **Small models**: FSDP adds overhead; DDP is often faster when memory is not a constraint.
+
+<KeyPoints>
+- DDP replicates 16 bytes per parameter on every GPU; ZeRO and FSDP shard this state across data-parallel ranks.
+- ZeRO-1 shards optimizer states, ZeRO-2 adds gradients, ZeRO-3/FSDP adds parameters, reducing per-GPU memory to about 16Ψ/N.
+- FSDP all-gathers each unit's parameters just in time for forward and backward and reduce-scatters gradients, using about 1.5x DDP's communication.
+- Wrap each transformer block as a unit, initialize on the meta device, and use BF16 compute with FP32 gradient reduction.
+- Use torch.distributed.checkpoint for parallel, reshardable sharded checkpoints, ideally asynchronously.
+- DeepSpeed provides ZeRO stages and CPU/NVMe offload via configuration.
+- HSDP shards within nodes and replicates across nodes to limit slow inter-node traffic.
+</KeyPoints>
+
+<Interview>
+<QA q="Explain the three stages of ZeRO." level="medium">
+Stage 1 partitions optimizer states across data-parallel ranks, stage 2 also partitions gradients via reduce-scatter, and stage 3 also partitions parameters, gathering them on demand for each layer's forward and backward. Memory per GPU falls progressively, reaching total state divided by the number of GPUs in stage 3.
+</QA>
+<QA q="Why does ZeRO-3 communicate more than DDP?" level="medium">
+DDP needs one all-reduce of gradients, equivalent to a reduce-scatter plus an all-gather. ZeRO-3 additionally all-gathers parameters in both the forward and backward passes, giving about three parameter-sized transfers instead of two, roughly 1.5x the volume.
+</QA>
+<QA q="How should you choose FSDP wrapping granularity for a transformer?" level="medium">
+Wrap each transformer block as its own FSDP unit and the root for embeddings and the head. This bounds peak memory to roughly one or two gathered blocks at a time, while keeping collectives large enough to be efficient.
+</QA>
+<QA q="What is HSDP and when is it useful?" level="hard">
+Hybrid sharded data parallelism shards parameters within a group, typically a node with fast NVLink, and replicates across groups with all-reduce. It is useful for multi-node training where fully sharding across slower inter-node links would make frequent all-gathers the bottleneck.
+</QA>
+<QA q="How do you save a checkpoint for a 70B model trained with FSDP?" level="medium">
+Use distributed checkpointing so each rank writes its own shards in parallel, optionally asynchronously, including optimizer state. It can be reloaded onto a different number of GPUs, and consolidated offline into a single file for inference.
+</QA>
+</Interview>

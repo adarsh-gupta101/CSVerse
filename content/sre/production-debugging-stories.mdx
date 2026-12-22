@@ -1,0 +1,160 @@
+---
+title: "Production Debugging Stories"
+description: "Realistic production debugging case studies and the reasoning behind them: a latency spike from CPU throttling, a memory leak hidden by restarts, DNS resolution timeouts from conntrack races, a TLS certificate expiry, a slow query after data growth, clock skew breaking tokens, and the general debugging method SREs use under pressure."
+difficulty: intermediate
+tags: [sre, debugging, troubleshooting, case studies, production]
+---
+
+Debugging production is a skill learned mostly from stories. This lesson walks through composite case studies based on common real-world failure patterns, focusing on *how* the investigation proceeded, not just the answer.
+
+## The method
+
+Every story below follows the same loop:
+
+1. **Quantify the symptom** — what, where, since when, how many users.
+2. **Ask what changed** — deploys, config, flags, traffic, data, dependencies, infrastructure, time (certs, DST).
+3. **Mitigate if possible** before diagnosing (rollback, drain, scale).
+4. **Narrow the scope** — one host or all? one zone? one endpoint? one customer? Differences between good and bad sets point to the cause.
+5. **Form hypotheses, test the cheapest first**, and write them down with status.
+6. **Confirm the fix** with the same signal that showed the problem.
+
+<Callout type="tip" title="Compare good and bad">
+The most powerful debugging question is "what is different between the things that are broken and the things that are not?" Different hosts, versions, zones, kernels, customers, request sizes. Most root causes hide in that diff.
+</Callout>
+
+## Story 1: p99 spikes with low CPU
+
+**Symptom:** A Go API on Kubernetes showed p99 latency spikes to 400 ms every few seconds, though average CPU was 30% of its limit.
+
+**Investigation:** No deploys. Spikes were periodic and affected all pods. Tracing showed time spent inside the service, not in dependencies. The team checked cgroup stats:
+
+```bash
+kubectl exec api-7d9f -- cat /sys/fs/cgroup/cpu.stat
+# nr_periods 51200  nr_throttled 9800  throttled_usec 412000000
+```
+
+About 19% of 100 ms CFS periods were throttled. The Go runtime had `GOMAXPROCS` set to the node's 32 cores while the container limit was 2 CPUs, so GC and goroutines burst across 32 threads and exhausted the quota within milliseconds, then stalled for the rest of the period.
+
+**Fix:** Set `GOMAXPROCS` to match the CPU limit (Go 1.25+ does this automatically for cgroup limits; older versions used `automaxprocs`), and raised the limit. p99 dropped to 60 ms.
+
+**Lesson:** Average utilization hides burst throttling. Check throttling counters whenever latency spikes without obvious load.
+
+## Story 2: the leak hidden by restarts
+
+**Symptom:** Error budget burning slowly: about 0.05% errors constantly, no alerts firing.
+
+**Investigation:** Errors clustered on pods that had just restarted. Restart counts: each pod was OOM-killed every 6 hours. Memory graphs showed a linear climb. A heap profile comparison two hours apart:
+
+```bash
+curl -s http://pod:6060/debug/pprof/heap > h1.pb.gz
+sleep 7200
+curl -s http://pod:6060/debug/pprof/heap > h2.pb.gz
+go tool pprof -base h1.pb.gz h2.pb.gz   # top shows growth by allocation site
+```
+
+Growth was in a map caching per-request tenant metadata with no eviction, added three months earlier.
+
+**Fix:** Bounded LRU cache. Added alerts on restart rate and OOM kills.
+
+**Lesson:** Self-healing masks bugs. Slow burns matter; the 3-day burn-rate ticket alert would have caught this earlier.
+
+## Story 3: intermittent 5-second DNS delays
+
+**Symptom:** Random requests from a service took just over 5 s; most were fast.
+
+**Investigation:** 5 s is a classic number: the default resolver timeout in glibc. Tracing showed the delay before the connection began. Packet captures on the node showed DNS queries for A and AAAA records sent in parallel over the same UDP socket, with one reply occasionally dropped. The cause was a known Linux conntrack race when two packets with the same tuple are inserted simultaneously through NAT (common with kube-proxy iptables and DNS).
+
+```bash
+conntrack -S | grep insert_failed     # non-zero and climbing
+```
+
+**Fix:** Deployed NodeLocal DNSCache, so pods query a local cache without NAT; alternatives include `single-request-reopen` in resolv.conf options. Also reduced `ndots` to cut unnecessary search-domain lookups.
+
+**Lesson:** Recognize magic numbers: 5 s (DNS timeout), 3 s, 9 s, 21 s (TCP SYN retransmits at 1, 3, 7 s on older defaults), 30 s or 60 s (common proxy and LB idle timeouts).
+
+## Story 4: Sunday midnight TLS failures
+
+**Symptom:** All calls from mobile apps to one API began failing at 00:00 UTC Sunday.
+
+**Investigation:** "What changed?" Nothing deployed. Browser checks showed `certificate has expired`. The intermediate certificate on a legacy load balancer had been manually installed two years earlier; auto-renewal covered the leaf on other endpoints but not this one.
+
+```bash
+echo | openssl s_client -connect api.example.com:443 -servername api.example.com 2>/dev/null \
+  | openssl x509 -noout -dates -issuer -subject
+```
+
+**Fix:** Installed a renewed certificate (20 minutes). Follow-up: inventory of all endpoints with expiry monitoring via external probes (blackbox exporter `probe_ssl_earliest_cert_expiry`), ticket alerts at 30 days, migration to ACME automation.
+
+**Lesson:** Time-based failures are predictable. Monitor expiry for certificates, tokens, domains, licenses and signing keys.
+
+## Story 5: the query that got slow overnight
+
+**Symptom:** Database CPU at 100%, checkout latency up 10x, starting at 02:10 with no deploy.
+
+**Investigation:** `pg_stat_statements` showed one query's mean time rising from 2 ms to 900 ms. `EXPLAIN ANALYZE` showed a sequential scan instead of an index scan. Table statistics had been refreshed by autovacuum's analyze at 02:09 after a bulk import, and the planner now estimated a low-selectivity predicate on a skewed column.
+
+```sql
+SELECT query, calls, mean_exec_time, total_exec_time
+FROM pg_stat_statements ORDER BY total_exec_time DESC LIMIT 5;
+EXPLAIN (ANALYZE, BUFFERS) SELECT ... ;
+```
+
+**Fix:** Immediate: created a more selective composite index concurrently. Longer term: extended statistics on correlated columns, query plan regression monitoring, and testing with production-like data distributions.
+
+**Lesson:** "No change" is rarely true. Data, statistics and traffic mix change constantly.
+
+## Story 6: authentication failures on some hosts
+
+**Symptom:** About 3% of requests failed with "token not yet valid". Only a few hosts affected.
+
+**Investigation:** Good vs bad comparison: bad hosts were all in one new node pool. `chronyc tracking` showed those hosts 40 seconds ahead because the new image's NTP configuration pointed to an unreachable server.
+
+**Fix:** Corrected the NTP config in the image; added clock offset monitoring (`node_timex_offset_seconds`) with alerts, and allowed small clock skew leeway in token validation.
+
+**Lesson:** Time is a dependency. Monitor clock offset everywhere.
+
+## Story 7: "it's the network"
+
+**Symptom:** A team insisted the network was dropping packets between two services.
+
+**Investigation:** TCP retransmits were normal (`tcpretrans` showed nothing unusual). The server's accept queue was overflowing (`nstat` ListenOverflows increasing): the service's single accept thread was blocked by synchronous logging to a full disk.
+
+**Lesson:** Prove hypotheses with evidence. "The network" is a frequent and frequently wrong suspect; check the endpoints' queues first.
+
+## Habits of good production debuggers
+
+- Keep a running incident log with timestamps.
+- Change one thing at a time.
+- Capture evidence (heap dumps, thread dumps, pcaps) before restarting.
+- Know your system's normal: baselines make anomalies obvious.
+- Be suspicious of correlations, but use them as leads.
+- Ask for help early; fresh eyes break tunnel vision.
+
+<KeyPoints>
+- Quantify, ask what changed, mitigate, narrow scope, test hypotheses, and confirm.
+- Compare broken and working sets; the difference usually reveals the cause.
+- CPU throttling causes latency spikes despite low average CPU.
+- Restarts and self-healing can hide leaks; alert on restart and OOM rates.
+- Recognize magic numbers such as 5-second DNS timeouts and TCP retransmit intervals.
+- Monitor time-based risks: certificate expiry and clock skew.
+- Data growth and statistics changes cause plan regressions without deploys.
+- Prove hypotheses with evidence and capture state before restarting.
+</KeyPoints>
+
+<Interview>
+<QA q="A request intermittently takes exactly 5 seconds longer than normal. What do you suspect?" level="medium">
+A DNS resolution timeout and retry, since 5 seconds is the default glibc resolver timeout. Check for dropped DNS packets, conntrack insert failures, overloaded DNS servers and excessive search-domain lookups from high ndots.
+</QA>
+<QA q="Latency spiked but nothing was deployed. What could have changed?" level="medium">
+Traffic volume or mix, data size and database statistics, a dependency's behavior, config or feature flags, infrastructure such as node pools, kernels or noisy neighbors, cache state, certificate or token expiry, clock changes, or a batch job running.
+</QA>
+<QA q="Why capture a heap or thread dump before restarting a misbehaving process?" level="easy">
+Restarting destroys the evidence of what was wrong. Without the dump the issue will likely recur without a diagnosis.
+</QA>
+<QA q="Some hosts fail token validation with 'not yet valid'. What do you check?" level="medium">
+Clock synchronization on those hosts versus working ones: NTP or chrony status and offset, image or config differences, and whether token validation allows small clock skew.
+</QA>
+<QA q="Describe your general approach to debugging an unknown production issue." level="hard">
+Quantify impact and scope, check recent changes and mitigate if a change is likely, compare affected and unaffected components to narrow the cause, use golden signals, traces and the USE method to locate the bottleneck, form and test hypotheses cheapest-first while keeping a timeline, capture evidence, change one thing at a time and verify the fix with the original signal.
+</QA>
+</Interview>

@@ -1,0 +1,168 @@
+---
+title: "LLM Inference: KV Cache, Batching and vLLM"
+description: "How LLM serving works under the hood: prefill versus decode phases, why decoding is memory-bound, the KV cache and computing its size, static versus continuous batching, PagedAttention and vLLM, prefix caching, chunked prefill, latency metrics (TTFT, TPOT, throughput), disaggregated prefill and decode, serving engines (vLLM, SGLang, TensorRT-LLM, TGI, llama.cpp), and capacity planning."
+difficulty: advanced
+tags: [llm inference, kv cache, vllm, pagedattention, continuous batching, serving]
+---
+
+Training a model happens once; serving it happens billions of times. LLM inference has unusual performance characteristics, and the techniques in this lesson routinely improve throughput by 10x or more over naive serving. For a broader survey of inference techniques see [LLM inference optimization](/ai/llm-inference-optimization).
+
+## Two phases: prefill and decode
+
+Generating a response has two phases:
+
+1. **Prefill**: process the whole prompt in one forward pass, computing keys and values for every prompt token and the first output token's logits. Many tokens in parallel, so it is **compute-bound** and uses tensor cores well.
+2. **Decode**: generate tokens one at a time. Each step processes just one new token per sequence but must read all model weights and the KV cache from memory. Very little arithmetic per byte, so it is **memory-bandwidth-bound**.
+
+Rough decode speed limit for a single sequence: $\text{tokens/s} \approx \frac{\text{memory bandwidth}}{\text{bytes of weights}}$. A 70B BF16 model (140 GB) on GPUs with a combined 6.7 TB/s of bandwidth: at most about 48 tokens/s per sequence, regardless of FLOPs. Batching many sequences reuses each weight read across all of them, which is why throughput rises nearly linearly with batch size until compute or memory runs out.
+
+## The KV cache
+
+In a causal transformer, the keys and values of past tokens never change. Recomputing them every step would make generation $O(n^2)$ in total work per token. Instead, cache them:
+
+```python
+@torch.no_grad()
+def generate_with_cache(model, idx, max_new):
+    past = None
+    for _ in range(max_new):
+        inp = idx if past is None else idx[:, -1:]      # only the newest token after prefill
+        out = model(inp, past_key_values=past, use_cache=True)
+        past = out.past_key_values
+        nxt = out.logits[:, -1].argmax(-1, keepdim=True)
+        idx = torch.cat([idx, nxt], dim=1)
+    return idx
+```
+
+Each decode step computes Q, K, V for one token, appends K and V to the cache, and attends over all cached keys.
+
+### Sizing the KV cache
+
+$$
+\text{KV bytes per token} = 2 \times n_{layers} \times n_{kv\_heads} \times d_{head} \times \text{bytes per element}
+$$
+
+For a LLaMA-style 70B model (80 layers, 8 KV heads with GQA, head dim 128, BF16): $2 \times 80 \times 8 \times 128 \times 2 = 327{,}680$ bytes ≈ 320 KB per token. A batch of 32 sequences at 8k tokens needs $32 \times 8192 \times 320\text{KB} \approx 86$ GB. Without GQA (64 KV heads) it would be 8x larger. This is why [GQA, MQA and MLA](/deep-learning/attention-mechanisms-explained) and KV cache quantization matter so much: KV memory directly limits batch size and therefore throughput.
+
+```python
+def kv_cache_gb(layers, kv_heads, head_dim, tokens, batch, bytes_per=2):
+    return 2 * layers * kv_heads * head_dim * bytes_per * tokens * batch / 1e9
+print(kv_cache_gb(80, 8, 128, 8192, 32))   # ~85.9
+```
+
+## Batching strategies
+
+**Static batching**: collect a batch, run until every sequence finishes. Sequences that finish early leave slots idle while the longest continues; new requests wait. GPU utilization is poor because output lengths vary widely.
+
+**Continuous (in-flight) batching** (from the Orca paper): schedule at the granularity of individual decode steps. When a sequence finishes, a waiting request immediately takes its slot; new requests' prefills are inserted between decode steps. Throughput improves several-fold, and latency for queued requests drops.
+
+## PagedAttention and vLLM
+
+Continuous batching needs flexible KV memory. Pre-allocating a contiguous max-length buffer per request wastes most of it (internal fragmentation), and variable sizes fragment memory. vLLM's **PagedAttention** borrows virtual memory ideas from operating systems:
+
+- The KV cache is divided into fixed-size **blocks** (for example 16 tokens each).
+- Each sequence has a **block table** mapping logical blocks to physical blocks anywhere in GPU memory.
+- Blocks are allocated on demand as sequences grow; waste is limited to the last partial block.
+- Blocks can be **shared** copy-on-write between sequences: parallel sampling, beam search, and common prompt prefixes use one copy.
+- The attention kernel gathers keys and values through the block table.
+
+Near-zero waste lets vLLM fit far larger batches, yielding large throughput gains over earlier servers. When memory runs out, the scheduler preempts sequences (swapping their blocks to CPU or recomputing later).
+
+```bash
+pip install vllm
+vllm serve meta-llama/Llama-3.1-8B-Instruct --max-model-len 16384 \
+  --gpu-memory-utilization 0.90 --enable-prefix-caching --kv-cache-dtype fp8
+# OpenAI-compatible API on :8000
+curl localhost:8000/v1/chat/completions -H "Content-Type: application/json" \
+  -d '{"model":"meta-llama/Llama-3.1-8B-Instruct","messages":[{"role":"user","content":"Hi"}]}'
+```
+
+```python
+from vllm import LLM, SamplingParams
+llm = LLM(model="Qwen/Qwen2.5-7B-Instruct", tensor_parallel_size=1)
+outs = llm.generate(["Explain KV caching."] * 64, SamplingParams(temperature=0.7, max_tokens=256))
+print(outs[0].outputs[0].text)
+```
+
+Flags and defaults change between versions; check current vLLM docs.
+
+## Prefix caching
+
+Many requests share prefixes: system prompts, few-shot examples, long documents in multi-turn chats, agent tool definitions. **Automatic prefix caching** hashes KV blocks by their token content and reuses them across requests, skipping prefill for the shared part. SGLang's **RadixAttention** organizes cached prefixes in a radix tree for efficient matching and eviction. API providers expose similar features as prompt caching with discounted pricing. Put stable content at the start of prompts to maximize hits.
+
+## Chunked prefill
+
+A long prompt's prefill can take hundreds of milliseconds, stalling decode steps of every other sequence in the batch (latency spikes). **Chunked prefill** splits prefills into chunks and mixes them with decode tokens in each step, keeping per-step time bounded and balancing compute-bound and memory-bound work.
+
+## Metrics
+
+| Metric | Meaning |
+|---|---|
+| TTFT (time to first token) | Queueing + prefill; dominates perceived responsiveness |
+| TPOT / ITL (time per output token, inter-token latency) | Decode speed per sequence |
+| End-to-end latency | TTFT + TPOT × output tokens |
+| Throughput | Total output tokens/s across all requests |
+| Goodput | Throughput of requests meeting latency SLOs |
+
+There is a fundamental trade-off: larger batches increase throughput but raise TPOT. Choose batch limits (`max_num_seqs`, max batched tokens) to meet your SLOs. Benchmark with realistic prompt and output length distributions and arrival rates, not single requests.
+
+## Disaggregated prefill and decode
+
+Prefill and decode have opposite bottlenecks and interfere when mixed. **Disaggregated serving** runs them on separate GPU pools: prefill workers compute the KV cache and transfer it (over NVLink or RDMA) to decode workers. Each pool can be sized and parallelized independently for TTFT and TPOT targets. Used in large production deployments and supported by systems such as vLLM, SGLang, NVIDIA Dynamo and Mooncake-style architectures.
+
+## Parallelism for serving
+
+- **Tensor parallelism** across GPUs in a node splits weights and KV heads, reducing per-token latency for large models.
+- **Pipeline parallelism** across nodes for models too large for one node.
+- **Data parallel replicas** behind a load balancer for throughput; KV-cache-aware routing sends requests to replicas holding their prefix.
+- **Expert parallelism** for MoE models.
+
+## Serving engines
+
+| Engine | Strengths |
+|---|---|
+| vLLM | PagedAttention, broad model support, OpenAI-compatible server, multi-LoRA |
+| SGLang | RadixAttention prefix caching, fast structured outputs, strong performance |
+| TensorRT-LLM (+ Triton/Dynamo) | NVIDIA-optimized kernels, FP8/FP4, in-flight batching |
+| Hugging Face TGI | Production server integrated with HF ecosystem |
+| llama.cpp / Ollama | CPU, Apple silicon and consumer GPUs, GGUF quantization |
+| MLC LLM, ExecuTorch | On-device and mobile deployment |
+
+## Structured outputs
+
+Constrained decoding forces outputs to match a JSON schema or grammar by masking invalid tokens at each step (Outlines, XGrammar, llguidance). Modern engines make this nearly free, which is valuable for tool calling and agents.
+
+## Capacity planning
+
+1. Compute weight memory (quantized size) and per-GPU share under tensor parallelism.
+2. Remaining memory goes to KV cache: divide by per-token KV size to get total cacheable tokens.
+3. Tokens ÷ average context length gives approximate concurrent sequences.
+4. Benchmark throughput and latency at target concurrency; size replicas for peak load plus headroom.
+5. Track cost per million tokens; compare against API pricing (check current prices).
+
+<KeyPoints>
+- Prefill processes the prompt in parallel and is compute-bound; decode generates one token at a time and is memory-bandwidth-bound.
+- The KV cache stores past keys and values; its size per token is 2 × layers × KV heads × head dim × bytes and it limits batch size.
+- Continuous batching schedules at the decode-step level so finished sequences are replaced immediately.
+- PagedAttention allocates KV cache in fixed-size blocks with block tables, eliminating fragmentation and enabling sharing.
+- Prefix caching reuses KV blocks for shared prompt prefixes; chunked prefill prevents long prompts from stalling decodes.
+- Track TTFT, TPOT, throughput and goodput; batch size trades throughput against per-token latency.
+- Disaggregated prefill/decode, tensor parallelism and engines like vLLM, SGLang and TensorRT-LLM are the core of production serving.
+</KeyPoints>
+
+<Interview>
+<QA q="Why is LLM decoding memory-bound?" level="medium">
+Each decode step processes only one new token per sequence, so each weight read from memory is used for very few multiply-adds. Time is dominated by reading all weights and the KV cache from HBM. Batching more sequences reuses each weight read and raises arithmetic intensity.
+</QA>
+<QA q="Compute the KV cache size per token for a model with 32 layers, 8 KV heads, head dimension 128 in BF16." level="medium">
+2 for K and V × 32 layers × 8 heads × 128 × 2 bytes = 131,072 bytes, which is 128 KB per token. At 32k tokens that is 4 GB per sequence.
+</QA>
+<QA q="What problem does PagedAttention solve?" level="medium">
+Contiguous per-request KV allocation wastes memory through reserved but unused space and fragmentation, limiting batch size. PagedAttention stores KV in small fixed-size blocks mapped by per-sequence block tables, allocating on demand and sharing blocks across sequences, which nearly eliminates waste and increases throughput.
+</QA>
+<QA q="Explain continuous batching and why it improves throughput." level="easy">
+Instead of waiting for an entire batch to finish, the scheduler adds and removes sequences at every decode step. Slots freed by finished sequences are immediately filled, keeping the GPU busy despite variable output lengths.
+</QA>
+<QA q="Why might you disaggregate prefill and decode onto separate GPUs?" level="hard">
+Prefill is compute-bound and bursty while decode is memory-bound and latency-sensitive. Mixing them causes long prefills to stall decodes and forces one configuration for both. Separate pools let each be scaled and parallelized for its own bottleneck and SLO, at the cost of transferring KV caches between them.
+</QA>
+</Interview>

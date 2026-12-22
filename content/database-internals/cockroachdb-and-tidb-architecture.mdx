@@ -1,0 +1,155 @@
+---
+title: "CockroachDB and TiDB Architecture"
+description: "Two open-source distributed SQL databases compared layer by layer: CockroachDB's SQL layer, DistSQL, transaction layer with intents, ranges with Raft and leaseholders, Pebble storage and multi-region features; TiDB's stateless SQL servers, the Placement Driver and timestamp oracle, TiKV regions on RocksDB with Multi-Raft, the coprocessor, Percolator transactions and TiFlash columnar replicas for HTAP; plus YugabyteDB, key encoding of rows and indexes, and choosing between them."
+difficulty: advanced
+tags: [database internals, cockroachdb, tidb, tikv, distributed sql, newsql]
+---
+
+CockroachDB and TiDB are the two most widely used open-source Spanner-inspired databases. Both offer SQL (PostgreSQL-compatible and MySQL-compatible respectively), horizontal scaling, consensus replication and distributed ACID transactions, all built on an LSM key-value layer. Their architectures differ in instructive ways. The [Data Systems Internals track](/infra-internals/distributed-sql-cockroachdb-and-spanner-internals) has an overview; this lesson builds on the previous distributed lessons.
+
+## Mapping SQL onto key-value
+
+Both encode tables as ordered key-value pairs using memcomparable encodings.
+
+**CockroachDB:**
+
+```
+/Table/<table_id>/<index_id>/<pk columns...>/<column family>  ->  values
+/Table/53/1/42/0      -> (name='alice', email='a@x.com')       primary index, row 42
+/Table/53/2/"a@x.com"/42 -> ()                                   secondary index on email
+```
+
+**TiDB:**
+
+```
+t<table_id>_r<row_id>                  -> row values           (record)
+t<table_id>_i<index_id><index values><row_id> -> null          (non-unique index)
+t<table_id>_i<index_id><index values>  -> row_id               (unique index)
+```
+
+Because keys sort by table, then index, then key values, a table's primary index is a contiguous key range, scans are range scans, and the KV layer can split anywhere.
+
+## CockroachDB layers
+
+```
+SQL layer         parse, plan (Cascades-style optimizer), DistSQL execution
+Transaction layer MVCC, write intents, txn records, parallel commits, serializable
+Distribution layer ranges (default 512 MiB), meta ranges for addressing, DistSender
+Replication layer Raft per range, leases/leaseholders, closed timestamps
+Storage layer     Pebble (Go LSM), MVCC keys key@timestamp
+```
+
+- **Every node is symmetric:** any node accepts SQL connections (gateway), plans the query, and sends KV requests to the leaseholders of the ranges involved via **DistSender**, which looks up range locations in the cached two-level meta ranges.
+- **DistSQL:** the optimizer's physical plan is distributed: processors (table readers, aggregators, joiners) run on the nodes holding the data and stream results to the gateway.
+- **Leaseholder:** one replica per range serves reads and coordinates writes; usually co-located with the Raft leader.
+- **Transactions:** serializable by default, with write intents, transaction records, parallel commits, the timestamp cache, read refreshes and HLC uncertainty (see the distributed transactions lesson). READ COMMITTED isolation is also supported in recent versions.
+- **Storage:** Pebble with MVCC versions as `key@timestamp`; old versions garbage-collected after `gc.ttlseconds` (default 4 hours in recent versions; check docs) by MVCC GC, using range tombstones and compaction.
+
+### Multi-region
+
+CockroachDB exposes placement in SQL: database regions, survival goals (zone or region), table localities (`REGIONAL BY TABLE`, `REGIONAL BY ROW`, `GLOBAL`). GLOBAL tables use non-blocking transactions with future timestamps so reads are local everywhere at the cost of slower writes. Follower reads (`AS OF SYSTEM TIME follower_read_timestamp()`) serve slightly stale data from nearby replicas.
+
+```sql
+SELECT * FROM orders AS OF SYSTEM TIME follower_read_timestamp() WHERE customer_id = 7;
+SHOW RANGES FROM TABLE orders WITH DETAILS;
+```
+
+## TiDB components
+
+```
+         MySQL clients
+              |
+     +--------+--------+
+     |  TiDB servers   |  stateless SQL: parse, optimize, coordinate txns
+     +--------+--------+
+              |  gRPC (KV + coprocessor requests)
+   +----------+-----------+-----------------+
+   |  TiKV  (row store)   |  TiFlash (columnar)|
+   |  Regions, Multi-Raft |  Raft learners     |
+   |  RocksDB / Titan     |  DeltaTree engine  |
+   +----------------------+--------------------+
+              ^
+              |  heartbeats, scheduling, timestamps
+     +--------+--------+
+     | PD (Placement   |  region metadata, TSO, scheduling; etcd embedded
+     |  Driver)        |
+     +-----------------+
+```
+
+- **TiDB server:** stateless MySQL-protocol SQL layer; scale by adding instances behind a load balancer.
+- **PD:** the brain. Stores the region map, allocates timestamps (TSO) for transactions, and schedules region splits, merges, leader transfers and replica moves based on heartbeats. Replicated with embedded etcd.
+- **TiKV:** distributed transactional key-value store in Rust. Data is split into **regions** (default around 96-256 MiB; check current defaults), each a Raft group. Storage uses RocksDB for data and Raft Engine for Raft logs. Implements Percolator-style transactions with column families for data, locks and writes.
+- **Coprocessor:** TiKV executes pushed-down operators (filters, aggregations, TopN, projections) next to the data, returning partial results to TiDB.
+- **TiFlash:** columnar replicas that join regions' Raft groups as **learners**, receiving the log asynchronously but serving reads with consistency guarantees (they wait to catch up to the read index). The optimizer can read from TiKV or TiFlash per table in the same query, and TiFlash supports MPP execution for joins and aggregations. This is TiDB's HTAP story.
+
+```sql
+ALTER TABLE orders SET TIFLASH REPLICA 2;
+EXPLAIN ANALYZE SELECT status, count(*) FROM orders GROUP BY status;  -- may show mpp[tiflash]
+SHOW TABLE orders REGIONS;
+```
+
+### Transactions in TiDB
+
+- Percolator with PD's TSO: start_ts, prewrite (lock + data), commit_ts, primary key commit point.
+- **Pessimistic mode** (default): locks acquired at DML time, matching MySQL semantics; avoids late commit failures.
+- **Async commit and 1PC** reduce commit latency.
+- Isolation: snapshot isolation (reported as REPEATABLE READ) and READ COMMITTED; no serializable mode (write skew possible, as in MySQL REPEATABLE READ).
+
+## YugabyteDB, briefly
+
+YugabyteDB reuses PostgreSQL's query layer code (YSQL) plus a Cassandra-compatible API (YCQL) over **DocDB**: tablets replicated by Raft, stored in a heavily modified RocksDB. It uses hybrid time (HLC) with a maximum clock skew, and supports serializable, snapshot and read committed isolation. Its PostgreSQL compatibility is closer than CockroachDB's because it reuses PostgreSQL's parser, planner and executor.
+
+## Comparison
+
+| | CockroachDB | TiDB | YugabyteDB |
+|---|---|---|---|
+| SQL compatibility | PostgreSQL wire and dialect (reimplemented) | MySQL wire and dialect | PostgreSQL (reused code) and Cassandra API |
+| Architecture | Symmetric nodes (SQL+KV in one binary) | Separate TiDB, TiKV, PD, TiFlash | yb-tserver and yb-master |
+| Storage engine | Pebble (Go) | RocksDB + Raft Engine (Rust) | DocDB (modified RocksDB, C++) |
+| Unit of replication | Range (512 MiB) | Region | Tablet |
+| Timestamps | HLC, max offset | Central TSO (PD) | Hybrid time |
+| Default isolation | Serializable | Snapshot (RR) with pessimistic locks | Snapshot / read committed (configurable) |
+| Transaction protocol | Intents, txn records, parallel commits | Percolator, async commit, 1PC | Provisional records, txn status tablet |
+| HTAP | Limited (row store; changefeeds to warehouses) | TiFlash columnar replicas, MPP | Row store |
+| Multi-region | Rich SQL-level localities | Placement rules, follower reads | Geo-partitioning, read replicas |
+
+## Common operational themes
+
+- **Hotspots** from sequential keys: CockroachDB hash-sharded indexes; TiDB `AUTO_RANDOM` and `SHARD_ROW_ID_BITS` instead of AUTO_INCREMENT.
+- **Retries:** serializable or optimistic conflicts surface as retryable errors; use client retry loops.
+- **Large transactions** are limited (TiDB has transaction size limits; CockroachDB discourages huge transactions), so batch large updates.
+- **Schema changes are online** in both (based on Google F1's online, asynchronous schema change protocol with intermediate states).
+- **Observability:** CockroachDB DB Console and `crdb_internal` tables; TiDB Dashboard, Grafana, `information_schema.cluster_*` tables, and `TRACE`.
+
+```sql
+-- TiDB: avoid hotspot on auto-increment
+CREATE TABLE events (id BIGINT AUTO_RANDOM PRIMARY KEY, payload JSON);
+-- CockroachDB
+CREATE TABLE events (id UUID DEFAULT gen_random_uuid() PRIMARY KEY, ts TIMESTAMPTZ, payload JSONB,
+                     INDEX (ts) USING HASH);
+```
+
+## When to choose which
+
+- **PostgreSQL ecosystem, strict serializability by default, multi-region with SQL-level control:** CockroachDB.
+- **MySQL ecosystem, very large scale, need real-time analytics on the same data:** TiDB with TiFlash.
+- **Maximum PostgreSQL feature compatibility in a distributed system:** YugabyteDB.
+- **Moderate scale on one region:** a single PostgreSQL or MySQL primary with replicas is simpler and faster.
+
+<KeyPoints>
+- Both encode rows and indexes as memcomparable keys so tables and indexes are contiguous key ranges.
+- CockroachDB is a single symmetric binary with SQL, transaction, distribution, Raft replication and Pebble storage layers.
+- CockroachDB ranges have leaseholders; DistSQL pushes processors to data; transactions are serializable using intents and parallel commits.
+- TiDB separates stateless SQL servers, PD (metadata, scheduling, timestamp oracle), TiKV (regions on RocksDB with Multi-Raft) and TiFlash.
+- TiKV's coprocessor executes pushed-down operators; TiFlash columnar learners provide HTAP with MPP.
+- TiDB uses Percolator with pessimistic locking, async commit and 1PC; CockroachDB uses HLC with uncertainty intervals.
+- Avoid sequential keys with AUTO_RANDOM or hash-sharded indexes; always implement retries.
+</KeyPoints>
+
+<Interview>
+<QA q="How does CockroachDB map a SQL table onto its key-value store?" level="medium">Each index row becomes a key composed of the table ID, index ID and encoded index columns (plus primary key columns for secondary indexes), with remaining columns in the value. Memcomparable encoding keeps keys in SQL order so tables and indexes are contiguous ranges.</QA>
+<QA q="What does TiDB's Placement Driver do?" level="medium">It stores region metadata, allocates globally increasing timestamps for transactions, and schedules region splits, merges, replica placement and leader balancing based on heartbeats from TiKV nodes. It is replicated with embedded etcd.</QA>
+<QA q="How does TiFlash provide consistent analytical reads?" level="hard">TiFlash replicas join TiKV regions' Raft groups as learners, receiving the log asynchronously into a columnar engine. At read time a TiFlash replica obtains the read index from the leader and waits until it has applied up to that point, so reads are consistent with the row store.</QA>
+<QA q="What is a leaseholder in CockroachDB?" level="easy">The replica of a range that holds the range lease, serving consistent reads locally and coordinating writes for that range. It is usually co-located with the Raft leader.</QA>
+<QA q="Compare timestamp generation in CockroachDB and TiDB." level="medium">CockroachDB uses hybrid logical clocks on each node, requiring bounded clock skew and handling uncertainty with read restarts. TiDB uses a central timestamp oracle in PD that issues strictly increasing timestamps, avoiding clock assumptions at the cost of a round trip and dependence on PD.</QA>
+</Interview>

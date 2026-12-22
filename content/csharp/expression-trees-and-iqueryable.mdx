@@ -1,0 +1,242 @@
+---
+title: "Expression Trees and IQueryable Providers"
+description: "Code as data in C#: the difference between Func and Expression, how the compiler builds expression trees, inspecting and building them with the Expression API, ExpressionVisitor for rewriting, compiling expressions into fast delegates, how IQueryable and query providers like EF Core translate LINQ to SQL, client versus server evaluation pitfalls, dynamic filters with predicate composition, and performance considerations."
+difficulty: advanced
+tags: [csharp, dotnet, expression trees, linq, iqueryable, ef core, metaprogramming]
+---
+
+The same LINQ query can run in two completely different ways. Against a `List<T>` it runs as compiled C# delegates in memory. Against an EF Core `DbSet<T>` it becomes SQL executed by a database. The difference is **expression trees**: when a lambda is assigned to `Expression<Func<...>>` instead of `Func<...>`, the compiler emits a data structure describing the code rather than executable IL. Libraries can then inspect, transform and translate it. [LINQ in depth](/csharp/linq-in-depth) introduced the operators; this lesson explains the machinery underneath.
+
+## Func versus Expression
+
+```csharp
+Func<Order, bool> isBig = o => o.Total > 100;                    // compiled code
+Expression<Func<Order, bool>> isBigExpr = o => o.Total > 100;    // a tree describing the code
+
+Console.WriteLine(isBigExpr);           // o => (o.Total > 100)
+Console.WriteLine(isBigExpr.Body.NodeType); // GreaterThan
+```
+
+The tree for `o => o.Total > 100`:
+
+```text
+LambdaExpression (Func<Order,bool>)
+ ├─ Parameters: [ParameterExpression o : Order]
+ └─ Body: BinaryExpression (GreaterThan)
+       ├─ Left:  MemberExpression (o.Total)
+       │          └─ Expression: ParameterExpression o
+       └─ Right: ConstantExpression (100, decimal)
+```
+
+Expression trees can represent most expressions, but not statement lambdas with bodies (`o => { ... }`), assignments in the C# syntax, `async`, or some newer language constructs. The compiler rejects those when the target is an `Expression<T>`.
+
+## IEnumerable versus IQueryable
+
+| | `IEnumerable<T>` | `IQueryable<T>` |
+| --- | --- | --- |
+| Operators take | `Func<T, ...>` | `Expression<Func<T, ...>>` |
+| `Where`, `Select` do | Wrap iterators, run delegates | Append method-call nodes to `Expression` |
+| Execution | In memory, item by item | `Provider.Execute` / enumeration translates the whole tree |
+| Example | `List<T>`, arrays | EF Core `DbSet<T>`, MongoDB driver, OData |
+
+`IQueryable<T>` has three members: `ElementType`, `Expression` (the tree so far) and `Provider` (an `IQueryProvider`). Every `Queryable.Where(...)` call builds a new `MethodCallExpression` wrapping the previous `Expression` and asks the provider to `CreateQuery`. Nothing executes until enumeration or a terminal operator like `ToListAsync`, `First` or `Count`.
+
+```csharp
+IQueryable<Order> q = db.Orders
+    .Where(o => o.Status == OrderStatus.New)
+    .OrderByDescending(o => o.CreatedAt)
+    .Take(20);
+
+Console.WriteLine(q.Expression);   // tree of Queryable.Take(OrderByDescending(Where(DbSet, ...)))
+Console.WriteLine(q.ToQueryString()); // EF Core: the SQL it will run
+```
+
+EF Core's pipeline then:
+
+<Steps>
+1. Normalizes and parameterizes the tree, turning captured variables into SQL parameters.
+2. Checks a compiled-query cache keyed by tree shape, so the same query shape is translated once.
+3. Translates nodes to SQL using the model mapping and the database provider.
+4. Generates a materializer (itself a compiled expression) that turns rows into entities.
+</Steps>
+
+## The silent switch to client evaluation
+
+Once a query becomes `IEnumerable<T>`, everything after runs in memory:
+
+```csharp
+// Bad: AsEnumerable pulls every order into memory, then filters
+var big = db.Orders.AsEnumerable().Where(o => o.Total > 100).ToList();
+
+// Bad: parameter typed as IEnumerable: Where binds to Enumerable.Where
+IEnumerable<Order> orders = db.Orders;
+var count = orders.Count(o => o.Total > 100);     // loads the whole table
+
+// Good
+var count2 = await db.Orders.CountAsync(o => o.Total > 100);
+```
+
+Similarly, a method the provider cannot translate fails:
+
+```csharp
+db.Orders.Where(o => IsPremium(o)).ToList();
+// EF Core: InvalidOperationException: The LINQ expression ... could not be translated
+```
+
+EF Core 3+ throws instead of silently evaluating on the client (except in the final `Select` projection). Fix it by expressing the logic with translatable members, mapping a database function, or reusing an expression (below). See [Entity Framework Core](/csharp/entity-framework-core).
+
+## Reusable predicates
+
+Because a provider can only translate trees, put reusable query logic in expressions, not methods:
+
+```csharp
+public static class OrderSpecs
+{
+    public static readonly Expression<Func<Order, bool>> IsPremium =
+        o => o.Total > 500 || o.Customer.Tier == Tier.Gold;
+}
+
+var premium = await db.Orders.Where(OrderSpecs.IsPremium).ToListAsync();
+```
+
+## Building expressions by hand
+
+The `Expression` factory methods construct trees at run time. A dynamic "property equals value" filter:
+
+```csharp
+static Expression<Func<T, bool>> PropertyEquals<T>(string property, object value)
+{
+    var param = Expression.Parameter(typeof(T), "x");
+    var member = Expression.PropertyOrField(param, property);
+    var constant = Expression.Constant(Convert.ChangeType(value, member.Type), member.Type);
+    var body = Expression.Equal(member, constant);
+    return Expression.Lambda<Func<T, bool>>(body, param);
+}
+
+var filter = PropertyEquals<Order>("Status", OrderStatus.Paid);
+var paid = await db.Orders.Where(filter).ToListAsync();
+```
+
+Note: `Expression.Constant` embeds the value in the tree, so EF Core inlines it into SQL and caches a separate plan per value. For parameterization, capture the value in a closure object and reference its field (which is what the compiler does for captured locals).
+
+### Combining predicates
+
+Combining `a => ...` and `b => ...` with `AndAlso` requires both bodies to use the **same parameter**. A visitor rewrites one to use the other's parameter:
+
+```csharp
+sealed class ReplaceParameter(ParameterExpression from, Expression to) : ExpressionVisitor
+{
+    protected override Expression VisitParameter(ParameterExpression node) => node == from ? to : node;
+}
+
+public static Expression<Func<T, bool>> And<T>(this Expression<Func<T, bool>> left, Expression<Func<T, bool>> right)
+{
+    var param = left.Parameters[0];
+    var rightBody = new ReplaceParameter(right.Parameters[0], param).Visit(right.Body);
+    return Expression.Lambda<Func<T, bool>>(Expression.AndAlso(left.Body, rightBody!), param);
+}
+
+Expression<Func<Order, bool>> filter = o => true;
+if (req.Status is { } s) filter = filter.And(o => o.Status == s);
+if (req.MinTotal is { } m) filter = filter.And(o => o.Total >= m);
+var results = await db.Orders.Where(filter).ToListAsync();
+```
+
+For simple cases, chaining `.Where` calls conditionally on an `IQueryable` achieves the same thing with less code; composition matters for `Or` combinations and reusable specifications. Libraries such as LinqKit provide `PredicateBuilder` and expression expansion.
+
+## ExpressionVisitor
+
+`ExpressionVisitor` walks a tree and can return modified copies (trees are immutable). Uses include:
+
+- Rewriting parameters (above).
+- Translating trees into another language: SQL, OData URLs, Elasticsearch queries. A query provider is essentially a big visitor.
+- Auditing or rejecting queries (for example, enforcing tenant filters).
+- Extracting member names: `x => x.Customer.Name` becomes `"Customer.Name"`, as used by validation libraries and `Include` paths.
+
+```csharp
+static string MemberPath<T, TProp>(Expression<Func<T, TProp>> expr)
+{
+    var parts = new Stack<string>();
+    for (var e = expr.Body; e is MemberExpression m; e = m.Expression!)
+        parts.Push(m.Member.Name);
+    return string.Join('.', parts);
+}
+MemberPath<Order, string>(o => o.Customer.Name); // "Customer.Name"
+```
+
+## Compiling expressions
+
+`Expression.Compile()` turns a tree into a delegate via `System.Linq.Expressions`' IL generation. This gives reflection-free speed for dynamic code, as used by older mappers, serializers and DI containers:
+
+```csharp
+static Func<T, object?> Getter<T>(string property)
+{
+    var p = Expression.Parameter(typeof(T));
+    var body = Expression.Convert(Expression.Property(p, property), typeof(object));
+    return Expression.Lambda<Func<T, object?>>(body, p).Compile();
+}
+
+var getTotal = Getter<Order>("Total");   // compile once, cache, call millions of times
+```
+
+Compilation is expensive (tens to hundreds of microseconds), so cache compiled delegates. Under Native AOT there is no IL generation, and `Compile()` falls back to an interpreter, which is much slower; modern libraries prefer **source generators** for this reason ([attributes, reflection and source generators](/csharp/attributes-reflection-and-source-generators)).
+
+## Writing a tiny query provider
+
+A minimal provider shows how it fits together. A toy translator that converts simple `Where` predicates into a query string:
+
+```csharp
+sealed class FilterTranslator : ExpressionVisitor
+{
+    private readonly StringBuilder _sb = new();
+    public string Translate(Expression e) { Visit(e); return _sb.ToString(); }
+
+    protected override Expression VisitBinary(BinaryExpression node)
+    {
+        _sb.Append('(');
+        Visit(node.Left);
+        _sb.Append(node.NodeType switch
+        {
+            ExpressionType.Equal => " eq ", ExpressionType.GreaterThan => " gt ",
+            ExpressionType.AndAlso => " and ", ExpressionType.OrElse => " or ",
+            _ => throw new NotSupportedException(node.NodeType.ToString())
+        });
+        Visit(node.Right);
+        _sb.Append(')');
+        return node;
+    }
+    protected override Expression VisitMember(MemberExpression node)
+    {
+        if (node.Expression is ParameterExpression) { _sb.Append(node.Member.Name); return node; }
+        // captured variable: evaluate it
+        var value = Expression.Lambda(node).Compile().DynamicInvoke();
+        _sb.Append(FormatValue(value));
+        return node;
+    }
+    protected override Expression VisitConstant(ConstantExpression node) { _sb.Append(FormatValue(node.Value)); return node; }
+    static string FormatValue(object? v) => v is string s ? $"'{s}'" : Convert.ToString(v, CultureInfo.InvariantCulture)!;
+}
+
+Expression<Func<Order, bool>> f = o => o.Total > 100 && o.Status == "NEW";
+new FilterTranslator().Translate(f.Body);   // ((Total gt 100) and (Status eq 'NEW'))
+```
+
+A full provider implements `IQueryProvider.CreateQuery` and `Execute`, handles `Select`, `OrderBy`, `Take`, and maps results back. That is real work, which is why most teams use existing providers, but this structure is exactly how EF Core, OData clients and MongoDB's LINQ provider operate.
+
+<KeyPoints>
+- Assigning a lambda to `Expression<Func<...>>` produces a tree describing the code instead of compiled IL.
+- `IQueryable<T>` operators append method-call nodes to an expression; the provider translates the whole tree on execution.
+- Switching to `IEnumerable<T>` (via `AsEnumerable` or a parameter type) moves the rest of the query into memory.
+- EF Core throws when it cannot translate a method; keep reusable logic in `Expression` fields, not methods.
+- Build trees with `Expression` factory methods; combine predicates by rewriting parameters with an `ExpressionVisitor`.
+- Constants inline values into SQL; captured variables become parameters.
+- `Compile()` produces fast delegates but is costly and interpreted under Native AOT; cache results or prefer source generators.
+</KeyPoints>
+
+<Interview>
+<QA q="What is the difference between Func&lt;T,bool&gt; and Expression&lt;Func&lt;T,bool&gt;&gt;?" level="easy">A Func is a compiled delegate that can only be executed. An Expression is a data structure representing the lambda's code, which can be inspected, modified, translated to other languages such as SQL, or compiled into a delegate.</QA>
+<QA q="Why does EF Core fail to translate a query that calls a C# helper method?" level="medium">The helper's body is compiled IL, not an expression tree, so the provider only sees an opaque method call it cannot convert to SQL. Express the logic as an Expression, use translatable operations or map a database function.</QA>
+<QA q="What happens when you call AsEnumerable() in the middle of an EF Core query?" level="medium">The query up to that point is translated and executed in the database, and every following operator runs in memory with LINQ to Objects, which can load far more rows than needed.</QA>
+<QA q="How do you combine two predicate expressions with AND?" level="hard">Their bodies use different parameter objects, so rewrite one body with an ExpressionVisitor to replace its parameter with the other's, then create Expression.AndAlso of the two bodies and wrap it in a new lambda with the shared parameter.</QA>
+<QA q="Why should compiled expressions be cached?" level="medium">Compile generates IL and JIT-compiles it, costing much more than invoking a delegate. Compiling per call destroys performance, so compile once and reuse the delegate.</QA>
+</Interview>

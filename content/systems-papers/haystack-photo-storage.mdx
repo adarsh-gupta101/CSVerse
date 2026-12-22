@@ -1,0 +1,160 @@
+---
+title: "Haystack: Finding a Needle in Facebook's Photo Storage"
+description: "The OSDI 2010 Haystack paper explained: why NFS-based photo storage wasted disk I/O on metadata, the long tail that CDNs can't cache, physical and logical volumes, needles inside large store files, the in-memory index, the Directory, Cache and Store components, the read, write, delete and compaction paths, index files for fast startup, and how the design generalizes to blob stores."
+difficulty: intermediate
+tags: [haystack, blob storage, photo storage, facebook, file systems, papers]
+---
+
+"Finding a needle in Haystack: Facebook's photo storage" by Doug Beaver, Sanjeev Kumar, Harry Li, Jason Sobel and Peter Vajgel (OSDI 2010) describes the object store Facebook built for photos. At the time it held about 260 billion images (20 PB), growing by about one billion photos (60 TB) per week, serving over one million images per second at peak.
+
+Haystack is the reference design for **storing billions of small immutable blobs**, and it pairs with [f4](/systems-papers/f4-warm-blob-storage), which handles older, less frequently accessed blobs.
+
+## The problem with files
+
+Facebook originally stored photos as files on NFS-mounted NAS appliances, fronted by CDNs.
+
+Each photo was stored in four sizes, so the number of files was enormous. The problem was **metadata**: to read a photo from a POSIX file system, the server needs to:
+
+1. Translate the filename to an inode number (directory lookups, possibly several disk reads for large directories).
+2. Read the inode from disk.
+3. Read the file data.
+
+At first, with thousands of files per directory, reading one photo took around 10 disk operations. After tuning directory sizes, it was still about 3. File system metadata (permissions, timestamps, ownership) was useless for photos but consumed memory and I/O. And metadata couldn't all fit in memory because inodes were hundreds of bytes each.
+
+## The long tail
+
+Why not just use CDNs? Because photo traffic has a **long tail**: requests for older photos are individually rare but collectively significant. CDNs cache popular content well, but a large fraction of requests miss and reach the storage backend. The backend must serve random reads of rarely accessed photos efficiently.
+
+The goal: **at most one disk operation per photo read**, by keeping all metadata needed to locate a photo **in memory**.
+
+## Design goals
+
+- **High throughput and low latency**: one disk read per photo.
+- **Fault tolerance**: replicate across data centers.
+- **Cost-effective**: lower cost per usable TB and per read than the NAS solution (the paper reports around 28% less cost per terabyte and about 4 times more reads per second per terabyte).
+- **Simple**: built and deployed in a few months.
+
+## Key idea: many photos in one big file
+
+Haystack stores many photos (**needles**) as records appended to a single large file (around 100 GB), a **physical volume**. The file system has only a handful of huge files, so its metadata is tiny. Each storage machine keeps an **in-memory index** mapping photo IDs to (offset, size) within the volume file. A read is: look up in memory, one `pread` at the offset.
+
+Needle metadata in memory is about 10 bytes per photo per size variant, versus hundreds of bytes for an inode.
+
+### Needle format
+
+| Field | Purpose |
+|---|---|
+| Header magic number | Recovery: find needle boundaries |
+| Cookie | Random value to prevent guessing URLs |
+| Key | 64-bit photo ID |
+| Alternate key | 32-bit size variant (thumbnail, small, medium, large) |
+| Flags | Deleted flag |
+| Size | Data size |
+| Data | The photo bytes |
+| Footer magic, checksum | Integrity |
+| Padding | Align to 8 bytes |
+
+## Architecture
+
+```text
+browser ──► web server builds URL:
+            http://<CDN>/<Cache>/<Machine id>/<Logical volume, Photo>
+              │
+              ├──► CDN (popular photos)
+              │      └─miss─► Haystack Cache ──miss──► Haystack Store machine
+              └──► (or directly to Cache, bypassing CDN)
+
+Haystack Directory: logical-to-physical mapping, load balancing, read-only marking
+```
+
+### Store
+
+Each Store machine manages multiple physical volumes. **Logical volumes** are groups of physical volumes on different machines (replicas, typically three, at least one in another data center). A photo is written to all physical volumes in its logical volume.
+
+### Directory
+
+The Directory (backed by a replicated database with memcache in front) maintains:
+
+- The mapping from logical volumes to physical volumes.
+- Load balancing of writes across logical volumes and reads across physical replicas.
+- Whether a photo request should go through the CDN or directly to the Cache.
+- Which logical volumes are **read-only** (full, or for operational reasons).
+
+### Cache
+
+A distributed hash table keyed by photo ID, caching photos that miss the CDN. It only caches a photo if the request came directly from a browser (not from a CDN, since the CDN will cache it) **and** the photo came from a write-enabled Store machine. The second rule is clever: recently uploaded photos are read heavily right after upload, and write-enabled machines are busy with writes, so shielding them helps.
+
+## Operations
+
+**Read**: the Cache asks the Store machine for `(logical volume, key, alternate key, cookie)`. The Store looks up the in-memory index; if found and not deleted, it reads the needle at the offset, verifies the cookie and checksum, and returns data.
+
+**Write (upload)**: the web server asks the Directory for a write-enabled logical volume, assigns a photo ID, and sends the photo to every physical volume in it. Each Store machine appends the needle to its volume file and updates the in-memory index synchronously. Haystack doesn't support overwrites; modifications (like rotation) are appended as new needles with the same key, and the one at the highest offset wins.
+
+**Delete**: set the deleted flag in the in-memory index and in the needle on disk (in place). Space isn't reclaimed until compaction.
+
+**Compaction**: copy live needles into a new file, skipping deleted and duplicate ones, then atomically swap. The paper notes about 25% of photos get deleted over time, so compaction recovers significant space.
+
+```python
+def compact(volume_path, index, out_path):
+    new_index = {}
+    with open(volume_path, "rb") as src, open(out_path, "wb") as dst:
+        for key, (offset, size, deleted) in sorted(index.items(), key=lambda kv: kv[1][0]):
+            if deleted:
+                continue
+            src.seek(offset)
+            needle = src.read(size)
+            new_index[key] = (dst.tell(), size, False)
+            dst.write(needle)
+    return new_index      # swap files and index atomically afterwards
+```
+
+## Index files
+
+Rebuilding the in-memory index by scanning 100 GB volumes on restart would be slow. Store machines write an **index file** per volume, a checkpoint of the in-memory index, updated **asynchronously**. On restart:
+
+- Needles appended after the last index write ("orphans") are found by scanning from the last indexed offset to the end of the volume.
+- Deletions aren't reflected in the index file; the Store discovers them at read time by checking the needle's deleted flag, then updates the in-memory index.
+
+Asynchronous index writes keep the write path fast.
+
+## File system choice
+
+Haystack ran on **XFS**, chosen for small block maps for large contiguous files (so the block map for a 100 GB file fits in memory) and efficient preallocation. The paper notes that RAID-6 with large stripes, and disabling access-time updates, mattered for performance.
+
+## Failure recovery
+
+- **Pitchfork**: a background task that periodically tests Store machines (connectivity, volume availability, reading sample data). Failing machines' volumes are marked read-only.
+- **Bulk sync**: rebuilding a failed machine's data from replicas. Slow, limited by NIC bandwidth.
+
+## Evaluation and workload
+
+The paper analyzes traffic: photos are accessed heavily in the first days after upload, then rarely. Thumbnails dominate reads. Haystack achieved the one-disk-read goal and multiplied throughput per disk compared to NAS.
+
+## What came after
+
+- **f4** (OSDI 2014): moved **warm** blobs (older, rarely read) from Haystack's triple replication to erasure-coded storage, cutting the replication factor from 3.6 to 2.1 or 2.8. See [f4](/systems-papers/f4-warm-blob-storage).
+- **Tectonic** (FAST 2021): Facebook's exabyte-scale unified distributed file system replaced Haystack, f4 and HDFS clusters with one multi-tenant system.
+- Open-source systems following the Haystack design include **SeaweedFS** (explicitly based on Haystack) and parts of many object stores. Twitter's Blobstore and LinkedIn's Ambry (2016) are similar.
+
+<Callout type="info" title="The general lesson">
+When you have billions of small immutable objects, don't store them as files. Pack them into large append-only files, keep a compact in-memory index, and reclaim space with background compaction. The same idea underlies log-structured storage and Kafka's segments.
+</Callout>
+
+<KeyPoints>
+- NFS-based photo storage wasted disk I/O on directory and inode lookups, not photo data.
+- CDNs can't absorb the long tail of requests for old photos, so the backend must serve random reads efficiently.
+- Haystack packs photos as needles into roughly 100 GB volume files with a compact in-memory index.
+- Reads need one disk operation: memory lookup, then a single read at an offset.
+- The Directory maps logical to physical volumes; the Cache shields write-enabled machines and handles CDN misses.
+- Writes append to all replicas; deletes set flags; compaction reclaims space.
+- Asynchronous index files speed restarts; f4 and Tectonic later handled warm data and unification.
+</KeyPoints>
+
+<Interview>
+<QA q="Why was a traditional file system a poor fit for Facebook photos?" level="easy">Each photo read required multiple disk reads for directory entries and inodes before the data itself, and file metadata like permissions was useless overhead that couldn't all fit in memory.</QA>
+<QA q="How does Haystack achieve one disk read per photo?" level="medium">Photos are appended into large volume files, and each Store machine keeps a compact in-memory index from photo key to offset and size. A read is an in-memory lookup followed by a single positioned read.</QA>
+<QA q="How does Haystack delete photos?" level="medium">It sets a deleted flag in the in-memory index and on the needle on disk. The space is reclaimed later by compaction, which copies live needles to a new volume file.</QA>
+<QA q="Why does the Haystack Cache only cache photos from write-enabled Store machines?" level="hard">Recently uploaded photos are read heavily soon after upload, and write-enabled machines are already busy with writes. Caching those photos shields busy machines, while read-only machines handle reads easily.</QA>
+<QA q="What is the purpose of the cookie in a needle?" level="medium">It's a random value included in the photo URL and checked on read, preventing attackers from fetching photos by guessing sequential IDs.</QA>
+<QA q="How would you design an image storage service using Haystack's ideas?" level="medium">Use a metadata service mapping image IDs to logical volumes, store images packed in large append-only volumes replicated across failure domains with in-memory indexes, put a CDN and internal cache in front, handle deletes with tombstones and compaction, and move older images to erasure-coded warm storage.</QA>
+</Interview>

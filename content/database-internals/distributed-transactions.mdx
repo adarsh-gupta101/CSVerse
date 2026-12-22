@@ -1,0 +1,148 @@
+---
+title: "Distributed Transactions Inside Databases"
+description: "How databases commit atomically across partitions: two-phase commit with prepare and commit phases, coordinator failure and blocking, presumed abort, 2PC over Paxos or Raft groups, Percolator's lock-and-write columns with a timestamp oracle as used by TiDB, CockroachDB's parallel commits and transaction records with write intents, Calvin-style deterministic ordering, distributed deadlock handling, and the latency costs of each approach."
+difficulty: advanced
+tags: [database internals, distributed transactions, two-phase commit, percolator, cockroachdb, tidb]
+---
+
+When a transaction touches keys on different partitions, each managed by a different node or Raft group, the database must ensure that either all partitions commit or none do, and that isolation holds across them. This lesson covers how databases do this internally. For application-level patterns (sagas, outbox), see [distributed transactions](/distributed-systems/distributed-transactions) and [sagas](/distributed-systems/sagas-and-long-running-transactions).
+
+## Two-phase commit (2PC)
+
+A **coordinator** drives **participants** (one per partition):
+
+<Steps>
+1. **Prepare:** the coordinator sends PREPARE to all participants. Each participant makes the transaction's changes durable (in its log) but not visible, holds its locks, and votes YES (prepared) or NO.
+2. **Decision:** if all vote YES, the coordinator logs COMMIT durably; otherwise ABORT. This log write is the commit point.
+3. **Commit/abort:** the coordinator sends the decision; participants apply it, release locks, and acknowledge.
+4. The coordinator forgets the transaction after all acks.
+</Steps>
+
+```text
+Coordinator               P1                  P2
+  PREPARE ---------------> log prepared -> YES
+  PREPARE -------------------------------->  log prepared -> YES
+  log COMMIT
+  COMMIT ----------------> apply, release
+  COMMIT --------------------------------->  apply, release
+```
+
+Cost: 2 round trips plus several forced log writes (participants' prepare records, coordinator's decision) before the client hears success.
+
+### The blocking problem
+
+After voting YES, a participant **cannot** decide unilaterally: if it aborts, others may have committed, and vice versa. If the coordinator crashes after collecting votes but before sending the decision, prepared participants hold locks indefinitely, waiting. This is 2PC's fundamental weakness: it is a **blocking** protocol.
+
+Remedies:
+
+- **Make the coordinator highly available:** replicate its log with Paxos/Raft so a new coordinator can read the decision. This is what Spanner, CockroachDB and YugabyteDB do: every participant and the coordinator are consensus groups, so no single machine failure blocks.
+- **Cooperative termination:** participants ask each other; if anyone saw the decision or voted NO, they can proceed.
+- **Three-phase commit:** adds a pre-commit phase to avoid blocking under synchronous network assumptions; rarely used because it fails under partitions.
+
+### Optimizations
+
+- **Presumed abort:** if the coordinator has no record of a transaction, it is aborted. Abort decisions need no forced log write.
+- **Read-only participants** vote READ-ONLY and drop out of phase 2.
+- **One-phase commit:** if only one participant is involved, skip prepare.
+- **Coordinator co-located with a participant** saves a round trip.
+
+### XA
+
+The X/Open XA standard exposes 2PC across heterogeneous resources (a database and a message broker). Supported by PostgreSQL (`PREPARE TRANSACTION`, `COMMIT PREPARED`), MySQL (`XA START ... XA PREPARE ... XA COMMIT`), Oracle, and Java transaction managers. Orphaned prepared transactions hold locks and block vacuum, so they must be monitored.
+
+```sql
+-- PostgreSQL (requires max_prepared_transactions > 0)
+BEGIN; UPDATE accounts SET bal = bal - 100 WHERE id = 1;
+PREPARE TRANSACTION 'tx-42';
+-- later, from any session:
+COMMIT PREPARED 'tx-42';     -- or ROLLBACK PREPARED 'tx-42'
+SELECT gid, prepared, owner FROM pg_prepared_xacts;
+```
+
+## Percolator (Google, OSDI 2010) and TiDB
+
+Percolator added cross-row snapshot-isolation transactions on top of Bigtable, which only offered single-row atomicity. TiDB/TiKV implements the same model.
+
+Components:
+
+- A **timestamp oracle (TSO)** issuing strictly increasing timestamps (TiDB's PD).
+- For each data key, extra columns (column families in TiKV): `data` (values by start_ts), `lock` (in-progress transaction locks), `write` (commit records mapping commit_ts to start_ts).
+
+Protocol:
+
+<Steps>
+1. **Start:** get `start_ts` from the TSO. Reads see the latest `write` record with commit_ts at or below start_ts; if a lock with an older start_ts exists, wait or resolve it.
+2. **Prewrite:** choose one key as the **primary**. For each key, check for write conflicts (a `write` record newer than start_ts means abort) and existing locks; write the data at start_ts and a lock pointing to the primary.
+3. **Commit:** get `commit_ts` from the TSO. Replace the primary's lock with a `write` record (commit_ts → start_ts). **This single-row atomic write is the commit point.**
+4. **Secondaries:** asynchronously replace secondary locks with write records.
+</Steps>
+
+If a client crashes, others encountering a stale lock check the primary: if the primary has a write record, the transaction committed (roll the secondary forward); if the primary lock is gone without a write record or has expired, roll back. The primary key acts as the transaction's distributed coordinator state, avoiding a separate coordinator.
+
+TiDB extensions: **pessimistic transactions** (locks acquired during execution, the default since 3.0.8, matching MySQL behaviour), **async commit** (commit point determined once all prewrites succeed, so commit latency drops to one round of prewrites), and **1PC** for single-region transactions.
+
+## CockroachDB: write intents and parallel commits
+
+CockroachDB transactions use MVCC with hybrid logical clock (HLC) timestamps.
+
+- Each transaction has a **transaction record** stored in the range of its first written key: status PENDING, STAGING, COMMITTED or ABORTED.
+- Writes are **write intents**: provisional MVCC values pointing to the transaction record. Readers encountering an intent check the record to decide visibility, or push the transaction.
+- **Commit** flips the transaction record to COMMITTED; intents are resolved into regular values asynchronously.
+
+**Parallel commits** (CockroachDB 19.2) cut commit latency to one consensus round: the transaction record is written in a STAGING state listing all in-flight writes, **in parallel** with those writes. The transaction is implicitly committed once the staging record and all writes are durably replicated, and the client is acknowledged immediately. Any reader finding a STAGING record can verify that all listed writes succeeded to determine the outcome.
+
+**Conflict handling:**
+
+- Write-write conflicts: a writer encountering another's intent waits in a **lock table wait queue** (with distributed deadlock detection via push and wait-for graphs), or pushes the other transaction if priorities allow.
+- **Timestamp cache:** each range remembers the latest read timestamp per key span; a later write at a lower timestamp is pushed above it, preserving serializability.
+- **Read refresh:** if a transaction's timestamp gets pushed, it re-validates its reads at the new timestamp instead of restarting; if they are unchanged, it continues.
+- **Uncertainty intervals:** due to clock skew (max offset, default 500 ms), a read encountering a value with a timestamp slightly above its own but within the uncertainty window must restart at a higher timestamp to avoid missing a write that happened "before" in real time.
+
+## Spanner
+
+Read-write transactions use **strict 2PL with wound-wait** at each participant's Paxos leader, and **2PC across Paxos groups** with one group's leader as coordinator. Commit timestamps come from **TrueTime** with a commit wait, giving external consistency. Details in the [Spanner lesson](/database-internals/spanner-and-truetime).
+
+## Deterministic approaches
+
+Calvin and FaunaDB order transactions globally before execution, so partitions need no 2PC: all replicas and partitions execute the same order deterministically. Costs: a sequencing layer with batching latency, and transactions must declare (or discover) their read/write sets up front. See the OCC and timestamp ordering lesson.
+
+## Latency comparison
+
+Assume a Raft round trip within a region of a few ms, and that every log write is a consensus write.
+
+| Approach | Round trips before acknowledging commit |
+|---|---|
+| Classic 2PC over consensus groups | Prepare (consensus) + decision (consensus) ≈ 2 consensus rounds + messaging |
+| Percolator (basic) | Prewrite round + TSO + commit primary ≈ 2 rounds |
+| Percolator + async commit (TiDB) | ≈ 1 round (prewrites) + TSO |
+| CockroachDB parallel commits | ≈ 1 consensus round |
+| Single-partition transaction (1PC) | 1 consensus round |
+| Calvin | Sequencing batch latency + local execution |
+
+Design implication: keep transactions **single-partition** where possible (co-locate related data by partition key) so the database can use one-phase commit.
+
+## Practical considerations
+
+- **Retries:** distributed SQL databases surface retryable errors (CockroachDB `40001` with `RETRY_SERIALIZABLE` and similar; TiDB write conflicts in optimistic mode). Client retry loops are mandatory.
+- **Large transactions:** intents or locks on millions of keys are expensive; batch large updates into smaller transactions.
+- **Hot keys:** many transactions on one key serialize on its lock or intent; redesign counters (sharded counters) or use dedicated mechanisms.
+- **Clock requirements:** HLC-based systems need NTP/chrony with bounded skew; Spanner needs TrueTime hardware; TSO-based systems (TiDB) need a central timestamp service, which adds a round trip but avoids clock assumptions.
+
+<KeyPoints>
+- 2PC uses prepare and commit phases; the coordinator's durable decision is the commit point.
+- 2PC blocks if the coordinator fails after prepare; replicating coordinator and participants with consensus removes the single point of failure.
+- Presumed abort, read-only votes and one-phase commit optimize 2PC; XA exposes it across systems.
+- Percolator stores locks and commit records alongside data, uses a primary key as the commit point and a timestamp oracle; TiDB adds pessimistic locking, async commit and 1PC.
+- CockroachDB uses write intents and transaction records; parallel commits acknowledge after one consensus round via a STAGING record.
+- Timestamp caches, read refreshes and uncertainty intervals maintain serializability under clock skew.
+- Single-partition transactions are cheapest; design schemas so most transactions stay local.
+</KeyPoints>
+
+<Interview>
+<QA q="Why is two-phase commit called a blocking protocol?" level="medium">Once a participant votes yes, it must wait for the coordinator's decision and cannot commit or abort on its own. If the coordinator crashes after collecting votes and before announcing the decision, prepared participants hold their locks until it recovers.</QA>
+<QA q="How do modern distributed databases avoid 2PC blocking?" level="medium">They make the coordinator and participants consensus groups, replicating each prepare and decision record with Raft or Paxos. If a leader fails, another replica takes over with the same log, so no single node failure leaves the transaction stuck.</QA>
+<QA q="Explain the commit point in Percolator." level="hard">After prewriting all keys with locks, the client obtains a commit timestamp and atomically replaces the primary key's lock with a write record. That single-row write is the commit point; secondary locks point to the primary, so anyone encountering them can determine the outcome by checking the primary.</QA>
+<QA q="What are CockroachDB parallel commits?" level="hard">The transaction record is written in a STAGING state that lists all in-flight writes, concurrently with those writes. Once all are replicated, the transaction is implicitly committed and the client is acknowledged after a single consensus round; readers can verify the listed writes to resolve its status.</QA>
+<QA q="Why should schemas aim for single-partition transactions in distributed SQL?" level="medium">Transactions on one partition can commit with a single consensus round and no cross-node coordination, while multi-partition transactions need extra rounds, longer lock hold times and higher conflict and retry risk.</QA>
+<QA q="What is an uncertainty interval in CockroachDB?" level="hard">Because clocks can differ by up to the maximum offset, a value with a timestamp slightly above a reader's timestamp may have been written before the read in real time. If a read encounters such a value within its uncertainty window, it restarts at a higher timestamp to avoid stale reads.</QA>
+</Interview>

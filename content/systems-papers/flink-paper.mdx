@@ -1,0 +1,150 @@
+---
+title: "Apache Flink: Stream and Batch Processing in a Single Engine"
+description: "The 2015 Flink papers explained: the Stratosphere origins, streaming as the unifying runtime with batch as a bounded stream, the dataflow graph and pipelined execution, asynchronous barrier snapshotting for exactly-once state, event time and watermarks, managed state and RocksDB backends, iterations, batch optimizations, and how Flink evolved with savepoints, unaligned checkpoints, SQL and disaggregated state."
+difficulty: advanced
+tags: [flink, stream processing, checkpoints, exactly-once, state, papers]
+---
+
+Two 2015 papers describe Apache Flink's core: "Apache Flink: Stream and Batch Processing in a Single Engine" by Paris Carbone, Asterios Katsifodimos, Stephan Ewen, Volker Markl, Seif Haridi and Kostas Tzoumas (IEEE Data Engineering Bulletin) and "Lightweight Asynchronous Snapshots for Distributed Dataflows" by Carbone, Fóra, Ewen, Haridi and Tzoumas (arXiv). A later paper, "State Management in Apache Flink" (VLDB 2017), covers state in depth.
+
+Flink grew out of the **Stratosphere** research project at TU Berlin, became an Apache project in 2014, and is now the leading open-source engine for stateful stream processing.
+
+## The thesis: streaming is the general case
+
+Most systems of the time treated batch as primary and streaming as an add-on (Spark Streaming's micro-batches) or vice versa with separate engines (Lambda architecture). Flink's position: **a streaming dataflow engine can run batch jobs as a special case**: a batch is a bounded stream. One runtime, with optimizations for bounded input.
+
+This mirrors the [Dataflow Model](/systems-papers/millwheel-photon-and-the-dataflow-model), and Flink became a primary runner for Apache Beam.
+
+## Architecture
+
+```text
+Client ──(JobGraph)──► JobManager (scheduling, checkpoint coordination)
+                           │
+              TaskManagers (task slots, network buffers, state)
+```
+
+- Programs (DataStream API, DataSet API in 2015; Table and SQL APIs later) compile to a **dataflow graph** of stateful operators connected by data streams.
+- Operators are parallelized into **subtasks**; streams between them are forwarding (one-to-one) or redistributing (hash, broadcast, rebalance).
+- **Pipelined execution**: records flow continuously through network **buffers**. Buffers are sent when full or when a timeout expires, which tunes the latency/throughput trade-off (timeout 0 for lowest latency, larger for throughput).
+- **Backpressure** emerges naturally: when downstream buffers fill, upstream blocks, propagating to sources.
+
+```java
+StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
+env.setBufferTimeout(10);                        // ms: latency vs throughput
+
+DataStream<Event> events = env.fromSource(kafkaSource, watermarkStrategy, "events");
+events
+    .keyBy(Event::userId)
+    .window(TumblingEventTimeWindows.of(Duration.ofMinutes(5)))
+    .aggregate(new CountAgg())
+    .sinkTo(kafkaSink);
+env.execute("clicks-per-user");
+```
+
+## Fault tolerance: asynchronous barrier snapshotting
+
+The central technical contribution is **Asynchronous Barrier Snapshotting (ABS)**, a variant of [Chandy-Lamport snapshots](/systems-papers/chandy-lamport-distributed-snapshots) for dataflow graphs.
+
+1. The JobManager periodically tells sources to inject a **checkpoint barrier** with ID n into their output streams, and sources record their position (such as Kafka offsets).
+2. Barriers flow with records and never overtake them, dividing the stream into "before checkpoint n" and "after".
+3. An operator with multiple inputs **aligns**: once it receives barrier n on one input, it buffers further records from that input until barrier n arrives on all inputs.
+4. When aligned, the operator **snapshots its state** (asynchronously, to durable storage) and forwards the barrier downstream.
+5. When sinks acknowledge barrier n, checkpoint n is complete.
+
+On failure, Flink restarts the job (or affected region), restores every operator's state from the last completed checkpoint, and rewinds sources to the recorded positions. Records after the checkpoint are reprocessed, but state reflects each record **exactly once**.
+
+Why no channel state? In an acyclic graph with aligned barriers, all records before the barrier have been processed into state, and all records after it will be replayed from sources. Only operator state is stored, which is the paper's "lightweight" claim compared to Chandy-Lamport. For cyclic graphs (iterations), records in back-edges are logged as part of the snapshot.
+
+**Unaligned checkpoints** (Flink 1.11) let barriers overtake buffered records and store in-flight buffers as part of the checkpoint, which avoids slow checkpoints under backpressure.
+
+### End-to-end exactly-once
+
+State exactly-once isn't enough if sinks emit duplicates on replay. Flink provides **two-phase commit sinks**: on checkpoint, the sink pre-commits (for example, a Kafka transaction); when the checkpoint completes, it commits. Kafka's transactional producer makes this work end to end. See [Exactly-Once, Idempotency and Delivery Semantics](/distributed-systems/exactly-once-idempotency-and-delivery-semantics).
+
+## Time and windows
+
+Flink supports **event time**, **ingestion time** and **processing time**. Event-time processing uses **watermarks**: special records carrying a timestamp t, meaning no more events earlier than t are expected. Operators advance their event-time clock to the minimum watermark across inputs and fire timers and windows accordingly.
+
+```java
+WatermarkStrategy<Event> wm = WatermarkStrategy
+    .<Event>forBoundedOutOfOrderness(Duration.ofSeconds(30))
+    .withTimestampAssigner((e, ts) -> e.eventTimeMillis())
+    .withIdleness(Duration.ofMinutes(1));       // don't stall on idle partitions
+```
+
+Windows (tumbling, sliding, session, global) are built from assigners, triggers and evictors, following the Dataflow model.
+
+## State
+
+Flink treats **state as a first-class citizen**:
+
+- **Keyed state** (ValueState, ListState, MapState) partitioned by key, co-located with the operator subtask handling that key.
+- **Operator state** for non-keyed operators (such as source offsets).
+- State is organized into **key groups**, the unit of redistribution when changing parallelism, so a job can be rescaled from a checkpoint or savepoint.
+
+State backends:
+
+| Backend | Storage | Use |
+|---|---|---|
+| Heap (HashMap) | JVM objects | Small state, fastest |
+| RocksDB | Embedded LSM on local disk | Large state (terabytes); supports **incremental checkpoints** of changed SSTables |
+| ForSt / disaggregated (Flink 2.x) | Remote object storage as primary | Cloud-native, fast rescaling; check current docs |
+
+```java
+public class Dedup extends KeyedProcessFunction<String, Event, Event> {
+  private ValueState<Boolean> seen;
+  public void open(OpenContext ctx) {
+    ValueStateDescriptor<Boolean> d = new ValueStateDescriptor<>("seen", Boolean.class);
+    d.enableTimeToLive(StateTtlConfig.newBuilder(Duration.ofHours(24)).build());
+    seen = getRuntimeContext().getState(d);
+  }
+  public void processElement(Event e, Context ctx, Collector<Event> out) throws Exception {
+    if (seen.value() == null) { seen.update(true); out.collect(e); }
+  }
+}
+```
+
+## Batch on a streaming engine
+
+For bounded data, Flink applied database techniques in the 2015 design:
+
+- A **query optimizer** choosing join strategies (broadcast vs repartition, hash vs sort-merge).
+- **Blocking** data exchanges where useful, so stages can run separately and be recovered independently.
+- **Managed memory** with binary serialization, spilling to disk gracefully, avoiding JVM GC pressure.
+- **Iterations**: bulk and **delta iterations** natively in the dataflow, for graph algorithms that only update changed parts of the solution.
+
+Later versions unified the APIs: the DataSet API was deprecated and removed in favor of DataStream with batch execution mode, and the Table/SQL API runs on both.
+
+## Evaluation
+
+The barrier snapshotting paper showed that ABS had low overhead compared to synchronous global snapshots, with runtime overhead growing modestly as checkpoint intervals shrank, and that recovery time depended mainly on state size and replay.
+
+## What came after
+
+- **Savepoints**: user-triggered, portable snapshots for upgrades, migrations and A/B testing of job versions.
+- **Flink SQL**: streaming SQL with dynamic tables and changelog semantics; widely used for streaming ETL.
+- **Stateful Functions**, **CEP** library for pattern detection.
+- **Flink 2.0** (2025): disaggregated state management, removal of legacy APIs; check current release notes.
+- Commercial offerings: Confluent, Ververica, Amazon Managed Service for Apache Flink.
+- Large users: Alibaba (Blink fork merged back), Uber, Netflix, ByteDance, LinkedIn.
+
+See [Stream Processing](/distributed-systems/stream-processing) and [Kafka](/systems-papers/kafka-paper) for the surrounding ecosystem.
+
+<KeyPoints>
+- Flink treats streaming as the general case and batch as bounded streams on one runtime.
+- Pipelined execution with buffer timeouts tunes latency versus throughput; backpressure propagates naturally.
+- Asynchronous barrier snapshotting checkpoints operator state consistently without stopping the job.
+- Barrier alignment avoids storing channel state in acyclic graphs; unaligned checkpoints store buffers instead.
+- Two-phase commit sinks give end-to-end exactly-once with transactional systems like Kafka.
+- Event time and watermarks drive windows and timers; state is keyed, partitioned into key groups, and rescalable.
+- RocksDB incremental checkpoints support very large state; savepoints enable upgrades and migrations.
+</KeyPoints>
+
+<Interview>
+<QA q="How does Flink achieve exactly-once state consistency?" level="medium">Sources inject checkpoint barriers; operators align barriers across inputs, snapshot their state, and forward the barrier. On failure, all operators restore the latest complete checkpoint and sources rewind to recorded offsets, so each record affects state once.</QA>
+<QA q="Why does barrier alignment remove the need to store in-flight records?" level="hard">Once aligned, every record before the barrier has been incorporated into operator state, and every record after it will be replayed from the source's recorded position. Nothing in channels needs saving in an acyclic graph.</QA>
+<QA q="What problem do unaligned checkpoints solve?" level="medium">Under backpressure, barriers wait behind full buffers, so checkpoints take very long. Unaligned checkpoints let barriers overtake buffered data and include those buffers in the checkpoint.</QA>
+<QA q="How do you get end-to-end exactly-once from Kafka to Kafka in Flink?" level="medium">Use checkpointed Kafka source offsets and a transactional Kafka sink with two-phase commit: records are written in a transaction pre-committed on checkpoint and committed when the checkpoint completes; consumers read with read_committed isolation.</QA>
+<QA q="Why would you choose the RocksDB state backend?" level="easy">When state is larger than memory, since it stores state on local disk in an LSM tree and supports incremental checkpoints, at the cost of serialization overhead per access.</QA>
+<QA q="How does Flink rescale a stateful job?" level="hard">Keyed state is divided into a fixed number of key groups (set by max parallelism). On restart from a checkpoint or savepoint with new parallelism, key groups are reassigned to subtasks, and each loads its key groups' state.</QA>
+</Interview>

@@ -1,0 +1,163 @@
+---
+title: "DynamoDB and Cassandra Internals"
+description: "How the two most influential partitioned key-value databases work: the Dynamo paper's consistent hashing, sloppy quorums, hinted handoff, vector clocks and Merkle-tree anti-entropy; Cassandra's token ring and vnodes, gossip and failure detection, the write path through commit log, memtable and SSTables, tunable consistency levels, read repair, tombstones and gc_grace_seconds, lightweight transactions with Paxos and Accord; and DynamoDB's partitions, Multi-Paxos replication, request routers, adaptive capacity, GSIs, transactions and global tables."
+difficulty: advanced
+tags: [database internals, dynamodb, cassandra, dynamo, consistent hashing, nosql]
+---
+
+Amazon's Dynamo paper (SOSP 2007) launched a generation of leaderless, partitioned key-value stores: Cassandra (Facebook, 2008), Riak and Voldemort. Amazon DynamoDB (2012) shares the name and goals but a quite different internal design. Understanding both, and where they differ, covers most of what interviewers ask about "highly available key-value stores". Overviews exist in [Cassandra and wide-column stores](/infra-internals/cassandra-and-wide-column-stores) and [DynamoDB internals](/infra-internals/dynamodb-internals); this lesson goes deeper on mechanisms.
+
+## The Dynamo paper's toolkit
+
+| Problem | Technique |
+|---|---|
+| Partitioning | Consistent hashing with virtual nodes |
+| High availability for writes | Sloppy quorums and hinted handoff |
+| Versioning and conflicts | Vector clocks, reconciliation on read (by the application) |
+| Temporary failures | Hinted handoff |
+| Permanent failures, replica divergence | Anti-entropy with Merkle trees |
+| Membership and failure detection | Gossip protocol |
+
+Key ideas:
+
+- **Preference list:** each key is stored on the first N healthy nodes clockwise on the ring.
+- **Quorums:** configurable N (replicas), W (write acks), R (read responses). R + W > N gives overlapping quorums (but not linearizability, due to sloppy quorums and concurrent writes).
+- **Sloppy quorum:** if some preference-list nodes are down, write to the next healthy nodes on the ring with a **hint** naming the intended owner; when the owner recovers, **hinted handoff** delivers the data. Writes almost never fail, at the cost of consistency.
+- **Vector clocks:** each version carries (node, counter) pairs; concurrent versions (neither dominates) are returned to the client for merging (the shopping cart union example).
+- **Merkle trees:** each node builds a hash tree per key range; replicas compare roots and descend only into differing subtrees to find divergent keys efficiently.
+
+## Cassandra architecture
+
+Cassandra combined Dynamo's distribution with Bigtable's data model and LSM storage.
+
+### Token ring and vnodes
+
+Each node owns token ranges on a 64-bit ring (Murmur3 partitioner). With **vnodes** (`num_tokens`, default 16 in Cassandra 4.0+), each node owns many small ranges, so load spreads evenly and bootstrapping streams from many peers. The partition key's hash determines the token; the **replication strategy** (`NetworkTopologyStrategy` with per-datacenter replication factors) picks replicas walking the ring, spreading across racks.
+
+```sql
+CREATE KEYSPACE shop WITH replication = {
+  'class': 'NetworkTopologyStrategy', 'us_east': 3, 'eu_west': 3 };
+
+CREATE TABLE shop.orders_by_customer (
+  customer_id uuid, order_ts timeuuid, total decimal, status text,
+  PRIMARY KEY ((customer_id), order_ts)          -- partition key, clustering column
+) WITH CLUSTERING ORDER BY (order_ts DESC);
+```
+
+Rows within a partition are sorted by clustering columns, so "latest 20 orders for a customer" is one sequential read in one partition. Data modelling is query-first: one table per access pattern.
+
+### Gossip and failure detection
+
+Every second, each node gossips state (generation, heartbeat version, load, schema version, status) with up to three peers. The **phi accrual failure detector** computes a suspicion level from heartbeat inter-arrival times rather than a fixed timeout, adapting to network conditions.
+
+### Coordinators and consistency levels
+
+Any node can be the **coordinator** for a request; token-aware drivers send requests directly to a replica.
+
+| Level | Writes wait for | Reads query |
+|---|---|---|
+| `ONE`, `TWO`, `THREE` | That many replicas | That many replicas |
+| `QUORUM` | Majority of all replicas | Majority |
+| `LOCAL_QUORUM` | Majority in the local DC | Majority in local DC |
+| `EACH_QUORUM` | Majority in every DC (writes) | |
+| `ALL` | All replicas | All replicas |
+| `ANY` | Any node, even a hint (writes only) | |
+
+`LOCAL_QUORUM` for both reads and writes gives read-your-writes within a datacenter while tolerating one replica failure at RF 3.
+
+### The write path
+
+<Steps>
+1. Coordinator forwards the mutation to all replicas (waiting for the consistency level's count of acks).
+2. Each replica appends to the **commit log** (sequential; `commitlog_sync` periodic by default, every 10 s, or batch/group for stronger durability).
+3. Writes into the **memtable** (sorted by partition and clustering key).
+4. Acknowledges.
+5. Memtables flush to immutable **SSTables**; commit log segments are recycled.
+6. **Compaction** (STCS, LCS, TWCS, or UCS, the Unified Compaction Strategy in Cassandra 5.0) merges SSTables.
+</Steps>
+
+Writes never read before writing (no existence checks), making them very fast. Updates and inserts are the same operation (**upsert**); conflicts are resolved by **last-write-wins** using per-cell timestamps.
+
+### The read path
+
+Per replica: check memtable, then candidate SSTables using **bloom filters**, the partition key cache, partition summary and index (or the trie-based indexes of Cassandra 5.0's BTI format), then compression offsets to read the right chunk. Merge cells from all sources by timestamp.
+
+At the coordinator: send a full read to the fastest replica and **digest** requests to others (as needed by the consistency level). If digests mismatch, fetch full data, resolve by timestamp, return the newest, and write the merged result back to stale replicas (**blocking read repair**). **Speculative retry** sends an extra request if a replica is slow.
+
+### Anti-entropy repair
+
+Hinted handoff and read repair are best-effort. **`nodetool repair`** builds Merkle trees per token range on each replica, compares them, and streams differing ranges. **Incremental repair** tracks already-repaired SSTables. Tools like Cassandra Reaper schedule repairs; Cassandra 5.0+ and newer versions are adding built-in repair scheduling, check current docs.
+
+### Tombstones and gc_grace_seconds
+
+Deletes write **tombstones**. A tombstone can be purged in compaction only after `gc_grace_seconds` (default 10 days). Why: if a replica was down during the delete and missed the tombstone, and the other replicas purged theirs, a later repair would see the old value only on the stale replica and **resurrect** the deleted data ("zombies"). Hence: **run repair on every node more often than gc_grace_seconds.**
+
+Many tombstones in one partition (queue-like usage, deleting individual rows from wide partitions) make reads scan dead cells; Cassandra warns above `tombstone_warn_threshold` and fails queries above `tombstone_failure_threshold`.
+
+### Lightweight transactions and Accord
+
+Compare-and-set operations (`INSERT ... IF NOT EXISTS`, `UPDATE ... IF balance = 100`) use **Paxos** among a partition's replicas: four round trips in the original implementation (prepare/promise, read, propose/accept, commit), improved in Cassandra 4.1 (Paxos v2). Cassandra 5.x introduces **Accord**, a leaderless consensus protocol enabling general multi-partition ACID transactions (CEP-15); check current release status.
+
+## DynamoDB internals
+
+DynamoDB is a managed service whose internals were described in the 2022 USENIX ATC paper ("Amazon DynamoDB: A Scalable, Predictably Performant, and Fully Managed NoSQL Database Service"). Differences from Dynamo are significant:
+
+- **Partitions with leaders:** a table is split into partitions by hashed partition key (and sort key ranges). Each partition is replicated across **three AZs** using **Multi-Paxos**; one replica is the **leader**, which serves all writes and strongly consistent reads. Eventually consistent reads can go to any replica.
+- **Storage replicas** hold a B-tree and a replication log; **log replicas** (holding only recent write-ahead log) speed up healing after failures.
+- **Request routers** authenticate, look up partition metadata (cached; backed by a metadata service and MemDS, a distributed in-memory store), and forward to the right storage node.
+- **Writes:** the leader generates a WAL record, sends it to peers, and acknowledges once a quorum (2 of 3) persists it.
+- **Partition splitting** by size or throughput; **adaptive capacity** and **split for heat** move or split hot partitions; global admission control enforces table-level throughput.
+- **Predictable latency** is the design priority: single-digit millisecond reads and writes at any scale.
+
+### Features and how they work
+
+- **Global secondary indexes (GSIs):** separate partitioned tables maintained **asynchronously** from the base table's change log; eventually consistent. **Local secondary indexes (LSIs)** share the base partition and support strong consistency but limit item collection size per partition key.
+- **Transactions** (`TransactWriteItems`, `TransactGetItems`): up to 100 items across tables; a transaction coordinator runs a 2PC-like protocol with timestamps across partition leaders, without long-held locks (described in a 2023 USENIX ATC paper); check current limits.
+- **Conditional writes:** optimistic concurrency per item (`ConditionExpression`).
+- **Streams:** ordered per-item change log for 24 hours, feeding Lambda, GSIs-like pipelines, and global tables.
+- **Global tables:** multi-region, multi-active replication with last-writer-wins conflict resolution; a multi-region strong consistency mode was announced in 2024, check availability.
+- **Capacity modes:** provisioned (with auto scaling) or on-demand; hot keys are still limited per partition (around 3,000 read units and 1,000 write units per second per partition, check current docs).
+
+```python
+import boto3
+ddb = boto3.client("dynamodb")
+ddb.put_item(
+    TableName="orders",
+    Item={"pk": {"S": "CUST#7"}, "sk": {"S": "ORDER#2026-12-22#42"}, "total": {"N": "19.99"}},
+    ConditionExpression="attribute_not_exists(pk)")
+ddb.query(TableName="orders",
+          KeyConditionExpression="pk = :p AND begins_with(sk, :s)",
+          ExpressionAttributeValues={":p": {"S": "CUST#7"}, ":s": {"S": "ORDER#2026-12"}},
+          ScanIndexForward=False, Limit=20)
+```
+
+## Comparison
+
+| | Dynamo (paper) | Cassandra | DynamoDB |
+|---|---|---|---|
+| Replication | Leaderless, sloppy quorum | Leaderless, tunable consistency | Leader per partition, Multi-Paxos |
+| Conflict resolution | Vector clocks, app merges | Last-write-wins per cell | Single leader orders writes; LWW for global tables |
+| Storage | Pluggable (BerkeleyDB, MySQL) | LSM (commit log, memtable, SSTables) | B-tree plus WAL |
+| Consistency | Eventual | Tunable (ONE to ALL), LWT via Paxos | Eventual or strongly consistent reads per request |
+| Operations | Self-managed | Self-managed (or managed services) | Fully managed |
+| Secondary indexes | None | Local (scatter), SAI in 5.0 | GSI (async), LSI |
+| Transactions | None | LWT single-partition; Accord multi-partition | Multi-item ACID transactions |
+
+<KeyPoints>
+- The Dynamo paper combined consistent hashing, sloppy quorums, hinted handoff, vector clocks, Merkle-tree anti-entropy and gossip.
+- Cassandra uses a token ring with vnodes, gossip with phi accrual failure detection, and any-node coordinators with tunable consistency levels.
+- Cassandra writes go to the commit log and memtable without reading; SSTables are compacted; conflicts resolve by last-write-wins timestamps.
+- Reads merge memtable and SSTables, use digests and read repair; nodetool repair compares Merkle trees.
+- Tombstones persist for gc_grace_seconds; repair must run more often to avoid resurrected data.
+- Lightweight transactions use Paxos per partition; Accord brings general transactions.
+- DynamoDB uses leader-based Multi-Paxos partitions across three AZs, request routers, B-tree storage, adaptive capacity, asynchronous GSIs and multi-item transactions.
+</KeyPoints>
+
+<Interview>
+<QA q="What is hinted handoff?" level="easy">When a replica for a key is unavailable, the coordinator or another node stores the write with a hint naming the intended replica, and delivers it when that replica recovers. It keeps writes available during temporary failures.</QA>
+<QA q="Why must Cassandra repair run within gc_grace_seconds?" level="hard">If a replica misses a delete and the other replicas purge the tombstone after gc_grace_seconds, the stale replica's old value will later be treated as the latest data during repair or read repair, resurrecting deleted rows. Regular repair ensures every replica receives tombstones before they can be purged.</QA>
+<QA q="How does Cassandra's LOCAL_QUORUM provide read-your-writes?" level="medium">With replication factor 3 per datacenter, a LOCAL_QUORUM write is acknowledged by 2 local replicas and a LOCAL_QUORUM read contacts 2 local replicas. The sets overlap in at least one replica that has the write, and timestamp resolution returns the newest value.</QA>
+<QA q="How does DynamoDB differ from the Dynamo paper?" level="medium">DynamoDB uses a leader per partition replicated with Multi-Paxos across three AZs instead of leaderless sloppy quorums, avoids vector clocks by ordering writes at the leader, offers strongly consistent reads, and is a fully managed service with request routers, adaptive capacity and transactions.</QA>
+<QA q="Why are DynamoDB global secondary indexes eventually consistent?" level="medium">A GSI is a separately partitioned table keyed by the index attribute, so its partitions live on different nodes than the base item. Updates propagate asynchronously from the base table's change stream rather than through a distributed transaction on every write.</QA>
+<QA q="How do Merkle trees speed up anti-entropy?" level="medium">Each replica hashes its data into a tree per key range. Comparing root hashes reveals whether ranges differ; replicas descend only into differing subtrees, locating divergent keys with little data exchanged.</QA>
+</Interview>

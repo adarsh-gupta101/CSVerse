@@ -1,0 +1,175 @@
+---
+title: "Monarch: Google's Planet-Scale In-Memory Time Series Database"
+description: "The VLDB 2020 Monarch paper explained: why Borgmon's per-team model didn't scale, choosing availability over consistency for monitoring, the regional zone and global architecture, the data model of targets, metrics and schematized fields, distribution values with exemplars, push-based collection with leaves, range assigners and mixers, collection-time aggregation, the query language and push-down, field hints indexes, and how it compares to Prometheus."
+difficulty: advanced
+tags: [monarch, monitoring, time series, borgmon, prometheus, google, papers]
+---
+
+"Monarch: Google's Planet-Scale In-Memory Time Series Database" by Colin Adams and colleagues (VLDB 2020) describes the system that monitors almost all of Google: production services, infrastructure, and Google Cloud's customer-facing monitoring (Cloud Monitoring is built on it). At the time, it held nearly a petabyte of compressed time series data in memory, ingested terabytes per second, and served millions of queries per second.
+
+## Background: Borgmon
+
+Before Monarch, Google used **Borgmon** (2004 onward), which inspired Prometheus:
+
+- Each team ran its own Borgmon instances, which **pulled** metrics from targets, stored time series in memory, evaluated rules and alerts.
+- A powerful but terse rule language for aggregations.
+
+Problems that motivated Monarch:
+
+- **Operational burden**: every team had to run, scale and maintain its own Borgmon.
+- **No schema**: metrics were untyped strings with labels, making semantics ambiguous.
+- **No native support for distributions** (histograms), forcing awkward encodings.
+- **Manual sharding** and hierarchical federation configured per team.
+- **Limited global queries** across regions and teams.
+
+Monarch's goal: a **multi-tenant, global monitoring service** run by one team, with a schematized data model and a query language for everyone.
+
+## Design choice: availability over consistency
+
+Monitoring is how engineers detect and diagnose outages, including outages of storage systems and networks. So Monarch must work **when everything else is failing**:
+
+- It's designed with **minimal dependencies**: it doesn't store its primary data in Bigtable, Colossus or Spanner, which could be the systems that are broken. Data is kept **in memory**, with recovery logs written to Colossus for durability across restarts, but serving doesn't depend on it.
+- It prefers **availability and partition tolerance** over consistency: during a partition, it returns partial data (with indications), rather than nothing. Late or out-of-order data is tolerated. For alerting, fresh partial data beats complete stale data.
+
+This is a deliberate [CAP](/systems-papers/cap-and-pacelc-papers) choice: AP for an observability system.
+
+## Architecture
+
+```text
+                    ┌──── Global ─────────────────────────────┐
+                    │ root mixers, root index servers,         │
+                    │ root evaluators (global standing queries)│
+                    │ configuration (Spanner-backed config)    │
+                    └──────────────────────────────────────────┘
+                                  │
+   ┌───────── Zone (one per cluster region) ──────────────────────────┐
+   │ ingestion routers ──► leaf routers ──► leaves (in-memory store)    │
+   │ range assigner (balances data among leaves)                        │
+   │ zone mixers (query fan-out/merge), zone index servers, zone evaluators│
+   │ recovery logs ──► Colossus (long-term repository)                  │
+   └────────────────────────────────────────────────────────────────────┘
+```
+
+Monarch is divided into **zones**, each typically within one region, close to the monitored workloads. Zones operate **autonomously**, so a network partition doesn't stop local monitoring. A thin **global** layer handles queries spanning zones and configuration.
+
+## Data model
+
+Monarch uses **schematized** tables. A time series key has two parts:
+
+- **Target**: the monitored entity, with a target schema. For example, `ComputeTask` with fields `user`, `job`, `cluster`, `task_num`. The target also determines the zone and location of the data.
+- **Metric**: what's measured, with a metric schema. For example, `/rpc/server/latency` with fields `service`, `command`.
+
+```text
+target  ComputeTask { user: "monarch", job: "mixer.zone1", cluster: "aa", task_num: 0 }
+metric  /rpc/server/latency { service: "MonarchService", command: "Query" }
+points  [(t1, dist{...}), (t2, dist{...}), ...]
+```
+
+Value types: boolean, int64, double, string, and **distribution**: a histogram with bucket boundaries, counts, mean and sum of squared deviations, plus optional **exemplars**: sample values attached to buckets with context such as a trace ID linking to [Dapper](/systems-papers/dapper-tracing). Exemplars let an engineer click on a slow bucket in a latency heatmap and jump to an example trace.
+
+Metrics are either **gauges** or **cumulative** (counters since a start time). Cumulative metrics are robust to missing points: a lost sample only loses resolution, not data.
+
+## Ingestion
+
+Unlike Borgmon and Prometheus, Monarch is **push-based**: client libraries in each task send data to Monarch.
+
+1. The client sends to a nearby **ingestion router**, which routes by target location to the right zone.
+2. **Leaf routers** in the zone forward to the leaves responsible for the target's range.
+3. Leaves store data in memory, organized by target ranges (lexicographic order of target strings), and write **recovery logs**.
+
+The **range assigner** in each zone balances target ranges across leaves by load, splitting, merging and moving ranges. Each range is replicated on multiple leaves (typically three) for availability.
+
+### Collection-time aggregation
+
+Many metrics are only needed in aggregate. Monitoring every task's RPC latency for a job with 10,000 tasks multiplies storage and query costs. Monarch supports **collection aggregation**: users configure aggregations (for example, sum disk I/O across tasks by cluster), and leaves aggregate at ingestion in time buckets, admitting data within a delta window and dropping later arrivals. This reduces stored volume dramatically for high-cardinality sources.
+
+## Query language and execution
+
+Monarch's query language is a pipeline of table operations: `fetch`, `filter`, `align`, `group_by`, `join`, and more.
+
+```text
+{ fetch ComputeTask::/rpc/server/latency
+  | filter user == "monarch"
+  | align delta(1h)
+; fetch ComputeTask::/build/label
+  | filter user == "monarch" && job =~ "mixer.*" }
+| join
+| group_by [label], aggregate(latency)
+```
+
+This computes the hourly latency distribution grouped by build label for Monarch's own mixer jobs, joining two metrics. (Google Cloud Monitoring's MQL exposed a similar language; check its current status, as Google has been moving users toward PromQL.)
+
+**Execution** uses a tree: root mixers, zone mixers, leaves. Monarch **pushes down** as much as possible:
+
+- Filters and alignment run at leaves.
+- `group_by` can be pushed to zones if the group key includes the target's location fields (so all data for a group is in one zone), avoiding moving raw data globally.
+- Joins are pushed down when both inputs are co-located.
+
+### Field hints index
+
+To avoid sending a query to every leaf in every zone, Monarch keeps **field hints indexes (FHI)**: for each zone and leaf, a compact index of **trigrams** (and other short substrings) of target and metric field values, telling which leaves might hold matching series. Index servers at the zone and root levels prune the fan-out: a query filtering on `job == "mixer.zone1"` only reaches leaves whose FHI contains the needed trigrams. False positives are possible, false negatives aren't. FHIs are small enough to keep in memory and are updated continuously.
+
+### Standing queries
+
+Queries evaluated periodically (alerts and materialized aggregations) are **standing queries**, run by **evaluators** at the zone or global level. Most standing queries are zone-local, so alerting continues during network partitions. Results can be written back as new time series.
+
+## Scale
+
+The paper reports (as of 2019):
+
+- About 950 billion time series stored in memory.
+- About 750 TB of in-memory data (compressed).
+- Ingestion of about 2.2 TB per second.
+- Millions of queries per second, mostly standing queries, with 99th percentile latency for ad hoc queries generally within seconds.
+
+## Lessons
+
+- **Schemas help**: typed, schematized metrics improve query semantics and tooling, at some cost in flexibility.
+- **Push-based collection** decouples data collection from the monitoring system's view of targets and works for short-lived jobs and external sources.
+- **Collection-time aggregation** is essential for high-cardinality data.
+- **Minimal dependencies** keep monitoring available during outages.
+- **Zone autonomy** limits failure blast radius.
+
+## Comparison with Prometheus
+
+| Aspect | Monarch | Prometheus |
+|---|---|---|
+| Ancestor | Borgmon | Borgmon (inspired) |
+| Collection | Push | Pull (scrape), with remote write for push-like setups |
+| Tenancy | Global multi-tenant service | Per-team servers; Thanos, Cortex, Mimir add global scale |
+| Data model | Schematized targets and metrics | Untyped metric name plus labels |
+| Distributions | Native with exemplars | Histograms (native histograms newer), exemplars supported |
+| Storage | In memory with recovery logs | Local TSDB on disk with remote storage options |
+| Query language | Monarch query language | PromQL |
+
+```yaml
+# Prometheus scrape config: pull-based collection from targets
+scrape_configs:
+  - job_name: api
+    kubernetes_sd_configs: [{ role: pod }]
+    relabel_configs:
+      - source_labels: [__meta_kubernetes_pod_label_app]
+        regex: api
+        action: keep
+```
+
+See the [DevOps](/devops) track for hands-on Prometheus and Grafana.
+
+<KeyPoints>
+- Monarch replaced team-run Borgmon instances with a single global, multi-tenant monitoring service.
+- It chooses availability over consistency and avoids dependencies on systems it monitors, keeping data in memory.
+- Autonomous regional zones with a thin global layer limit the blast radius of failures.
+- Schematized targets and metrics, native distributions and exemplars enrich the data model.
+- Push-based ingestion routes data to leaves by target range; collection-time aggregation tames cardinality.
+- Queries execute in a tree with push-down, and field hints indexes prune fan-out.
+- Standing queries for alerting run mostly within zones so alerting survives partitions.
+</KeyPoints>
+
+<Interview>
+<QA q="Why does Monarch prioritize availability over consistency?" level="medium">Monitoring is most needed during outages. Returning partial, fresh data during a partition is more useful than returning nothing or stale data, so Monarch accepts incomplete results and late data rather than blocking.</QA>
+<QA q="Why does Monarch avoid storing data in Bigtable or Spanner?" level="medium">Those systems might be the ones experiencing an outage. Keeping serving data in memory with minimal dependencies ensures monitoring works when other infrastructure fails.</QA>
+<QA q="What is collection-time aggregation and why is it useful?" level="medium">Aggregating data as it's ingested, for example summing a metric across all tasks of a job per cluster, rather than storing every per-task series. It dramatically reduces storage and query cost for high-cardinality data.</QA>
+<QA q="How do field hints indexes reduce query fan-out?" level="hard">Each leaf's field values are summarized as sets of trigrams. Index servers check a query's filter against these to send it only to leaves that might hold matching series, avoiding contacting every leaf.</QA>
+<QA q="Push versus pull metrics collection: what are the trade-offs?" level="medium">Pull (Prometheus) gives the monitoring system control of scrape rate and an easy view of target health, but needs service discovery and struggles with short-lived jobs. Push (Monarch) works for ephemeral and external sources and decouples collection, but needs protection against overload and makes it harder to detect dead targets.</QA>
+<QA q="How would you design a metrics system for a large company?" level="hard">Client libraries emit typed metrics and histograms; regional ingestion tiers shard by target into in-memory stores with write-ahead logs; downsample and roll up to long-term storage; aggregate high-cardinality metrics at ingestion; provide a query engine that pushes computation down to shards; run alert rules regionally so they survive partitions; and index labels to prune fan-out.</QA>
+</Interview>

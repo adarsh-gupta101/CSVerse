@@ -1,0 +1,258 @@
+---
+title: "Backups and Point-in-Time Recovery"
+description: "PostgreSQL backup strategy in practice: logical backups with pg_dump and pg_restore, physical base backups with pg_basebackup, continuous WAL archiving, point-in-time recovery with recovery_target_time, pgBackRest stanzas, full, differential and incremental backups and retention, WAL-G for object storage, PG 17 incremental backups, verifying restores, RPO and RTO, and a production checklist."
+difficulty: advanced
+tags: [postgresql, backups, pitr, wal, pg_dump, pgbackrest, wal-g, disaster recovery]
+---
+
+A backup you have never restored is a hope, not a backup. PostgreSQL gives two very different families of backup, **logical** and **physical**, and production systems usually need both. This lesson walks through each, shows how continuous WAL archiving enables **point-in-time recovery (PITR)**, and covers the tools teams actually run: **pgBackRest** and **WAL-G**. For general concepts see [backups, recovery and schema migrations](/databases/backups-recovery-and-schema-migrations) and [write-ahead logging and crash recovery](/databases/write-ahead-logging-and-crash-recovery).
+
+## RPO and RTO first
+
+Every backup decision starts with two numbers agreed with the business:
+
+| Term | Question | Typical driver |
+|---|---|---|
+| **RPO** (Recovery Point Objective) | How much data can we lose? | WAL archiving frequency, replication |
+| **RTO** (Recovery Time Objective) | How long can we be down? | Database size, restore speed, automation |
+
+A nightly `pg_dump` gives an RPO of up to 24 hours and an RTO of however long a full reload takes, which for a 2 TB database may be most of a day. Continuous archiving plus a recent base backup gives an RPO of seconds to a minute and an RTO dominated by copying the base backup and replaying WAL.
+
+<Callout type="warning" title="Replicas are not backups">
+A streaming replica faithfully replays `DROP TABLE orders;` within milliseconds. Replication protects against hardware loss, not human error, bugs or ransomware. You need a history you can rewind, which only backups plus archived WAL provide. See [streaming and logical replication](/sql/streaming-and-logical-replication).
+</Callout>
+
+## Logical backups: pg_dump and pg_restore
+
+`pg_dump` connects like a normal client, opens a repeatable-read snapshot and writes out SQL (or an archive) that recreates schema and data. It is consistent without blocking writers.
+
+```bash
+# Custom format: compressed, selective restore, parallel restore
+pg_dump -h db1 -U backup -d shop -Fc -f shop.dump
+
+# Directory format allows parallel dump too
+pg_dump -d shop -Fd -j 8 -f shop_dir/
+
+# Schema only, or a single table
+pg_dump -d shop --schema-only -f schema.sql
+pg_dump -d shop -t public.orders -Fc -f orders.dump
+
+# Globals (roles, tablespaces) are not in pg_dump
+pg_dumpall --globals-only -f globals.sql
+```
+
+Restore:
+
+```bash
+createdb shop_restore
+psql -d shop_restore -f globals.sql          # roles first, on a fresh cluster
+pg_restore -d shop_restore -j 8 --no-owner shop.dump
+
+# List archive contents and restore selectively
+pg_restore -l shop.dump > toc.txt            # edit toc.txt
+pg_restore -d shop_restore -L toc.txt shop.dump
+```
+
+| Format | Flag | Parallel dump | Parallel restore | Selective restore |
+|---|---|---|---|---|
+| Plain SQL | `-Fp` | No | No | No (edit text) |
+| Custom | `-Fc` | No | Yes | Yes |
+| Directory | `-Fd` | Yes | Yes | Yes |
+| Tar | `-Ft` | No | No | Yes |
+
+**Strengths:** portable across major versions and CPU architectures, can restore one table, human-readable, useful for migrations and dev copies.
+
+**Weaknesses:** restore means re-inserting every row and rebuilding every index, which is slow for large databases; RPO equals the dump interval; no PITR.
+
+## Physical backups: pg_basebackup
+
+A physical backup copies the data directory files themselves. Because the cluster is running while files are copied, the copy is internally inconsistent; it becomes consistent by replaying the WAL generated during the copy. `pg_basebackup` handles this using the replication protocol.
+
+```bash
+pg_basebackup -h db1 -U replicator -D /backups/base_2026_12_22 \
+  -Ft -z -Xstream -P --checkpoint=fast
+```
+
+- `-Xstream` streams the WAL needed for consistency alongside the copy.
+- `-Ft -z` writes compressed tar files.
+- `--checkpoint=fast` starts immediately instead of waiting for the next scheduled checkpoint.
+
+A base backup on its own restores the cluster to the moment the backup finished. Combine it with archived WAL and you can roll forward to any later moment.
+
+## Continuous WAL archiving
+
+PostgreSQL writes every change to WAL segments (16 MB by default) in `pg_wal/`. Archiving copies each completed segment somewhere durable before it is recycled.
+
+```ini
+# postgresql.conf
+wal_level = replica
+archive_mode = on
+archive_command = 'test ! -f /mnt/archive/%f && cp %p /mnt/archive/%f'
+archive_timeout = 60        # force a segment switch at least every 60s
+```
+
+`%p` is the path of the segment and `%f` its file name. The command must return zero only when the file is safely stored; PostgreSQL retries failures and keeps segments until they succeed, which means **a broken archive command fills the disk**. Monitor it:
+
+```sql
+SELECT archived_count, last_archived_wal, last_archived_time,
+       failed_count, last_failed_wal, last_failed_time
+FROM pg_stat_archiver;
+```
+
+Since PostgreSQL 15 you can use `archive_library` with a loadable module instead of a shell command. In practice, use a tool (pgBackRest, WAL-G) whose archive command handles compression, checksums, retries and remote storage correctly. Hand-written `cp` commands do not fsync and are a classic source of silently corrupt archives.
+
+## Point-in-time recovery
+
+Scenario: at 14:32 someone ran `DELETE FROM orders;` without a `WHERE`. You want the database as of 14:31:59.
+
+<Steps>
+
+1. Stop PostgreSQL on the target host (or use a fresh host, which is safer).
+2. Move aside the current data directory; restore the latest base backup taken **before** 14:32 into it.
+3. Configure recovery in `postgresql.conf` (PG 12+):
+   ```ini
+   restore_command = 'cp /mnt/archive/%f %p'
+   recovery_target_time = '2026-12-22 14:31:59+05:30'
+   recovery_target_action = 'pause'
+   ```
+4. Create the signal file: `touch $PGDATA/recovery.signal`.
+5. Start PostgreSQL. It restores and replays WAL until the target, then pauses.
+6. Connect, verify the data (`SELECT count(*) FROM orders;`). If correct, run `SELECT pg_wal_replay_resume();` to promote. If the target was wrong, stop, adjust and retry from step 2.
+
+</Steps>
+
+Other targets: `recovery_target_lsn`, `recovery_target_xid`, `recovery_target_name` (set earlier with `SELECT pg_create_restore_point('before_migration');`), and `recovery_target = 'immediate'` (stop as soon as consistent). After promotion, the server starts a new **timeline**, so WAL from the abandoned history is never confused with the new one.
+
+<Callout type="tip" title="Restore points before risky changes">
+Before a large migration, run `SELECT pg_create_restore_point('pre_v42');`. If it goes wrong, PITR to that name is far easier than guessing timestamps.
+</Callout>
+
+A common alternative to restoring production in place: restore to a separate host, extract the deleted rows with `pg_dump -t orders --data-only`, and load them back into production. Production stays up and only the lost data is recovered.
+
+## pgBackRest
+
+pgBackRest is the most widely used dedicated backup tool for PostgreSQL. It provides parallel compressed backup and restore, full/differential/incremental backups, block-level incrementals, checksums, encryption, retention, S3/GCS/Azure repositories, and a robust `archive-push` command.
+
+```ini
+# /etc/pgbackrest/pgbackrest.conf
+[global]
+repo1-type=s3
+repo1-s3-bucket=acme-pg-backups
+repo1-s3-endpoint=s3.amazonaws.com
+repo1-s3-region=us-east-1
+repo1-path=/shop
+repo1-retention-full=2
+repo1-cipher-type=aes-256-cbc
+repo1-cipher-pass=change-me
+process-max=4
+compress-type=zst
+start-fast=y
+
+[shop]
+pg1-path=/var/lib/postgresql/17/main
+```
+
+```ini
+# postgresql.conf
+archive_mode = on
+archive_command = 'pgbackrest --stanza=shop archive-push %p'
+```
+
+```bash
+pgbackrest --stanza=shop stanza-create
+pgbackrest --stanza=shop check                  # verifies archiving works
+pgbackrest --stanza=shop --type=full backup     # e.g. weekly
+pgbackrest --stanza=shop --type=diff backup     # e.g. daily
+pgbackrest --stanza=shop --type=incr backup     # e.g. hourly
+pgbackrest --stanza=shop info
+
+# PITR restore, reusing files that already match (delta)
+pgbackrest --stanza=shop --delta \
+  --type=time "--target=2026-12-22 14:31:59+05:30" \
+  --target-action=promote restore
+```
+
+| Type | Copies | Restore needs |
+|---|---|---|
+| Full | Everything | That backup + WAL |
+| Differential | Changes since last full | Full + diff + WAL |
+| Incremental | Changes since last backup of any type | Full + chain + WAL |
+
+`repo1-retention-full=2` keeps two full backups and all backups and WAL that depend on them; older ones expire automatically. pgBackRest can also back up from a standby (`backup-standby=y`) to keep load off the primary, and supports two repositories (for example local disk plus S3) for faster restores with off-site safety.
+
+## WAL-G
+
+WAL-G (successor to WAL-E) is a lighter tool focused on object storage, popular in Kubernetes operators and managed environments. It supports delta backups, compression (lz4, zstd, brotli), encryption and parallel transfer.
+
+```bash
+export WALG_S3_PREFIX=s3://acme-pg-backups/shop
+export AWS_REGION=us-east-1
+export WALG_COMPRESSION_METHOD=zstd
+```
+
+```ini
+archive_command = 'wal-g wal-push %p'
+restore_command = 'wal-g wal-fetch %f %p'
+```
+
+```bash
+wal-g backup-push $PGDATA
+wal-g backup-list
+wal-g backup-fetch $PGDATA LATEST
+wal-g delete retain FULL 7 --confirm
+```
+
+| | pgBackRest | WAL-G | Barman |
+|---|---|---|---|
+| Focus | Feature-rich, VM/bare metal and cloud | Cloud object storage, containers | Central backup server |
+| Incrementals | Full/diff/incr, block-level | Delta | Rsync-based / PG 17 incremental |
+| Config | INI stanzas | Env vars | INI |
+| Used by | Many self-managed fleets, Crunchy operator | Zalando/Spilo, many operators | EDB environments |
+
+## PostgreSQL 17 native incremental backups
+
+PostgreSQL 17 added incremental base backups to core. With `summarize_wal = on`, the server tracks changed blocks, and `pg_basebackup --incremental=<previous backup_manifest>` copies only changed blocks. `pg_combinebackup` merges a full backup and its incrementals into a restorable directory. Dedicated tools remain more complete (retention, encryption, remote repositories), but this is useful for simple setups. Check the documentation of your version for details.
+
+## Managed services
+
+RDS, Cloud SQL, Azure Database for PostgreSQL and others perform base backups and WAL archiving automatically and offer PITR by timestamp within a retention window. Restores create a **new instance**; plan for changing connection endpoints. Retention windows are limited (check current limits), so long-term or cross-account copies still need snapshots exported or logical dumps. Deletion protection and cross-region copies are worth enabling.
+
+## Verifying backups
+
+Untested backups fail in the ways nobody expected: missing WAL segments, wrong encryption passphrase, a tablespace not included, a restore that takes 14 hours instead of the 2 assumed.
+
+- Run `pgbackrest verify` or `pg_verifybackup` (for pg_basebackup manifests) regularly.
+- **Automate a restore drill**: weekly, restore the latest backup to a scratch host, run PITR to a recent time, start it, and run sanity queries (row counts, latest `created_at`).
+- Measure the drill duration; that is your real RTO.
+- Enable data checksums (`initdb --data-checksums`, default in PG 18) so corruption is detected rather than silently backed up.
+- Alert on `pg_stat_archiver.failed_count` increasing and on the age of the newest backup.
+
+## Production checklist
+
+- Physical backups with continuous WAL archiving for PITR; logical dumps additionally for portability and single-table recovery.
+- At least one copy off-host and off-region, ideally in an account with separate credentials (ransomware).
+- Encryption at rest in the repository; protect the key separately.
+- Retention matching compliance needs.
+- Back up from a standby to reduce primary load where possible.
+- Documented, rehearsed restore runbook.
+- Back up roles and configuration (`pg_dumpall --globals-only`, `postgresql.conf`, `pg_hba.conf`) too.
+
+<KeyPoints>
+- Decide RPO and RTO first; they determine whether dumps are enough or PITR is needed.
+- pg_dump produces consistent, portable logical backups but restores slowly and offers no PITR.
+- Physical base backups plus continuous WAL archiving allow recovery to any moment via recovery_target_time, LSN, XID or named restore point.
+- A failing archive_command keeps WAL in pg_wal and can fill the disk; monitor pg_stat_archiver.
+- pgBackRest offers full, differential and incremental backups, retention, encryption and parallel delta restores; WAL-G is a lighter object-storage-focused alternative.
+- Replicas are not backups; they replicate mistakes instantly.
+- Only a regularly tested restore proves a backup works and measures your true RTO.
+</KeyPoints>
+
+<Interview>
+<QA q="What is the difference between a logical and a physical backup in PostgreSQL?" level="easy">A logical backup (pg_dump) exports schema and rows as SQL or an archive; it is portable across versions and allows restoring single tables, but restores are slow because data is reinserted and indexes rebuilt. A physical backup copies data files (pg_basebackup or a tool) and, with WAL, can be restored quickly and rolled forward to any point in time, but only to the same major version and platform.</QA>
+<QA q="How does point-in-time recovery work?" level="medium">Restore a base backup taken before the target time, configure restore_command to fetch archived WAL and set a recovery target such as recovery_target_time, create recovery.signal and start the server. PostgreSQL replays WAL from the backup's start up to the target, then pauses or promotes, starting a new timeline.</QA>
+<QA q="Why is a hot standby not a substitute for backups?" level="easy">Replication copies every change, including accidental deletes, bad migrations and corruption caused by application bugs, almost immediately. Backups with archived WAL let you go back in time; a replica only reflects the present (unless deliberately delayed with recovery_min_apply_delay, which helps but is still not a backup).</QA>
+<QA q="What happens if archive_command keeps failing?" level="medium">PostgreSQL retains WAL segments that have not been archived, so pg_wal grows until the disk fills and the server stops accepting writes or crashes. Meanwhile PITR coverage has a gap. Monitor pg_stat_archiver failed_count and disk usage, and alert promptly.</QA>
+<QA q="Explain full, differential and incremental backups in pgBackRest." level="medium">A full backup copies everything. A differential copies files changed since the last full backup, so restore needs the full plus that differential. An incremental copies changes since the last backup of any type, so restore needs the full plus the whole chain. Differentials trade larger size for shorter restore chains.</QA>
+<QA q="A developer deleted rows from a critical table 20 minutes ago. How do you recover without long downtime?" level="hard">Do not restore production in place. Restore the latest base backup to a separate host and PITR it to just before the delete (find the time or XID from logs). Verify the data, then extract the missing rows with pg_dump --data-only -t table or COPY, and insert them into production, handling conflicts with rows changed since. Production stays online throughout.</QA>
+<QA q="How do you know your backups actually work?" level="medium">Automate regular restore drills to an isolated host, including WAL replay to a recent point, then run validation queries and record the duration. Also run pgbackrest verify or pg_verifybackup, enable data checksums, and alert on archiving failures and backup age.</QA>
+</Interview>

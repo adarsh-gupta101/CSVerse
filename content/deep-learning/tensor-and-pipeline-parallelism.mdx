@@ -1,0 +1,198 @@
+---
+title: "Tensor, Pipeline, Context and Expert Parallelism"
+description: "Model parallelism for the largest models: tensor parallelism with column- and row-parallel linears in Megatron-LM, sequence parallelism, pipeline parallelism with micro-batches, GPipe and 1F1B schedules and the pipeline bubble, interleaved and zero-bubble schedules, context parallelism and ring attention for long sequences, expert parallelism for mixture-of-experts, and combining them into 3D/4D parallelism with device meshes."
+difficulty: advanced
+tags: [tensor parallelism, pipeline parallelism, megatron, mixture of experts, distributed training, context parallelism]
+---
+
+[FSDP and ZeRO](/deep-learning/fsdp-and-zero-sharding) shard model state but still compute each layer on full tensors on every GPU, and they require all-gathering whole layers. For models with hundreds of billions of parameters, very long sequences, or mixture-of-experts layers, training uses additional dimensions of parallelism that split the computation itself.
+
+## The parallelism dimensions
+
+| Dimension | Splits | Communication | Typical scope |
+|---|---|---|---|
+| Data (DP/FSDP) | Batch | Gradient all-reduce / reduce-scatter, param all-gather | Across nodes |
+| Tensor (TP) | Individual weight matrices | All-reduce per layer (frequent, latency-sensitive) | Within a node (NVLink) |
+| Pipeline (PP) | Layers into stages | Point-to-point activations between stages | Across nodes |
+| Context / sequence (CP) | Sequence length | KV exchange in attention | Within or across nodes |
+| Expert (EP) | MoE experts | All-to-all token routing | Within or across nodes |
+
+## Tensor parallelism (Megatron-LM)
+
+Split a matrix multiplication across $t$ GPUs.
+
+**Column-parallel linear**: split $W$ by columns, $W = [W_1, \dots, W_t]$. Each GPU computes $Y_i = X W_i$ from the full input $X$, producing a slice of the output features. No communication needed in forward if the next layer consumes slices.
+
+**Row-parallel linear**: split $W$ by rows. Each GPU holds a slice of the input features and computes a partial product $X_i W_i$; the full output is the **sum**, requiring an **all-reduce**.
+
+Megatron pairs them in the transformer MLP: the first linear (up-projection) is column-parallel, the activation applies independently to each slice, and the second linear (down-projection) is row-parallel. **One all-reduce per MLP in forward** (and one in backward).
+
+```python
+import torch, torch.distributed as dist, torch.nn as nn, torch.nn.functional as F
+
+class ColumnParallelLinear(nn.Module):
+    def __init__(self, d_in, d_out, tp):
+        super().__init__()
+        self.w = nn.Parameter(torch.empty(d_out // tp, d_in)); nn.init.normal_(self.w, std=0.02)
+    def forward(self, x):                 # x replicated on all TP ranks
+        return F.linear(x, self.w)        # output: local slice of features
+
+class AllReduceSum(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x):
+        x = x.clone(); dist.all_reduce(x); return x
+    @staticmethod
+    def backward(ctx, g):
+        return g                          # gradient of a sum is passed through unchanged
+
+class RowParallelLinear(nn.Module):
+    def __init__(self, d_in, d_out, tp):
+        super().__init__()
+        self.w = nn.Parameter(torch.empty(d_out, d_in // tp)); nn.init.normal_(self.w, std=0.02)
+    def forward(self, x_slice):
+        return AllReduceSum.apply(F.linear(x_slice, self.w))
+
+class TPMLP(nn.Module):
+    def __init__(self, d, tp):
+        super().__init__()
+        self.up = ColumnParallelLinear(d, 4 * d, tp); self.down = RowParallelLinear(4 * d, d, tp)
+    def forward(self, x):
+        return self.down(F.gelu(self.up(x)))
+```
+
+(Real implementations also insert an identity-forward / all-reduce-backward operator at the input of the column-parallel layer so input gradients are summed across TP ranks.)
+
+**Attention** splits naturally by heads: Q, K, V projections are column-parallel (each GPU owns some heads), and the output projection is row-parallel. Again one all-reduce in forward.
+
+Tensor parallelism requires very fast interconnect because it communicates activations at every layer, so TP degree is usually kept within a node (TP = 2-8 over NVLink).
+
+### Sequence parallelism
+
+LayerNorm and dropout outside the TP regions are replicated across TP ranks, wasting activation memory. **Sequence parallelism** splits these ops along the sequence dimension, replacing each all-reduce with a reduce-scatter plus all-gather (same total volume) and cutting activation memory by the TP degree.
+
+### PyTorch DTensor TP
+
+```python
+from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.tensor.parallel import parallelize_module, ColwiseParallel, RowwiseParallel
+
+tp_mesh = init_device_mesh("cuda", (8,))
+for block in model.layers:
+    parallelize_module(block, tp_mesh, {
+        "attn.q": ColwiseParallel(), "attn.k": ColwiseParallel(), "attn.v": ColwiseParallel(),
+        "attn.o": RowwiseParallel(),
+        "ffn.w1": ColwiseParallel(), "ffn.w3": ColwiseParallel(), "ffn.w2": RowwiseParallel(),
+    })
+```
+
+(Attention modules must also be adjusted to use the local number of heads.)
+
+## Pipeline parallelism
+
+Split the layers into $p$ **stages** on different GPUs: GPU 0 runs layers 1-8, GPU 1 layers 9-16, and so on. Only activations at stage boundaries are communicated, point to point, which works over slower inter-node links.
+
+Naively, only one stage works at a time while others idle. The fix is **micro-batching**: split the batch into $m$ micro-batches and stream them through the pipeline.
+
+### GPipe and the bubble
+
+GPipe runs all forward micro-batches, then all backward. Idle time at the start (filling) and end (draining) is the **pipeline bubble**:
+
+$$
+\text{bubble fraction} = \frac{p - 1}{m + p - 1}
+$$
+
+With $p = 8$ stages and $m = 32$ micro-batches, about 18% idle. More micro-batches shrink the bubble but GPipe must store activations for all $m$ micro-batches.
+
+### 1F1B
+
+The **one-forward-one-backward** schedule (PipeDream-Flush) starts backward passes as soon as possible, alternating forward and backward per micro-batch in steady state. Same bubble as GPipe, but each stage holds activations for at most $p$ micro-batches instead of $m$, greatly reducing memory.
+
+### Interleaved and zero-bubble schedules
+
+- **Interleaved 1F1B** (Megatron): each GPU holds several non-contiguous chunks of layers (virtual stages), reducing the bubble by the number of chunks at the cost of more communication.
+- **Zero-bubble** schedules split backward into input-gradient and weight-gradient computations and schedule weight gradients into bubbles, nearly eliminating idle time.
+- **DualPipe** (DeepSeek-V3) overlaps forward and backward computation with communication across bidirectional pipelines.
+
+Pipeline parallelism complications: balancing stages (embedding and LM head layers are uneven), tied embeddings across first and last stages, and more complex checkpointing. PyTorch offers `torch.distributed.pipelining`; Megatron-LM and DeepSpeed have mature implementations.
+
+## Context parallelism and ring attention
+
+For very long sequences (128k-1M tokens), activations for a single sequence exceed GPU memory. **Context parallelism** splits the sequence across $c$ GPUs. Non-attention ops are per-token and need no communication. Attention needs every query to see all keys and values:
+
+**Ring attention**: each GPU holds a block of queries and a block of K/V. GPUs pass K/V blocks around a ring; at each step every GPU computes attention between its queries and the current K/V block, combining partial results with the online softmax used by FlashAttention. Communication overlaps with computation. For causal attention, load balancing assigns each GPU chunks from both the start and end of the sequence so work is even. **Ulysses**-style sequence parallelism instead uses all-to-all to switch from sequence sharding to head sharding for attention.
+
+## Expert parallelism for mixture of experts
+
+An MoE layer replaces the FFN with $E$ expert FFNs and a router that sends each token to its top-$k$ experts (often $k = 1$ to $8$ of $E = 8$ to $256$ experts). **Expert parallelism** places different experts on different GPUs:
+
+1. Router computes each token's expert assignment.
+2. **All-to-all**: tokens are sent to the GPUs holding their experts.
+3. Experts process their tokens.
+4. **All-to-all** back to the original GPUs, combined with router weights.
+
+Challenges: load imbalance (popular experts overflow; handled with auxiliary load-balancing losses, capacity factors with token dropping, or bias-based balancing without auxiliary losses), all-to-all bandwidth, and fine-grained experts with shared experts (DeepSeekMoE). MoE dramatically increases parameters without increasing per-token FLOPs.
+
+```python
+def top_k_route(x, router, k=2):
+    logits = router(x)                           # (tokens, E)
+    weights, experts = logits.softmax(-1).topk(k, dim=-1)
+    weights = weights / weights.sum(-1, keepdim=True)
+    # load-balancing loss (Switch-style): E * sum_e(frac_tokens_e * mean_prob_e)
+    probs = logits.softmax(-1)
+    frac = F.one_hot(experts[:, 0], probs.size(-1)).float().mean(0)
+    aux = probs.size(-1) * (frac * probs.mean(0)).sum()
+    return weights, experts, aux
+```
+
+## Combining dimensions: 3D, 4D, 5D parallelism
+
+Large runs compose dimensions on a multi-dimensional **device mesh**. Example for 1024 GPUs (128 nodes × 8):
+
+- TP = 8 within each node (NVLink).
+- PP = 4 across nodes.
+- DP/FSDP = 32 across remaining nodes.
+- Optionally CP for long-context phases and EP for MoE layers.
+
+Total GPUs = TP × PP × DP × CP. Rules of thumb:
+
+1. Put the most communication-intensive dimension (TP) on the fastest links (within node).
+2. Use PP across nodes when the model does not fit with TP + FSDP alone.
+3. Use FSDP/DP for the rest; it has the best compute efficiency.
+4. Choose micro-batch counts to keep the pipeline bubble small, subject to the global batch size.
+5. Measure MFU for candidate configurations; small changes in mesh shape can matter a lot.
+
+```python
+from torch.distributed.device_mesh import init_device_mesh
+mesh = init_device_mesh("cuda", (32, 4, 8), mesh_dim_names=("dp", "pp", "tp"))
+dp_mesh, pp_mesh, tp_mesh = mesh["dp"], mesh["pp"], mesh["tp"]
+```
+
+Frameworks: Megatron-LM / Megatron-Core, DeepSpeed, torchtitan (PyTorch-native reference for N-D parallelism), NeMo, MaxText and other JAX stacks on TPUs.
+
+<KeyPoints>
+- Tensor parallelism splits weight matrices: column-parallel then row-parallel linears need one all-reduce per MLP or attention block; keep it within NVLink domains.
+- Sequence parallelism shards norm and dropout activations along the sequence within TP groups.
+- Pipeline parallelism splits layers into stages and streams micro-batches; the bubble fraction is (p-1)/(m+p-1).
+- 1F1B reduces activation memory versus GPipe; interleaved and zero-bubble schedules shrink idle time.
+- Context parallelism with ring attention splits long sequences, passing K/V blocks around a ring with online softmax.
+- Expert parallelism routes tokens to experts on other GPUs with all-to-all and needs load balancing.
+- Large runs combine TP, PP, DP/FSDP, CP and EP on a device mesh, mapping heavy communication to the fastest links.
+</KeyPoints>
+
+<Interview>
+<QA q="How does Megatron split a transformer MLP across GPUs?" level="medium">
+The first linear is split by columns so each GPU computes a slice of the hidden features from the full input and applies the activation locally. The second linear is split by rows, each GPU multiplies its hidden slice, and an all-reduce sums partial outputs. Only one all-reduce is needed in the forward pass.
+</QA>
+<QA q="What is the pipeline bubble and how do you reduce it?" level="medium">
+The idle time while the pipeline fills and drains, a fraction of about (p-1)/(m+p-1) for p stages and m micro-batches. Reduce it with more micro-batches, interleaved virtual stages, or zero-bubble schedules that fill gaps with weight-gradient computation.
+</QA>
+<QA q="Why is tensor parallelism usually confined to a single node?" level="medium">
+It communicates activations with all-reduces in every layer for both forward and backward, which is frequent and latency-sensitive. Only high-bandwidth, low-latency links like NVLink within a node make it efficient.
+</QA>
+<QA q="How does ring attention enable million-token contexts?" level="hard">
+The sequence is split across GPUs. Each GPU keeps its query block and passes key-value blocks around a ring, computing partial attention with each and merging results with an online softmax. Memory per GPU depends on the local block, and communication overlaps with compute.
+</QA>
+<QA q="What are the main challenges of training mixture-of-experts models?" level="hard">
+Load balancing so tokens spread evenly across experts, costly all-to-all communication for expert parallelism, capacity limits that may drop tokens, training instability in routers, and higher memory for total parameters even though per-token compute is low.
+</QA>
+</Interview>

@@ -236,6 +236,124 @@ Bus::fake(); Bus::assertBatched(fn ($batch) => $batch->jobs->count() === 3);
 (new ProcessPodcast($podcast))->handle(app(AudioProcessor::class));
 ```
 
+## How the Redis driver works internally
+
+Understanding the data structures explains retry and timeout behaviour.
+
+| Redis key | Type | Holds |
+| --- | --- | --- |
+| `queues:default` | List | Jobs ready to run |
+| `queues:default:delayed` | Sorted set (score = available-at timestamp) | Delayed jobs and backoffs |
+| `queues:default:reserved` | Sorted set (score = reservation expiry) | Jobs currently being processed |
+| `queues:default:notify` | List | Wakes blocking pops |
+
+When a worker pops a job, a Lua script atomically moves it from the list to the reserved set with a score of `now + retry_after`, incrementing its `attempts`. On success the worker deletes it from the reserved set. On each pop, the worker also migrates expired entries: delayed jobs whose time has come move to the ready list, and reserved jobs whose reservation expired move back to the ready list. That last step is why a job that runs longer than `retry_after` gets executed a second time by another worker.
+
+Payloads are JSON containing the job class, serialized command (`serialize()` of the job object), attempts, max tries, timeout, UUID and any `Context` data. `SerializesModels` replaces Eloquent models with their class and ID, re-fetching them when the job runs, so the payload stays small and the job sees fresh data.
+
+<Callout type="warning" title="Model gone before the job runs">
+If a model was deleted between dispatch and execution, re-fetching throws `ModelNotFoundException` and the job fails. Set `public $deleteWhenMissingModels = true;` when that situation is expected and harmless.
+</Callout>
+
+## Timeouts, signals and memory
+
+```php
+class GenerateInvoicePdf implements ShouldQueue
+{
+    use Queueable;
+
+    public int $timeout = 120;           // kill after 120s (needs pcntl)
+    public int $tries = 0;               // unlimited attempts...
+    public int $maxExceptions = 3;       // ...but fail after 3 exceptions
+    public bool $failOnTimeout = true;
+
+    public function retryUntil(): DateTime
+    {
+        return now()->addHours(6);       // retry window instead of fixed tries
+    }
+
+    public function backoff(): array
+    {
+        return [30, 120, 600];           // exponential-ish backoff
+    }
+}
+```
+
+Workers enforce timeouts with `pcntl_alarm` and `SIGALRM`. When the alarm fires, the worker process exits; the supervisor restarts it. Rules:
+
+- `timeout` must be several seconds shorter than `retry_after` in `config/queue.php`.
+- Use `--max-jobs=1000` and `--max-time=3600` so workers recycle and release leaked memory.
+- `--memory=256` makes a worker exit gracefully after a job if it exceeds the limit.
+- Workers handle `SIGTERM` by finishing the current job before exiting; give the orchestrator enough grace time.
+
+## Rate limiting and throttling external APIs
+
+```php
+// AppServiceProvider::boot()
+RateLimiter::for('stripe', fn (object $job) => Limit::perSecond(20));
+
+class SyncCustomerToStripe implements ShouldQueue
+{
+    public function middleware(): array
+    {
+        return [
+            new RateLimited('stripe'),
+            (new ThrottlesExceptions(maxAttempts: 5, decaySeconds: 300))->backoff(1),
+            (new WithoutOverlapping($this->customer->id))->releaseAfter(30),
+        ];
+    }
+}
+```
+
+`RateLimited` releases the job back to the queue when the limit is hit, which counts as an attempt; combine it with `retryUntil()` rather than a small `$tries`. `ThrottlesExceptions` acts as a circuit breaker: after repeated exceptions it delays further attempts so a failing upstream is not hammered.
+
+## Choosing a driver
+
+| Driver | Strengths | Weaknesses |
+| --- | --- | --- |
+| Redis | Fast, Horizon support, delayed jobs | Memory-bound; needs persistence configured to avoid loss |
+| Database | No extra infrastructure, transactional with your data | Polling and row locks limit throughput |
+| SQS | Fully managed, scales without operations | 15-minute max delay, 256 KB payload limit, no Horizon |
+| Beanstalkd | Simple, purpose-built | Less common, fewer managed offerings |
+| Kafka/RabbitMQ (packages) | Fan-out, streaming, cross-language | Operational complexity |
+
+For Redis, enable AOF persistence or accept that a Redis crash loses queued jobs. Keep the queue Redis separate from the cache Redis so `maxmemory` eviction never deletes jobs.
+
+## Queue design patterns
+
+- **Priority queues.** `php artisan queue:work --queue=high,default,low` drains `high` first. In Horizon, give each queue its own supervisor with `minProcesses` so low-priority floods cannot starve urgent work.
+- **Fan-out.** One job enumerates work and dispatches a batch of small jobs; the batch's `then` callback runs the aggregation.
+- **Saga or multi-step workflows.** Chains handle linear flows; for compensation on failure, record state in the database and let each step check it.
+- **Large payloads.** Store files in object storage and pass the path; never serialize megabytes into the job.
+- **Dead letter handling.** Failed jobs land in `failed_jobs`. Alert on growth, inspect with `queue:failed`, retry with `queue:retry <uuid>` after fixing the cause, and prune old ones.
+
+## Horizon metrics and tuning
+
+Horizon tracks throughput, runtime and wait time per queue and job class. Wait time is the key metric: if it grows, either add processes or optimize the slow job.
+
+```php
+// config/horizon.php
+'environments' => [
+    'production' => [
+        'supervisor-default' => [
+            'connection' => 'redis',
+            'queue' => ['high', 'default'],
+            'balance' => 'auto',
+            'autoScalingStrategy' => 'time',   // scale by estimated time to clear
+            'minProcesses' => 2,
+            'maxProcesses' => 20,
+            'balanceMaxShift' => 2,
+            'balanceCooldown' => 3,
+            'tries' => 3,
+            'timeout' => 90,
+        ],
+    ],
+],
+'waits' => ['redis:high' => 30, 'redis:default' => 120],   // alert thresholds in seconds
+```
+
+Protect the dashboard with the `viewHorizon` gate, and schedule `horizon:snapshot` every five minutes so metric graphs populate.
+
 <KeyPoints>
 - Queue slow work: email, APIs, media, exports; Redis and SQS are common in production.
 - Jobs serialize models as IDs and re-fetch them when run.
@@ -253,4 +371,6 @@ Bus::fake(); Bus::assertBatched(fn ($batch) => $batch->jobs->count() === 3);
 <QA q="Why use afterCommit when dispatching jobs?" level="medium">If a job is dispatched inside a transaction, a worker may process it before the transaction commits, so it cannot see the new rows or sees a rolled-back state. afterCommit delays the push until the transaction commits.</QA>
 <QA q="Chain vs batch?" level="medium">A chain runs jobs sequentially, each after the previous succeeds, stopping on failure. A batch runs jobs in parallel and tracks overall progress with then, catch and finally callbacks.</QA>
 <QA q="Why do code changes not apply to queue workers?" level="easy">queue:work boots the framework once and keeps the code in memory for many jobs. Workers must be restarted, for example with queue:restart or horizon:terminate during deploys.</QA>
+<QA q="Why can a job run twice even without failing?" level="hard">With the Redis driver a popped job sits in a reserved sorted set with an expiry of now plus retry_after. If the job runs longer than that, another worker migrates it back to the ready list and runs it again while the first is still working. Keeping timeout below retry_after and making jobs idempotent prevents duplicate side effects.</QA>
+<QA q="What does SerializesModels do?" level="medium">It replaces Eloquent models in a job's properties with a lightweight identifier (class, key, loaded relations) when the job is queued and re-queries them from the database when the job runs, keeping payloads small and data fresh.</QA>
 </Interview>

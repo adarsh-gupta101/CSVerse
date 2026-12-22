@@ -1,0 +1,185 @@
+---
+title: "Quantization for Deep Learning"
+description: "Running models with fewer bits: affine quantization math (scale and zero point), symmetric versus asymmetric, per-tensor, per-channel and group-wise granularity, post-training quantization and calibration, quantization-aware training with fake quant, LLM weight-only methods (GPTQ, AWQ), activation outliers and SmoothQuant, INT8, FP8 and 4-bit formats, GGUF and llama.cpp, KV cache quantization, and tooling."
+difficulty: advanced
+tags: [quantization, int8, gptq, awq, gguf, inference, llm]
+---
+
+A 70B-parameter model in BF16 needs 140 GB just for weights. In 4 bits it needs about 35 GB and fits on a single large GPU or a well-equipped workstation. Quantization stores and computes with low-bit numbers, cutting memory, bandwidth and often latency, usually with small accuracy loss. It is the most important technique for deploying large models.
+
+## Why it speeds things up
+
+- **Memory capacity**: bigger models or larger batches and KV caches fit.
+- **Memory bandwidth**: LLM decoding is memory-bound: each generated token reads all weights once. Reading 4-bit weights instead of 16-bit can speed decoding by up to about 4x in the weight-bound regime.
+- **Compute**: INT8 and FP8 tensor cores have higher throughput than BF16, helping compute-bound prefill and batched inference.
+
+## Affine quantization
+
+Map a real value $x$ to an integer $q$ with $b$ bits using a **scale** $s$ and **zero point** $z$:
+
+$$
+q = \text{clamp}\left(\text{round}\left(\frac{x}{s}\right) + z,\; q_{min},\; q_{max}\right), \qquad \hat{x} = s\,(q - z)
+$$
+
+- **Asymmetric**: $s = \frac{x_{max} - x_{min}}{q_{max} - q_{min}}$, $z$ chosen so $x_{min}$ maps to $q_{min}$. Good for skewed data such as post-ReLU activations.
+- **Symmetric**: $z = 0$, $s = \frac{\max|x|}{2^{b-1}-1}$. Simpler and faster matmuls; standard for weights.
+
+```python
+import torch
+
+def quantize_symmetric(x, bits=8, dim=None):
+    qmax = 2 ** (bits - 1) - 1
+    amax = x.abs().amax() if dim is None else x.abs().amax(dim=dim, keepdim=True)
+    scale = amax.clamp(min=1e-8) / qmax
+    q = torch.clamp(torch.round(x / scale), -qmax - 1, qmax).to(torch.int8)
+    return q, scale
+
+def dequantize(q, scale): return q.float() * scale
+
+W = torch.randn(4096, 4096)
+for name, dim in [("per-tensor", None), ("per-channel", 1)]:
+    q, s = quantize_symmetric(W, 8, dim)
+    print(name, (dequantize(q, s) - W).abs().mean().item())
+```
+
+The error comes from **rounding** (resolution) and **clipping** (values beyond the range). Choosing the range trades one against the other.
+
+## Granularity
+
+| Granularity | Scales | Accuracy |
+|---|---|---|
+| Per-tensor | One per tensor | Worst; outliers dominate |
+| Per-channel (per output row) | One per row | Standard for INT8 weights |
+| Group-wise / block-wise | One per group of 32-128 weights | Standard for 4-bit LLM weights |
+| Per-token | One per activation row | Common for activations in LLMs |
+
+Smaller groups mean more scale overhead: 4-bit weights with FP16 scales per 128 weights cost about 4.125 bits per weight.
+
+## Post-training quantization (PTQ)
+
+Quantize a trained model without retraining:
+
+- **Weight-only**: quantize weights; activations stay BF16. Weights are dequantized in the kernel before (or during) the matmul. Simple and effective for memory-bound LLM decoding.
+- **Static weight + activation**: run a small **calibration** dataset (hundreds of samples) to record activation ranges, fix scales, then run integer matmuls. Range choice methods: min-max, percentile, MSE-minimizing, entropy (KL).
+- **Dynamic**: compute activation scales on the fly per batch or per token; no calibration, some overhead.
+
+```python
+# PyTorch eager dynamic INT8 quantization of Linear layers (CPU inference)
+import torch.ao.quantization as tq
+qmodel = tq.quantize_dynamic(model.eval(), {torch.nn.Linear}, dtype=torch.qint8)
+```
+
+(For modern GPU workflows, `torchao` provides INT8, INT4 and FP8 weight and activation quantization APIs; check current docs.)
+
+## Quantization-aware training (QAT)
+
+Simulate quantization during training so the model learns to be robust to it. **Fake quantization** quantizes and immediately dequantizes in the forward pass; the backward pass uses the **straight-through estimator**, treating rounding as identity:
+
+```python
+class FakeQuant(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, scale, qmin, qmax):
+        return torch.clamp(torch.round(x / scale), qmin, qmax) * scale
+    @staticmethod
+    def backward(ctx, g):
+        return g, None, None, None
+
+# simpler equivalent: x + (fake_quant(x) - x).detach()
+```
+
+QAT recovers most accuracy at very low bit widths (4-bit and below) and is common for mobile CNNs and increasingly for LLMs (several model releases ship QAT-trained low-bit checkpoints). It costs additional training.
+
+## LLM weight quantization methods
+
+Naive round-to-nearest (RTN) works well at 8 bits but degrades at 4 bits and below. Methods that minimize **output** error, not weight error, do better:
+
+- **GPTQ**: quantizes weights column by column, using second-order information (the inverse Hessian of the layer's reconstruction error, computed from calibration activations) to update not-yet-quantized weights and compensate for the error introduced. Fast enough for 100B+ models on one GPU.
+- **AWQ** (activation-aware weight quantization): a small fraction of weight channels matter most, namely those multiplied by large activations. AWQ scales those channels up before quantization (and inversely scales activations), protecting them without mixed precision.
+- **Others**: HQQ (calibration-free), SpQR and SqueezeLLM (outliers kept in higher precision), QuIP# and AQLM (vector or lattice quantization for 2-3 bits), and rotation-based methods (QuaRot, SpinQuant) that rotate weights and activations with orthogonal matrices to spread outliers.
+
+```python
+# Loading pre-quantized checkpoints with transformers
+from transformers import AutoModelForCausalLM, BitsAndBytesConfig
+import torch
+
+m4 = AutoModelForCausalLM.from_pretrained("model-id", device_map="auto",
+        quantization_config=BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4",
+                                               bnb_4bit_compute_dtype=torch.bfloat16))
+# GPTQ/AWQ checkpoints load directly when the matching kernels are installed:
+mg = AutoModelForCausalLM.from_pretrained("some-org/model-AWQ", device_map="auto")
+```
+
+## Activation outliers and SmoothQuant
+
+Weight quantization is easy because weights are well behaved. Activations in large transformers contain **outlier channels** with magnitudes 100x the rest (emerging above a few billion parameters). Per-tensor INT8 activation quantization then crushes all normal values. Responses:
+
+- **LLM.int8()**: decompose the matmul; outlier feature dimensions run in FP16, the rest in INT8.
+- **SmoothQuant**: migrate difficulty from activations to weights with a per-channel scale $s_j$: $Y = (X\,\text{diag}(s)^{-1})(\text{diag}(s) W)$. Choose $s_j = \max|X_j|^\alpha / \max|W_j|^{1-\alpha}$ (often $\alpha = 0.5$) so both become easy to quantize, enabling W8A8 INT8 inference.
+- **Rotations** (QuaRot, SpinQuant): multiply by Hadamard or learned orthogonal matrices that spread outliers across channels, enabling 4-bit activations.
+
+## Formats
+
+| Format | Typical use |
+|---|---|
+| INT8 (W8A8) | Data-center inference with SmoothQuant; CNNs on edge |
+| FP8 (E4M3) W8A8 | Default high-throughput LLM serving on Hopper and newer, minimal accuracy loss |
+| INT4 / NF4 weight-only (W4A16) | Memory-constrained LLM serving, QLoRA |
+| MXFP4 / NVFP4 | Microscaling 4-bit floating formats with block scales on newest GPUs |
+| GGUF k-quants (Q4_K_M, Q5_K_M, Q8_0) | llama.cpp on CPUs, Apple silicon and consumer GPUs |
+| 2-3 bit (AQLM, QuIP#) | Extreme compression, more accuracy loss |
+
+### GGUF and llama.cpp
+
+`llama.cpp` runs quantized LLMs efficiently on CPUs, Apple Metal, CUDA and Vulkan. Its GGUF file format bundles weights, tokenizer and metadata. K-quant schemes use super-blocks with nested scales; Q4_K_M is a common quality and size balance. Ollama and LM Studio build on it.
+
+```bash
+python convert_hf_to_gguf.py ./my-model --outfile model-f16.gguf
+./llama-quantize model-f16.gguf model-Q4_K_M.gguf Q4_K_M
+./llama-cli -m model-Q4_K_M.gguf -p "Explain quantization in one paragraph." -n 200
+```
+
+## KV cache quantization
+
+For long contexts and large batches, the KV cache can exceed the weights in size. Quantizing it to FP8 or INT8 (sometimes 4-bit, with per-head or per-token scales) roughly halves or quarters its memory, increasing batch size and throughput. vLLM supports FP8 KV caches. See [KV cache and vLLM](/deep-learning/llm-inference-kv-cache-and-vllm).
+
+## Evaluating quantized models
+
+- Perplexity on held-out text is a quick, sensitive signal.
+- Task benchmarks matter more: math, code and long-context reasoning often degrade before general chat quality does.
+- Compare against the BF16 model on your own evaluation set.
+- Measure real latency and throughput: weight-only INT4 helps small-batch decoding most; at large batch sizes compute dominates and FP8 W8A8 often wins.
+
+| Rule of thumb | |
+|---|---|
+| 8-bit (INT8/FP8) | Near-lossless for most models |
+| 4-bit weight-only with good methods (AWQ/GPTQ, group 128) | Small loss, larger for small models |
+| 3-bit and below | Noticeable loss; use advanced methods or QAT |
+| Heavily overtrained small models | Tend to be more sensitive to quantization |
+
+<KeyPoints>
+- Quantization maps reals to low-bit integers with a scale and zero point; error comes from rounding and clipping.
+- Per-channel and group-wise scales handle outliers far better than per-tensor scales.
+- PTQ quantizes trained models with calibration; QAT uses fake quantization and the straight-through estimator to recover accuracy at low bits.
+- LLM decoding is memory-bound, so weight-only 4-bit quantization speeds it up substantially.
+- GPTQ compensates errors with second-order information; AWQ protects channels with large activations.
+- Activation outliers break naive INT8; LLM.int8(), SmoothQuant and rotation methods address them.
+- FP8 W8A8 is the high-throughput serving default on recent GPUs; GGUF k-quants power llama.cpp; KV caches can be quantized too.
+</KeyPoints>
+
+<Interview>
+<QA q="Why does weight-only 4-bit quantization speed up LLM text generation?" level="medium">
+Generating each token at small batch sizes requires reading every weight from memory, making decoding memory-bandwidth bound. Storing weights in 4 bits cuts the bytes read roughly fourfold, and dequantization happens cheaply in fast on-chip memory.
+</QA>
+<QA q="What is the difference between symmetric and asymmetric quantization?" level="easy">
+Symmetric quantization uses a zero point of zero and a range symmetric around zero, which is simple and efficient for weights. Asymmetric uses a zero point to map an arbitrary min-max range, better for skewed distributions like post-ReLU activations.
+</QA>
+<QA q="Why are activations harder to quantize than weights in LLMs?" level="medium">
+Large transformers develop a few activation channels with extreme outlier magnitudes. A shared scale must cover them, leaving very little resolution for normal values. Weights are more uniformly distributed.
+</QA>
+<QA q="Explain how SmoothQuant works." level="hard">
+It applies a per-channel scaling that divides activations and multiplies the corresponding weight rows by the same factor, leaving the product unchanged. Choosing factors that balance maximum magnitudes moves quantization difficulty from outlier-heavy activations into weights, enabling accurate INT8 for both.
+</QA>
+<QA q="When would you use QAT instead of PTQ?" level="medium">
+When PTQ causes unacceptable accuracy loss, typically at 4 bits or below, for small models, or for sensitive tasks, and when you can afford additional training. QAT lets the model adapt its weights to quantization noise.
+</QA>
+</Interview>

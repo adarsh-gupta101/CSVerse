@@ -1,0 +1,333 @@
+---
+title: "Project: Build a Disk-Backed B+Tree"
+description: "A step-by-step project implementing a persistent B+tree in Python: a pager with fixed 4 KiB pages and a tiny buffer cache, serialized leaf and internal node layouts, a meta page with the root pointer, search, insertion with leaf and internal splits and root growth, sibling-linked range scans, simple deletion, property-based tests against a dict, and extensions such as a free list, WAL, latch crabbing and variable-length keys."
+difficulty: advanced
+tags: [database internals, b+tree, project, python, storage engine, build your own]
+---
+
+This project builds a B+tree that stores its nodes in fixed-size pages in a file, survives restarts, and supports point lookups, inserts with splits and range scans. It is the core of every relational storage engine. Read the [B+tree fundamentals](/database-internals/b-tree-and-b-plus-tree-fundamentals) and [splits and merges](/database-internals/b-plus-tree-splits-merges-and-bulk-loading) lessons first. Keys are 64-bit integers and values are short byte strings to keep the page format simple; extensions at the end lift that limit.
+
+## Design
+
+```
+page 0: meta page   [magic, root page id, next free page id]
+page N: node page   [type, num_keys, next leaf ptr, ...entries]
+
+Leaf:     type=1 | n | next | (key u64, vlen u16, value[vlen]) * n
+Internal: type=2 | n | child0 | (key u64, child u32) * n
+```
+
+- **Pager:** reads and writes 4 KiB pages by number and caches them.
+- **Nodes** are deserialized into Python objects for manipulation and serialized back on write.
+- The **meta page** holds the root page number, so root splits are persisted by updating one page.
+
+## Step 1: the pager
+
+```python
+# bptree.py
+import os, struct, bisect
+
+PAGE = 4096
+META = struct.Struct("<8sII")          # magic, root, next_page
+MAGIC = b"BPTREE01"
+
+class Pager:
+    def __init__(self, path, cache_pages=256):
+        self.f = open(path, "r+b" if os.path.exists(path) else "w+b")
+        self.cache: dict[int, bytes] = {}
+        self.dirty: set[int] = set()
+        self.cache_pages = cache_pages
+
+    def read(self, pid: int) -> bytes:
+        if pid in self.cache: return self.cache[pid]
+        self.f.seek(pid * PAGE)
+        data = self.f.read(PAGE).ljust(PAGE, b"\0")
+        self._put(pid, data); return data
+
+    def write(self, pid: int, data: bytes):
+        assert len(data) <= PAGE
+        self._put(pid, data.ljust(PAGE, b"\0")); self.dirty.add(pid)
+
+    def _put(self, pid, data):
+        if len(self.cache) >= self.cache_pages and pid not in self.cache:
+            victim = next(iter(self.cache))          # FIFO eviction for simplicity
+            if victim in self.dirty: self._flush_page(victim)
+            del self.cache[victim]
+        self.cache[pid] = data
+
+    def _flush_page(self, pid):
+        self.f.seek(pid * PAGE); self.f.write(self.cache[pid]); self.dirty.discard(pid)
+
+    def flush(self):
+        for pid in sorted(self.dirty): self.f.seek(pid * PAGE); self.f.write(self.cache[pid])
+        self.dirty.clear(); self.f.flush(); os.fsync(self.f.fileno())
+```
+
+This pager has no pinning because the tree is single-threaded and never holds raw page buffers across calls. A real buffer pool would pin pages, use CLOCK or LRU-K, and enforce the WAL rule before writing dirty pages.
+
+## Step 2: node serialization
+
+```python
+LEAF, INTERNAL = 1, 2
+HDR = struct.Struct("<BHI")           # type, n, next_leaf (leaf) / child0 (internal)
+LENTRY = struct.Struct("<QH")         # key, value length
+IENTRY = struct.Struct("<QI")         # key, child
+
+class Node:
+    def __init__(self, kind, keys=None, vals=None, children=None, next_leaf=0):
+        self.kind = kind
+        self.keys = keys or []
+        self.vals = vals or []            # leaf only
+        self.children = children or []    # internal only: len(keys) + 1
+        self.next_leaf = next_leaf
+
+    @property
+    def is_leaf(self): return self.kind == LEAF
+
+    def size(self) -> int:
+        if self.is_leaf:
+            return HDR.size + sum(LENTRY.size + len(v) for v in self.vals)
+        return HDR.size + IENTRY.size * len(self.keys)
+
+    def encode(self) -> bytes:
+        if self.is_leaf:
+            out = [HDR.pack(LEAF, len(self.keys), self.next_leaf)]
+            for k, v in zip(self.keys, self.vals): out += [LENTRY.pack(k, len(v)), v]
+        else:
+            out = [HDR.pack(INTERNAL, len(self.keys), self.children[0])]
+            out += [IENTRY.pack(k, c) for k, c in zip(self.keys, self.children[1:])]
+        data = b"".join(out); assert len(data) <= PAGE, "node overflow"; return data
+
+    @staticmethod
+    def decode(data: bytes) -> "Node":
+        kind, n, x = HDR.unpack_from(data, 0); off = HDR.size
+        if kind == LEAF:
+            node = Node(LEAF, next_leaf=x)
+            for _ in range(n):
+                k, vl = LENTRY.unpack_from(data, off); off += LENTRY.size
+                node.keys.append(k); node.vals.append(bytes(data[off:off + vl])); off += vl
+            return node
+        node = Node(INTERNAL, children=[x])
+        for _ in range(n):
+            k, c = IENTRY.unpack_from(data, off); off += IENTRY.size
+            node.keys.append(k); node.children.append(c)
+        return node
+```
+
+Nodes split by **byte size**, not key count, because values vary in length. An internal node holds up to (4096 - 7) / 12, about 340 children: fanout 340 means a million keys fit in 3 levels.
+
+## Step 3: the tree
+
+```python
+MAX_VALUE = 1000                      # keep at least ~3 entries per leaf
+
+class BPlusTree:
+    def __init__(self, path):
+        self.pager = Pager(path)
+        meta = self.pager.read(0)
+        magic, root, nxt = META.unpack_from(meta, 0)
+        if magic != MAGIC:                       # new file
+            self.root, self.next_page = 1, 2
+            self._write_node(1, Node(LEAF))
+            self._write_meta()
+        else:
+            self.root, self.next_page = root, nxt
+
+    # ---- page helpers ----
+    def _write_meta(self):
+        self.pager.write(0, META.pack(MAGIC, self.root, self.next_page))
+    def _alloc(self) -> int:
+        pid = self.next_page; self.next_page += 1; self._write_meta(); return pid
+    def _read_node(self, pid) -> Node: return Node.decode(self.pager.read(pid))
+    def _write_node(self, pid, node: Node): self.pager.write(pid, node.encode())
+
+    # ---- search ----
+    def _find_leaf(self, key, path=None):
+        pid = self.root
+        node = self._read_node(pid)
+        while not node.is_leaf:
+            if path is not None: path.append(pid)
+            i = bisect.bisect_right(node.keys, key)
+            pid = node.children[i]; node = self._read_node(pid)
+        return pid, node
+
+    def get(self, key: int):
+        _, leaf = self._find_leaf(key)
+        i = bisect.bisect_left(leaf.keys, key)
+        if i < len(leaf.keys) and leaf.keys[i] == key: return leaf.vals[i]
+        return None
+
+    # ---- insert ----
+    def put(self, key: int, val: bytes):
+        assert len(val) <= MAX_VALUE
+        path = []
+        pid, leaf = self._find_leaf(key, path)
+        i = bisect.bisect_left(leaf.keys, key)
+        if i < len(leaf.keys) and leaf.keys[i] == key:
+            leaf.vals[i] = val
+        else:
+            leaf.keys.insert(i, key); leaf.vals.insert(i, val)
+        if leaf.size() <= PAGE:
+            self._write_node(pid, leaf); return
+        # split leaf by bytes
+        mid = self._split_point(leaf)
+        right = Node(LEAF, leaf.keys[mid:], leaf.vals[mid:], next_leaf=leaf.next_leaf)
+        rpid = self._alloc()
+        leaf.keys, leaf.vals, leaf.next_leaf = leaf.keys[:mid], leaf.vals[:mid], rpid
+        self._write_node(rpid, right); self._write_node(pid, leaf)
+        self._insert_into_parent(path, pid, right.keys[0], rpid)   # copy up
+
+    def _split_point(self, leaf):
+        total, acc = leaf.size(), HDR.size
+        for i, v in enumerate(leaf.vals):
+            acc += LENTRY.size + len(v)
+            if acc >= total / 2: return max(1, min(i + 1, len(leaf.keys) - 1))
+        return len(leaf.keys) // 2
+
+    def _insert_into_parent(self, path, left_pid, sep, right_pid):
+        if not path:                                  # root split: grow the tree
+            new_root = Node(INTERNAL, keys=[sep], children=[left_pid, right_pid])
+            self.root = self._alloc(); self._write_node(self.root, new_root)
+            self._write_meta(); return
+        ppid = path.pop(); parent = self._read_node(ppid)
+        i = bisect.bisect_right(parent.keys, sep)
+        parent.keys.insert(i, sep); parent.children.insert(i + 1, right_pid)
+        if parent.size() <= PAGE:
+            self._write_node(ppid, parent); return
+        mid = len(parent.keys) // 2
+        up = parent.keys[mid]                         # move up (not kept)
+        right = Node(INTERNAL, keys=parent.keys[mid + 1:], children=parent.children[mid + 1:])
+        parent.keys, parent.children = parent.keys[:mid], parent.children[:mid + 1]
+        rpid = self._alloc()
+        self._write_node(rpid, right); self._write_node(ppid, parent)
+        self._insert_into_parent(path, ppid, up, rpid)
+
+    # ---- range scan ----
+    def scan(self, lo: int, hi: int):
+        """Yield (key, value) for lo <= key < hi."""
+        pid, leaf = self._find_leaf(lo)
+        i = bisect.bisect_left(leaf.keys, lo)
+        while True:
+            while i < len(leaf.keys):
+                if leaf.keys[i] >= hi: return
+                yield leaf.keys[i], leaf.vals[i]; i += 1
+            if leaf.next_leaf == 0: return
+            leaf, i = self._read_node(leaf.next_leaf), 0
+
+    # ---- delete (lazy: no merging) ----
+    def delete(self, key: int) -> bool:
+        pid, leaf = self._find_leaf(key)
+        i = bisect.bisect_left(leaf.keys, key)
+        if i < len(leaf.keys) and leaf.keys[i] == key:
+            del leaf.keys[i]; del leaf.vals[i]
+            self._write_node(pid, leaf); return True
+        return False
+
+    def close(self): self.pager.flush()
+```
+
+Notes:
+
+- The root page id lives in the meta page, so a root split only rewrites the meta page and the new root.
+- Page id 0 is the meta page, so `next_leaf == 0` safely means "no next leaf".
+- Deletion is **lazy** like PostgreSQL's: leaves may become underfull or empty, but search remains correct because separators are still valid routing keys. Implementing borrow and merge is an exercise.
+
+## Step 4: test against a reference
+
+Property-based testing compares the tree with a Python dict under random operations, including reopening the file.
+
+```python
+# test_bptree.py
+import os, random, tempfile
+from bptree import BPlusTree
+
+def test_random_ops_and_reopen():
+    path = os.path.join(tempfile.mkdtemp(), "t.db")
+    tree, ref = BPlusTree(path), {}
+    rnd = random.Random(42)
+    for step in range(50_000):
+        k = rnd.randrange(20_000)
+        op = rnd.random()
+        if op < 0.7:
+            v = os.urandom(rnd.randrange(1, 200)); tree.put(k, v); ref[k] = v
+        elif op < 0.85:
+            assert tree.delete(k) == (k in ref); ref.pop(k, None)
+        else:
+            assert tree.get(k) == ref.get(k)
+        if step % 10_000 == 9_999:                   # persist and reopen
+            tree.close(); tree = BPlusTree(path)
+    for k in range(20_000): assert tree.get(k) == ref.get(k)
+    lo, hi = 5_000, 6_000
+    assert list(tree.scan(lo, hi)) == sorted((k, v) for k, v in ref.items() if lo <= k < hi)
+    tree.close()
+
+def test_height_stays_small():
+    path = os.path.join(tempfile.mkdtemp(), "h.db")
+    t = BPlusTree(path)
+    for k in range(200_000): t.put(k, b"x" * 8)
+    depth, node = 1, t._read_node(t.root)
+    while not node.is_leaf: depth += 1; node = t._read_node(node.children[0])
+    assert depth <= 3, depth
+    t.close()
+```
+
+```bash
+pytest -q test_bptree.py
+```
+
+With 8-byte values, a leaf holds about 200 entries and an internal node about 340 children: 200,000 keys need only 3 levels.
+
+## Step 5: inspect it
+
+Add a debugging helper that prints the tree level by level; seeing splits happen is the best way to internalize the algorithm.
+
+```python
+def dump(tree, pid=None, depth=0):
+    pid = tree.root if pid is None else pid
+    node = tree._read_node(pid)
+    label = f"leaf next={node.next_leaf}" if node.is_leaf else "internal"
+    print("  " * depth + f"[{pid}] {label} keys={node.keys[:6]}{'...' if len(node.keys) > 6 else ''}")
+    if not node.is_leaf:
+        for c in node.children: dump(tree, c, depth + 1)
+```
+
+## What this tree lacks (and how real engines add it)
+
+| Gap | Real-engine solution |
+|---|---|
+| Crash safety: a split writes several pages; a crash mid-way corrupts the tree | WAL with physiological records, or copy-on-write pages with an atomic meta page switch (LMDB/bbolt) |
+| Space reuse after deletes | Free list of pages stored in the file; merge and redistribute underfull nodes |
+| Concurrency | Latch crabbing or B-link right-links and high keys (see the concurrency lesson) |
+| Variable-length keys | Slotted pages with an offset array; prefix compression; suffix truncation |
+| Large values | Overflow pages or a separate heap/TOAST |
+| Duplicates | Append a row ID to make keys unique, or posting lists |
+| Performance | Binary search directly on page bytes without full deserialization; a real buffer pool with pinning |
+
+## Extensions
+
+1. **Copy-on-write commits:** never overwrite pages; write modified nodes to new pages up to a new root, then atomically update the meta page (write two alternating meta pages with checksums, like LMDB). You get crash safety and snapshot reads.
+2. **WAL:** log `(page id, new page image)` before writing pages; replay on startup. Then move to physiological records.
+3. **Free list and merge on delete.**
+4. **Slotted pages** so nodes are not fully deserialized on every access.
+5. **Bulk load** from sorted input (see the splits lesson) and compare build time with inserts.
+6. **A SQL-ish layer:** store rows encoded as bytes keyed by primary key, plus a secondary index tree mapping `(column value, pk)` to empty values.
+
+Reference implementations worth reading: SQLite's `btree.c`, bbolt (Go, copy-on-write, used by etcd), LMDB, and CMU 15-445's BusTub B+tree project.
+
+<KeyPoints>
+- A disk-backed B+tree needs a pager for fixed-size pages, node serialization, and a meta page holding the root pointer.
+- Splitting by bytes, not key count, handles variable-length values.
+- Leaf splits copy the separator up; internal splits move the middle key up; root splits allocate a new root and update the meta page.
+- Leaves link to their right sibling so range scans are one descent plus a sequential walk.
+- Lazy deletion keeps search correct without merging, at the cost of underfull pages.
+- Property-based tests against a dictionary, including reopen cycles, catch subtle bugs.
+- Crash safety needs a WAL or copy-on-write pages with an atomic meta switch.
+</KeyPoints>
+
+<Interview>
+<QA q="Why store the root page id in a separate meta page?" level="easy">The root changes when it splits. Keeping its location in a fixed meta page lets the tree be found at startup and lets a root split be persisted by updating one small page.</QA>
+<QA q="Why split nodes by byte size rather than key count?" level="medium">Values or keys can vary in length, so a fixed key count could overflow a page or waste space. Splitting at roughly half the encoded bytes keeps both halves within the page size.</QA>
+<QA q="What can go wrong if the process crashes during a split in this implementation?" level="hard">A split writes the new right node, the modified left node, the parent and possibly the meta page. If only some reach disk, the tree can lose keys or have unreachable pages or wrong pointers. A WAL or copy-on-write commit protocol is needed for atomicity.</QA>
+<QA q="How does copy-on-write give crash safety?" level="hard">Modified pages are written to new locations up to a new root, leaving old pages intact. Only after they are durable is the meta page atomically switched to the new root. A crash before the switch leaves the old consistent tree; after, the new one.</QA>
+<QA q="Why is lazy deletion acceptable for correctness?" level="medium">Separator keys in internal nodes remain valid routing boundaries even if the keys they were copied from are deleted, so searches still reach the correct leaf. Only space efficiency suffers from underfull or empty pages.</QA>
+</Interview>

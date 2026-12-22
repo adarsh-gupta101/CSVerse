@@ -236,6 +236,138 @@ class OrderTest extends TestCase
 
 `RefreshDatabase` runs migrations once per test run and rolls back each test's transaction, keeping tests isolated and fast. `LazilyRefreshDatabase` only migrates if a test touches the database.
 
+## How the migrator tracks state
+
+The `migrations` table records each migration file name and the batch number it ran in. `php artisan migrate` compares files on disk to rows in the table and runs the missing ones in file-name order, all in a new batch. `migrate:rollback` reverses the last batch by calling `down()` in reverse order.
+
+| Command | Effect |
+| --- | --- |
+| `migrate` | Run pending migrations |
+| `migrate --pretend` | Print the SQL without running it |
+| `migrate:status` | Show which files ran and in which batch |
+| `migrate:rollback --step=1` | Undo the last migration |
+| `migrate:fresh --seed` | Drop all tables, migrate, seed (development only) |
+| `migrate --isolated` | Take a cache lock so concurrent deploys do not run migrations twice |
+| `schema:dump --prune` | Write the current schema to a SQL file and delete old migrations |
+
+`schema:dump` is valuable in older apps with hundreds of migrations: new environments load the SQL dump first and then run only migrations newer than it.
+
+<Callout type="warning" title="DDL is not transactional on MySQL">
+PostgreSQL can roll back `CREATE TABLE` and `ALTER TABLE` inside a transaction. MySQL commits DDL implicitly, so a migration that fails halfway leaves the schema half-changed and the `migrations` row unwritten. Keep each MySQL migration to one logical change so a failure is easy to repair.
+</Callout>
+
+## Locks and large tables
+
+Schema changes take locks, and the details depend on the database:
+
+| Change | MySQL 8 InnoDB | PostgreSQL |
+| --- | --- | --- |
+| Add nullable column | Instant (metadata only) | Instant |
+| Add column with constant default | Instant | Instant (11+) |
+| Add index | Online (`ALGORITHM=INPLACE, LOCK=NONE`) | Blocks writes unless `CREATE INDEX CONCURRENTLY` |
+| Change column type | Usually table copy | Usually table rewrite |
+| Add foreign key | Validates all rows | Use `NOT VALID` then `VALIDATE CONSTRAINT` |
+| Drop column | Rebuild, or instant in 8.0.29+ | Instant (marks dropped) |
+
+Even an "instant" change needs a brief metadata lock. If a long-running transaction holds a lock on the table, the `ALTER` queues behind it, and every new query queues behind the `ALTER`, which looks like an outage. Set a lock timeout so the migration fails fast instead:
+
+```php
+public function up(): void
+{
+    DB::statement("SET lock_timeout = '3s'");          // PostgreSQL
+    // DB::statement('SET SESSION lock_wait_timeout = 3'); // MySQL
+
+    Schema::table('orders', function (Blueprint $table) {
+        $table->string('channel')->nullable();
+    });
+}
+```
+
+For PostgreSQL concurrent index creation, disable the wrapping transaction:
+
+```php
+return new class extends Migration
+{
+    public $withinTransaction = false;
+
+    public function up(): void
+    {
+        DB::statement('CREATE INDEX CONCURRENTLY IF NOT EXISTS orders_user_created_idx ON orders (user_id, created_at)');
+    }
+};
+```
+
+On very large MySQL tables, tools like `gh-ost` or `pt-online-schema-change` copy the table in the background and swap it in, avoiding long locks for changes that are not online.
+
+## Backfilling data safely
+
+Never backfill millions of rows inside a migration that runs during deploy. Ship the column, then backfill in batches with a command or job:
+
+```php
+// app/Console/Commands/BackfillOrderChannel.php
+public function handle(): void
+{
+    Order::whereNull('channel')
+        ->select('id')
+        ->chunkById(5000, function ($orders) {
+            Order::whereIn('id', $orders->pluck('id'))->update(['channel' => 'web']);
+            usleep(100_000);   // give replicas time to catch up
+        });
+}
+```
+
+Batches keep transactions short, avoid replication lag spikes and let you stop and resume.
+
+## Factories in depth
+
+```php
+class OrderFactory extends Factory
+{
+    public function definition(): array
+    {
+        return [
+            'user_id'     => User::factory(),
+            'status'      => OrderStatus::Pending,
+            'total_cents' => fake()->numberBetween(500, 50_000),
+            'placed_at'   => fake()->dateTimeBetween('-1 year'),
+        ];
+    }
+
+    public function paid(): static
+    {
+        return $this->state(fn () => ['status' => OrderStatus::Paid, 'paid_at' => now()]);
+    }
+
+    public function configure(): static
+    {
+        return $this->afterCreating(function (Order $order) {
+            OrderItem::factory()->count(2)->for($order)->create();
+        });
+    }
+}
+
+// sequences, relationships, recycling
+Order::factory()
+    ->count(6)
+    ->sequence(['status' => OrderStatus::Pending], ['status' => OrderStatus::Paid])
+    ->recycle(User::factory()->create())     // reuse one user for all orders
+    ->create();
+
+User::factory()->has(Order::factory()->paid()->count(3))->create();
+```
+
+`recycle()` matters for speed and realism: without it, each order creates its own user, multiplying inserts in large test setups.
+
+## Seeding strategy
+
+| Seeder type | Purpose | Run where |
+| --- | --- | --- |
+| Reference data (countries, plans, roles) | Required for the app to work | Every environment, idempotent |
+| Demo data | Local development and previews | Never production |
+| Performance data | Millions of rows for load tests | Dedicated environments |
+
+Reference seeders should use `upsert` or `updateOrCreate` so they can run repeatedly. Guard demo seeders with `if (app()->isProduction()) return;`. For very large datasets, build rows in arrays and use `insert()` in chunks of a few thousand; creating models one by one through factories is orders of magnitude slower.
+
 <KeyPoints>
 - Migrations are versioned schema changes with `up` and `down`; never edit deployed ones.
 - Use `foreignId()->constrained()` for foreign keys and composite indexes for common queries.
@@ -252,4 +384,7 @@ class OrderTest extends TestCase
 <QA q="Difference between make() and create() on a factory?" level="easy">make builds model instances in memory without saving; create persists them to the database, including any related models the factory defines.</QA>
 <QA q="What does RefreshDatabase do?" level="medium">It runs migrations once at the start of the test run and wraps each test in a database transaction that is rolled back afterwards, so tests start with a clean schema without re-migrating each time.</QA>
 <QA q="Why prefer a string column with a PHP enum over a database ENUM?" level="medium">Adding or removing values from a database ENUM requires an ALTER TABLE, which can lock large tables, and ENUM ordering semantics are surprising. A string column with a PHP backed enum cast and validation keeps changes in code.</QA>
+<QA q="Why can adding a column hang production even when the change is instant?" level="hard">The ALTER still needs a short metadata lock. If a long transaction holds a conflicting lock, the ALTER waits, and all new queries on the table queue behind the waiting ALTER, effectively blocking the table. Setting a lock timeout makes the migration fail fast so it can be retried.</QA>
+<QA q="Why should backfills not run inside deploy migrations?" level="medium">Updating millions of rows in one migration creates long transactions, locks, replication lag and a deploy that cannot be safely interrupted. Adding the column in a migration and backfilling in batches with a command or job keeps deploys fast and the work resumable.</QA>
+<QA q="What does schema:dump do?" level="easy">It writes the current database schema to a SQL file, optionally pruning old migration files. Fresh environments load the dump and then run only migrations created after it, which speeds up test and CI setup.</QA>
 </Interview>

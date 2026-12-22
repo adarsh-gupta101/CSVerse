@@ -1,0 +1,172 @@
+---
+title: "Speculative Decoding and Fast Generation"
+description: "Generating tokens faster without changing outputs: why sequential decoding wastes compute, speculative decoding with a draft model and the rejection sampling rule that preserves the target distribution, expected speedup and acceptance rates, self-speculation with Medusa heads and EAGLE, n-gram and prompt lookup decoding, multi-token prediction, tree attention verification, lookahead decoding, and when speculation helps or hurts."
+difficulty: advanced
+tags: [speculative decoding, medusa, eagle, llm inference, latency, decoding]
+---
+
+Autoregressive decoding generates one token per forward pass, and each pass is memory-bound: the GPU spends most of its time reading weights and leaves compute idle (see [KV cache and vLLM](/deep-learning/llm-inference-kv-cache-and-vllm)). Verifying several tokens in one pass costs almost the same as generating one. Speculative decoding exploits this: cheaply guess several tokens ahead, then check them all in parallel with the big model, keeping exactly the outputs the big model would have produced.
+
+## The key observation
+
+For a 70B model at batch size 1, a forward pass on 5 tokens takes nearly the same time as on 1 token, because the cost is dominated by loading weights. If we already had good guesses for the next 4 tokens, one forward pass of the target model could confirm all of them.
+
+## Speculative decoding with a draft model
+
+Leviathan et al. and Chen et al. (2023) proposed:
+
+1. A small, fast **draft model** $q$ autoregressively proposes $\gamma$ tokens $x_1, \dots, x_\gamma$.
+2. The large **target model** $p$ runs **one** forward pass over the prefix plus all $\gamma$ draft tokens, producing its distributions at each position.
+3. Accept draft tokens left to right with a rejection sampling rule. At the first rejection, sample a corrected token and stop; if all are accepted, sample one bonus token from the target's last distribution.
+
+Each iteration therefore yields between 1 and $\gamma + 1$ tokens for one target forward pass.
+
+### The acceptance rule preserves the distribution
+
+For draft token $x$ with draft probability $q(x)$ and target probability $p(x)$:
+
+- Accept with probability $\min\left(1, \frac{p(x)}{q(x)}\right)$.
+- If rejected, sample from the residual distribution $p'(x) = \frac{\max(0,\, p(x) - q(x))}{\sum_{x'}\max(0,\, p(x') - q(x'))}$.
+
+This is a form of rejection sampling, and the output token is distributed **exactly** according to $p$. Speculative decoding is lossless: same output distribution as the target model alone, only faster. With greedy decoding, the rule simplifies to: accept while the draft token equals the target's argmax.
+
+```python
+import torch
+
+@torch.no_grad()
+def speculative_step(target, draft, prefix, gamma=4, temperature=1.0):
+    # 1) draft proposes gamma tokens
+    x = prefix
+    q_probs = []
+    for _ in range(gamma):
+        logits = draft(x)[:, -1] / temperature
+        q = logits.softmax(-1)
+        tok = torch.multinomial(q, 1)
+        q_probs.append(q); x = torch.cat([x, tok], dim=1)
+    draft_tokens = x[:, prefix.size(1):]                       # (1, gamma)
+
+    # 2) target scores all positions in one pass
+    p_all = (target(x)[:, prefix.size(1) - 1:] / temperature).softmax(-1)   # (1, gamma+1, V)
+
+    # 3) accept / reject left to right
+    out = prefix
+    for i in range(gamma):
+        tok = draft_tokens[:, i]
+        p, q = p_all[:, i], q_probs[i]
+        ratio = (p.gather(-1, tok[:, None]) / q.gather(-1, tok[:, None])).clamp(max=1.0)
+        if torch.rand(1, device=prefix.device) < ratio:
+            out = torch.cat([out, tok[:, None]], dim=1)
+        else:
+            residual = (p - q).clamp(min=0)
+            residual /= residual.sum(-1, keepdim=True)
+            return torch.cat([out, torch.multinomial(residual, 1)], dim=1)
+    bonus = torch.multinomial(p_all[:, gamma], 1)              # all accepted
+    return torch.cat([out, bonus], dim=1)
+```
+
+(Real implementations use KV caches for both models, batch the verification, and roll back the draft cache after rejections.)
+
+## Expected speedup
+
+Let $\alpha$ be the average per-token acceptance probability (how often the draft agrees with the target). The expected number of tokens per target pass with $\gamma$ draft tokens is:
+
+$$
+\mathbb{E}[\text{tokens}] = \frac{1 - \alpha^{\gamma+1}}{1 - \alpha}
+$$
+
+With $\alpha = 0.8$ and $\gamma = 4$: $(1 - 0.8^5)/0.2 \approx 3.36$ tokens per target pass. The wall-clock speedup also depends on the draft cost $c$ (draft pass time relative to target pass time):
+
+$$
+\text{speedup} \approx \frac{1 - \alpha^{\gamma+1}}{(1-\alpha)(\gamma c + 1)}
+$$
+
+```python
+def spec_speedup(alpha, gamma, c):
+    return (1 - alpha ** (gamma + 1)) / ((1 - alpha) * (gamma * c + 1))
+for a in (0.6, 0.7, 0.8, 0.9):
+    print(a, [round(spec_speedup(a, g, 0.05), 2) for g in (2, 4, 6, 8)])
+```
+
+Typical real speedups are 2-3x for single-stream latency. Acceptance is high on predictable text (code, structured output, quoting the context) and lower on creative, high-temperature generation.
+
+### Choosing a draft
+
+- Same tokenizer as the target (required for the simple algorithm).
+- Same family and training data for high agreement (for example a 1B model drafting for a 70B model of the same family).
+- Much cheaper: roughly 10-50x fewer parameters.
+- Distilling the draft from the target raises acceptance further.
+
+## Self-speculative methods: no separate draft model
+
+Maintaining a separate draft model is awkward. Alternatives attach cheap prediction heads to the target itself.
+
+**Medusa** adds several extra decoding heads on top of the target's last hidden state; head $k$ predicts the token $k+1$ positions ahead. The top candidates from each head form a **tree** of possible continuations, all verified in one target pass using a tree attention mask. Heads are trained cheaply with the backbone frozen (Medusa-1) or jointly (Medusa-2).
+
+**EAGLE** (and EAGLE-2, EAGLE-3) trains a lightweight autoregressive draft head that operates on the target's **feature** (hidden state) level rather than tokens, plus the sampled token, which makes prediction much easier. Dynamic draft trees adapt to confidence. EAGLE-family methods report some of the highest acceptance rates and speedups and are supported in vLLM, SGLang and TensorRT-LLM.
+
+### Tree attention verification
+
+Instead of a single draft sequence, verify a tree of candidates (for example top-2 at each of 4 depths). Flatten the tree into one sequence with an attention mask in which each node attends only to its ancestors. One forward pass scores all branches; accept the longest path consistent with the target. Trees raise the expected accepted length at the cost of more tokens per verification pass.
+
+## Draft-free methods
+
+- **Prompt lookup / n-gram decoding**: when outputs copy from the input (summarization, code editing, RAG answers quoting documents), match the last few generated tokens against the prompt and propose the tokens that followed there. Zero training, very effective for editing tasks.
+- **Lookahead decoding**: uses Jacobi iteration to generate n-gram candidates in parallel from the model itself, then verifies them.
+- **Suffix and retrieval-based drafting**: propose continuations from a datastore of previous outputs (REST-style), useful for repetitive workloads like agents.
+
+## Multi-token prediction
+
+Some models are trained with **multi-token prediction (MTP)** objectives: extra heads or modules predict several future tokens during pretraining. Besides possibly improving representations, these heads serve directly as speculative drafters at inference. DeepSeek-V3 used an MTP module and reported high acceptance for the second token.
+
+## When speculation helps and hurts
+
+| Helps | Hurts or helps less |
+|---|---|
+| Small batch, latency-critical serving | Large batches already compute-bound |
+| Predictable outputs (code, JSON, extraction, editing) | High-temperature creative sampling |
+| Large target models with slow decode | Draft too expensive or poorly aligned |
+| Memory-bandwidth-bound hardware | Tight memory where draft weights and extra KV crowd out batch size |
+
+At high batch sizes, GPUs become compute-bound and the "free" verification compute disappears; speculation may reduce throughput. Production engines often enable speculation adaptively based on load. Always benchmark latency and throughput with your actual traffic.
+
+## Other ways to generate faster
+
+- **Quantization** and smaller models (memory-bound decode benefits directly).
+- **KV cache compression**, GQA/MLA.
+- **Parallel decoding architectures**: non-autoregressive translation models, diffusion language models that refine many tokens at once.
+- **Early exit / layer skipping** for easy tokens (also usable as a self-draft: LayerSkip).
+- **Better kernels**: FlashDecoding splits attention over long KV caches across thread blocks for faster decode at long context.
+
+```bash
+# vLLM speculative decoding example (flag names vary by version; check docs)
+vllm serve meta-llama/Llama-3.1-70B-Instruct --tensor-parallel-size 4 \
+  --speculative-config '{"method": "eagle", "model": "path/to/eagle-head", "num_speculative_tokens": 4}'
+```
+
+<KeyPoints>
+- Decoding is memory-bound, so verifying several tokens in one target forward pass costs about the same as generating one.
+- Speculative decoding drafts gamma tokens cheaply, verifies them in one target pass, and yields 1 to gamma+1 tokens per pass.
+- The accept-with-min(1, p/q) rule plus residual resampling makes outputs exactly match the target distribution.
+- Expected tokens per pass is (1 - α^(γ+1))/(1 - α); real speedups are typically 2-3x at low batch sizes.
+- Medusa heads and EAGLE feature-level drafters avoid a separate draft model and use tree attention to verify many candidates.
+- Prompt lookup and n-gram drafting work well when outputs copy from the input; multi-token prediction heads double as drafters.
+- Speculation helps most at small batch and predictable text, and can hurt throughput when GPUs are already compute-bound.
+</KeyPoints>
+
+<Interview>
+<QA q="Why does speculative decoding not change the model's output distribution?" level="hard">
+Each draft token is accepted with probability min(1, p(x)/q(x)), and on rejection a token is sampled from the normalized positive part of p minus q. This rejection sampling scheme guarantees that each emitted token is distributed exactly according to the target distribution p.
+</QA>
+<QA q="Why is verifying multiple tokens nearly as cheap as generating one?" level="medium">
+At small batch sizes decoding is memory-bandwidth bound: the cost is dominated by reading weights and KV cache. Processing a few more tokens in the same pass reuses those reads and uses idle compute, so latency barely increases.
+</QA>
+<QA q="What determines the speedup of speculative decoding?" level="medium">
+The acceptance rate between draft and target, the number of speculated tokens, and the draft's cost relative to the target. High agreement and a cheap draft give large speedups; low acceptance or an expensive draft can make it slower.
+</QA>
+<QA q="How does Medusa differ from classic speculative decoding?" level="medium">
+Medusa adds extra prediction heads to the target model that predict tokens several positions ahead from the final hidden state, eliminating a separate draft model. Candidates from the heads form a tree verified in one pass with tree attention.
+</QA>
+<QA q="When would speculative decoding reduce throughput?" level="hard">
+At high batch sizes the GPU is compute-bound, so verifying rejected draft tokens wastes real compute, and draft model weights and KV caches consume memory that could hold more sequences. Engines often disable speculation under heavy load.
+</QA>
+</Interview>

@@ -1,0 +1,184 @@
+---
+title: "Cardinality Estimation and Statistics"
+description: "How optimizers estimate row counts: table statistics, selectivity of predicates, equi-width and equi-depth histograms, most common values, distinct counts, PostgreSQL pg_stats and ANALYZE sampling, the independence and uniformity assumptions, join cardinality formulas, why errors compound exponentially across joins, extended statistics for correlated columns, sampling and sketches, and learned estimators."
+difficulty: advanced
+tags: [database internals, cardinality estimation, statistics, histograms, query optimizer]
+---
+
+Every cost the optimizer computes depends on how many rows flow through each operator. Estimate 10 rows where there are 10 million, and the optimizer picks a nested loop that runs for hours. Cardinality estimation is the weakest link in query optimization, and understanding it is the key to diagnosing slow queries.
+
+## Selectivity
+
+The **selectivity** of a predicate is the fraction of rows that satisfy it. Estimated output rows = input rows × selectivity.
+
+Classic System R defaults when nothing is known:
+
+| Predicate | Default selectivity |
+|---|---|
+| `col = const` | 1 / distinct(col), or 1/10 if unknown |
+| `col > const` | (max - const) / (max - min), or 1/3 |
+| `col BETWEEN a AND b` | (b - a) / (max - min), or 1/4 |
+| `p1 AND p2` | sel(p1) × sel(p2) (independence) |
+| `p1 OR p2` | sel(p1) + sel(p2) - sel(p1) × sel(p2) |
+| `NOT p` | 1 - sel(p) |
+
+PostgreSQL's fallback for an unknown equality is 0.005, and for a range 0.333 (`DEFAULT_EQ_SEL`, `DEFAULT_INEQ_SEL`). Seeing these magic numbers in estimates is a sign the planner has no useful statistics, e.g. for expressions or function results.
+
+## Statistics the database keeps
+
+For each column, collected by `ANALYZE` (PostgreSQL), `ANALYZE TABLE` (MySQL), `DBMS_STATS` (Oracle), `UPDATE STATISTICS` (SQL Server):
+
+- Row count and page count of the table.
+- Null fraction.
+- Number of distinct values (n_distinct).
+- **Most common values (MCVs)** with their frequencies.
+- **Histogram** of the remaining values.
+- **Correlation** between physical order and value order (affects index scan cost).
+- Average width.
+
+```sql
+SELECT attname, null_frac, n_distinct, most_common_vals, most_common_freqs,
+       histogram_bounds, correlation
+FROM pg_stats WHERE tablename = 'orders' AND attname = 'status';
+```
+
+PostgreSQL samples 300 × `default_statistics_target` rows (default target 100, so 30,000 rows), keeps up to 100 MCVs and 100 histogram buckets. Raise the target for skewed columns:
+
+```sql
+ALTER TABLE orders ALTER COLUMN customer_id SET STATISTICS 1000;
+ANALYZE orders;
+```
+
+## Histograms
+
+### Equi-width
+
+Split the value range into equal-width buckets and count rows per bucket. Simple, but skewed data puts most rows in a few buckets and the estimate within each bucket assumes uniformity.
+
+### Equi-depth (equi-height)
+
+Choose bucket boundaries so each bucket holds the same number of rows. Dense regions get narrow buckets, so error is bounded per bucket. PostgreSQL stores equi-depth `histogram_bounds` (excluding MCVs).
+
+Estimating `col < v` with equi-depth bounds: count full buckets below v, then interpolate linearly within the bucket containing v.
+
+```python
+import bisect
+def selectivity_lt(v, bounds):
+    """bounds: equi-depth histogram boundaries (len = buckets + 1)."""
+    nb = len(bounds) - 1
+    if v <= bounds[0]: return 0.0
+    if v >= bounds[-1]: return 1.0
+    i = bisect.bisect_right(bounds, v) - 1            # bucket containing v
+    frac = (v - bounds[i]) / (bounds[i + 1] - bounds[i])
+    return (i + frac) / nb
+
+bounds = [0, 5, 9, 12, 20, 45, 100, 1000]             # 7 buckets, skewed data
+print(selectivity_lt(15, bounds))                      # ~0.48
+```
+
+Combined with MCVs: `sel = sum(MCV freqs matching) + (1 - sum(all MCV freqs) - null_frac) × histogram selectivity`.
+
+Other histogram types: **end-biased / compressed** (store top values exactly, rest equi-depth; essentially MCV plus histogram), **V-optimal** (minimize variance within buckets), **max-diff**. SQL Server stores up to 200 steps with range rows and equal rows per step. Oracle has frequency, top-frequency, height-balanced and hybrid histograms.
+
+## Distinct counts
+
+Estimating the number of distinct values from a sample is statistically hard (a sample cannot tell whether unseen values exist). PostgreSQL uses the Haas-Stokes estimator; values can be badly off for large skewed tables. Override when you know better:
+
+```sql
+ALTER TABLE orders ALTER COLUMN customer_id SET (n_distinct = 2500000);
+ANALYZE orders;
+```
+
+Some systems use HyperLogLog sketches built over all data for accurate NDV (e.g. Oracle's approximate NDV, many warehouses).
+
+## Join cardinality
+
+For an equi-join `R.a = S.b`, the textbook estimate:
+
+```
+|R ⋈ S| = |R| × |S| / max(distinct(R.a), distinct(S.b))
+```
+
+This assumes **containment** (every value in the smaller-domain side appears in the other) and uniformity. With MCV lists on both sides, PostgreSQL matches MCVs pairwise for a better estimate, then applies the formula to the rest. For a foreign key join to a primary key, the estimate is simply |R| (each row matches exactly one), which PostgreSQL detects using foreign key constraints (since v9.6).
+
+## Why errors compound
+
+Three assumptions underlie most estimators:
+
+1. **Uniformity** within buckets.
+2. **Independence** between predicates and columns.
+3. **Containment** for joins.
+
+Real data violates all three. Errors **multiply** through a plan: if each of 5 joins is misestimated by 3x, the top estimate can be off by 3^5 = 243x. Leis et al. (VLDB 2015) used the Join Order Benchmark (real IMDb data) and found all tested systems routinely underestimated multi-join results by orders of magnitude, almost always **underestimating**, because independence assumptions compound selectivities that are actually correlated.
+
+Underestimates are dangerous: the optimizer picks nested loops expecting a few rows and gets millions.
+
+## Correlated columns and extended statistics
+
+`WHERE city = 'Paris' AND country = 'France'`: independence gives sel(city) × sel(country), say 0.001 × 0.05 = 0.00005, but every Paris row is in France, so the true selectivity is 0.001. A 20x underestimate.
+
+PostgreSQL 10+ supports **extended statistics**:
+
+```sql
+CREATE STATISTICS addr_stats (dependencies, ndistinct, mcv) ON city, country FROM addresses;
+ANALYZE addresses;
+SELECT * FROM pg_stats_ext WHERE statistics_name = 'addr_stats';
+```
+
+- `dependencies`: functional dependency degree (city determines country).
+- `ndistinct`: distinct count of the column combination (improves GROUP BY city, country estimates).
+- `mcv`: multi-column most common value combinations.
+- PostgreSQL 14 added statistics on **expressions** (`CREATE STATISTICS ... ON (lower(email)) FROM users`).
+
+Oracle has column groups and dynamic sampling; SQL Server creates multi-column statistics on composite indexes and supports filtered statistics.
+
+## Other estimation challenges
+
+- **Functions and expressions:** `WHERE date_trunc('day', ts) = ...` has no statistics unless you create an expression index or expression statistics.
+- **LIKE patterns:** prefix patterns use histograms; `%x%` falls back to heuristics.
+- **Parameters in prepared statements:** generic plans cannot use the actual value.
+- **Stale statistics:** after bulk loads, estimates are based on old data. Autovacuum's auto-analyze triggers after `autovacuum_analyze_scale_factor` (10%) of rows change; for huge tables, lower it per table. A classic failure: a new day's partition or rows beyond the histogram's max value get estimated as almost zero rows.
+- **Temporary tables:** never auto-analyzed in PostgreSQL; run `ANALYZE` manually.
+
+## Sampling at optimization time
+
+Some engines sample data during planning:
+
+- Oracle **dynamic sampling** / dynamic statistics for complex predicates.
+- SQL Server and others sample for missing statistics.
+- Research: index-based join sampling gives far better multi-join estimates at modest cost (Leis et al., CIDR 2017).
+
+## Learned cardinality estimation
+
+Machine learning models (MSCN, Naru, NeuroCard, DeepDB) learn joint distributions or map query features to cardinalities, beating histograms on benchmarks. Barriers to production: training cost, model updates as data changes, and unpredictable worst cases. Some commercial systems use lighter-weight feedback loops: record actual cardinalities and correct future estimates.
+
+## Diagnosing misestimates
+
+<Steps>
+1. Run `EXPLAIN (ANALYZE, BUFFERS)` and compare `rows=` estimates with `actual rows` at every node, starting from the leaves.
+2. Find the lowest node where the ratio exceeds about 10x: that is the root cause; errors above it are consequences.
+3. If it is a scan with multiple predicates on correlated columns, create extended statistics.
+4. If it is a single skewed column, raise its statistics target and re-ANALYZE.
+5. If it involves expressions or functions, add an expression index or expression statistics.
+6. If statistics are stale, ANALYZE and tune auto-analyze thresholds for that table.
+7. If the query is generic-plan prepared, test with `plan_cache_mode = force_custom_plan`.
+</Steps>
+
+<KeyPoints>
+- Estimated rows equal input rows times predicate selectivity; defaults like 0.005 signal missing statistics.
+- Databases keep null fraction, distinct counts, most common values, equi-depth histograms and correlation per column.
+- Equi-depth histograms bound per-bucket error better than equi-width for skewed data.
+- Join estimates assume containment and uniformity: rows of R times rows of S over the larger distinct count.
+- Independence, uniformity and containment assumptions fail on real data, and errors multiply across joins, usually as underestimates.
+- Extended statistics (dependencies, ndistinct, multi-column MCV, expressions) fix correlated predicates.
+- Diagnose by finding the lowest plan node where estimated and actual rows diverge.
+</KeyPoints>
+
+<Interview>
+<QA q="How does an optimizer estimate the selectivity of WHERE a = 5 AND b = 7?" level="medium">It estimates each predicate separately using MCVs, histograms or 1 over the distinct count, then multiplies them assuming independence. If a and b are correlated this underestimates, which multi-column statistics can fix.</QA>
+<QA q="Why are equi-depth histograms preferred to equi-width?" level="medium">Equi-depth buckets each contain the same number of rows, so dense regions get narrow buckets and the error from assuming uniformity within a bucket is bounded. Equi-width buckets can lump most rows of skewed data into one bucket, causing large errors.</QA>
+<QA q="Why do cardinality errors grow with the number of joins?" level="medium">Each join's estimate multiplies the estimates of its inputs with its own selectivity estimate, so relative errors multiply. Several moderate errors produce a final error of orders of magnitude, usually underestimates due to independence assumptions.</QA>
+<QA q="What are PostgreSQL extended statistics?" level="medium">Statistics objects over multiple columns or expressions created with CREATE STATISTICS: functional dependencies, combined distinct counts, and multi-column most common values, which let the planner estimate correlated predicates and multi-column groupings accurately.</QA>
+<QA q="A query on today's data is slow and EXPLAIN shows an estimate of 1 row but 2 million actual. What is likely wrong?" level="hard">Statistics are stale: the histogram's maximum predates today's rows, so the planner estimates almost nothing beyond it. Run ANALYZE, lower the auto-analyze scale factor for that table, or analyze after each load.</QA>
+<QA q="How is equi-join cardinality estimated?" level="medium">Commonly as the product of the input row counts divided by the larger of the two join columns' distinct counts, assuming every value on the side with fewer distinct values appears on the other side. MCV matching and foreign key knowledge refine it.</QA>
+</Interview>

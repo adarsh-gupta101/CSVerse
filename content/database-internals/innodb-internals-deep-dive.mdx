@@ -1,0 +1,184 @@
+---
+title: "InnoDB Internals Deep Dive"
+description: "How MySQL's InnoDB engine works end to end: tablespaces, segments, extents and 16 KiB pages, the clustered index and secondary indexes, record format and page directory, the buffer pool with young/old LRU and flush lists, the change buffer and adaptive hash index, redo log and mini-transactions, undo tablespaces and purge, the doublewrite buffer, row locks, gap and next-key locks, the binlog and internal two-phase commit, and key tuning parameters."
+difficulty: advanced
+tags: [database internals, innodb, mysql, storage engine, clustered index]
+---
+
+InnoDB has been MySQL's default storage engine since 5.5 and powers a huge share of the world's OLTP workloads, including large deployments at Meta (before MyRocks), Uber, GitHub, Shopify and Booking. The [Data Systems Internals track](/infra-internals/mysql-innodb-internals) introduces InnoDB; this lesson ties the components together in depth, building on the B+tree, WAL, MVCC and locking lessons.
+
+## Physical structure
+
+### Tablespaces
+
+- **System tablespace** (`ibdata1`): historically everything; now mainly the change buffer and legacy data.
+- **File-per-table tablespaces** (`innodb_file_per_table=ON`, default): each table and its indexes in `table.ibd`.
+- **Undo tablespaces** (`undo_001`, `undo_002`): undo logs, truncatable.
+- **Temporary tablespaces**, **general tablespaces**, and the redo log files in `#innodb_redo/`.
+
+### Pages, extents, segments
+
+- **Page:** 16 KiB by default (`innodb_page_size`, 4-64 KiB, fixed at initialization).
+- **Extent:** 64 contiguous pages (1 MiB) to keep related pages physically close.
+- **Segment:** a set of extents (plus fragment pages) belonging to one index's leaf level or non-leaf level. Each index has two segments, so leaf pages cluster together for scans.
+
+Every page has a 38-byte FIL header (checksum, page number, prev/next page pointers, LSN of last modification, page type) and an 8-byte trailer (checksum and low LSN bits, used to detect torn pages).
+
+## The clustered index
+
+Every InnoDB table **is** a B+tree keyed on the primary key. If you define no PK, InnoDB uses the first UNIQUE NOT NULL index, or else creates a hidden 6-byte `DB_ROW_ID`.
+
+Leaf records contain: PK columns, `DB_TRX_ID` (6 bytes), `DB_ROLL_PTR` (7 bytes), then all other columns (long ones possibly off-page).
+
+### Index page structure
+
+```
+[FIL header][INDEX header: n_recs, heap top, level, index id, ...]
+[infimum record][supremum record]
+[user records: singly linked list in key order, stored in heap order]
+[free space]
+[page directory: slots pointing to every 4-8th record, for binary search]
+[FIL trailer]
+```
+
+A lookup binary-searches the page directory slots, then walks at most a few records along the linked list. Records are inserted wherever free space exists in the page heap and linked into key order, so inserts do not shift data.
+
+### Secondary indexes
+
+Leaves store `(secondary key columns, primary key columns)`. A lookup through a secondary index then descends the clustered index by PK (a "bookmark lookup"). Covering indexes avoid it. Keep PKs short: they are copied into every secondary index.
+
+```sql
+-- Inspect index sizes and structure
+SELECT index_name, stat_value * @@innodb_page_size / 1024 / 1024 AS size_mb
+FROM mysql.innodb_index_stats WHERE table_name = 'orders' AND stat_name = 'size';
+```
+
+## Buffer pool
+
+Covered in the buffer pool lessons; InnoDB specifics:
+
+- Multiple instances, each with a free list, an **LRU list** (young/old sublists with midpoint insertion) and a **flush list** (dirty pages ordered by oldest modification LSN, used for checkpointing).
+- **Page cleaner threads** flush from the flush list (advancing the checkpoint) and from the LRU tail (keeping free pages available).
+- Online resizing in chunks (`innodb_buffer_pool_chunk_size`).
+- Dump/load of page IDs for warm restarts.
+
+## Change buffer
+
+Secondary index leaf pages are scattered; updating them on every insert causes random I/O. If the target secondary index page is **not** in the buffer pool and the index is non-unique, InnoDB records the change (insert, delete-mark, purge) in the **change buffer**, itself a B+tree in the system tablespace. When the page is later read, buffered changes are merged. Unique indexes cannot use it because uniqueness must be checked against the real page.
+
+```ini
+innodb_change_buffering = all     # none, inserts, deletes, changes, purges, all
+innodb_change_buffer_max_size = 25
+```
+
+It helps write-heavy workloads on large tables with I/O-bound secondary indexes; on SSDs with a large buffer pool, its benefit is smaller, and MySQL 8.4 changed the default to `none`; check your version.
+
+## Adaptive hash index (AHI)
+
+InnoDB monitors index searches; for frequently accessed pages with repeated search patterns, it builds an in-memory **hash index** on key prefixes pointing directly to records, skipping the B+tree descent. Helpful for read-heavy point lookups that fit in memory; under write-heavy or highly concurrent workloads, AHI latch contention can hurt (it is partitioned via `innodb_adaptive_hash_index_parts`). Many operators disable it, and newer MySQL versions default it off; check `SHOW ENGINE INNODB STATUS` for hash searches/s vs non-hash searches/s.
+
+## Redo log and mini-transactions
+
+- Physiological redo records grouped into **mini-transactions (mtr)** that atomically apply to one or more pages (a page split, an undo page write plus index change).
+- MySQL 8.0's lock-free log buffer: threads reserve LSN ranges atomically, write concurrently, dedicated log writer and flusher threads persist.
+- `innodb_flush_log_at_trx_commit` controls commit durability (1, 2, 0).
+- `innodb_redo_log_capacity` sizes the circular log; checkpoint age must stay below it.
+
+## Undo logs and purge
+
+Each modification writes undo records to undo log pages (redo-logged like any page) in **rollback segments** (128 per undo tablespace, each with many undo slots):
+
+- **Insert undo:** needed only for rollback, discarded at commit.
+- **Update undo:** needed for rollback and MVCC reads by older read views.
+
+**Purge threads** (`innodb_purge_threads`) remove update undo no longer needed by any read view and physically delete delete-marked records from clustered and secondary indexes. The **history list length** measures the backlog; a long-running transaction stalls purge.
+
+```sql
+SELECT trx_id, trx_started, trx_rows_modified, trx_query
+FROM information_schema.innodb_trx ORDER BY trx_started LIMIT 5;
+```
+
+## Doublewrite buffer
+
+Since 16 KiB pages are larger than atomic device writes, InnoDB first writes batches of dirty pages to the **doublewrite buffer** files (`#ib_16384_0.dblwr` since 8.0.20), fsyncs, then writes pages to their real locations. On recovery, a page with a bad checksum is restored from the doublewrite copy before redo is applied. Costs some write bandwidth; can be disabled on filesystems or devices with atomic 16 KiB writes (ZFS, some NVMe with atomic write support, `innodb_doublewrite=DETECT_ONLY`).
+
+## Locking
+
+InnoDB combines MVCC for consistent non-locking reads with 2PL for writes and locking reads.
+
+| Lock | Purpose |
+|---|---|
+| Record lock (`X,REC_NOT_GAP`) | Locks an index record |
+| Gap lock (`X,GAP`) | Locks the gap before a record; blocks inserts only |
+| Next-key lock (`X`) | Record plus preceding gap (default for REPEATABLE READ scans) |
+| Insert intention lock | A special gap lock signaling intent to insert; inserters into the same gap at different positions do not block each other |
+| Table intention locks (IS, IX) | Hierarchical locking |
+| AUTO-INC lock | Controls auto-increment allocation (`innodb_autoinc_lock_mode=2` interleaved, default in 8.0) |
+
+Row locks are stored as bitmaps per page in the lock system's hash table: one lock struct per (transaction, page, mode) with a bit per record heap number, so locking many rows on one page is cheap, and there is no lock escalation.
+
+Under READ COMMITTED, gap locking is mostly disabled (except for foreign key and duplicate checks), reducing deadlocks; many large deployments run InnoDB at READ COMMITTED with row-based binlog.
+
+```sql
+SELECT object_name, index_name, lock_type, lock_mode, lock_status, lock_data
+FROM performance_schema.data_locks;
+SELECT * FROM sys.innodb_lock_waits\G
+```
+
+## Binlog and internal two-phase commit
+
+MySQL's **binary log** is a server-level logical log (row-based events by default) used for replication and point-in-time recovery, separate from InnoDB's redo. To keep them consistent, MySQL performs an internal **two-phase commit** with the binlog as coordinator:
+
+<Steps>
+1. **Prepare:** InnoDB writes a prepare record to redo (and flushes it, per settings).
+2. **Binlog write and fsync** (`sync_binlog=1`), with group commit for the binlog.
+3. **Commit:** InnoDB marks the transaction committed in redo.
+</Steps>
+
+On crash recovery, prepared InnoDB transactions are committed if their XID is in the binlog, rolled back otherwise. Full durability requires `innodb_flush_log_at_trx_commit=1` and `sync_binlog=1` ("double 1").
+
+## Crash recovery sequence
+
+<Steps>
+1. Read the checkpoint LSN from the redo log header.
+2. Scan redo from the checkpoint, parsing records into a hash table by page.
+3. Apply redo to pages in parallel (pages read from disk, doublewrite used for torn pages).
+4. Open for connections once redo completes.
+5. Roll back incomplete transactions using undo, in background threads.
+6. Resolve prepared transactions against the binlog.
+</Steps>
+
+## Key tuning parameters
+
+| Parameter | Guidance |
+|---|---|
+| `innodb_buffer_pool_size` | 50-75% of RAM on a dedicated server |
+| `innodb_redo_log_capacity` | Enough for about an hour of peak redo |
+| `innodb_flush_log_at_trx_commit` / `sync_binlog` | 1/1 for durability |
+| `innodb_flush_method` | `O_DIRECT` on Linux to avoid double caching |
+| `innodb_io_capacity` / `_max` | Match storage IOPS (thousands for SSD) |
+| `innodb_file_per_table` | ON |
+| `innodb_adaptive_hash_index` | Test on and off for your workload |
+| `transaction_isolation` | Consider READ-COMMITTED to reduce gap-lock deadlocks |
+
+Also: use an auto-increment or time-ordered PK, keep transactions short, and monitor history list length, checkpoint age, buffer pool hit rate and deadlocks.
+
+<KeyPoints>
+- InnoDB stores tables as clustered B+trees on the primary key, with 16 KiB pages grouped in extents and segments.
+- Index pages keep records in a key-ordered linked list with a page directory of slots for binary search.
+- Secondary indexes store the primary key; lookups do a second descent unless covering.
+- The change buffer defers secondary index changes for uncached pages; the adaptive hash index shortcuts hot lookups.
+- Redo uses mini-transactions in a circular log; undo lives in undo tablespaces and is cleaned by purge.
+- The doublewrite buffer protects against torn pages.
+- Locking uses record, gap, next-key and insert intention locks stored as per-page bitmaps without escalation.
+- MySQL coordinates redo and binlog with an internal two-phase commit; durability needs both flush settings at 1.
+</KeyPoints>
+
+<Interview>
+<QA q="What happens if you create an InnoDB table without a primary key?" level="easy">InnoDB uses the first UNIQUE index whose columns are all NOT NULL as the clustered index; if none exists, it generates a hidden 6-byte row ID. The hidden ID is not usable for application lookups and is allocated from a global counter shared by such tables.</QA>
+<QA q="What is the InnoDB change buffer?" level="medium">A persistent structure that caches modifications to non-unique secondary index pages that are not in the buffer pool, merging them when the pages are later read. It turns random secondary index I/O into fewer, batched operations.</QA>
+<QA q="Why does InnoDB need a doublewrite buffer?" level="medium">A 16 KiB page write is not atomic on most devices, so power loss can leave a torn page that redo cannot fix since redo assumes a consistent page. Writing pages first to the doublewrite area and fsyncing ensures a good copy exists to restore from.</QA>
+<QA q="How does MySQL keep the binlog and InnoDB redo log consistent?" level="hard">With an internal two-phase commit: InnoDB prepares the transaction in redo, the binlog event is written and synced, then InnoDB commits. On recovery, prepared transactions are committed if their XID appears in the binlog and rolled back otherwise.</QA>
+<QA q="Why do many teams run InnoDB at READ COMMITTED?" level="medium">REPEATABLE READ takes next-key and gap locks on scanned ranges, which increases lock waits and deadlocks. READ COMMITTED mostly disables gap locking, reducing contention, and with row-based binlog replication remains safe.</QA>
+<QA q="What does a growing history list length indicate?" level="medium">Purge cannot remove old undo records because some read view still needs them, typically due to a long-running or idle open transaction. Undo grows and reads must traverse longer version chains, degrading performance.</QA>
+</Interview>

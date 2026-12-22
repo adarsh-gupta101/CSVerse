@@ -1,0 +1,205 @@
+---
+title: "GPU Memory and Training Performance"
+description: "Where GPU memory goes during training (weights, gradients, optimizer states, activations, temporary buffers, fragmentation), estimating activation memory for transformers, techniques to fit bigger models (checkpointing, accumulation, 8-bit optimizers, offloading), measuring throughput and MFU, profiling with torch.profiler and Nsight, compute-bound versus memory-bound ops, kernel fusion, torch.compile, CUDA graphs, and a performance checklist."
+difficulty: advanced
+tags: [gpu, memory, performance, profiling, mfu, torch.compile]
+---
+
+Two questions dominate practical deep learning engineering: "Why am I out of memory?" and "Why is this so slow?". Both have systematic answers. This lesson builds the accounting you need for memory, then the measurement and optimization workflow for speed. For hardware background, see [GPU architecture](/cpu-gpu/gpu-architecture-in-depth) and the [roofline model](/cpu-gpu/roofline-model-and-arithmetic-intensity).
+
+## Where memory goes
+
+During training, GPU memory holds:
+
+| Component | Size (mixed precision, AdamW) |
+|---|---|
+| Parameters (BF16 compute copy) | 2 bytes × N |
+| FP32 master weights | 4 × N |
+| Gradients | 2-4 × N |
+| Optimizer states (m, v in FP32) | 8 × N |
+| Activations saved for backward | Depends on batch, sequence length, architecture |
+| Temporary buffers, workspace, fragmentation | Variable, often 10-20% |
+| CUDA context | Several hundred MB |
+
+So **static memory is roughly 16 bytes per parameter**: a 1B model needs about 16 GB before activations. Inference in BF16 needs only about 2 bytes per parameter plus KV cache.
+
+## Activation memory in transformers
+
+For one transformer layer with sequence length $s$, batch $b$, hidden size $h$, and $a$ attention heads, Korthikanti et al. estimate activation memory (BF16, no recomputation) as roughly:
+
+$$
+s\,b\,h\left(34 + \frac{5\,a\,s}{h}\right) \text{ bytes}
+$$
+
+The $5as/h$ term is the attention score matrix; FlashAttention removes it, leaving about $34\,sbh$ bytes per layer. Example: $s = 4096$, $b = 8$, $h = 4096$, 32 layers: $34 \times 4096 \times 8 \times 4096 \times 32 \approx 146$ GB. Activations, not weights, are often the binding constraint, and they scale linearly with batch size and sequence length.
+
+## Measuring memory
+
+```python
+import torch
+torch.cuda.reset_peak_memory_stats()
+loss = model(x).loss; loss.backward(); opt.step()
+print(f"peak allocated {torch.cuda.max_memory_allocated() / 2**30:.2f} GiB")
+print(f"reserved       {torch.cuda.memory_reserved() / 2**30:.2f} GiB")
+print(torch.cuda.memory_summary(abbreviated=True))
+
+# Full timeline of allocations for analysis at pytorch.org/memory_viz
+torch.cuda.memory._record_memory_history(max_entries=100_000)
+train_step()
+torch.cuda.memory._dump_snapshot("mem.pickle")
+```
+
+*Allocated* is memory held by tensors; *reserved* includes the caching allocator's pool. `nvidia-smi` shows reserved plus context, so it overstates tensor usage. Fragmentation can cause OOM even when total free memory looks sufficient; `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` reduces it.
+
+## Fitting bigger models and batches
+
+| Technique | Saves | Cost |
+|---|---|---|
+| Mixed precision (BF16) | ~Half of activation memory | Minimal |
+| Gradient accumulation | Activations (smaller micro-batches) | More steps per update |
+| Activation (gradient) checkpointing | Most activation memory | ~30% more compute |
+| Selective checkpointing | Recompute only cheap ops (attention, activations) | Small compute cost |
+| FlashAttention | O(s²) attention memory | None (faster) |
+| 8-bit optimizers (bitsandbytes) | 6 of the 8 optimizer bytes/param | Slight risk |
+| Adafactor or factored states | Most optimizer memory | Some quality differences |
+| Fused cross-entropy / chunked loss | Huge logit tensor (b·s·V) | None |
+| CPU/NVMe offload (ZeRO-Offload, FSDP offload) | Optimizer state and parameters | PCIe bandwidth, slower |
+| Sharding (FSDP/ZeRO) | Divides states across GPUs | Communication |
+| LoRA/QLoRA | Gradients and optimizer states of frozen weights | Different training regime |
+
+The output logits for a 128k vocabulary at $b s = 32$k tokens are $32\text{k} \times 128\text{k} \times 4$ bytes = 16 GB in FP32. Chunked or fused linear-plus-cross-entropy kernels (for example Liger kernels) avoid materializing them.
+
+## Speed: measuring throughput and MFU
+
+Measure what matters: **samples or tokens per second**, and **model FLOPs utilization (MFU)**, the fraction of the hardware's peak FLOPs your training actually achieves:
+
+$$
+\text{MFU} = \frac{6 N \cdot \text{tokens/sec}}{\text{peak FLOP/s}}
+$$
+
+(add the attention FLOPs $12\,L\,h\,s$ per token for long sequences). Well-optimized large transformer training reaches roughly 35-55% MFU on modern GPUs; below 20% usually means something is wrong.
+
+```python
+import time
+def measure(steps=20, tokens_per_step=8 * 4096):
+    for _ in range(3): train_step()            # warmup (and compilation)
+    torch.cuda.synchronize(); t = time.perf_counter()
+    for _ in range(steps): train_step()
+    torch.cuda.synchronize()
+    tps = steps * tokens_per_step / (time.perf_counter() - t)
+    mfu = 6 * n_params * tps / peak_flops       # peak_flops: from your GPU datasheet (dense BF16)
+    print(f"{tps:,.0f} tok/s  MFU {mfu:.1%}")
+```
+
+GPU work is asynchronous: always `torch.cuda.synchronize()` before reading timers, or use CUDA events.
+
+## Compute-bound versus memory-bound
+
+Arithmetic intensity = FLOPs per byte moved. A large matmul of $n \times n$ matrices does $2n^3$ FLOPs on $\sim 6n^2$ bytes: high intensity, **compute-bound**, runs near peak on tensor cores. Elementwise ops (GELU, add, dropout), normalization and softmax do a few FLOPs per element loaded: **memory-bound**, limited by HBM bandwidth.
+
+In a transformer, matmuls dominate FLOPs, but memory-bound ops can take a surprising share of time if each runs as a separate kernel that reads and writes the full tensor. **Kernel fusion** combines chains of elementwise ops into one kernel that reads once and writes once.
+
+## Profiling
+
+```python
+from torch.profiler import profile, ProfilerActivity, schedule, tensorboard_trace_handler
+
+with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA],
+             schedule=schedule(wait=1, warmup=2, active=3),
+             on_trace_ready=tensorboard_trace_handler("./prof"),
+             record_shapes=True, profile_memory=True, with_stack=True) as prof:
+    for _ in range(6):
+        train_step(); prof.step()
+print(prof.key_averages().table(sort_by="cuda_time_total", row_limit=20))
+```
+
+Open the trace in TensorBoard or Perfetto. Look for:
+
+- **Gaps** in the GPU timeline: the GPU is idle waiting on the CPU (data loading, Python overhead, synchronization).
+- **Many tiny kernels**: launch overhead dominates; fuse or use CUDA graphs.
+- **Unexpected FP32 kernels** where BF16 was expected.
+- **Communication** kernels (NCCL) not overlapped with compute in distributed training.
+
+NVIDIA Nsight Systems gives a system-wide timeline (CPU threads, CUDA API, kernels, NCCL); Nsight Compute analyzes individual kernels against the roofline.
+
+## Optimizations that matter
+
+1. **Feed the GPU**: enough DataLoader workers, pinned memory, `non_blocking` copies, preprocessed data.
+2. **Remove host syncs**: no `.item()`, `.cpu()`, `print(tensor)` or Python control flow on tensor values in the hot loop.
+3. **Mixed precision** (BF16) and TF32.
+4. **Fused kernels**: FlashAttention via `scaled_dot_product_attention`, fused AdamW (`fused=True`), fused RMSNorm, rotary and cross-entropy kernels.
+5. **torch.compile**: captures graphs, fuses elementwise ops with Triton, reduces Python overhead.
+6. **CUDA graphs**: record a sequence of kernel launches once and replay it, eliminating CPU launch overhead for static shapes (`torch.compile(mode="reduce-overhead")` uses them).
+7. **Shapes**: make dimensions multiples of 64 or 128 (hidden sizes, vocabulary, batch × sequence) for tensor core efficiency.
+8. **Memory format**: `channels_last` for CNNs.
+9. **Batch size**: larger batches improve utilization up to memory limits and the critical batch size.
+10. **Avoid unnecessary work**: `torch.inference_mode()` for eval, `zero_grad(set_to_none=True)`.
+
+```python
+model = torch.compile(model)                      # default mode
+model = torch.compile(model, mode="max-autotune") # longer compile, autotuned kernels
+```
+
+## Custom kernels with Triton
+
+When no library kernel exists for a hot fused operation, OpenAI's Triton lets you write GPU kernels in Python-like code that compile to efficient PTX:
+
+```python
+import triton, triton.language as tl
+
+@triton.jit
+def fused_add_relu(x_ptr, y_ptr, out_ptr, n, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n
+    x = tl.load(x_ptr + offs, mask=mask); y = tl.load(y_ptr + offs, mask=mask)
+    tl.store(out_ptr + offs, tl.maximum(x + y, 0), mask=mask)
+
+def add_relu(x, y):
+    out = torch.empty_like(x); n = x.numel()
+    fused_add_relu[(triton.cdiv(n, 1024),)](x, y, out, n, BLOCK=1024)
+    return out
+```
+
+See [CUDA programming fundamentals](/cpu-gpu/cuda-programming-fundamentals) for the underlying model.
+
+## Performance checklist
+
+- [ ] GPU utilization high in `nvidia-smi`, and no gaps in the profiler timeline.
+- [ ] Data loading faster than training (benchmark separately).
+- [ ] BF16 autocast and TF32 enabled; fused optimizer.
+- [ ] FlashAttention in use (SDPA backend check).
+- [ ] torch.compile without frequent recompiles or many graph breaks.
+- [ ] No host syncs in the loop; metrics logged every N steps.
+- [ ] Dimensions aligned to multiples of 64/128.
+- [ ] Largest batch that fits, with checkpointing only where needed.
+- [ ] MFU computed and compared with published numbers for similar setups.
+- [ ] In multi-GPU training: communication overlapped with compute.
+
+<KeyPoints>
+- Training with AdamW in mixed precision needs about 16 bytes per parameter before activations.
+- Transformer activation memory scales with sequence length, batch and hidden size; FlashAttention removes the quadratic score term.
+- Checkpointing, accumulation, 8-bit optimizers, fused losses, offloading and sharding trade compute or communication for memory.
+- Measure tokens per second and MFU, synchronizing before reading timers.
+- Matmuls are compute-bound; elementwise and normalization ops are memory-bound and benefit from kernel fusion.
+- Profile with torch.profiler and Nsight to find idle gaps, tiny kernels, wrong dtypes and unoverlapped communication.
+- torch.compile, CUDA graphs, fused kernels, aligned shapes and removing host syncs are the highest-value speedups.
+</KeyPoints>
+
+<Interview>
+<QA q="How much GPU memory is needed to train a 7B model with AdamW in mixed precision, ignoring activations?" level="medium">
+About 16 bytes per parameter: fp32 master weights, two fp32 Adam moments, plus bf16 weights and gradients. That is roughly 112 GB, so it must be sharded across GPUs or use memory-saving techniques.
+</QA>
+<QA q="What is MFU and how do you compute it?" level="medium">
+Model FLOPs utilization is achieved model FLOPs per second divided by the hardware's peak FLOPs. For transformers, achieved FLOPs is about 6 times parameters times tokens per second, plus attention FLOPs for long sequences.
+</QA>
+<QA q="Your GPU shows 40% utilization. How do you find the bottleneck?" level="medium">
+Profile with torch.profiler or Nsight Systems. Gaps in the GPU timeline indicate CPU-side bottlenecks such as data loading, Python overhead or synchronizations like item(). Many small kernels indicate launch overhead, addressable with torch.compile or CUDA graphs. Also benchmark the data loader in isolation.
+</QA>
+<QA q="Why is kernel fusion effective for elementwise operations?" level="medium">
+Elementwise ops are memory-bound: runtime is dominated by reading and writing tensors from HBM. Fusing a chain into one kernel reads the input once and writes the output once, eliminating intermediate memory traffic and kernel launch overhead.
+</QA>
+<QA q="You get CUDA OOM but nvidia-smi shows free memory before the step. What could cause it?" level="hard">
+Peak usage during the step can exceed what remains, notably activations, logits over a large vocabulary, or temporary buffers. Fragmentation in the caching allocator can also prevent allocating a large contiguous block. Use memory snapshots to find the peak, enable expandable segments, reduce micro-batch or sequence length, add checkpointing, or use a chunked loss.
+</QA>
+</Interview>

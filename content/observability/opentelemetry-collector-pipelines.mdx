@@ -1,0 +1,329 @@
+---
+title: "OpenTelemetry Collector Pipelines"
+description: "The OpenTelemetry Collector in depth: receivers, processors, exporters, connectors and extensions, pipeline configuration per signal, essential processors (memory_limiter, batch, k8sattributes, resourcedetection, attributes, transform with OTTL, filter, tail_sampling), agent versus gateway deployment, load-balancing exporter for tail sampling, persistent queues and retries, distributions (core, contrib, k8s, Alloy, ADOT), building custom distributions with ocb, and monitoring the Collector itself."
+difficulty: intermediate
+tags: [opentelemetry, collector, otlp, pipelines, ottl]
+---
+
+The **OpenTelemetry Collector** is a single Go binary that receives telemetry in many formats, processes it, and exports it to one or more backends. It is the Swiss-army knife of modern observability pipelines: it can replace Jaeger agents, Prometheus scrapers, Fluent Bit for many use cases, and vendor agents, while keeping applications decoupled from backends.
+
+## Building blocks
+
+| Component | Role | Examples |
+|---|---|---|
+| Receivers | Get data in (push or pull) | `otlp`, `prometheus`, `jaeger`, `zipkin`, `filelog`, `hostmetrics`, `kubeletstats`, `k8s_cluster`, `kafka`, `syslog` |
+| Processors | Transform in order | `memory_limiter`, `batch`, `k8sattributes`, `resourcedetection`, `attributes`, `transform`, `filter`, `tail_sampling`, `redaction` |
+| Exporters | Send data out | `otlp`, `otlphttp`, `prometheusremotewrite`, `prometheus`, `loki` (legacy), `elasticsearch`, `kafka`, `debug`, `file`, vendor exporters |
+| Connectors | Exporter of one pipeline and receiver of another | `spanmetrics`, `servicegraph`, `count`, `routing`, `forward` |
+| Extensions | Non-pipeline features | `health_check`, `pprof`, `zpages`, `file_storage`, auth extensions (`oauth2client`, `bearertokenauth`) |
+
+## A complete configuration
+
+```yaml
+receivers:
+  otlp:
+    protocols:
+      grpc: { endpoint: 0.0.0.0:4317 }
+      http: { endpoint: 0.0.0.0:4318 }
+  prometheus:
+    config:
+      scrape_configs:
+        - job_name: node
+          static_configs: [{ targets: ["node-exporter:9100"] }]
+  filelog:
+    include: [/var/log/pods/*/*/*.log]
+    operators:
+      - type: container          # parses CRI/docker format and k8s metadata from path
+      - type: json_parser
+        parse_from: body
+        if: 'body matches "^\\{"'
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_percentage: 80
+    spike_limit_percentage: 20
+  k8sattributes:
+    extract:
+      metadata: [k8s.namespace.name, k8s.pod.name, k8s.deployment.name, k8s.node.name]
+      labels:
+        - tag_name: app.team
+          key: team
+          from: pod
+  resourcedetection:
+    detectors: [env, system, ec2, eks]
+  transform:
+    error_mode: ignore
+    trace_statements:
+      - context: span
+        statements:
+          - set(attributes["http.route"], "unknown") where attributes["http.route"] == nil
+          - delete_key(attributes, "http.request.header.authorization")
+    log_statements:
+      - context: log
+        statements:
+          - replace_pattern(body, "card=\\d{12}(\\d{4})", "card=****$$1")
+  filter/health:
+    error_mode: ignore
+    traces:
+      span:
+        - 'attributes["url.path"] == "/healthz"'
+  batch:
+    send_batch_size: 8192
+    timeout: 5s
+
+connectors:
+  spanmetrics:
+    histogram:
+      exponential: { max_size: 160 }
+    dimensions:
+      - name: http.route
+
+exporters:
+  otlp/tempo:
+    endpoint: tempo-distributor:4317
+    tls: { insecure: true }
+    sending_queue:
+      storage: file_storage
+      queue_size: 5000
+    retry_on_failure:
+      enabled: true
+      max_elapsed_time: 300s
+  prometheusremotewrite:
+    endpoint: http://mimir/api/v1/push
+    resource_to_telemetry_conversion: { enabled: false }
+  otlphttp/loki:
+    endpoint: http://loki:3100/otlp
+  debug:
+    verbosity: basic
+
+extensions:
+  health_check: {}
+  file_storage:
+    directory: /var/lib/otelcol/queue
+
+service:
+  extensions: [health_check, file_storage]
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, k8sattributes, resourcedetection, filter/health, transform, batch]
+      exporters: [otlp/tempo, spanmetrics]
+    metrics:
+      receivers: [otlp, prometheus, spanmetrics]
+      processors: [memory_limiter, k8sattributes, resourcedetection, batch]
+      exporters: [prometheusremotewrite]
+    logs:
+      receivers: [otlp, filelog]
+      processors: [memory_limiter, k8sattributes, transform, batch]
+      exporters: [otlphttp/loki]
+  telemetry:
+    metrics:
+      level: detailed
+```
+
+Rules: a component is only active if referenced in a pipeline; processors run in the listed order; `memory_limiter` should be first and `batch` near the end; components can be reused with `type/name` instances.
+
+## OTTL: the transformation language
+
+The **OpenTelemetry Transformation Language** powers `transform`, `filter` and routing. Statements have a function, arguments and an optional `where` clause, evaluated in a context (`resource`, `scope`, `span`, `spanevent`, `metric`, `datapoint`, `log`).
+
+```yaml
+- set(resource.attributes["deployment.environment.name"], "prod") where resource.attributes["k8s.namespace.name"] == "shop"
+- truncate_all(attributes, 256)
+- keep_keys(attributes, ["http.route", "http.response.status_code"])
+- set(severity_text, "ERROR") where IsMatch(body, "(?i)exception")
+- merge_maps(attributes, ParseJSON(body), "upsert") where IsMatch(body, "^\\{")
+```
+
+## Agent versus gateway
+
+```text
+ node 1: app ─▶ Collector agent (DaemonSet) ─┐
+ node 2: app ─▶ Collector agent (DaemonSet) ─┼─▶ Gateway Collectors (Deployment, HPA) ─▶ backends
+ node 3: app ─▶ Collector agent (DaemonSet) ─┘
+```
+
+- **Agent** (per node or sidecar): receives from local apps, tails logs, scrapes host and kubelet metrics, adds `k8sattributes`. Close to the source and lightweight.
+- **Gateway** (central pool): authentication to vendors, tail sampling, heavy transformation, fan-out to multiple backends, egress control.
+
+### Tail sampling needs trace-aware load balancing
+
+Tail sampling requires all spans of a trace on the same Collector. Use the `loadbalancing` exporter in a first tier, routing by trace ID to a second tier running `tail_sampling`:
+
+```yaml
+exporters:
+  loadbalancing:
+    routing_key: traceID
+    protocol:
+      otlp: { tls: { insecure: true } }
+    resolver:
+      k8s: { service: otel-sampler-headless.observability }
+```
+
+Details in [trace sampling strategies](/observability/trace-sampling-strategies).
+
+## Reliability
+
+- **memory_limiter** refuses data when memory crosses the limit, applying backpressure (receivers return retryable errors) instead of being OOM-killed.
+- **sending_queue** buffers per exporter; with `file_storage` it persists to disk and survives restarts.
+- **retry_on_failure** with exponential backoff for retryable errors.
+- Scale gateways horizontally behind a load balancer (gRPC needs L7 balancing or client-side balancing, because long-lived connections pin to one pod).
+
+## Distributions
+
+| Distribution | Contents |
+|---|---|
+| `otelcol` (core) | Minimal set of stable components |
+| `otelcol-contrib` | Nearly everything (hundreds of components), large binary |
+| `otelcol-k8s` | Curated for Kubernetes |
+| Grafana Alloy | OTel components plus Prometheus/Loki pipelines, own config syntax |
+| AWS ADOT, Splunk, Elastic EDOT, Datadog DDOT, Honeycomb, Dynatrace | Vendor builds with their exporters and defaults |
+
+Build your own with the **OpenTelemetry Collector Builder** (`ocb`) to include only what you need (smaller attack surface and image):
+
+```yaml
+# builder-config.yaml
+dist:
+  name: otelcol-acme
+  output_path: ./dist
+receivers:
+  - gomod: go.opentelemetry.io/collector/receiver/otlpreceiver v0.120.0
+processors:
+  - gomod: go.opentelemetry.io/collector/processor/batchprocessor v0.120.0
+  - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/processor/k8sattributesprocessor v0.120.0
+exporters:
+  - gomod: go.opentelemetry.io/collector/exporter/otlpexporter v0.120.0
+```
+
+(Use matching current versions.)
+
+## Monitoring the Collector
+
+The Collector exposes its own metrics (Prometheus on port 8888 by default, or OTLP via `service.telemetry`):
+
+| Metric | Meaning |
+|---|---|
+| `otelcol_receiver_accepted_spans` / `refused_spans` | Intake and backpressure |
+| `otelcol_exporter_sent_spans` / `send_failed_spans` | Delivery |
+| `otelcol_exporter_queue_size` vs `queue_capacity` | Buffer saturation |
+| `otelcol_processor_dropped_*` | Data dropped |
+| `otelcol_process_memory_rss` | Memory |
+
+Alert on send failures and queue saturation. The `zpages` extension shows live pipeline state, and `otelcol validate --config=config.yaml` checks configuration.
+
+## More receivers worth knowing
+
+| Receiver | Use |
+|---|---|
+| `hostmetrics` | CPU, memory, disk, filesystem, network, load, processes from the host (replaces node_exporter in OTel-only setups) |
+| `kubeletstats` | Pod, container, node and volume metrics from the kubelet Summary API |
+| `k8s_cluster` | Cluster-level state similar to kube-state-metrics (deployments, pods, nodes, HPAs) |
+| `k8sobjects` | Watches or pulls Kubernetes objects such as Events as logs |
+| `journald`, `windowseventlog`, `syslog` | System logs |
+| `sqlquery`, `postgresql`, `mysql`, `redis`, `mongodb` | Database metrics |
+| `kafkametrics`, `kafka` | Kafka broker/consumer metrics, or consume telemetry from Kafka topics |
+| `httpcheck` | Synthetic HTTP checks |
+| `receiver_creator` | Dynamically starts receivers for discovered endpoints (with `k8s_observer` or `docker_observer`) |
+
+### A node agent for Kubernetes
+
+```yaml
+receivers:
+  otlp:
+    protocols: { grpc: { endpoint: "${env:MY_POD_IP}:4317" }, http: { endpoint: "${env:MY_POD_IP}:4318" } }
+  kubeletstats:
+    collection_interval: 30s
+    auth_type: serviceAccount
+    endpoint: "https://${env:K8S_NODE_NAME}:10250"
+    insecure_skip_verify: true
+    metric_groups: [node, pod, container, volume]
+  hostmetrics:
+    root_path: /hostfs
+    collection_interval: 30s
+    scrapers: { cpu: {}, memory: {}, filesystem: {}, network: {}, load: {} }
+  filelog:
+    include: [/var/log/pods/*/*/*.log]
+    exclude: [/var/log/pods/observability_*/*/*.log]   # avoid collecting our own logs
+    start_at: end
+    include_file_path: true
+    storage: file_storage
+    operators:
+      - type: container
+processors:
+  memory_limiter: { check_interval: 1s, limit_percentage: 80, spike_limit_percentage: 25 }
+  k8sattributes:
+    filter: { node_from_env_var: K8S_NODE_NAME }   # only watch pods on this node
+    pod_association:
+      - sources: [{ from: resource_attribute, name: k8s.pod.uid }]
+      - sources: [{ from: connection }]
+  resourcedetection: { detectors: [env, system, eks, ec2], timeout: 5s }
+  batch: {}
+exporters:
+  otlp/gateway:
+    endpoint: otel-gateway.observability:4317
+    tls: { insecure: true }
+    sending_queue: { storage: file_storage }
+extensions:
+  file_storage: { directory: /var/lib/otelcol }
+  health_check: { endpoint: "${env:MY_POD_IP}:13133" }
+service:
+  extensions: [file_storage, health_check]
+  pipelines:
+    traces:  { receivers: [otlp], processors: [memory_limiter, k8sattributes, resourcedetection, batch], exporters: [otlp/gateway] }
+    metrics: { receivers: [otlp, kubeletstats, hostmetrics], processors: [memory_limiter, k8sattributes, resourcedetection, batch], exporters: [otlp/gateway] }
+    logs:    { receivers: [otlp, filelog], processors: [memory_limiter, k8sattributes, resourcedetection, batch], exporters: [otlp/gateway] }
+```
+
+The `node_from_env_var` filter matters at scale: without it, every agent watches every pod in the cluster, multiplying API server load. Apps send to the node-local agent using `status.hostIP` (or a `Service` with `internalTrafficPolicy: Local`).
+
+## Routing and multi-tenancy
+
+The `routing` connector sends data to different pipelines based on OTTL conditions, for example per team or tenant:
+
+```yaml
+connectors:
+  routing:
+    default_pipelines: [traces/default]
+    table:
+      - statement: route() where resource.attributes["k8s.namespace.name"] == "payments"
+        pipelines: [traces/payments]
+service:
+  pipelines:
+    traces/in:       { receivers: [otlp], exporters: [routing] }
+    traces/payments: { receivers: [routing], processors: [batch], exporters: [otlphttp/vendor] }
+    traces/default:  { receivers: [routing], processors: [batch], exporters: [otlp/tempo] }
+```
+
+Combined with the `headers_setter` extension, a gateway can attach `X-Scope-OrgID` per tenant for Mimir, Loki and Tempo.
+
+## Securing the Collector
+
+- Enable TLS on receivers that accept traffic across networks, and authentication extensions (`bearertokenauth`, `basicauth`, `oidc`) for public intake such as browser RUM.
+- Bind receivers to the pod IP rather than `0.0.0.0` where possible (recent Collector versions default to `localhost` for this reason).
+- Keep secrets in environment variables or files (`${env:VAR}`, `${file:/path}`), not in the config map.
+- Restrict the `pprof` and `zpages` extensions to localhost.
+- Run as non-root with a read-only filesystem except storage directories.
+
+## Upgrading
+
+The Collector releases frequently, and many contrib components are beta or alpha with occasional breaking changes. Read the changelog for each component you use, pin versions, test configs with `otelcol validate`, and roll out to agents gradually. The `featuregates` flag (`--feature-gates=...`) controls transitions such as renamed attributes.
+
+<KeyPoints>
+- The Collector receives, processes and exports telemetry through per-signal pipelines of receivers, processors and exporters.
+- Connectors such as spanmetrics and servicegraph link pipelines, turning traces into metrics.
+- Put memory_limiter first and batch near the end; k8sattributes and resourcedetection enrich data.
+- OTTL in transform and filter processors edits, redacts and drops telemetry declaratively.
+- Use agents per node for collection and enrichment and gateways for auth, tail sampling and fan-out.
+- Tail sampling needs a loadbalancing exporter routing by trace ID to sampler instances.
+- Use persistent queues, retries, custom distributions built with ocb, and monitor the Collector's own metrics.
+</KeyPoints>
+
+<Interview>
+<QA q="What is a connector in the Collector?" level="medium">A component that acts as an exporter at the end of one pipeline and a receiver at the start of another, for example spanmetrics consuming traces and emitting metrics.</QA>
+<QA q="Why should memory_limiter be the first processor?" level="medium">It needs to refuse data before other processors allocate memory for it, applying backpressure to senders rather than letting the Collector run out of memory.</QA>
+<QA q="Agent or gateway: where do you run tail sampling?" level="medium">In a gateway tier, behind a loadbalancing exporter that routes all spans of a trace by trace ID to the same sampling Collector.</QA>
+<QA q="How would you strip Authorization headers from spans?" level="easy">Use the transform processor with an OTTL delete_key statement on the attribute, or the attributes or redaction processor.</QA>
+<QA q="Why build a custom Collector distribution?" level="medium">To include only the components you use, reducing binary size, memory and security surface, and to add custom components.</QA>
+<QA q="How does the Collector avoid losing data during a backend outage?" level="hard">Exporters retry with backoff and buffer in a sending queue; with the file_storage extension the queue persists on disk across restarts. Once buffers fill, memory_limiter and refused data push backpressure upstream.</QA>
+</Interview>

@@ -1,0 +1,142 @@
+---
+title: "Aurora: The Log Is the Database"
+description: "How Amazon Aurora redesigned MySQL and PostgreSQL for the cloud: why network I/O is the bottleneck, shipping only redo log records to storage, six-way replication across three AZs with 4/6 write and 3/6 read quorums, 10 GB protection groups, storage nodes that materialize pages from the log, VCL, CPL and consistency points, recovery without redo replay, read replicas from shared storage, fast clones and backtrack, Aurora Serverless, and similar designs in Neon, AlloyDB and Azure Hyperscale."
+difficulty: advanced
+tags: [database internals, aurora, disaggregated storage, cloud databases, neon, quorum]
+---
+
+Aurora (SIGMOD 2017, "Amazon Aurora: Design Considerations for High Throughput Cloud-Native Relational Databases") showed that a traditional single-writer relational database could be dramatically improved by changing just the storage layer. Its slogan, **"the log is the database"**, captures the idea: the compute node sends only redo log records to a distributed storage service, which is responsible for turning them into pages.
+
+## The problem with running MySQL on network storage
+
+A standard MySQL with synchronous replication on network-attached volumes (EBS) performs many writes per transaction:
+
+- Redo log records.
+- Binlog events.
+- Data pages (dirty page flushes).
+- Doublewrite buffer copies of pages.
+- Metadata files.
+
+Each is mirrored by EBS, and replicated again to a standby instance in another AZ. The Aurora paper counted these multiplied, sequential, synchronous network writes and identified **network I/O** (not disk or CPU) as the real bottleneck in the cloud. Many writes are full 16 KiB pages for tiny changes.
+
+## The key idea: ship only redo
+
+In Aurora, the database instance (the writer) writes **only redo log records** across the network. No page writes, no doublewrite buffer, no checkpoints from the instance's perspective. The storage service applies redo records to pages itself, in the background or on demand.
+
+```
+Writer instance                                 Storage service (6 copies, 3 AZs)
+  generate redo (InnoDB mtr / PG WAL)    --->    receive record, persist to hot log, ACK
+  no page writes, no checkpoints                 later: gossip gaps with peers,
+  reads: fetch pages on buffer miss       <---      coalesce log into data pages,
+                                                     back up to S3, GC old versions
+```
+
+The paper reported far fewer network I/Os per transaction than mirrored MySQL despite writing six copies; check AWS's publications for exact figures.
+
+## Storage design: quorums and protection groups
+
+- The volume is divided into **10 GB segments**. Each segment is replicated **6 ways across 3 Availability Zones** (2 per AZ); a set of six is a **protection group (PG)**.
+- **Write quorum 4/6, read quorum 3/6.** Since 4 + 3 > 6, reads and writes overlap, and two write quorums overlap (4 + 4 > 6).
+- Survivability: losing an entire AZ (2 copies) plus one more node still leaves 3 copies, enough to read and to **repair** (rebuild), though not to write; losing an AZ alone (2 copies) still allows writes.
+- Small segments make **repair fast** (a 10 GB segment rebuilds in seconds over a fast network), so the window where a second failure could cause unavailability is tiny. Mean time to repair is what makes the quorum math work.
+
+Storage volumes grow automatically up to a large maximum; check current limits.
+
+## What a storage node does
+
+For each incoming log record, a storage node:
+
+<Steps>
+1. Adds it to an in-memory queue and **persists it to its hot log** on local SSD.
+2. Acknowledges to the writer. (Only this step is on the foreground path.)
+3. Sorts and groups records, identifying gaps.
+4. **Gossips** with peers in the PG to fill in missing records.
+5. **Coalesces** log records into new data page versions.
+6. Periodically backs up log and pages to **S3**.
+7. Garbage-collects old page versions.
+8. Periodically validates CRCs on pages.
+</Steps>
+
+Everything except step 1-2 is asynchronous, so foreground latency is one network round trip to four nodes in parallel.
+
+## Consistency without consensus round trips
+
+Aurora avoids running Paxos or 2PC per write. The writer is the single source of truth for ordering (it assigns LSNs) and tracks durability:
+
+- **SCL (Segment Complete LSN):** per segment, the highest LSN below which the node has all records (no gaps).
+- **PGCL (Protection Group Complete LSN):** highest LSN for which 4 of 6 segments in a PG have acknowledged.
+- **VCL (Volume Complete LSN):** highest LSN for which all records up to it are durable across the volume.
+- **CPL (Consistency Point LSN):** LSNs marking the end of mini-transactions (atomic page change groups); log records are tagged.
+- **VDL (Volume Durable LSN):** the highest CPL at or below VCL. The database is consistent up to VDL.
+
+A transaction commit is acknowledged when its commit record's LSN is at or below the VDL. Commits are processed asynchronously: worker threads do not block on commit; a dedicated thread acknowledges clients as VDL advances.
+
+**Reads** normally do not use quorums: the writer knows which storage nodes are complete up to the needed LSN (it tracks SCLs) and reads a page from one of them, at a read point LSN. Quorum reads are only needed during recovery.
+
+## Crash recovery
+
+In traditional databases, recovery replays redo from the last checkpoint, which can take minutes. In Aurora, storage nodes **continuously apply redo** as part of normal operation, so there is nothing to replay on the compute side. On restart, the writer:
+
+1. Contacts each PG to establish the VDL with read quorums.
+2. Truncates log records above the VDL (incomplete ones).
+3. Opens for traffic; undo of in-flight transactions happens in the background.
+
+Recovery takes seconds regardless of how much write activity preceded the crash.
+
+## Read replicas
+
+Up to 15 Aurora Replicas share the **same storage volume**. The writer streams redo records to replicas, which apply them only to pages **already in their buffer cache** (others will be read fresh from storage when needed). Replica lag is typically in the tens of milliseconds. Failover promotes a replica in seconds, since no data copying is needed. **Global Database** replicates storage-level redo across regions with typically sub-second lag.
+
+## Features enabled by log-structured storage
+
+- **Fast clones:** a clone shares pages copy-on-write with the source volume; creating a test copy of a multi-terabyte database takes minutes and initially costs no extra storage.
+- **Backtrack** (MySQL-compatible): rewind the database to a point in time within a window without restoring a backup, because old log and page versions are retained.
+- **Continuous backup** to S3 with point-in-time restore.
+- **Aurora Serverless v2:** compute scales in fine-grained capacity units in place, since state lives in storage and buffer pool resizing is online.
+- **Aurora I/O-Optimized** pricing versus per-I/O pricing; check current pricing.
+- **Aurora DSQL** (announced 2024): a distinct distributed, PostgreSQL-compatible, active-active service with optimistic concurrency, separate from classic Aurora; check current documentation.
+
+## Limits of the design
+
+- **Single writer** per cluster (multi-master was offered for MySQL and later discontinued). Write throughput is bounded by one instance.
+- Writes still pay a cross-AZ round trip to 4 storage nodes.
+- The storage layer is proprietary; you cannot tune it or inspect its internals.
+
+## The same idea elsewhere
+
+| System | Compute | Log path | Page service | Cold storage |
+|---|---|---|---|---|
+| **Aurora** | MySQL / PostgreSQL fork | Redo to 6 storage nodes (4/6) | Storage nodes apply redo | S3 |
+| **Neon** | Unmodified-ish PostgreSQL | WAL to Safekeepers (Paxos) | Pageservers reconstruct pages at any LSN | S3; branching, scale-to-zero |
+| **AlloyDB** (Google) | PostgreSQL | WAL to regional log storage | Log processing service builds blocks | Colossus; plus columnar engine |
+| **Azure SQL Hyperscale** | SQL Server | Log service | Page servers | Azure Storage |
+| **PolarDB** (Alibaba) | MySQL / PostgreSQL | RDMA to PolarFS | Shared distributed storage | |
+| **Socrates** (Microsoft paper) | SQL Server | XLOG service | Page servers | |
+
+Neon's design makes the "log is the database" idea explicit: because pageservers can reconstruct any page as of any LSN, **branches** (copy-on-write forks at a past LSN) are nearly free, enabling a database per pull request.
+
+## Lessons for database design
+
+- In the cloud, **network round trips and bytes moved** are the cost to minimize; logs are smaller than pages.
+- Separating durability (log quorum) from materialization (page construction) allows each to scale independently.
+- Small replication units make repair fast, which makes high durability cheap.
+- Pushing recovery work into continuous background processing makes restarts nearly instant.
+
+<KeyPoints>
+- Aurora's compute node sends only redo log records to storage; storage nodes materialize pages from the log.
+- Data is split into 10 GB segments replicated six ways across three AZs, with 4/6 write and 3/6 read quorums.
+- Small segments make repair fast, keeping the probability of quorum loss very low.
+- Only persisting the log record is on the foreground path; gossip, coalescing, backup and GC are background work.
+- The writer tracks VCL and VDL to know durability without per-write consensus; commits acknowledge when VDL passes them.
+- Recovery takes seconds because storage continuously applies redo.
+- Replicas share storage and apply redo only to cached pages; clones, backtrack and serverless follow from the design.
+- Neon, AlloyDB, Azure Hyperscale and PolarDB use similar log-shipping, disaggregated architectures.
+</KeyPoints>
+
+<Interview>
+<QA q="What does 'the log is the database' mean in Aurora?" level="medium">The compute instance writes only redo log records to the storage service, never pages. Storage nodes persist the log and generate page versions from it in the background, so the log is the authoritative representation and pages are a derived cache.</QA>
+<QA q="Why does Aurora use six copies with 4/6 write and 3/6 read quorums?" level="hard">With two copies in each of three AZs, it can lose an entire AZ and still write (four remain), and lose an AZ plus one more node and still read and repair (three remain). Read and write quorums overlap, guaranteeing reads see the latest durable writes.</QA>
+<QA q="Why is Aurora crash recovery so fast?" level="medium">Storage nodes continuously apply redo to pages during normal operation, so no redo replay is needed at restart. The writer only establishes the durable consistency point with read quorums, truncates incomplete log, and opens while undo runs in the background.</QA>
+<QA q="How do Aurora read replicas stay current without copying data?" level="medium">They share the same storage volume. The writer streams redo records to replicas, which apply them to pages already in their buffer caches and read other pages directly from shared storage, so lag is usually milliseconds and failover requires no data copy.</QA>
+<QA q="How does Neon make database branching cheap?" level="hard">Its pageservers store WAL and page images and can reconstruct any page at any LSN. A branch is just a new timeline starting at a parent LSN that shares all earlier data copy-on-write, so creating one requires no data copying.</QA>
+</Interview>

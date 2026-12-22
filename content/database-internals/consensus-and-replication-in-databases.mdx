@@ -1,0 +1,133 @@
+---
+title: "Consensus and Replication Inside Databases"
+description: "How databases embed consensus: replicating the log with Raft or Paxos, the replicated state machine model, Multi-Raft with thousands of groups, leader leases for consistent local reads, follower and stale reads, read index, learners and joint consensus for membership changes, snapshots and log truncation, batching and pipelining, quorum placement across zones and regions, and how CockroachDB, TiKV, YugabyteDB, Spanner and etcd integrate it with storage."
+difficulty: advanced
+tags: [database internals, raft, paxos, consensus, replication, multi-raft]
+---
+
+Single-leader asynchronous replication can lose committed data on failover and needs external tooling to avoid split brain. Distributed SQL databases instead replicate each partition with a **consensus protocol** so that a write is committed only when a majority has it, and leadership changes are safe and automatic. This lesson focuses on how databases integrate consensus with storage; for the protocol itself see [consensus and Raft](/distributed-systems/consensus-and-raft) and [Paxos and its variants](/distributed-systems/paxos-and-its-variants).
+
+## Replicated state machines
+
+The model: every replica starts from the same state and applies the same **log** of commands in the same order, so all reach the same state. Consensus agrees on the log; the database is the state machine.
+
+```
+Client -> Leader: Put(k, v)
+Leader: append to its Raft log (index 105, term 7), send AppendEntries to followers
+Followers: append, fsync, ack
+Leader: majority acked -> entry committed -> apply to storage engine -> reply to client
+Followers: learn commit index -> apply
+```
+
+With 3 replicas, the system tolerates 1 failure; with 5, it tolerates 2. A minority partition cannot commit, which prevents split brain.
+
+## Raft in a database
+
+Raft (Ongaro and Ousterhout, 2014) is popular for its understandability: CockroachDB, TiKV, YugabyteDB, etcd, Consul, MongoDB (a Raft-like protocol), Kafka KRaft, rqlite. Spanner and Neon's Safekeepers use Paxos variants.
+
+### Storage integration
+
+A Raft replica stores:
+
+- **The Raft log:** entries with index and term. Often kept in the same storage engine (CockroachDB stores Raft log in Pebble alongside data) or a dedicated log engine (TiKV's Raft Engine, designed because RocksDB was inefficient for append-and-truncate logs).
+- **Hard state:** current term, vote, commit index.
+- **The state machine:** the actual key-value data (MVCC keys in an LSM tree).
+
+Applying an entry writes to the storage engine. Because the Raft log is already durable, the state machine writes can skip their own WAL fsync in some designs, avoiding double fsync. Recovery replays committed log entries after the last applied index.
+
+### Log truncation and snapshots
+
+The log cannot grow forever. Once entries are applied on all (or enough) replicas, the prefix is truncated. A replica that falls too far behind, or a brand new replica, receives a **snapshot** of the state machine (for an LSM, often by streaming SSTables) and then catches up with the log tail.
+
+## Multi-Raft
+
+A database with terabytes of data has thousands or millions of partitions (CockroachDB ranges, TiKV regions), each its own Raft group with its own leader. Challenges and solutions:
+
+- **Heartbeat overhead:** millions of groups sending heartbeats would saturate the network. CockroachDB coalesces heartbeats between node pairs and **quiesces** idle ranges (no heartbeats when nothing happens). TiKV uses hibernate regions.
+- **Batching:** messages for many groups going to the same node are batched; log appends for many groups share one storage write batch and one fsync.
+- **Leader balancing:** leaders do the work (serve writes and consistent reads), so a placement driver spreads leaders evenly (TiDB PD, CockroachDB's allocator, YugabyteDB load balancer).
+- **Split and merge:** splitting a range creates a new Raft group from a log entry applied atomically on all replicas.
+
+## Reads: the hard part
+
+Writes go through the log. A naive leader serving reads from local state might be stale if it has been deposed without knowing (a network partition elected a new leader). Options:
+
+| Technique | How | Cost |
+|---|---|---|
+| Log read | Put the read through the Raft log | Full consensus round trip per read |
+| Read index | Leader records commit index, confirms leadership via heartbeat round to a majority, waits until applied, serves locally | One heartbeat round trip (batched) |
+| Leader lease | Leader holds a time-based lease during which no other leader can exist; serves reads locally without communication | Relies on bounded clock drift |
+| Follower read (read index) | Follower asks leader for commit index, waits to apply, serves | One round trip to leader, offloads read work |
+| Stale / bounded-staleness read | Serve from any replica at a timestamp known to be closed | No coordination; data may be seconds old |
+
+CockroachDB uses **leases**: the leaseholder (usually the Raft leader) serves strongly consistent reads locally. It introduced **leader leases** in recent versions to make leases robust without epoch-based liveness; check current docs. It also supports **follower reads** at timestamps a few seconds old via **closed timestamps**: the leaseholder promises not to accept writes below a closed timestamp, so any follower with the log up to that point can serve reads at it.
+
+Spanner uses Paxos leader leases (10 s) plus TrueTime; its replicas serve **strong reads** after checking with the leader for the latest timestamp, or **stale reads** at a past timestamp from any replica.
+
+## Membership changes
+
+Adding or removing a replica must not create two disjoint majorities during the transition.
+
+- **Single-server changes:** change one member at a time; any two majorities of consecutive configurations overlap.
+- **Joint consensus:** during transition, decisions need majorities of **both** old and new configurations (CockroachDB and etcd use joint consensus for atomic replica swaps).
+- **Learners (non-voting members):** a new replica first joins as a learner, receives a snapshot and catches up without affecting quorum, then is promoted to voter. Also used for read-only replicas, such as TiFlash columnar replicas and CockroachDB non-voting replicas for low-latency regional reads.
+
+## Placement and failure domains
+
+Replica placement decides what failures you survive:
+
+- 3 replicas across 3 availability zones: survive one zone failure.
+- 5 replicas across 3 regions (2-2-1): survive one region failure, with writes needing a cross-region quorum.
+- Leader (leaseholder) placement near the users who write most to keep commit latency low.
+
+```sql
+-- CockroachDB multi-region
+ALTER DATABASE app SET PRIMARY REGION 'us-east1';
+ALTER DATABASE app ADD REGION 'europe-west1';
+ALTER DATABASE app ADD REGION 'asia-southeast1';
+ALTER DATABASE app SURVIVE REGION FAILURE;
+ALTER TABLE users SET LOCALITY REGIONAL BY ROW;   -- each row homed in its region
+ALTER TABLE products SET LOCALITY GLOBAL;           -- fast reads everywhere, slower writes
+```
+
+Commit latency equals the round trip to the closest majority: with replicas in three regions 70 ms apart, every write costs at least ~70 ms.
+
+## Performance techniques
+
+- **Pipelining:** the leader sends new AppendEntries before previous ones are acknowledged.
+- **Parallel append:** the leader writes to its own disk concurrently with sending to followers.
+- **Batching:** group many client writes into one log entry or one fsync.
+- **Async apply:** commit acknowledgment as soon as an entry is committed, applying later (careful with read-your-writes).
+- **Witness replicas:** vote and store log but not full data (some systems), reducing cost.
+
+## Consensus elsewhere in databases
+
+- **Metadata stores:** etcd (Kubernetes, TiDB PD), ZooKeeper (legacy Kafka, HBase), Chubby (Bigtable, Spanner).
+- **Primary election for classic replication:** Patroni uses etcd/Consul to manage PostgreSQL failover; MySQL Group Replication uses a Paxos variant (XCom); MongoDB's replica set election is Raft-inspired.
+- **Log services:** Neon Safekeepers (Paxos for WAL), Kafka KRaft for metadata, Apache BookKeeper with quorums.
+
+## Failure scenarios to reason about
+
+- **Leader isolated:** it cannot commit; followers elect a new leader after election timeout; clients retry. A lease-based leader must stop serving reads when its lease expires, before the new leader's lease begins.
+- **Slow disk on one replica:** Raft continues with the majority; the slow replica lags and may need a snapshot.
+- **Majority lost:** the range is unavailable for writes and consistent reads. Manual recovery may lose data ("unsafe" recovery tools exist for disasters).
+- **Clock skew beyond bounds:** lease-based reads could return stale data; CockroachDB nodes crash themselves if clock offset exceeds the maximum (default 500 ms).
+
+<KeyPoints>
+- Databases replicate each partition as a replicated state machine: consensus orders the log, the storage engine applies it.
+- A write commits once a majority persists it; 3 replicas tolerate 1 failure, 5 tolerate 2.
+- Raft logs live in the storage engine or a dedicated log engine; snapshots catch up lagging or new replicas.
+- Multi-Raft runs thousands of groups with coalesced heartbeats, quiescence, batching and leader balancing.
+- Consistent reads need log reads, read index, or leader leases; follower and stale reads use closed timestamps.
+- Membership changes use single-server steps or joint consensus; learners catch up before voting.
+- Replica and leader placement across zones and regions determine survivability and commit latency.
+</KeyPoints>
+
+<Interview>
+<QA q="Why can a Raft leader not simply serve reads from its local state?" level="medium">It might have been deposed by a partition without knowing, while a new leader accepted writes, so its state could be stale. It must confirm leadership via a read index round trip to a majority, route the read through the log, or hold a time-bounded lease guaranteeing no other leader exists.</QA>
+<QA q="What is Multi-Raft and what challenges does it bring?" level="medium">Running a separate Raft group per data partition, often thousands per node. Challenges include heartbeat and message overhead, many small fsyncs, balancing leaders across nodes, and splitting and merging groups. Solutions include coalesced heartbeats, quiescing idle groups, batching writes and a placement driver.</QA>
+<QA q="What is a learner replica?" level="easy">A non-voting member that receives the replicated log but does not count toward quorum. New replicas join as learners to catch up without affecting availability, and learners can serve as read-only or analytical replicas.</QA>
+<QA q="How do follower reads work in CockroachDB?" level="hard">Leaseholders periodically close timestamps, promising not to accept writes below them, and propagate this through the log. A follower that has applied the log up to a closed timestamp can serve reads at or below it without contacting the leaseholder, giving slightly stale but consistent reads.</QA>
+<QA q="What determines write latency in a multi-region consensus database?" level="medium">The round trip from the leader to enough replicas to form a majority, plus fsync time. If a quorum requires a replica in another region, every commit pays that cross-region round trip.</QA>
+<QA q="Why use joint consensus for membership changes?" level="hard">Switching directly from an old to a new configuration could allow two disjoint majorities to make conflicting decisions during the transition. Joint consensus requires majorities in both old and new configurations until the change completes, keeping decisions safe.</QA>
+</Interview>

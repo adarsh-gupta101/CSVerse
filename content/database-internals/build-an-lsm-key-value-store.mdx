@@ -1,0 +1,379 @@
+---
+title: "Project: Build an LSM Key-Value Store"
+description: "A step-by-step project building a working LSM-tree key-value store in Python: a length-prefixed CRC-checked write-ahead log with replay, a sorted memtable, SSTables with data blocks, a sparse index and a bloom filter, a manifest for crash-safe file lists, a newest-first read path with tombstones, merging iterators for range scans, size-tiered compaction, and tests including crash recovery, plus extensions toward a production engine."
+difficulty: advanced
+tags: [database internals, lsm tree, project, key-value store, python, build your own]
+---
+
+This project builds a small but real LSM key-value store, about 300 lines of Python, with durability, crash recovery, bloom filters, range scans and compaction. It ties together the WAL, LSM, compaction and bloom filter lessons. Every component maps directly to a RocksDB or LevelDB concept. The same design translates line for line to Go or Rust if you want performance.
+
+## Design
+
+```
+put/delete -> WAL (append + fsync) -> Memtable (sorted dict)
+                                   -> flush at threshold -> SSTable (immutable)
+get   -> memtable -> SSTables newest first (bloom filter, sparse index, block scan)
+scan  -> k-way merge over memtable + all SSTables, newest version wins, skip tombstones
+compact -> merge all SSTables into one, drop shadowed versions and tombstones
+MANIFEST -> list of live SSTables, replaced atomically
+```
+
+File layout:
+
+```
+db/
+  MANIFEST        JSON list of live SSTable names (atomic rename)
+  wal.log         current write-ahead log
+  000001.sst ...  SSTables
+```
+
+## Step 1: encoding helpers
+
+Values are bytes; a tombstone is represented by a special marker. Records are length-prefixed with a CRC.
+
+```python
+# lsm.py
+import os, struct, zlib, json, bisect, heapq, hashlib, math
+
+TOMBSTONE = None
+REC = struct.Struct("<IIi")   # crc, key_len, val_len (-1 = tombstone)
+
+def encode(key: bytes, val: bytes | None) -> bytes:
+    vlen = -1 if val is None else len(val)
+    body = key + (val or b"")
+    hdr = struct.pack("<Ii", len(key), vlen)
+    return struct.pack("<I", zlib.crc32(hdr + body)) + hdr + body
+
+def decode_stream(f):
+    """Yield (key, val) until EOF or a torn/corrupt record."""
+    while True:
+        head = f.read(REC.size)
+        if len(head) < REC.size: return
+        crc, klen, vlen = REC.unpack(head)
+        body = f.read(klen + max(vlen, 0))
+        if len(body) < klen + max(vlen, 0): return
+        if zlib.crc32(head[4:] + body) != crc: return     # torn tail: stop
+        key = body[:klen]
+        yield key, (None if vlen == -1 else body[klen:])
+```
+
+## Step 2: the write-ahead log
+
+```python
+class WAL:
+    def __init__(self, path, sync=True):
+        self.path, self.sync = path, sync
+        self.f = open(path, "ab")
+
+    def append(self, key, val):
+        self.f.write(encode(key, val))
+        self.f.flush()
+        if self.sync: os.fsync(self.f.fileno())
+
+    def replay(self):
+        if not os.path.exists(self.path): return
+        with open(self.path, "rb") as f:
+            yield from decode_stream(f)
+
+    def reset(self):
+        self.f.close()
+        self.f = open(self.path, "wb")     # truncate after successful flush
+        os.fsync(self.f.fileno())
+```
+
+Per-write fsync is safe but slow; batching writes and fsyncing once per batch is group commit. A real engine would also rotate WAL files rather than truncate in place, so a crash during flush cannot lose the WAL before the SSTable is durable. Our flush order (write SSTable, fsync, update MANIFEST atomically, then truncate WAL) keeps it safe.
+
+## Step 3: the bloom filter
+
+```python
+class Bloom:
+    def __init__(self, n, bits_per_key=10, data=None, k=None):
+        self.m = max(64, n * bits_per_key)
+        self.k = k or max(1, round(bits_per_key * math.log(2)))
+        self.bits = bytearray(data) if data is not None else bytearray((self.m + 7) // 8)
+        self.m = len(self.bits) * 8
+
+    def _idx(self, key):
+        h = hashlib.blake2b(key, digest_size=16).digest()
+        a = int.from_bytes(h[:8], "little"); b = int.from_bytes(h[8:], "little") | 1
+        return ((a + i * b) % self.m for i in range(self.k))
+
+    def add(self, key):
+        for i in self._idx(key): self.bits[i >> 3] |= 1 << (i & 7)
+
+    def may_contain(self, key):
+        return all(self.bits[i >> 3] >> (i & 7) & 1 for i in self._idx(key))
+```
+
+## Step 4: SSTables
+
+Format: data records in sorted order, then a sparse index (every 16th key with its offset), then the bloom filter, then a footer with offsets.
+
+```
+[records ...][index JSON][bloom bytes][footer: index_off, bloom_off, k (Q Q I)]
+```
+
+```python
+FOOTER = struct.Struct("<QQI")
+INDEX_EVERY = 16
+
+def write_sstable(path, items):
+    """items: sorted iterable of (key, val_or_None)."""
+    items = list(items)
+    bloom = Bloom(len(items))
+    index = []
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as f:
+        for i, (k, v) in enumerate(items):
+            if i % INDEX_EVERY == 0: index.append((k.hex(), f.tell()))
+            bloom.add(k)
+            f.write(encode(k, v))
+        index_off = f.tell(); f.write(json.dumps(index).encode())
+        bloom_off = f.tell(); f.write(bytes(bloom.bits))
+        f.write(FOOTER.pack(index_off, bloom_off, bloom.k))
+        f.flush(); os.fsync(f.fileno())
+    os.rename(tmp, path)
+
+class SSTable:
+    def __init__(self, path):
+        self.path = path
+        with open(path, "rb") as f:
+            f.seek(-FOOTER.size, 2); end = f.tell()
+            index_off, bloom_off, k = FOOTER.unpack(f.read(FOOTER.size))
+            f.seek(index_off); idx = json.loads(f.read(bloom_off - index_off))
+            f.seek(bloom_off); self.bloom = Bloom(0, data=f.read(end - bloom_off), k=k)
+        self.keys = [bytes.fromhex(k) for k, _ in idx]
+        self.offs = [o for _, o in idx]
+        self.data_end = index_off
+
+    def get(self, key):
+        """Return (found, val)."""
+        if not self.bloom.may_contain(key): return False, None
+        i = bisect.bisect_right(self.keys, key) - 1
+        if i < 0: return False, None
+        with open(self.path, "rb") as f:
+            f.seek(self.offs[i])
+            for _ in range(INDEX_EVERY):
+                if f.tell() >= self.data_end: break
+                k, v = next(decode_stream(f))
+                if k == key: return True, v
+                if k > key: break
+        return False, None
+
+    def scan(self, start=b"", end=None):
+        i = max(0, bisect.bisect_right(self.keys, start) - 1)
+        with open(self.path, "rb") as f:
+            f.seek(self.offs[i] if self.offs else 0)
+            while f.tell() < self.data_end:
+                k, v = next(decode_stream(f))
+                if k < start: continue
+                if end is not None and k >= end: return
+                yield k, v
+```
+
+The sparse index means a point lookup reads at most 16 records after a binary search in memory, the analogue of RocksDB's index block plus a data block.
+
+## Step 5: the database
+
+```python
+class LSM:
+    def __init__(self, path, memtable_limit=4096, sync=True):
+        self.path, self.limit = path, memtable_limit
+        os.makedirs(path, exist_ok=True)
+        self.mem: dict[bytes, bytes | None] = {}
+        self.tables = [SSTable(os.path.join(path, n)) for n in self._load_manifest()]
+        self.next_id = 1 + max((int(n[:6]) for n in self._load_manifest()), default=0)
+        self.wal = WAL(os.path.join(path, "wal.log"), sync)
+        for k, v in self.wal.replay():          # crash recovery
+            self.mem[k] = v
+
+    # ---- manifest ----
+    def _manifest_path(self): return os.path.join(self.path, "MANIFEST")
+    def _load_manifest(self):
+        try:
+            with open(self._manifest_path()) as f: return json.load(f)
+        except FileNotFoundError: return []
+    def _save_manifest(self):
+        tmp = self._manifest_path() + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump([os.path.basename(t.path) for t in self.tables], f)
+            f.flush(); os.fsync(f.fileno())
+        os.rename(tmp, self._manifest_path())
+        dfd = os.open(self.path, os.O_RDONLY)
+        try: os.fsync(dfd)
+        finally: os.close(dfd)
+
+    # ---- writes ----
+    def put(self, key: bytes, val: bytes):
+        self.wal.append(key, val); self.mem[key] = val
+        if len(self.mem) >= self.limit: self.flush()
+
+    def delete(self, key: bytes):
+        self.wal.append(key, TOMBSTONE); self.mem[key] = TOMBSTONE
+        if len(self.mem) >= self.limit: self.flush()
+
+    def flush(self):
+        if not self.mem: return
+        name = f"{self.next_id:06d}.sst"; self.next_id += 1
+        path = os.path.join(self.path, name)
+        write_sstable(path, sorted(self.mem.items()))
+        self.tables.append(SSTable(path))       # newest last
+        self._save_manifest()                    # SSTable is now live
+        self.mem = {}; self.wal.reset()          # only now is the WAL disposable
+        if len(self.tables) >= 4: self.compact()
+
+    # ---- reads ----
+    def get(self, key: bytes):
+        if key in self.mem: return self.mem[key]
+        for t in reversed(self.tables):          # newest first
+            found, v = t.get(key)
+            if found: return v                   # may be a tombstone -> None
+        return None
+
+    def scan(self, start=b"", end=None):
+        """Merge all sources; smaller priority number = newer source wins."""
+        sources = [(0, iter(sorted((k, v) for k, v in self.mem.items()
+                                   if k >= start and (end is None or k < end))))]
+        for age, t in enumerate(reversed(self.tables), start=1):
+            sources.append((age, t.scan(start, end)))
+        heap = []
+        for prio, it in sources:
+            for k, v in it:
+                heap.append((k, prio, v, it)); break
+        heapq.heapify(heap)
+        last = None
+        while heap:
+            k, prio, v, it = heapq.heappop(heap)
+            nxt = next(it, None)
+            if nxt is not None: heapq.heappush(heap, (nxt[0], prio, nxt[1], it))
+            if k == last: continue               # older version of a key already emitted
+            last = k
+            if v is not None: yield k, v
+
+    # ---- compaction ----
+    def compact(self):
+        """Merge every SSTable into one; drop shadowed versions and tombstones."""
+        merged = list(self._merge_tables())
+        name = f"{self.next_id:06d}.sst"; self.next_id += 1
+        path = os.path.join(self.path, name)
+        write_sstable(path, merged)
+        old = self.tables
+        self.tables = [SSTable(path)]
+        self._save_manifest()                    # switch atomically
+        for t in old: os.remove(t.path)
+
+    def _merge_tables(self):
+        heap = []
+        for age, t in enumerate(reversed(self.tables)):
+            it = t.scan()
+            first = next(it, None)
+            if first: heap.append((first[0], age, first[1], it))
+        heapq.heapify(heap)
+        last = None
+        while heap:
+            k, age, v, it = heapq.heappop(heap)
+            nxt = next(it, None)
+            if nxt: heapq.heappush(heap, (nxt[0], age, nxt[1], it))
+            if k == last: continue
+            last = k
+            if v is not None: yield k, v         # full compaction: tombstones can be dropped
+```
+
+Two details deserve attention:
+
+- **Heap tie-breaking:** entries for the same key are ordered by `prio`/`age`, so the newest source pops first and older versions are skipped.
+- **Dropping tombstones** is safe here only because this compaction includes **every** SSTable (it is the bottommost level). In a leveled design, tombstones must survive until they reach the last level.
+
+## Step 6: tests
+
+```python
+# test_lsm.py
+import shutil, tempfile, random
+from lsm import LSM
+
+def test_basic_and_recovery():
+    d = tempfile.mkdtemp()
+    db = LSM(d, memtable_limit=100)
+    ref = {}
+    for i in range(5000):
+        k = f"k{random.randrange(1000):04d}".encode()
+        if random.random() < 0.2:
+            db.delete(k); ref.pop(k, None)
+        else:
+            v = f"v{i}".encode(); db.put(k, v); ref[k] = v
+    # simulate crash: drop the object without flushing
+    del db
+    db = LSM(d, memtable_limit=100)
+    for k in (f"k{i:04d}".encode() for i in range(1000)):
+        assert db.get(k) == ref.get(k), k
+    assert list(db.scan()) == sorted(ref.items())
+    assert list(db.scan(b"k0100", b"k0200")) == sorted(
+        (k, v) for k, v in ref.items() if b"k0100" <= k < b"k0200")
+    shutil.rmtree(d)
+
+def test_torn_wal_tail():
+    d = tempfile.mkdtemp()
+    db = LSM(d); db.put(b"a", b"1"); db.put(b"b", b"2"); del db
+    with open(f"{d}/wal.log", "ab") as f: f.write(b"\x01\x02\x03")   # garbage tail
+    db = LSM(d)
+    assert db.get(b"a") == b"1" and db.get(b"b") == b"2"
+    shutil.rmtree(d)
+```
+
+```bash
+pip install pytest && pytest -q test_lsm.py
+```
+
+The crash test works because every put is in the WAL before it is acknowledged, and replay rebuilds the memtable. The torn tail test shows the CRC stopping replay at the first bad record.
+
+## Step 7: measure
+
+```python
+import time, os, tempfile
+from lsm import LSM
+d = tempfile.mkdtemp(); db = LSM(d, memtable_limit=10_000, sync=False)
+t = time.perf_counter()
+for i in range(200_000): db.put(f"user:{i:08d}".encode(), os.urandom(100))
+print("writes/s", 200_000 / (time.perf_counter() - t))
+t = time.perf_counter()
+for i in range(0, 200_000, 10): db.get(f"user:{i:08d}".encode())
+print("reads/s", 20_000 / (time.perf_counter() - t))
+t = time.perf_counter()
+for i in range(20_000): db.get(f"missing:{i}".encode())
+print("negative reads/s (bloom)", 20_000 / (time.perf_counter() - t))
+```
+
+Compare `sync=True` and `sync=False` to feel the fsync cost; negative lookups should be much faster than positive ones thanks to the bloom filter.
+
+## Extensions
+
+Take it toward a production design, roughly in order of learning value:
+
+1. **Leveled compaction:** L0 overlapping, L1+ non-overlapping with size targets; merge one file at a time into the next level; keep tombstones until the last level.
+2. **Sequence numbers and snapshots:** store `(key, seq)`; reads at a snapshot ignore newer sequences; compaction keeps versions needed by live snapshots.
+3. **Immutable memtable and background flush thread:** writes continue during flushes; add write stalls when too many immutable memtables accumulate.
+4. **Block-based SSTables:** 4 KiB blocks with prefix compression and restart points, block compression (zstd), a block cache.
+5. **WAL rotation and group commit:** new WAL per memtable; batch fsync across concurrent writers.
+6. **Write batches:** atomic multi-key writes as one WAL record.
+7. **Iterators with seek**, prefix bloom filters, and range tombstones.
+8. **Rewrite in Go or Rust** with mmap-free reads, `pread`, and benchmark against RocksDB's db_bench.
+
+Reference implementations worth reading: LevelDB (C++, compact and clean), Pebble (Go), mini-lsm (a Rust course by Alex Chi Z.), and Badger (Go, WiscKey design).
+
+<KeyPoints>
+- A minimal LSM store needs a WAL, a sorted memtable, immutable SSTables, a manifest, a read path and compaction.
+- WAL records carry lengths and CRCs so replay stops cleanly at a torn tail.
+- SSTables pair sorted records with a sparse index and a bloom filter, read via a footer.
+- Flush order matters: write and fsync the SSTable, atomically update the manifest, then discard the WAL.
+- Reads check memtable then SSTables newest first; tombstones shadow older values.
+- Range scans and compaction are k-way merges where the newest source wins ties.
+- Tombstones can be dropped only when compaction covers the bottommost data.
+</KeyPoints>
+
+<Interview>
+<QA q="In what order must an LSM flush write files to be crash-safe?" level="medium">Write the SSTable to a temporary file, fsync it and rename it, then atomically update the manifest to include it and fsync the directory, and only then delete or truncate the WAL. A crash at any point leaves either the WAL or the SSTable available to recover the data.</QA>
+<QA q="How does a merging iterator decide which version of a key to return?" level="medium">Sources are ordered by recency. The heap orders entries by key and then by source recency, so for each key the newest version pops first and is emitted (or suppressed if it is a tombstone), while older versions of the same key are skipped.</QA>
+<QA q="Why can full compaction drop tombstones but partial compaction cannot?" level="hard">A tombstone shadows older values that may exist in files not included in the compaction. Only when the compaction includes all older data for that key, the bottommost level, can the tombstone and shadowed values be safely discarded.</QA>
+<QA q="Why are negative lookups faster than positive ones in this store?" level="easy">Bloom filters reject most SSTables that do not contain the key using only in-memory bit checks, so lookups for missing keys usually perform no disk reads.</QA>
+<QA q="How would you add snapshot reads?" level="hard">Assign each write a monotonically increasing sequence number stored with the key, have snapshots record the current sequence, make reads ignore entries newer than the snapshot, and make compaction keep the newest version visible to each live snapshot.</QA>
+</Interview>

@@ -1,0 +1,165 @@
+---
+title: "The Snowflake Elastic Data Warehouse (SIGMOD 2016)"
+description: "The SIGMOD 2016 Snowflake paper explained: why shared-nothing warehouses fit the cloud poorly, the multi-cluster shared-data architecture, S3-backed immutable micro-partitions, virtual warehouses with local caches and consistent hashing, the Cloud Services layer and metadata in FoundationDB, pruning with min/max metadata, semi-structured VARIANT data, time travel and zero-copy cloning, and the 2020 NSDI follow-up on ephemeral storage."
+difficulty: intermediate
+tags: [snowflake, data warehouse, cloud, separation of storage and compute, papers]
+---
+
+"The Snowflake Elastic Data Warehouse" by Benoit Dageville, Thierry Cruanes, Marcin Zukowski and colleagues (SIGMOD 2016) describes a data warehouse designed from scratch for the cloud, launched in 2015. Its architecture, **separating storage, compute and services**, became the template for cloud analytics. A follow-up, "Building An Elastic Query Engine on Disaggregated Storage" (NSDI 2020), analyzed production data from millions of queries.
+
+## The problem
+
+Traditional data warehouses (Teradata, Vertica, Greenplum, early Redshift) used a **shared-nothing** architecture: each node owns a partition of data on its local disks and processes queries on it.
+
+That design has problems in the cloud:
+
+| Problem | Why |
+|---|---|
+| Heterogeneous workloads | Hardware is uniform but loads (bulk loads vs. complex queries) differ; you can't size a cluster well for both |
+| Membership changes | Adding or removing nodes requires reshuffling large amounts of data |
+| Online upgrades | Hard when every node owns data |
+| Elasticity | Clouds offer instant capacity, but shared-nothing can't use it without data movement |
+| Semi-structured data | JSON and Avro from modern sources fit poorly into rigid schemas |
+
+Snowflake's goal was a SQL warehouse delivered as a service (no tuning, no indexes, no partitioning knobs) with pure elasticity.
+
+## Multi-cluster, shared-data architecture
+
+```text
+┌──────────────────────── Cloud Services ────────────────────────┐
+│ authentication, access control, query optimization, transaction│
+│ management, metadata (FoundationDB), infrastructure management │
+└────────────────────────────────────────────────────────────────┘
+      │                    │                     │
+┌───────────┐       ┌───────────┐         ┌───────────┐
+│ Virtual    │       │ Virtual    │   ...  │ Virtual    │   compute: EC2 instances
+│ warehouse A│       │ warehouse B│        │ warehouse C│   with local SSD caches
+└───────────┘       └───────────┘         └───────────┘
+      │                    │                     │
+┌────────────────── Data storage: Amazon S3 ─────────────────────┐
+│          immutable micro-partitions (table files)              │
+└────────────────────────────────────────────────────────────────┘
+```
+
+Three layers that scale independently:
+
+### Data storage on S3
+
+Snowflake chose S3 rather than building its own distributed storage. S3 has higher latency and CPU overhead per request than local disk, but unlimited capacity, high durability and availability, and the ability to read byte ranges of files.
+
+- Tables are horizontally partitioned into large immutable files (later called **micro-partitions**), roughly equivalent to blocks or pages in a traditional database.
+- Within each file, data is stored **column by column** (PAX-style hybrid), with a header containing column offsets so queries can fetch only needed columns via range GETs.
+- S3 is also used for **temporary data** spilled by queries when local disks are full, allowing arbitrarily large intermediate results.
+
+### Virtual warehouses (compute)
+
+A **virtual warehouse** (VW) is a cluster of EC2 instances ("worker nodes") offered in T-shirt sizes (X-Small to 4X-Large and beyond). Key properties:
+
+- VWs are **pure compute**: stateless with respect to persistent data. They can be created, resized and destroyed at any time, even while queries run (new size applies to new queries).
+- Each query runs on exactly one VW. Workloads are **isolated**: a data science team's VW doesn't affect the BI dashboard VW, though both read the same data.
+- **Elasticity**: a query that takes 15 hours on 4 nodes could take about 2 hours on 32 nodes for similar cost, since cost is nodes times time.
+- **Auto-suspend and auto-resume** stop billing when idle.
+
+```sql
+CREATE WAREHOUSE etl_wh WITH WAREHOUSE_SIZE = 'LARGE' AUTO_SUSPEND = 60 AUTO_RESUME = TRUE;
+CREATE WAREHOUSE bi_wh  WITH WAREHOUSE_SIZE = 'SMALL'
+  MIN_CLUSTER_COUNT = 1 MAX_CLUSTER_COUNT = 4 SCALING_POLICY = 'STANDARD';  -- multi-cluster
+ALTER WAREHOUSE etl_wh SET WAREHOUSE_SIZE = 'XLARGE';
+```
+
+**Local caching**: each worker caches table file data (the columns it has read) on local SSD with LRU replacement. To improve hit rates, the optimizer assigns files to workers using **consistent hashing** on file names, so the same worker tends to read the same files across queries. When a VW is resized, consistent hashing means only some files move, and the cache is reassigned **lazily**: no data is shuffled.
+
+**File stealing**: when a worker finishes its files early, it can take files from slower peers, downloading them directly from S3, to mitigate stragglers.
+
+### Execution engine
+
+The engine is built from scratch:
+
+- **Columnar** storage and execution for cache efficiency, SIMD, and lightweight compression.
+- **Vectorized**: operators process batches of a few thousand rows in columnar format, avoiding per-row overhead (based on ideas from VectorWise/MonetDB/X100, which co-founder Marcin Zukowski worked on).
+- **Push-based**: operators push results to consumers, improving cache efficiency and handling DAG-shaped plans.
+- No buffer pool: memory goes to operators (hash tables for joins and aggregations), spilling to local disk then S3.
+
+### Cloud Services
+
+The always-on, multi-tenant "brain": access control, query parsing and optimization, transaction management, and metadata. Metadata (catalog, file lists per table version, statistics, transaction state) is stored in a transactional key-value store, **FoundationDB** (Snowflake was an early major user).
+
+The optimizer is Cascades-style top-down cost-based, but intentionally limited: there are no indexes to choose, and many decisions (such as join build sides) are delayed to execution time to reduce the risk of bad estimates.
+
+## Pruning instead of indexes
+
+Snowflake doesn't support user-created indexes in the classic sense. Instead, for every micro-partition, metadata stores **min/max values** and other statistics per column. Queries with predicates skip files whose ranges can't match. This is **pruning** (also called small materialized aggregates or zone maps).
+
+```sql
+-- If orders is naturally ordered by date, this query touches few micro-partitions
+SELECT SUM(amount) FROM orders WHERE order_date = '2026-12-01';
+
+-- For poor natural ordering, define a clustering key to maintain co-location
+ALTER TABLE orders CLUSTER BY (order_date);
+```
+
+Pruning works well with naturally ordered data (time series) and requires no maintenance from users. Later features add automatic clustering and search optimization.
+
+## Concurrency control and data protection
+
+- **Snapshot isolation** via MVCC: because files are immutable, a write (insert, update, delete) produces new files and a new table version listing the current files. Old versions remain until garbage collected.
+- **Time Travel**: query or restore earlier versions within a retention window.
+- **Zero-copy cloning**: clone a table, schema or database by copying metadata only; the clone shares files until modified.
+
+```sql
+SELECT * FROM orders AT (OFFSET => -3600);          -- table as of an hour ago
+UNDROP TABLE orders;
+CREATE TABLE orders_dev CLONE orders;               -- metadata-only copy
+```
+
+## Semi-structured data
+
+Snowflake added SQL types **VARIANT**, ARRAY and OBJECT for JSON, Avro and XML. On load, Snowflake infers frequently occurring paths in semi-structured documents and stores them **as separate columns** internally (with min/max metadata for pruning), so queries on JSON paths can be nearly as fast as on relational columns.
+
+```sql
+SELECT raw:customer.id::NUMBER AS customer_id, COUNT(*)
+FROM events
+WHERE raw:type::STRING = 'purchase'
+GROUP BY 1;
+```
+
+This "schema later" approach let users load data without designing schemas up front, a key reason for Snowflake's adoption.
+
+## Availability and upgrades
+
+- Cloud Services and metadata are replicated across availability zones.
+- VWs are located in one AZ for performance; if it fails, queries are retried on a new VW.
+- **Online upgrades**: since compute is stateless, a new version of the software is deployed alongside the old; Cloud Services routes new queries to new VWs while old queries finish.
+
+## The 2020 NSDI follow-up
+
+"Building An Elastic Query Engine on Disaggregated Storage" (Vuppalapati et al.) analyzed 70 million queries over 14 days:
+
+- Workloads are mixed: read-only, write-only and read-write queries; many customers have intermittent bursts.
+- **Intermediate data** (exchanged between query stages) size varies by orders of magnitude between queries, and is hard to predict. It's stored in local memory and SSD with spill to S3.
+- They argued for a future of **ephemeral storage** as a distinct service, decoupled from compute, so intermediate data and caches can scale independently.
+- Elasticity in practice: customers scale VWs regularly; resizing often happens in the middle of workloads.
+
+## What came after
+
+- Multi-cloud (Azure, GCP), cross-region replication, data sharing between accounts without copying (Secure Data Sharing, Marketplace).
+- Snowpark (Python, Java, Scala code running in VWs), Iceberg table support, Unistore and hybrid tables, Cortex AI functions. Check current documentation.
+- The architecture influenced Redshift RA3 (managed storage), Databricks SQL, BigQuery's evolution ([Dremel](/systems-papers/dremel-and-bigquery)), and open lakehouse designs.
+
+<KeyPoints>
+- Snowflake replaced shared-nothing with a multi-cluster, shared-data architecture designed for cloud elasticity.
+- Data lives in S3 as immutable, columnar micro-partitions; compute reads only needed columns via range requests.
+- Virtual warehouses are stateless, independently sized compute clusters with isolated workloads.
+- Local SSD caches, consistent hashing of files to workers, and file stealing make S3 storage performant.
+- A vectorized, push-based columnar engine executes queries; Cloud Services handles optimization and metadata in FoundationDB.
+- Min/max pruning replaces indexes; immutability enables MVCC, Time Travel and zero-copy cloning.
+- VARIANT columns store semi-structured data with internal columnarization of common paths.
+</KeyPoints>
+
+<Interview>
+<QA q="Why is shared-nothing a poor fit for cloud data warehouses?" level="medium">Data is tied to nodes, so resizing requires reshuffling data, heterogeneous workloads compete on the same nodes, and online upgrades and elasticity are hard. Separating storage from compute removes these constraints.</QA>
+<QA q="What is a virtual warehouse in Snowflake?" level="easy">A stateless compute cluster of a chosen size that runs queries against shared data in cloud storage. It can be started, resized or suspended at any time and isolates workloads from each other.</QA>
+<QA q="How does Snowflake make querying data in S3 fast?" level="medium">Columnar micro-partitions with headers allow fetching only needed columns, min/max metadata prunes irrelevant files, workers cache files on local SSD, consistent hashing keeps the same files on the same workers, and the engine is vectorized.</QA>
+<QA q="How does zero-copy cloning work?" level="medium">Tables are lists of immutable files tracked in metadata. A clone copies only the metadata pointing to the same files; subsequent changes to either table write new files, leaving shared files intact.</QA>
+<QA q="Why doesn't Snowflake use traditional indexes?" level="medium">Maintaining indexes on immutable, cloud-stored micro-partitions is expensive and requires tuning. Per-file min/max statistics let queries skip files automatically with no user effort, which works well for analytical scans, especially on naturally ordered or clustered data.</QA>
+</Interview>

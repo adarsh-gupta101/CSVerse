@@ -1,0 +1,182 @@
+---
+title: "Cost-Based Query Optimization"
+description: "How optimizers choose plans: the System R approach with dynamic programming over join orders, left-deep versus bushy trees, interesting orders, the size of the search space, cost models combining I/O and CPU with PostgreSQL's cost constants, top-down Cascades and Volcano optimizers used by SQL Server, CockroachDB and Calcite, memoization and transformation rules, heuristics and genetic search for large joins, adaptive query execution, and hints and plan management."
+difficulty: advanced
+tags: [database internals, query optimizer, cost model, join ordering, cascades, system r]
+---
+
+SQL is declarative: you say what you want, and the **optimizer** decides how. For a 10-table join there are millions of possible plans whose costs differ by orders of magnitude. The optimizer's job is to find a good one quickly. Selinger et al.'s System R paper (1979) set the template that most optimizers still follow.
+
+## Three ingredients
+
+1. **Search space:** the set of plans considered (join orders, algorithms, access paths).
+2. **Cost model:** a function estimating each plan's cost.
+3. **Search strategy:** how to explore the space (dynamic programming, top-down memoized search, heuristics, randomized).
+
+All three depend on **cardinality estimates** (how many rows each operator produces), covered in the next lesson. A perfect search over a wrong cost is still wrong.
+
+## The size of the search space
+
+For n tables joined in a chain:
+
+| n | Left-deep orders (n!) | Bushy trees ((2n-2)!/(n-1)!) |
+|---|---|---|
+| 4 | 24 | 120 |
+| 6 | 720 | 30,240 |
+| 10 | 3.6 million | 17.6 billion |
+| 15 | 1.3 × 10^12 | ~10^20 |
+
+Multiply by join algorithm choices and access paths. Exhaustive enumeration is impossible beyond small n, so optimizers restrict the space and avoid recomputation.
+
+### Left-deep versus bushy
+
+- **Left-deep:** every join's right input is a base table. System R considered only these: they pipeline well (probe sides stream) and the space is smaller.
+- **Bushy:** both inputs may be joins. Larger space, sometimes much better plans (join two small filtered pairs, then join results), and better parallelism.
+
+Modern optimizers (PostgreSQL, SQL Server, Umbra, DuckDB) consider bushy trees for moderate n.
+
+## System R: bottom-up dynamic programming
+
+Principle: the best plan for joining a set of tables contains best plans for its subsets (optimal substructure), with one caveat about sort orders.
+
+```text
+for each single table T: best[{T}] = cheapest access path (seq scan, each index)
+for size = 2..n:
+    for each subset S of size `size`:
+        for each split S = L ∪ R (non-empty, connected by a join predicate):
+            for each join algorithm A:
+                cost = best[L].cost + best[R].cost + cost(A, L, R)
+                keep the cheapest plan for S (per interesting order)
+return best[all tables]
+```
+
+```python
+from itertools import combinations
+
+def dp_join_order(tables, card, sel):
+    """card: table -> rows; sel: frozenset({a,b}) -> selectivity of the join predicate."""
+    best = {frozenset([t]): (0.0, card[t], t) for t in tables}   # cost, rows, plan
+    for k in range(2, len(tables) + 1):
+        for subset in map(frozenset, combinations(tables, k)):
+            for r in subset:                                        # left-deep: right is base table
+                left = subset - {r}
+                if left not in best: continue
+                preds = [sel[frozenset({a, r})] for a in left if frozenset({a, r}) in sel]
+                if not preds: continue                              # avoid cross products
+                lc, lrows, lplan = best[left]
+                rows = lrows * card[r]
+                for p in preds: rows *= p
+                cost = lc + lrows + card[r] + rows                  # hash join: read both + output
+                if subset not in best or cost < best[subset][0]:
+                    best[subset] = (cost, rows, (lplan, r))
+    return best[frozenset(tables)]
+
+card = {"c": 1_000, "o": 100_000, "li": 1_000_000}
+sel = {frozenset({"c", "o"}): 1 / 1_000, frozenset({"o", "li"}): 1 / 100_000}
+print(dp_join_order(list(card), card, sel))
+```
+
+### Interesting orders
+
+A plan that is more expensive but produces rows sorted on a column needed later (by a merge join, GROUP BY, or ORDER BY) may win overall. System R keeps the best plan **per interesting order** for each subset, not just the cheapest. PostgreSQL calls these "pathkeys" and keeps multiple paths per relation set.
+
+### Avoid cross products
+
+Considering only subsets connected by join predicates prunes enormously. Cross products are postponed unless a query requires them (or a tiny table makes one beneficial, which some optimizers allow).
+
+Improved DP algorithms (DPccp, DPhyp by Moerkotte and Neumann) enumerate only connected subgraph/complement pairs, handling hypergraphs from complex predicates and outer joins efficiently. DuckDB and Umbra implement DPhyp.
+
+## Cost models
+
+A cost model estimates resource usage per operator, given input cardinalities and physical parameters.
+
+PostgreSQL's cost constants (defaults; units relative to one sequential page read):
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `seq_page_cost` | 1.0 | Sequential page read |
+| `random_page_cost` | 4.0 | Random page read (lower to ~1.1 for SSDs) |
+| `cpu_tuple_cost` | 0.01 | Processing one row |
+| `cpu_index_tuple_cost` | 0.005 | Processing one index entry |
+| `cpu_operator_cost` | 0.0025 | Evaluating one operator or function |
+| `effective_cache_size` | 4GB | Assumed cache, affects index scan cost |
+
+Sequential scan cost ≈ pages × seq_page_cost + rows × (cpu_tuple_cost + quals × cpu_operator_cost). Index scan cost depends on the index's correlation with physical order: highly correlated means mostly sequential heap access.
+
+```sql
+-- On SSD storage, random reads are not 4x sequential:
+ALTER SYSTEM SET random_page_cost = 1.1;
+SELECT pg_reload_conf();
+```
+
+Other engines model CPU, memory, network (distributed), and parallelism explicitly. Cost models are deliberately crude: Leis et al.'s "How Good Are Query Optimizers, Really?" (VLDB 2015) found that cardinality errors overwhelm cost model inaccuracies, and even a simple cost model performs nearly as well when estimates are good.
+
+## Top-down optimization: Volcano and Cascades
+
+Graefe's **Cascades** framework (1995), successor to Volcano/EXODUS, is used by SQL Server, Apache Calcite, CockroachDB (its "optgen"-generated optimizer), Greenplum's Orca, and others.
+
+- **Memo:** a data structure of **groups**, each group a set of logically equivalent expressions. Each expression references child groups, not child expressions, so alternatives are shared compactly.
+- **Transformation rules:** logical to logical (join commutativity `A ⋈ B → B ⋈ A`, associativity, predicate pushdown, aggregate pushdown).
+- **Implementation rules:** logical to physical (join → hash join, merge join, nested loop).
+- **Top-down search with goals:** optimize a group for a required physical property (e.g. sorted on x), recursively optimizing children; **enforcers** (sort, exchange) satisfy properties when no plan provides them.
+- **Branch-and-bound pruning:** if a partial plan already exceeds the best known cost, stop exploring it.
+
+Top-down search makes it easy to add rules and to optimize for required properties; bottom-up DP is typically faster for pure join enumeration. Both are memoized dynamic programming at heart.
+
+```sql
+-- CockroachDB: see how the memo explored alternatives
+EXPLAIN (OPT, VERBOSE) SELECT ...;
+-- SQL Server: SET SHOWPLAN_XML ON; or the actual execution plan
+```
+
+## Large queries: heuristics and randomized search
+
+When n exceeds what DP can handle:
+
+- **PostgreSQL GEQO:** a genetic algorithm for joins with more than `geqo_threshold` (12) items. Non-deterministic plans unless `geqo_seed` is fixed.
+- **Greedy heuristics:** repeatedly join the pair with the smallest result (GOO).
+- **Linearization / IKKBZ:** polynomial-time optimal for tree queries under certain cost models, used as a starting point.
+- **Join collapse limits:** PostgreSQL's `join_collapse_limit` and `from_collapse_limit` (8) stop the planner from reordering beyond explicit JOIN groupings.
+
+## Adaptive query optimization
+
+Since estimates are often wrong, engines adapt at runtime:
+
+- **Spark Adaptive Query Execution (AQE):** after each shuffle stage, re-optimizes with actual sizes: switches sort-merge to broadcast joins, coalesces partitions, splits skewed partitions.
+- **Oracle adaptive plans:** choose between nested loop and hash join after seeing actual row counts at a statistics collector.
+- **SQL Server adaptive joins** (batch mode): decide at runtime between hash and nested loop based on a threshold; memory grant feedback adjusts allocations for repeated queries.
+- **Re-optimization mid-query** and learned feedback (DB2 LEO, cardinality feedback in Oracle and SQL Server).
+
+## Hints and plan management
+
+When the optimizer gets it wrong and statistics cannot fix it:
+
+- **Hints:** Oracle `/*+ INDEX(t idx) */`, MySQL optimizer hints and index hints, SQL Server `OPTION (HASH JOIN)`, PostgreSQL via the `pg_hint_plan` extension (core PostgreSQL has no hints by design).
+- **Plan baselines / forcing:** SQL Server Query Store, Oracle SQL Plan Management, Aurora PostgreSQL query plan management: pin a known-good plan and prevent regressions.
+- **Planner settings** per session (`SET enable_nestloop = off`) as last resort.
+
+Prefer fixing the root cause: missing statistics, correlated columns, wrong cost constants (random_page_cost on SSD), or missing indexes.
+
+## Learned optimizers
+
+Research systems (Neo, Bao, Balsa, and production efforts like Microsoft's work in SCOPE) use machine learning to steer plan choices, typically by learning which hint sets work best per query (Bao) rather than replacing the optimizer. Promising, but traditional optimizers with better statistics remain the production norm.
+
+<KeyPoints>
+- An optimizer needs a search space, a cost model and a search strategy, all driven by cardinality estimates.
+- Join order search space grows factorially; restricting to connected subsets and memoizing makes it tractable.
+- System R uses bottom-up dynamic programming over table subsets, keeping best plans per interesting order.
+- Cost models weight page I/O and CPU; set random_page_cost near seq_page_cost on SSDs.
+- Cascades-style top-down optimizers use a memo of equivalence groups, transformation and implementation rules, enforcers and branch-and-bound.
+- Large joins fall back to genetic or greedy heuristics; collapse limits bound reordering.
+- Adaptive execution (Spark AQE, adaptive joins) corrects plans using runtime cardinalities.
+- Hints and plan baselines are escape hatches; fix statistics first.
+</KeyPoints>
+
+<Interview>
+<QA q="How does the System R optimizer find a join order?" level="medium">It uses dynamic programming bottom-up: compute the best access path for each table, then the best plan for each pair, then each triple, combining best sub-plans, keeping the cheapest plan per subset and per interesting sort order, and typically avoiding cross products and considering left-deep trees.</QA>
+<QA q="What are interesting orders?" level="medium">Sort orders of intermediate results that can benefit later operators such as merge joins, GROUP BY or ORDER BY. The optimizer keeps the best plan for each interesting order, since a costlier sorted plan might avoid a later sort and win overall.</QA>
+<QA q="What is the memo in a Cascades optimizer?" level="hard">A compact structure of groups, each containing logically equivalent expressions whose children are references to other groups. It lets the optimizer explore many alternatives without duplicating sub-plans, and stores the best physical plan per group and required property.</QA>
+<QA q="Why should random_page_cost be lowered on SSDs?" level="easy">The default of 4 assumes random reads cost four times sequential reads, as on spinning disks. On SSDs random reads are nearly as cheap, so the default makes the planner undervalue index scans; values around 1.1 to 1.5 better reflect reality.</QA>
+<QA q="What does Spark AQE do?" level="medium">After shuffle stages complete, it re-optimizes the remaining plan using actual statistics: converting sort-merge joins into broadcast joins when one side turned out small, coalescing small shuffle partitions, and splitting skewed partitions.</QA>
+<QA q="Which matters more for plan quality: the cost model or cardinality estimates?" level="medium">Cardinality estimates. Research comparing optimizers found estimation errors of orders of magnitude cause most bad plans, while even simple cost models give good plans when cardinalities are accurate.</QA>
+</Interview>

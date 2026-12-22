@@ -1,0 +1,306 @@
+---
+title: "Vector and Observability Pipelines"
+description: "Vector, the high-performance Rust observability pipeline from Datadog: sources, transforms and sinks, the Vector Remap Language (VRL) for parsing and redaction, agent and aggregator topologies, routing and sampling, disk buffers and end-to-end acknowledgements, unit testing configs, deploying on Kubernetes, metrics from logs, and the observability pipeline pattern for cost control used by tools like Cribl."
+difficulty: intermediate
+tags: [vector, logging, pipelines, vrl, cost control]
+---
+
+**Vector** is an open-source observability data pipeline written in Rust, created by Timber.io and acquired by Datadog in 2021 (it remains open source under MPL 2.0). It collects, transforms and routes logs and metrics (traces support is limited) with high throughput and low memory. Its distinguishing features are **VRL**, a safe, fast transformation language, and strong delivery guarantees.
+
+## Model
+
+| Component | Examples |
+|---|---|
+| Sources | `file`, `kubernetes_logs`, `journald`, `syslog`, `docker_logs`, `http_server`, `kafka`, `opentelemetry`, `datadog_agent`, `prometheus_scrape`, `host_metrics`, `vector` |
+| Transforms | `remap` (VRL), `filter`, `route`, `sample`, `throttle`, `dedupe`, `reduce`, `aggregate`, `log_to_metric`, `tag_cardinality_limit` |
+| Sinks | `elasticsearch`, `loki`, `aws_s3`, `gcp_cloud_storage`, `kafka`, `splunk_hec_logs`, `datadog_logs`, `clickhouse`, `prometheus_remote_write`, `opentelemetry`, `http`, `console`, `vector` |
+
+## Example configuration
+
+```yaml
+# vector.yaml
+sources:
+  k8s:
+    type: kubernetes_logs
+
+transforms:
+  parse:
+    type: remap
+    inputs: [k8s]
+    source: |
+      parsed, err = parse_json(.message)
+      if err == null {
+        . = merge(., parsed)
+        del(.message)
+      }
+      .level = downcase(string(.level) ?? "info")
+      .service = .kubernetes.pod_labels."app.kubernetes.io/name" ?? .kubernetes.container_name
+      # redact secrets and PII
+      if exists(.email) { .email = redact(string!(.email), filters: ["us_social_security_number"]) }
+      .msg = replace(string(.msg) ?? "", r'card=\d{12}(\d{4})', "card=****$$1")
+      del(.kubernetes.pod_annotations)
+
+  drop_noise:
+    type: filter
+    inputs: [parse]
+    condition: '!includes(["/healthz", "/readyz"], .path) && .level != "debug"'
+
+  by_level:
+    type: route
+    inputs: [drop_noise]
+    route:
+      errors: '.level == "error" || .level == "fatal"'
+
+  sample_info:
+    type: sample
+    inputs: [by_level._unmatched]
+    rate: 10                         # keep 1 in 10
+    exclude: '.service == "payments"'
+
+  error_metrics:
+    type: log_to_metric
+    inputs: [by_level.errors]
+    metrics:
+      - type: counter
+        field: level
+        name: log_errors_total
+        tags: { service: "{{ service }}" }
+
+sinks:
+  loki_hot:
+    type: loki
+    inputs: [by_level.errors, sample_info]
+    endpoint: http://loki-gateway
+    encoding: { codec: json }
+    labels:
+      service: "{{ service }}"
+      level: "{{ level }}"
+    buffer:
+      type: disk
+      max_size: 1073741824           # 1 GiB
+      when_full: block
+    acknowledgements: { enabled: true }
+
+  s3_archive:
+    type: aws_s3
+    inputs: [drop_noise]             # everything, unsampled, to cheap storage
+    bucket: acme-log-archive
+    key_prefix: "logs/%Y/%m/%d/"
+    compression: zstd
+    encoding: { codec: json }
+    batch: { max_bytes: 50000000, timeout_secs: 300 }
+
+  prom:
+    type: prometheus_exporter
+    inputs: [error_metrics]
+    address: 0.0.0.0:9598
+```
+
+This one config parses JSON, normalizes fields, redacts, drops noise, keeps all errors, samples info logs 10:1 for the hot store, archives everything to S3, and generates an error-count metric.
+
+## VRL
+
+VRL (Vector Remap Language) is an expression language designed for telemetry:
+
+- **Fallible functions must be handled** at compile time: `parse_json!(.message)` (abort on error) or `parsed, err = parse_json(.message)`. A config that ignores possible errors does not compile, eliminating a class of runtime surprises.
+- Rich built-ins: `parse_syslog`, `parse_nginx_log`, `parse_apache_log`, `parse_grok`, `parse_regex`, `parse_key_value`, `parse_timestamp`, `ip_cidr_contains`, `encrypt`, `sha2`, `redact`, `to_unix_timestamp`.
+- Type-safe paths (`.kubernetes.pod_labels.app`), coalescing (`??`), `if`/`else`, `abort` to drop.
+
+Try VRL interactively with `vector vrl` or the online playground.
+
+## Delivery guarantees
+
+- **Buffers:** memory (default) or disk per sink, with `when_full: block` (backpressure) or `drop_newest`.
+- **End-to-end acknowledgements:** with `acknowledgements.enabled`, a source like `kafka` or `file` only commits offsets/checkpoints after all sinks confirm delivery, giving at-least-once delivery across the pipeline.
+- Adaptive request concurrency (ARC) automatically tunes concurrency per sink based on latency and errors.
+
+## Topologies
+
+```text
+Agent (DaemonSet): kubernetes_logs → light parsing → vector sink
+                                                       │
+Aggregator (StatefulSet with disk): vector source → heavy transforms, routing, sampling
+                                                       ├─▶ Loki/Elasticsearch (hot)
+                                                       ├─▶ S3 (archive)
+                                                       └─▶ SIEM / vendor
+```
+
+The agent can be Vector, Fluent Bit, the Datadog Agent or an OTel Collector; the aggregator receives via the `vector`, `fluent`, `datadog_agent` or `opentelemetry` sources.
+
+## Testing configurations
+
+```yaml
+tests:
+  - name: parses json and drops debug
+    inputs:
+      - insert_at: parse
+        type: log
+        log_fields:
+          message: '{"level":"DEBUG","msg":"x","path":"/api"}'
+    outputs:
+      - extract_from: parse
+        conditions:
+          - type: vrl
+            source: 'assert_eq!(.level, "debug")'
+    no_outputs_from: [drop_noise]
+```
+
+```bash
+vector validate vector.yaml
+vector test vector.yaml
+vector top        # live throughput per component
+```
+
+## The observability pipeline pattern
+
+As telemetry bills grew, a category of "observability pipeline" tools emerged to sit between sources and backends: **Cribl Stream** (commercial), Vector, the OTel Collector, Edge Delta, Datadog Observability Pipelines (built on Vector), Mezmo. They typically deliver large cost reductions by:
+
+- Dropping and sampling low-value data before it reaches expensive backends.
+- Routing full-fidelity data to cheap object storage and only summaries to indexed stores; replaying from the archive on demand.
+- Converting verbose logs to metrics.
+- Normalizing schemas so switching vendors is a routing change.
+- Redacting PII centrally for compliance.
+
+See [cardinality and cost control](/observability/cardinality-and-observability-cost-control).
+
+## Vector internals
+
+Vector compiles the configuration into a directed acyclic graph of components. Each component runs as an asynchronous Tokio task; events flow between them over bounded channels, which is how backpressure propagates: when a sink slows down, its input channel fills, upstream transforms block, and eventually sources stop reading. Internally Vector distinguishes three event types, **log**, **metric** and **trace**, and each component declares which types it accepts. A `log_to_metric` transform is the bridge from the first to the second.
+
+| Concept | Detail |
+|---|---|
+| Topology reload | `vector --watch-config` rebuilds only changed components without dropping in-flight events |
+| Batching | Every sink batches by bytes, events and timeout (`batch.max_bytes`, `batch.max_events`, `batch.timeout_secs`) |
+| Request tuning | `request.concurrency: adaptive` (ARC), `request.rate_limit_num`, `request.retry_attempts` |
+| Encoding | `json`, `text`, `logfmt`, `native`, `avro`, `protobuf`, `csv`, plus framing (newline, length-delimited) |
+| Schema | Optional log namespacing (`schema.log_namespace: true`) separates event data from Vector metadata |
+
+### Internal telemetry
+
+Vector observes itself with an `internal_metrics` source (and `internal_logs`). Expose it to Prometheus:
+
+```yaml
+sources:
+  vector_metrics:
+    type: internal_metrics
+    scrape_interval_secs: 15
+sinks:
+  vector_prom:
+    type: prometheus_exporter
+    inputs: [vector_metrics]
+    address: 0.0.0.0:9598
+```
+
+Key series: `vector_component_received_events_total`, `vector_component_sent_events_total`, `vector_component_errors_total`, `vector_component_discarded_events_total`, `vector_buffer_events` and `vector_buffer_byte_size` (buffer fill), and `vector_utilization` (fraction of time a component was busy; near 1 means it is the bottleneck). Alert on discarded events and on buffers approaching `max_size`.
+
+## Deploying on Kubernetes
+
+The official Helm chart supports three roles:
+
+```bash
+helm repo add vector https://helm.vector.dev
+# agent: DaemonSet reading /var/log/pods with kubernetes_logs
+helm install vector-agent vector/vector -n observability --set role=Agent -f agent-values.yaml
+# aggregator: StatefulSet with persistent volumes for disk buffers
+helm install vector-agg vector/vector -n observability --set role=Aggregator -f agg-values.yaml
+```
+
+```yaml
+# agent-values.yaml
+customConfig:
+  data_dir: /vector-data-dir
+  sources:
+    k8s: { type: kubernetes_logs }
+  transforms:
+    light:
+      type: remap
+      inputs: [k8s]
+      source: |
+        .cluster = "prod-eu"
+        del(.file)
+  sinks:
+    to_agg:
+      type: vector
+      inputs: [light]
+      address: vector-agg-headless.observability:6000
+      buffer: { type: disk, max_size: 536870912 }
+```
+
+The `kubernetes_logs` source watches the API for pod metadata, tails the CRI files, handles rotation and checkpoints positions in `data_dir` (mount it as a hostPath so restarts resume correctly). The `vector` sink/source pair uses gRPC with acknowledgements between tiers. Size aggregator CPU for VRL-heavy transforms; one core typically processes tens of MB/s of JSON, but measure with `vector top`.
+
+## Migrating from other agents
+
+Vector can receive from existing agents during a migration: `fluent` source for Fluent Bit and Fluentd forward protocol, `logstash` source for Beats, `splunk_hec` source to impersonate Splunk HEC, `datadog_agent` source. That lets you insert Vector as an aggregator without touching every node, then replace agents gradually. A common pattern is "Splunk cost reduction": point forwarders' HEC output at Vector, filter and sample, forward a fraction to Splunk and the rest to S3.
+
+| Concern | Fluent Bit | Vector | OTel Collector |
+|---|---|---|---|
+| Language | C | Rust | Go |
+| Transform language | Lua, SQL processor | VRL | OTTL |
+| Delivery guarantees | Retries, filesystem buffer | End-to-end acks, disk buffers | Retries, persistent queue |
+| Traces | Yes (OTLP) | Limited | First-class |
+| Best fit | Lightweight node agent | Log/metric pipeline with heavy transforms | Unified OTel pipeline |
+
+## More VRL patterns
+
+```coffee
+# parse nginx access logs and classify
+. |= parse_nginx_log!(.message, "combined")
+.status_class = to_string(floor(to_int!(.status) / 100)) + "xx"
+if .status_class == "2xx" && .request == "GET /healthz HTTP/1.1" { abort }
+
+# normalize timestamps from several formats
+.timestamp = parse_timestamp(.ts, "%+") ?? parse_timestamp(.ts, "%d/%b/%Y:%H:%M:%S %z") ?? now()
+
+# GeoIP enrichment via enrichment table
+.geo = get_enrichment_table_record("geoip", { "ip": .client }) ?? {}
+
+# hash user identifiers for privacy while keeping cardinality
+.user_hash = sha2(string!(.user_id), variant: "SHA-256")
+del(.user_id)
+
+# route on parsed JSON body keys
+if exists(.payment) { .category = "payments" } else { .category = "general" }
+```
+
+Enrichment tables (CSV files, GeoIP MaxMind databases, or in-memory tables populated from other components) are configured at the top level and referenced from VRL, enabling lookups without external calls.
+
+## Reduce and dedupe
+
+Two transforms are particularly valuable for cost:
+
+```yaml
+transforms:
+  merge_stack:
+    type: reduce
+    inputs: [parse]
+    group_by: [kubernetes.pod_name]
+    starts_when: 'match(string!(.message), r''^\d{4}-\d{2}-\d{2}'')'
+    expire_after_ms: 2000
+    merge_strategies: { message: concat_newline }
+  dedupe_errors:
+    type: dedupe
+    inputs: [merge_stack]
+    fields: { match: [service, message] }
+    cache: { num_events: 5000 }
+```
+
+`reduce` merges multiline events or aggregates bursts into one event with counts; `dedupe` drops repeats of identical events within a cache window, useful when a failing dependency causes thousands of identical error lines per second.
+
+<KeyPoints>
+- Vector is a Rust observability pipeline with sources, transforms and sinks for logs and metrics.
+- VRL is a type-safe transformation language whose fallible operations must be handled at compile time.
+- Route, filter, sample, throttle and log_to_metric transforms shape volume and convert logs to metrics.
+- Disk buffers and end-to-end acknowledgements give at-least-once delivery with backpressure.
+- Agent and aggregator topologies separate collection from heavy processing and fan-out.
+- vector test, validate and top support testing and live inspection.
+- Observability pipelines cut cost by dropping, sampling, archiving to object storage and normalizing data before expensive backends.
+</KeyPoints>
+
+<Interview>
+<QA q="What makes VRL different from regex-based transforms?" level="medium">It is a typed language with built-in parsers, and the compiler forces you to handle every fallible operation, so malformed input cannot crash or silently corrupt the pipeline at runtime.</QA>
+<QA q="How do end-to-end acknowledgements work in Vector?" level="hard">Sources only checkpoint offsets or file positions after every connected sink confirms delivery of the events, so a crash or outage results in redelivery rather than loss.</QA>
+<QA q="How would you cut a log bill by half with a pipeline?" level="medium">Drop health checks and debug logs, sample high-volume info logs, keep all errors, convert repetitive logs to metrics, and send full-fidelity data to object storage instead of the indexed backend.</QA>
+<QA q="Why archive raw logs to S3 if you sample them for the hot store?" level="medium">For compliance and rare investigations; the archive can be rehydrated or queried later at low storage cost.</QA>
+<QA q="When would you use an aggregator tier?" level="easy">When you need heavy transforms, central credentials, multiple destinations, durable buffering or sampling decisions that should not run on every node.</QA>
+<QA q="What does when_full: block do?" level="medium">When a sink buffer fills, Vector applies backpressure upstream rather than dropping events, which can eventually pause sources.</QA>
+</Interview>

@@ -155,6 +155,135 @@ The standard library has no built-in non-blocking timeout. Common solutions: Pek
 
 Future is fine for simple async composition and library interop. For complex concurrent services, effect systems are more robust.
 
+## How a Future actually runs
+
+`Future.apply(body)` does three things immediately: it creates a `Promise`, submits a `Runnable` that runs `body` and completes the promise to the given `ExecutionContext`, and returns the promise's future. The work starts **eagerly**, even if nobody ever reads the result. That has consequences:
+
+- A `Future` is a handle to a running computation, not a description. `val f = Future(sendEmail())` sends the email right away.
+- `Future`s are **not referentially transparent**: inlining `f` in two places would send two emails.
+- Callbacks (`map`, `flatMap`, `onComplete`) are registered on the promise and scheduled on an executor when it completes.
+
+```scala
+import scala.concurrent.*
+import scala.concurrent.duration.*
+import ExecutionContext.Implicits.global
+
+val f = Future { Thread.sleep(100); 21 }
+val g = f.map(_ * 2)                   // schedules a callback, does not block
+println(Await.result(g, 1.second))     // 42, blocking only at the edge
+```
+
+## ExecutionContext choices
+
+| ExecutionContext | Backing | Use for |
+|---|---|---|
+| `ExecutionContext.global` | `ForkJoinPool` sized to cores | CPU-bound async work |
+| `ExecutionContext.parasitic` | runs on the completing thread | tiny, non-blocking callbacks |
+| `fromExecutorService(Executors.newFixedThreadPool(n))` | fixed pool | bounded blocking I/O |
+| virtual-thread executor (JDK 21+) | `Executors.newVirtualThreadPerTaskExecutor()` | many blocking calls |
+| Akka/Pekko dispatchers | configured pools | actor systems |
+
+The global pool supports `blocking { ... }` hints: when code inside `blocking` runs on the global `ForkJoinPool`, the pool may spawn extra threads (up to a limit) to compensate. It is a mitigation, not a design:
+
+```scala
+Future {
+  blocking { jdbcQuery() }   // lets global grow temporarily
+}
+```
+
+A dedicated pool for blocking work is more predictable:
+
+```scala
+import java.util.concurrent.Executors
+val ioEc: ExecutionContext = ExecutionContext.fromExecutorService(Executors.newFixedThreadPool(32))
+
+def loadUser(id: Long): Future[User] = Future(jdbcLoad(id))(using ioEc)
+```
+
+On JDK 21+, virtual threads make the blocking-pool problem much smaller:
+
+```scala
+val vt = ExecutionContext.fromExecutorService(Executors.newVirtualThreadPerTaskExecutor())
+```
+
+## Composition patterns
+
+```scala
+def fetchUser(id: Long): Future[User] = ???
+def fetchOrders(id: Long): Future[List[Order]] = ???
+def fetchPrefs(id: Long): Future[Prefs] = ???
+
+// Parallel: start first, then combine
+def profile(id: Long): Future[Profile] =
+  val uF = fetchUser(id); val oF = fetchOrders(id); val pF = fetchPrefs(id)
+  for u <- uF; o <- oF; p <- pF yield Profile(u, o, p)
+
+// Same with zip
+fetchUser(1).zip(fetchOrders(1)).map(Profile(_, _, Prefs.default))
+
+// Bounded parallelism over many inputs
+def inBatches[A, B](xs: List[A], size: Int)(f: A => Future[B]): Future[List[B]] =
+  xs.grouped(size).foldLeft(Future.successful(List.empty[B])) { (acc, batch) =>
+    acc.flatMap(done => Future.traverse(batch)(f).map(done ++ _))
+  }
+```
+
+`Future.traverse(ids)(fetchUser)` launches **all** requests at once, which can overwhelm a downstream service. The batched version, or a semaphore, bounds concurrency.
+
+## Error handling patterns
+
+```scala
+fetchUser(1)
+  .recover { case _: NoSuchElementException => User.guest }
+  .recoverWith { case e: java.io.IOException => fetchUserFromCache(1) }
+  .transform {
+    case scala.util.Success(u) => scala.util.Success(u)
+    case scala.util.Failure(e) => scala.util.Failure(RuntimeException("user lookup failed", e))
+  }
+```
+
+Fatal errors (`OutOfMemoryError`, `InterruptedException`) are not captured into a failed future; they propagate to the executor's reporter. A failed future whose result nobody observes fails silently, so always attach recovery or logging at the edge.
+
+## Implementing retries and timeouts
+
+`Future` has no built-in timeout or retry. A minimal scheduler-based implementation:
+
+```scala
+import java.util.concurrent.{Executors, TimeUnit}
+val scheduler = Executors.newSingleThreadScheduledExecutor()
+
+def after[A](d: FiniteDuration)(f: => Future[A])(using ExecutionContext): Future[A] =
+  val p = Promise[A]()
+  scheduler.schedule((() => p.completeWith(f)): Runnable, d.toMillis, TimeUnit.MILLISECONDS)
+  p.future
+
+def withTimeout[A](f: Future[A], d: FiniteDuration)(using ExecutionContext): Future[A] =
+  Future.firstCompletedOf(List(f, after(d)(Future.failed(TimeoutException(s"after $d")))))
+
+def retry[A](n: Int, delay: FiniteDuration)(op: () => Future[A])(using ExecutionContext): Future[A] =
+  op().recoverWith { case _ if n > 1 => after(delay)(retry(n - 1, delay * 2)(op)) }
+```
+
+The timeout does not cancel the underlying work: futures are not cancellable. This is a major reason teams adopt Cats Effect or ZIO, where timeouts interrupt the computation and run finalisers.
+
+## Converting to and from other async types
+
+| From | To | How |
+|---|---|---|
+| Java `CompletableFuture` | `Future` | `scala.jdk.FutureConverters.*` then `.asScala` |
+| `Future` | `CompletableFuture` | `.asJava` |
+| `Future` | Cats Effect `IO` | `IO.fromFuture(IO(f))` (pass a thunk so it is not started early) |
+| `Future` | ZIO | `ZIO.fromFuture(implicit ec => f)` |
+| callback API | `Future` | complete a `Promise` in the callback |
+
+## Pitfalls
+
+- Defining `val f = Future(...)` inside a for comprehension instead of before it, serialising work unintentionally.
+- Calling `Await.result` inside an executor thread, risking thread starvation and deadlock.
+- Blocking calls on the global pool without `blocking`.
+- Expecting timeouts to stop work; they only stop waiting.
+- Unbounded `Future.traverse` over large inputs.
+
 <KeyPoints>
 - `Future { }` runs eagerly on an ExecutionContext; `successful`/`failed` wrap known values.
 - Most combinators require an ExecutionContext; use dedicated pools for blocking I/O.
@@ -171,4 +300,7 @@ Future is fine for simple async composition and library interop. For complex con
 <QA q="How do you run two futures in parallel and combine them?" level="medium">Create both before composing (`val a = fa(); val b = fb()`), then `a.zip(b)` or a for-comprehension over the vals.</QA>
 <QA q="What is a Promise?" level="medium">A single-assignment container you complete with success or failure; its `future` side is read by consumers. It is used to adapt callback APIs to Futures.</QA>
 <QA q="Name three limitations of Future." level="hard">Eager evaluation and memoization (not referentially transparent), no cancellation, and no built-in timeouts/retries/resource safety; also every map hops to an ExecutionContext.</QA>
+<QA q="Why is Future not referentially transparent?" level="medium">It starts executing eagerly when created. Naming a future and reusing it runs the work once; inlining the expression twice runs it twice, so substitution changes behaviour.</QA>
+<QA q="How do you limit concurrency when processing many items with Futures?" level="hard">Process in batches with `grouped` and sequential folding, use a dedicated fixed-size ExecutionContext, or guard calls with a semaphore. Plain `Future.traverse` starts everything at once.</QA>
+<QA q="Does a timeout on a Future cancel the work?" level="medium">No. Futures cannot be cancelled; a timeout only completes the waiting side with a failure while the original computation continues.</QA>
 </Interview>
