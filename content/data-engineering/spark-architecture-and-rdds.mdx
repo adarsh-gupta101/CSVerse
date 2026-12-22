@@ -1,0 +1,257 @@
+---
+title: "Spark Architecture and RDDs"
+description: "How Apache Spark works underneath: driver, executors and cluster managers (standalone, YARN, Kubernetes), SparkSession and deploy modes, RDDs as immutable partitioned datasets, transformations versus actions, lazy evaluation, narrow and wide dependencies, the DAG scheduler, jobs, stages and tasks, lineage-based fault tolerance, caching and persistence levels, broadcast variables and accumulators, and reading the Spark UI."
+difficulty: intermediate
+tags: [data engineering, spark, rdd, distributed computing, big data, pyspark]
+---
+
+Apache Spark is the most widely used engine for large-scale data processing. It started at UC Berkeley's AMPLab in 2009, became an Apache project in 2013, and today powers Databricks, Amazon EMR, Google Dataproc, Azure Synapse and Fabric, and countless self-managed clusters. Spark 4.x (2025 onward) brought ANSI SQL mode by default, Spark Connect as a first-class client protocol, and a VARIANT type for semi-structured data. Most code you write uses DataFrames and SQL, covered in [Spark DataFrames and Spark SQL](/data-engineering/spark-dataframes-and-spark-sql), but those APIs compile down to the execution model described here. When a job is slow or fails, this is the model you debug.
+
+## The cluster architecture
+
+```text
+                  +-------------------------+
+                  |         Driver          |
+                  |  SparkSession / Context |
+                  |  DAG scheduler          |
+                  |  Task scheduler         |
+                  +-----------+-------------+
+                              | requests resources
+                  +-----------v-------------+
+                  |    Cluster manager      |   standalone, YARN, Kubernetes
+                  +-----------+-------------+
+             launches         |
+     +-----------------+------+----------+-----------------+
+     v                 v                 v                 v
+ +--------+        +--------+        +--------+        +--------+
+ |Executor|        |Executor|        |Executor|        |Executor|
+ | task   |        | task   |        | task   |        | task   |
+ | task   |        | task   |        | task   |        | task   |
+ | cache  |        | cache  |        | cache  |        | cache  |
+ +--------+        +--------+        +--------+        +--------+
+```
+
+- **Driver:** the process running your `main` program. It holds the SparkSession, builds the logical plan, splits work into stages and tasks, schedules tasks on executors and collects results. If the driver dies, the application dies.
+- **Executors:** JVM processes on worker nodes that run tasks and store cached data and shuffle files. Each executor has a number of **cores** (concurrent task slots) and a heap.
+- **Cluster manager:** allocates resources. Options are Spark **standalone**, **YARN** (see [Hadoop, HDFS and YARN](/data-engineering/hadoop-hdfs-and-yarn)) and **Kubernetes** (executors as pods). Mesos support was removed in Spark 4.
+
+### Deploy modes
+
+- **Client mode:** the driver runs where you submit (a laptop, a notebook server, an edge node). Good for interactive work; the driver must stay connected.
+- **Cluster mode:** the driver runs inside the cluster. Used for production jobs.
+
+```bash
+spark-submit \
+  --master k8s://https://k8s-api.internal:6443 \
+  --deploy-mode cluster \
+  --conf spark.kubernetes.container.image=registry.internal/spark:4.0-py \
+  --conf spark.executor.instances=10 \
+  --conf spark.executor.memory=8g \
+  --conf spark.executor.cores=4 \
+  --conf spark.dynamicAllocation.enabled=true \
+  local:///opt/app/daily_job.py --ds 2026-12-21
+```
+
+### Spark Connect
+
+Spark Connect decouples the client from the driver via a gRPC protocol: your Python or Scala client builds unresolved plans and sends them to a remote Spark server. Clients are thin, version upgrades are easier, and notebooks or IDEs can connect to shared clusters without running a JVM locally.
+
+```python
+from pyspark.sql import SparkSession
+spark = SparkSession.builder.remote("sc://spark-connect.internal:15002").getOrCreate()
+```
+
+## RDDs: the core abstraction
+
+A **Resilient Distributed Dataset** is an immutable, partitioned collection of records that can be operated on in parallel. Each RDD knows:
+
+1. Its **partitions** (the chunks of data).
+2. Its **dependencies** on parent RDDs.
+3. A **function** to compute each partition from parents.
+4. Optionally a **partitioner** (for key-value RDDs) and **preferred locations** (for data locality).
+
+That is the entire definition. "Resilient" means any lost partition can be recomputed from its lineage; nothing has to be replicated.
+
+```python
+from pyspark.sql import SparkSession
+
+spark = SparkSession.builder.appName("rdd-demo").getOrCreate()
+sc = spark.sparkContext
+
+lines = sc.textFile("s3a://lake/raw/logs/2026-12-21/*.log")   # RDD[str]
+errors = lines.filter(lambda l: " ERROR " in l)                # transformation
+pairs = errors.map(lambda l: (l.split()[2], 1))                # (service, 1)
+counts = pairs.reduceByKey(lambda a, b: a + b)                 # wide transformation
+top = counts.takeOrdered(10, key=lambda kv: -kv[1])            # action: triggers execution
+print(top)
+```
+
+## Transformations and actions
+
+**Transformations** create a new RDD from an existing one and are **lazy**: nothing runs when you call them. Spark only records the lineage.
+
+**Actions** return a result to the driver or write to storage, and trigger execution.
+
+| Transformations (lazy) | Actions (trigger a job) |
+|---|---|
+| `map`, `flatMap`, `filter`, `mapPartitions` | `collect`, `count`, `first`, `take` |
+| `reduceByKey`, `groupByKey`, `aggregateByKey` | `reduce`, `fold`, `aggregate` |
+| `join`, `cogroup`, `union`, `distinct` | `saveAsTextFile`, `foreach` |
+| `repartition`, `coalesce`, `sortByKey` | `countByKey`, `takeOrdered` |
+
+Lazy evaluation lets Spark see the whole pipeline before running it, so it can pipeline consecutive operations within one pass over the data rather than materializing each intermediate result.
+
+<Callout type="warning" title="collect() on big data kills the driver">
+`collect()` pulls every record into the driver's memory. On a large dataset it causes driver out-of-memory errors. Use `take(n)`, write results to storage, or aggregate first.
+</Callout>
+
+## Narrow and wide dependencies
+
+This is the most important concept for Spark performance.
+
+- **Narrow dependency:** each partition of the child depends on a bounded number of parent partitions, usually one. `map`, `filter`, `flatMap`, `union`, `mapPartitions`, and `coalesce` without shuffle. No data moves between executors.
+- **Wide dependency (shuffle dependency):** each child partition may depend on data from **all** parent partitions. `groupByKey`, `reduceByKey`, `join` (unless co-partitioned), `distinct`, `repartition`, `sortByKey`. Requires a [shuffle](/data-engineering/spark-shuffles-and-partitioning).
+
+```text
+Narrow (map/filter)         Wide (reduceByKey)
+P0 -> P0'                   P0 --\  /--> P0'
+P1 -> P1'                   P1 ---\/---> P1'
+P2 -> P2'                   P2 ---/\---> P2'
+```
+
+## Jobs, stages and tasks
+
+When an action is called:
+
+1. The **DAG scheduler** walks the lineage backward from the final RDD and cuts the graph at every wide dependency. Each section between cuts is a **stage**. Narrow transformations inside a stage are **pipelined**: a single task reads a partition and applies `textFile -> filter -> map` in one pass.
+2. Each stage is split into **tasks**, one per partition. A stage with 400 partitions has 400 tasks.
+3. Stages before a shuffle are **shuffle map stages**; they write shuffle files. The final stage is a **result stage**.
+4. The **task scheduler** sends tasks to executor cores, preferring data locality, and retries failures.
+
+For the log example: Stage 0 = `textFile, filter, map` plus shuffle write; Stage 1 = shuffle read plus `reduceByKey` combine plus `takeOrdered`.
+
+| Term | Meaning |
+|---|---|
+| Application | One SparkSession / driver program |
+| Job | Work triggered by one action |
+| Stage | Set of tasks with no shuffle in between |
+| Task | Unit of work on one partition, runs on one core |
+
+Parallelism is bounded by `min(partitions, total executor cores)`. Ten executors with four cores run 40 tasks at a time; a stage with only 8 partitions leaves 32 cores idle.
+
+## Fault tolerance through lineage
+
+If an executor dies, its cached partitions and shuffle outputs are lost. Spark uses lineage to recompute only the lost partitions: rerun the narrow chain for those partitions, and if shuffle files are lost, rerun the parent stage's tasks that produced them. Recomputation of long lineages can be expensive, so for iterative jobs with very long chains, **checkpointing** writes an RDD to reliable storage and truncates its lineage:
+
+```python
+sc.setCheckpointDir("s3a://lake/checkpoints/job-42/")
+rdd.checkpoint()
+```
+
+An **external shuffle service** (or on Kubernetes, shuffle tracking and decommissioning features) keeps shuffle files available when executors are removed by dynamic allocation.
+
+## Caching and persistence
+
+By default an RDD or DataFrame is recomputed every time an action uses it. If it is reused, persist it:
+
+```python
+from pyspark import StorageLevel
+cleaned = raw.filter(...).map(...)
+cleaned.persist(StorageLevel.MEMORY_AND_DISK)
+cleaned.count()             # materializes cache
+summary_a = cleaned.filter(...).count()
+summary_b = cleaned.map(...).reduce(...)
+cleaned.unpersist()
+```
+
+| Level | Behavior |
+|---|---|
+| `MEMORY_ONLY` | Deserialized objects in memory; missing partitions recomputed (RDD default) |
+| `MEMORY_AND_DISK` | Spill partitions that do not fit to local disk (DataFrame `cache()` default) |
+| `DISK_ONLY` | Store only on disk |
+| `*_2` variants | Replicate to two executors |
+| `OFF_HEAP` | Use off-heap memory |
+
+Cache only data that is reused and expensive to recompute, and unpersist when done; caching everything evicts useful data and wastes memory.
+
+## Executor memory model
+
+Executor heap (`spark.executor.memory`) is divided by the unified memory manager:
+
+- **Reserved memory:** 300 MB for Spark internals.
+- **Spark memory** (`spark.memory.fraction`, default 0.6 of the rest): shared between **execution** (shuffles, joins, sorts, aggregations) and **storage** (cache). Execution can evict storage when needed, but not below `spark.memory.storageFraction`.
+- **User memory:** the remaining 40 percent for user data structures, UDF objects and metadata.
+
+Plus **memory overhead** outside the heap (`spark.executor.memoryOverhead`, default 10 percent or 384 MB minimum) for JVM internals, native libraries and Python worker processes. On YARN and Kubernetes, exceeding heap plus overhead gets the container killed, often reported as "exit code 137" or "container killed by YARN for exceeding memory limits".
+
+## Shared variables
+
+Closures are serialized and shipped with every task. Two mechanisms help:
+
+- **Broadcast variables** send a read-only value to each executor once instead of with every task: lookup tables, small models.
+- **Accumulators** let tasks add to a counter that the driver reads. Updates inside transformations may be applied more than once if tasks are retried; only accumulator updates inside actions are guaranteed exactly once.
+
+```python
+country_names = sc.broadcast({"DE": "Germany", "FR": "France"})
+bad_rows = sc.accumulator(0)
+
+def parse(line):
+    parts = line.split(",")
+    if len(parts) != 3:
+        bad_rows.add(1)
+        return None
+    return (parts[0], country_names.value.get(parts[1], "Unknown"), float(parts[2]))
+
+parsed = lines.map(parse).filter(lambda x: x is not None)
+parsed.count()
+print("bad rows:", bad_rows.value)
+```
+
+## RDDs versus DataFrames
+
+RDDs hold opaque objects and functions that Spark cannot inspect. Spark cannot reorder a `filter` written as a Python lambda, cannot prune columns, and in PySpark must serialize every row between the JVM and Python workers. **DataFrames** describe structured data and declarative operations that the [Catalyst optimizer](/data-engineering/catalyst-optimizer-and-tungsten) can rewrite and Tungsten can execute efficiently.
+
+<Callout type="tip" title="When to use RDDs in 2026">
+Almost never for new code. Use DataFrames and SQL. RDDs are still useful for understanding execution, for low-level control of partitioning in rare algorithms, and for legacy code. Note that Spark Connect clients do not expose the RDD API at all.
+</Callout>
+
+## Reading the Spark UI
+
+The Spark UI (port 4040 on the driver, or the History Server for finished apps) shows this model directly:
+
+- **Jobs tab:** one entry per action.
+- **Stages tab:** tasks per stage, shuffle read and write sizes, spill, and the task duration distribution. A max task duration far above the median indicates **skew**.
+- **Storage tab:** cached datasets and how much fits in memory.
+- **Executors tab:** GC time, failed tasks, memory usage per executor.
+- **SQL / DataFrame tab:** the physical plan with metrics per operator.
+
+<KeyPoints>
+- A Spark application has a driver that plans and schedules, executors that run tasks and cache data, and a cluster manager (standalone, YARN or Kubernetes).
+- RDDs are immutable, partitioned datasets defined by partitions, dependencies and a compute function, recoverable via lineage.
+- Transformations are lazy; actions trigger jobs.
+- Narrow dependencies are pipelined within a stage; wide dependencies require shuffles and create stage boundaries.
+- Jobs split into stages and stages into one task per partition; parallelism is bounded by partitions and cores.
+- Persist only reused, expensive datasets; understand the unified memory model and memory overhead to avoid OOM kills.
+- Use broadcast variables for lookup data, treat accumulators in transformations as approximate, and prefer DataFrames over RDDs.
+</KeyPoints>
+
+<Interview>
+<QA q="What are the driver and executors in Spark?" level="easy">
+The driver runs the main program, holds the SparkSession, builds plans, splits them into stages and tasks, and schedules tasks. Executors are processes on worker nodes that run tasks, keep cached data and write shuffle files. A cluster manager allocates resources for both.
+</QA>
+<QA q="What is the difference between a transformation and an action?" level="easy">
+Transformations like map, filter and join define a new dataset lazily and only record lineage. Actions like count, collect and write trigger execution of the lineage and return a result or write output. Laziness lets Spark optimize and pipeline the whole chain.
+</QA>
+<QA q="Explain narrow versus wide dependencies and why they matter." level="medium">
+In a narrow dependency each output partition depends on a small fixed set of input partitions, like map or filter, so it can be pipelined without moving data. In a wide dependency an output partition needs data from many input partitions, like groupByKey or join, requiring a shuffle across the network and disk. Wide dependencies create stage boundaries and dominate job cost.
+</QA>
+<QA q="How does Spark recover from losing an executor?" level="medium">
+It uses lineage to recompute only the lost partitions by re-running the narrow transformations that produced them. If shuffle output on that executor is lost, the parent stage tasks that produced it are rerun. An external shuffle service or shuffle tracking can preserve shuffle files, and checkpointing truncates long lineages.
+</QA>
+<QA q="Why might reduceByKey be preferred over groupByKey?" level="medium">
+reduceByKey combines values per key on the map side before the shuffle, so only one partial result per key per partition is transferred. groupByKey ships every value across the network and builds the full list in memory on the reducer, which is slower and can cause out-of-memory errors on skewed keys.
+</QA>
+<QA q="An executor is killed with exit code 137 on Kubernetes. What do you investigate?" level="hard">
+Exit 137 means the container was OOM-killed for exceeding its memory limit, which is heap plus memory overhead. Check whether off-heap usage, Python workers in PySpark, Arrow buffers or native libraries exceed spark.executor.memoryOverhead; increase overhead or reduce cores per executor. Also look for skewed partitions, large broadcasts, caching too much and big collect-like operations in the Spark UI, and increase shuffle partitions to shrink per-task memory.
+</QA>
+</Interview>

@@ -1,0 +1,207 @@
+---
+title: "Circuit Breakers, Bulkheads and Load Shedding"
+description: "Protecting services from failing dependencies and excess load: circuit breaker states and tuning, bulkheads with separate pools, concurrency limits and adaptive limiting (Netflix concurrency-limits, AIMD, Gradient), load shedding by priority, client-side throttling (Google's adaptive throttling), rate limiting algorithms, and implementations in Resilience4j, Envoy and Istio."
+difficulty: advanced
+tags: [sre, circuit breaker, bulkhead, load shedding, rate limiting, resilience4j]
+---
+
+Timeouts and retries handle individual calls. Circuit breakers, bulkheads and load shedding protect the system as a whole: they stop a failing dependency from consuming all your resources and stop excess load from turning into total collapse.
+
+## Circuit breakers
+
+Michael Nygard popularized circuit breakers in *Release It!*. A breaker wraps calls to a dependency and tracks failures:
+
+```
+        failures exceed threshold
+CLOSED ────────────────────────────▶ OPEN
+  ▲                                    │
+  │ trial calls succeed     wait time elapsed
+  │                                    ▼
+  └──────────────────────────── HALF-OPEN
+           trial calls fail ──▶ back to OPEN
+```
+
+- **Closed:** calls pass through; failures are counted in a sliding window.
+- **Open:** calls fail immediately (or return a fallback) without touching the dependency, giving it time to recover and keeping your threads free.
+- **Half-open:** after a wait, allow a few trial calls; success closes the breaker, failure reopens it.
+
+Resilience4j (Java):
+
+```java
+CircuitBreakerConfig config = CircuitBreakerConfig.custom()
+    .slidingWindowType(SlidingWindowType.COUNT_BASED)
+    .slidingWindowSize(100)
+    .minimumNumberOfCalls(20)
+    .failureRateThreshold(50)            // % failures to open
+    .slowCallDurationThreshold(Duration.ofMillis(800))
+    .slowCallRateThreshold(60)           // slow calls also count
+    .waitDurationInOpenState(Duration.ofSeconds(15))
+    .permittedNumberOfCallsInHalfOpenState(5)
+    .build();
+
+CircuitBreaker cb = CircuitBreaker.of("recommendations", config);
+Supplier<List<Item>> guarded = CircuitBreaker.decorateSupplier(cb, recsClient::fetch);
+List<Item> items = Try.ofSupplier(guarded)
+    .recover(CallNotPermittedException.class, e -> popularItemsCache.get())
+    .get();
+```
+
+Note slow-call detection: a dependency that responds in 5 s is often worse than one that errors fast.
+
+### Tuning pitfalls
+
+- **Minimum calls:** without it, two failures out of three calls open the breaker at low traffic.
+- **Per-host vs per-service:** a breaker per backend host isolates one bad instance (outlier ejection); a breaker per service protects against total failure. Use both.
+- **Fallbacks must be cheap** and not depend on the same failing system.
+- **Monitor breaker state**: an open breaker is an incident signal.
+
+Envoy implements per-host outlier detection and cluster-level limits:
+
+```yaml
+clusters:
+  - name: recommendations
+    outlier_detection:
+      consecutive_5xx: 5
+      interval: 10s
+      base_ejection_time: 30s
+      max_ejection_percent: 50     # never eject more than half the hosts
+    circuit_breakers:
+      thresholds:
+        - max_connections: 1000
+          max_pending_requests: 200
+          max_requests: 1000
+          max_retries: 3
+```
+
+Envoy's "circuit breakers" are really concurrency limits (bulkheads), while outlier detection behaves like per-host breakers. `max_ejection_percent` prevents ejecting every host during a global problem.
+
+## Bulkheads
+
+Ships have watertight compartments so one breach does not sink the ship. In software, a **bulkhead** isolates resources per dependency or per workload so one cannot exhaust everything:
+
+- separate thread pools or semaphores per downstream service;
+- separate connection pools;
+- separate instance pools for critical vs non-critical traffic (for example, checkout API on its own deployment, separate from the browse API);
+- per-tenant resource limits in multi-tenant systems (cell-based architectures take this further).
+
+```java
+BulkheadConfig bh = BulkheadConfig.custom()
+    .maxConcurrentCalls(50)               // at most 50 in flight to recs
+    .maxWaitDuration(Duration.ofMillis(10))
+    .build();
+Bulkhead recsBulkhead = Bulkhead.of("recommendations", bh);
+```
+
+Without bulkheads, a slow recommendations service can fill your shared thread pool and take down checkout, which does not even need recommendations.
+
+## Concurrency limits and adaptive limiting
+
+Static limits are hard to set: too low wastes capacity, too high allows overload. **Adaptive concurrency limits** discover the limit from latency, inspired by TCP congestion control:
+
+- **AIMD:** increase the limit additively while latency is fine; cut it multiplicatively when latency or errors rise.
+- **Gradient/Vegas:** compare current latency with minimum observed latency; shrink the limit as queueing grows.
+
+Netflix's open-source `concurrency-limits` library implements these; Envoy has an adaptive concurrency filter. The effect: the server accepts as much as it can serve at low latency and rejects the rest quickly.
+
+## Load shedding
+
+When a server is overloaded, it should **reject** some requests quickly rather than accept all and serve all slowly. Serving everyone at 30 s latency means effectively zero goodput (clients time out and retry); serving 70% at normal latency and rejecting 30% fast is far better.
+
+Effective shedding:
+
+- **Reject early and cheaply**, before parsing large bodies or touching databases.
+- **Prioritize:** shed by criticality. Google tags requests with criticality (CRITICAL_PLUS, CRITICAL, SHEDDABLE_PLUS, SHEDDABLE). Shed sheddable traffic like prefetches, batch jobs and analytics first; protect checkout and login.
+- **Use the right signal:** in-flight requests, queue time, or CPU, rather than waiting for errors.
+- **Drop stale work:** if a request waited in a queue past its deadline, discard it without processing (the client already gave up).
+- **Return 503 or 429 with Retry-After** so well-behaved clients back off.
+
+```go
+var inflight int64
+const maxInflight = 800
+
+func shed(next http.Handler) http.Handler {
+    return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        prio := r.Header.Get("X-Priority") // set by gateway
+        limit := int64(maxInflight)
+        if prio == "sheddable" {
+            limit = maxInflight * 6 / 10    // shed low priority earlier
+        }
+        if atomic.AddInt64(&inflight, 1) > limit {
+            atomic.AddInt64(&inflight, -1)
+            w.Header().Set("Retry-After", "2")
+            http.Error(w, "overloaded", http.StatusServiceUnavailable)
+            return
+        }
+        defer atomic.AddInt64(&inflight, -1)
+        next.ServeHTTP(w, r)
+    })
+}
+```
+
+Queue discipline matters too: under overload, LIFO with a timeout (or CoDel-style adaptive queue management) serves fresh requests whose clients are still waiting, rather than old ones that have already timed out. Facebook described using adaptive LIFO and CoDel for this.
+
+## Client-side adaptive throttling
+
+Even rejecting requests costs the server something. Google's SRE book describes **client-side throttling**: each client tracks requests and accepts over a window and rejects locally with probability:
+
+```
+p_reject = max(0, (requests - K x accepts) / (requests + 1))
+```
+
+With K = 2, the client sends up to twice as many requests as are being accepted; beyond that it fails requests locally without sending them. When the backend recovers, accepts rise and the client stops self-throttling.
+
+```python
+import random
+
+class AdaptiveThrottle:
+    def __init__(self, k=2.0):
+        self.k, self.requests, self.accepts = k, 0, 0   # decay these over ~2 min windows
+    def allow(self) -> bool:
+        p = max(0.0, (self.requests - self.k * self.accepts) / (self.requests + 1))
+        return random.random() >= p
+    def record(self, accepted: bool):
+        self.requests += 1
+        self.accepts += int(accepted)
+```
+
+## Rate limiting
+
+Rate limiting enforces per-client quotas, protecting against abuse and noisy tenants:
+
+| Algorithm | Behavior |
+|---|---|
+| Token bucket | Allows bursts up to bucket size, sustained rate equals refill rate |
+| Leaky bucket | Smooths output to a constant rate |
+| Fixed window | Simple counter per window; bursts at boundaries |
+| Sliding window log/counter | Accurate; more memory or approximation |
+
+Rate limiting (per client fairness) differs from load shedding (protecting the server under total overload). You need both. Distributed rate limiting typically uses Redis or Envoy's global rate limit service, with local limits as a fallback if the limiter itself fails (fail open vs fail closed is a deliberate choice).
+
+<KeyPoints>
+- Circuit breakers stop calls to a failing dependency, fail fast or fall back, and probe for recovery.
+- Count slow calls as failures and require a minimum call volume before opening.
+- Bulkheads isolate pools per dependency or workload so one failure cannot exhaust shared resources.
+- Adaptive concurrency limits discover capacity from latency, like TCP congestion control.
+- Load shedding rejects excess requests early, by priority, preserving goodput for critical traffic.
+- Drop requests whose deadlines expired in queue; consider LIFO or CoDel under overload.
+- Client-side adaptive throttling reduces load on overloaded backends before requests are sent.
+- Rate limiting enforces fairness per client; load shedding protects the server; use both.
+</KeyPoints>
+
+<Interview>
+<QA q="Explain the three states of a circuit breaker." level="easy">
+Closed passes calls and counts failures; when failures exceed a threshold it opens and fails calls immediately without contacting the dependency; after a wait it becomes half-open and allows a few trial calls, closing on success or reopening on failure.
+</QA>
+<QA q="What is the difference between a bulkhead and a circuit breaker?" level="medium">
+A bulkhead limits the resources such as threads or connections that a dependency or workload can consume, isolating failures. A circuit breaker stops calling a dependency when it is failing. Bulkheads bound damage; breakers stop sending work that will fail.
+</QA>
+<QA q="Why is load shedding better than accepting all requests during overload?" level="medium">
+If all requests are accepted, queues grow and latency rises until most requests time out, so goodput collapses and clients retry. Shedding a fraction quickly keeps latency low for the rest, maintaining useful throughput, especially if lower-priority traffic is shed first.
+</QA>
+<QA q="How does Google's client-side adaptive throttling work?" level="hard">
+Each client tracks requests sent and requests accepted by the backend over a recent window. It rejects new requests locally with probability max(0, (requests - K x accepts)/(requests + 1)). When the backend rejects heavily, clients stop sending most requests, reducing the cost of rejection on the backend; as accepts recover, throttling disappears.
+</QA>
+<QA q="Why limit the maximum ejection percentage in outlier detection?" level="hard">
+During a global problem, such as a bad deploy or a shared dependency failure, every host looks unhealthy. Ejecting all hosts would turn degradation into a total outage and overload the few remaining hosts. Capping ejection keeps capacity available.
+</QA>
+</Interview>

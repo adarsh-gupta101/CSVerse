@@ -1,0 +1,139 @@
+---
+title: "Facebook TAO and Memcache"
+description: "How Facebook serves the social graph based on two landmark papers, Scaling Memcache at Facebook (NSDI 2013) and TAO (USENIX ATC 2013): look-aside caching, leases against thundering herds and stale sets, mcrouter and pools, regions with master and replica databases, invalidation via McSqueal tailing MySQL, then TAO's objects and associations model, leader and follower cache tiers, read-after-write within a region, and consistency tradeoffs."
+difficulty: advanced
+tags: [facebook, memcache, tao, caching, social graph, mysql, consistency]
+---
+
+Facebook serves billions of reads per second of the social graph: who your friends are, which posts they made, who liked what. Two papers published in 2013 explain how. **"Scaling Memcache at Facebook"** (NSDI) describes making a fleet of memcached servers into a distributed cache in front of sharded MySQL. **"TAO: Facebook's Distributed Data Store for the Social Graph"** (USENIX ATC) describes the graph-aware caching layer that replaced most direct memcache use for social data. Both are required reading for distributed caching.
+
+See [caching](/system-design/caching), [design a distributed cache](/system-design/design-distributed-cache) and [distributed caching and cache consistency](/distributed-systems/distributed-caching-and-cache-consistency).
+
+## Why caching dominates
+
+A single page load (News Feed) reads hundreds or thousands of items: friends, posts, comments, like counts, privacy settings. The workload is read-heavy by orders of magnitude, and the data is sharded across thousands of MySQL servers. Without a cache, MySQL could not keep up.
+
+## Part 1: Scaling memcache
+
+### Look-aside caching
+
+Memcached is a simple in-memory key value server with no knowledge of the database. Facebook uses it **look-aside** (demand-filled):
+
+```python
+def get_user(uid):
+    v = mc.get(f"user:{uid}")
+    if v is None:
+        v = db.query("SELECT * FROM users WHERE id=%s", uid)
+        mc.set(f"user:{uid}", v)
+    return v
+
+def update_user(uid, fields):
+    db.update("users", uid, fields)
+    mc.delete(f"user:{uid}")     # delete, not set: deletes are idempotent
+```
+
+The paper explains why writes **delete** rather than update the cache: deletes are idempotent and avoid racing writes leaving the wrong value.
+
+### Problem 1: stale sets and thundering herds
+
+Two problems from look-aside:
+
+- **Stale set**: client A reads the DB (old value), client B updates the DB and deletes the key, then A sets the old value. Now the cache is stale indefinitely.
+- **Thundering herd**: a hot key is deleted and thousands of clients all miss and hit the database.
+
+Facebook's fix was **leases**. On a miss, memcached gives the client a lease token. Only the token holder may set the key, and a delete invalidates outstanding tokens, so the stale set is rejected. Memcached also hands out a token for a key at most once every 10 seconds; other clients are told to wait briefly and retry, by which time the value is usually there. The paper reports the peak DB query rate for affected keys dropped from 17K/s to 1.3K/s.
+
+### Within a cluster
+
+- **mcrouter**: a memcache protocol proxy (open sourced in 2014) that does consistent hashing, replication, pools, and failover. Clients talk to mcrouter rather than to memcached directly.
+- **UDP for gets, TCP for sets/deletes**: gets used UDP to cut connection overhead, with clients treating dropped packets as misses.
+- **Sliding window** of outstanding requests per client to avoid incast congestion when one request fans out to many servers.
+- **Pools**: separate memcached pools for keys with different access patterns (a small pool for frequently accessed, cheap-to-miss keys; a large pool for expensive-to-recompute keys).
+- **Gutter**: a small set of idle servers that take over a failed server's keys with short TTLs, so a server failure does not stampede the database.
+
+### Across clusters in a region
+
+A region has multiple front-end clusters (web servers plus memcache) sharing one storage cluster. Each cluster caches independently, so invalidations must reach all of them. Facebook built **McSqueal**: a daemon on each MySQL server tails the commit log (binlog), extracts the delete keys embedded in committed SQL statements, and broadcasts deletes to memcache in every cluster via mcrouter. Invalidation is driven by the database, so it only happens for committed writes.
+
+```
+web server ──write──► MySQL master ──binlog──► McSqueal ──► mcrouter ──► delete in all clusters
+```
+
+### Across regions
+
+One region holds the MySQL **master** for each shard; other regions have **replicas** via MySQL replication. Writes go to the master region. Problem: a user in a replica region writes, then reads and sees stale data because replication lags.
+
+Solution: **remote markers**. When a web server in a replica region writes a key, it sets a marker `r:key` in its regional cache, writes to the master, and deletes the key locally. On a subsequent miss, if a remote marker exists, the read goes to the master region instead of the stale local replica. The marker is cleared when replication catches up.
+
+## Part 2: TAO
+
+Memcache stores opaque blobs. Facebook's data is a graph, and application code was full of fragile cache-key logic for lists like "all likes on this post". TAO (The Associations and Objects) provides a graph API and owns caching.
+
+### Data model
+
+- **Objects**: typed nodes with an ID and key-value fields (user, post, comment, location).
+- **Associations**: typed, directed edges `(id1, atype, id2, time, data)`, for example `(alice, LIKES, post42, t)`. Many have an **inverse** type automatically maintained (`LIKED_BY`).
+
+API (from the paper):
+
+```text
+obj_add / obj_update / obj_delete / obj_get
+assoc_add(id1, atype, id2, time, data)
+assoc_delete(id1, atype, id2)
+assoc_get(id1, atype, id2set)
+assoc_count(id1, atype)
+assoc_range(id1, atype, pos, limit)        -- newest first, paginated
+assoc_time_range(id1, atype, high, low, limit)
+```
+
+The association lists are ordered by time because most social queries are "most recent N comments" style.
+
+### Architecture
+
+```
+              Clients (web servers)
+                     │
+        Follower tier (many caches per region)
+                     │ miss / write
+        Leader tier (one leader per shard per region)
+                     │
+                  MySQL (sharded, master in one region, replicas elsewhere)
+```
+
+- Data is split into **shards**; each object ID embeds its shard ID. Associations are stored on the shard of `id1`, so `assoc_range(id1, ...)` is a single-shard query.
+- **Followers** handle reads; on a miss they ask the **leader** for that shard. Only leaders talk to MySQL, which protects the database from thundering herds.
+- **Writes** go through the follower to the leader, which writes to MySQL (forwarding to the master region if this region holds a replica), updates its cache, and sends asynchronous invalidations or refills to followers.
+- In replica regions, leaders forward writes to the master region; invalidations flow back with replication.
+
+### Consistency
+
+TAO is **eventually consistent** across regions but provides **read-after-write consistency within a single follower tier** for the writer, because the follower that handled the write updates itself synchronously. The paper reports the fraction of reads that returned stale values as very low (on the order of 0.0004% in their measurements). For operations that need it, a read can be marked critical and proxied to the master region.
+
+The paper reports TAO handling a billion reads per second and millions of writes per second at the time, with a read-heavy ratio of roughly 500 reads per write and a high hit rate.
+
+<Callout type="tip" title="Why this matters in interviews">
+When you say "add a cache", these papers give you the follow-up answers: delete instead of set, leases for stale sets and herds, gutter pools for failures, DB-driven invalidation for multiple clusters, and markers or master reads for read-your-writes across regions.
+</Callout>
+
+## What happened next
+
+Facebook later moved much of its storage from InnoDB to **MyRocks** (RocksDB under MySQL), saving significant space, and built newer systems (for example, the ZippyDB key value store and further TAO evolutions). TAO remains the core graph serving system as of public talks in recent years.
+
+<KeyPoints>
+- Facebook uses memcached look-aside, deleting keys on writes because deletes are idempotent.
+- Leases solve stale sets and thundering herds by letting only one client refill a missed key.
+- mcrouter provides routing, replication and failover; gutter servers absorb failed-server traffic.
+- McSqueal tails MySQL binlogs and broadcasts invalidations to all clusters in a region.
+- Remote markers route reads to the master region after a local write to avoid replication-lag staleness.
+- TAO models data as objects and time-ordered associations, stored on id1's shard.
+- TAO has follower and leader cache tiers; only leaders talk to MySQL, and writers get read-after-write within their tier.
+</KeyPoints>
+
+<Interview>
+<QA q="Why does Facebook delete cache entries on writes instead of updating them?" level="easy">Deletes are idempotent and avoid races where two concurrent writers set the cache in the wrong order. The next reader repopulates from the database.</QA>
+<QA q="What is a memcache lease and which problems does it solve?" level="medium">A token issued on a cache miss that grants the right to set the key. Deletes invalidate outstanding tokens, preventing stale sets, and rate-limiting token issuance per key makes other clients wait instead of all hitting the database, preventing thundering herds.</QA>
+<QA q="How does Facebook invalidate caches across many clusters?" level="medium">Invalidation is driven by the database: McSqueal tails the MySQL binlog of committed transactions, extracts keys to delete, and broadcasts deletes through mcrouter to every cluster's memcache.</QA>
+<QA q="Why does TAO have a leader tier?" level="hard">To have one cache per shard that talks to MySQL, coalescing misses and serializing writes so the database is protected from thundering herds and caches are kept consistent with a single writer path per shard.</QA>
+<QA q="What consistency does TAO provide?" level="hard">Eventual consistency overall, with read-after-write consistency for a client within its follower tier because writes update that tier synchronously. Critical reads can be routed to the master region for stronger guarantees.</QA>
+<QA q="How would you provide read-your-writes for a user in a replica region?" level="hard">After writing, set a marker indicating the key was recently changed; on reads, if the marker exists, read from the master region or primary instead of the local replica until replication has caught up, then clear the marker.</QA>
+</Interview>

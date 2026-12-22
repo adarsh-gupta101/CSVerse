@@ -1,0 +1,264 @@
+---
+title: "Full-Text Search in PostgreSQL"
+description: "PostgreSQL full-text search from the ground up: tsvector and tsquery, text search configurations and dictionaries, to_tsquery versus plainto_tsquery and websearch_to_tsquery, ranking with ts_rank and ts_rank_cd, weights with setweight, highlighting with ts_headline, generated tsvector columns with GIN indexes, trigram fuzzy matching with pg_trgm, multilingual search, and when to move to Elasticsearch or OpenSearch."
+difficulty: intermediate
+tags: [postgresql, full-text search, tsvector, tsquery, gin, pg_trgm, search]
+---
+
+`WHERE body ILIKE '%postgres%'` works on ten thousand rows and collapses at ten million. It cannot use a B-tree index, it does not understand that "running" and "ran" are related, and it cannot rank results. PostgreSQL ships a real full-text search (FTS) engine that solves all three, and for many products it removes the need for a separate search cluster. For the broader landscape of search engines, see [graph, time-series and search databases](/databases/graph-time-series-and-search-databases).
+
+## The two core types
+
+FTS revolves around two data types.
+
+- **`tsvector`**: a document normalized into a sorted list of **lexemes** (normalized words) with positions.
+- **`tsquery`**: a search expression of lexemes combined with `&` (AND), `|` (OR), `!` (NOT) and `<->` (followed by).
+
+```sql
+SELECT to_tsvector('english', 'The quick brown foxes were running over lazy dogs');
+-- 'brown':3 'dog':9 'fox':4 'lazi':8 'quick':2 'run':6
+
+SELECT to_tsquery('english', 'fox & run');
+-- 'fox' & 'run'
+
+SELECT to_tsvector('english', 'The foxes were running') @@ to_tsquery('english', 'fox & run');
+-- true
+```
+
+Notice what happened: stop words ("the", "were", "over") disappeared, plurals and verb forms were **stemmed** ("foxes" to "fox", "running" to "run"), and each lexeme kept its position. The match operator `@@` tests whether a vector satisfies a query.
+
+## Text search configurations
+
+The first argument, `'english'`, is a **text search configuration**. A configuration chains a **parser** (splits text into tokens: words, numbers, emails, URLs) with **dictionaries** that normalize each token type.
+
+```sql
+SHOW default_text_search_config;        -- often pg_catalog.english
+\dF                                      -- list configurations in psql
+SELECT * FROM ts_debug('english', 'PostgreSQL 17 is great at e-mail@example.com');
+```
+
+`ts_debug` shows each token, its type and which dictionary handled it, which is the single most useful tool when results look wrong.
+
+Common configurations: `simple` (lowercase only, no stemming, no stop words), `english`, `german`, `french`, `spanish`, and others. Use `simple` for codes, names and tags where stemming would hurt.
+
+<Callout type="warning" title="Always pass the configuration explicitly">
+`to_tsvector(body)` with one argument uses `default_text_search_config`, which can differ between servers and sessions. An expression index built with one config will not be used by a query that relies on the default. Write `to_tsvector('english', body)` everywhere.
+</Callout>
+
+### Custom configurations
+
+You can copy a configuration and change its dictionaries, for example to add synonyms or remove accents with the `unaccent` extension:
+
+```sql
+CREATE EXTENSION IF NOT EXISTS unaccent;
+CREATE TEXT SEARCH CONFIGURATION app_english (COPY = english);
+ALTER TEXT SEARCH CONFIGURATION app_english
+  ALTER MAPPING FOR hword, hword_part, word
+  WITH unaccent, english_stem;
+
+SELECT to_tsvector('app_english', 'Café crème');  -- 'cafe':1 'crem':2
+```
+
+## Building queries from user input
+
+Raw `to_tsquery` requires valid operator syntax, so passing user text straight in throws errors on input like `"rust &"`. PostgreSQL gives three safer constructors:
+
+| Function | Input | Behaviour |
+|---|---|---|
+| `to_tsquery` | `'fox & (dog | cat)'` | Full syntax; errors on bad input |
+| `plainto_tsquery` | `'quick brown fox'` | ANDs all words; ignores punctuation |
+| `phraseto_tsquery` | `'quick brown fox'` | Words must be adjacent in order (`<->`) |
+| `websearch_to_tsquery` | `'"brown fox" -dog or cat'` | Google-like syntax: quotes, `-`, `or`; never errors |
+
+```sql
+SELECT websearch_to_tsquery('english', '"connection pool" -mysql or pgbouncer');
+-- 'connect' <-> 'pool' & !'mysql' | 'pgbouncer'
+```
+
+For a search box, `websearch_to_tsquery` is almost always the right choice.
+
+### Prefix matching
+
+Append `:*` for prefix search, useful for type-ahead:
+
+```sql
+SELECT to_tsvector('english', 'postgresql replication') @@ to_tsquery('english', 'repl:*');  -- true
+```
+
+Build it safely from user input by sanitizing to word characters before appending `:*`.
+
+## Storing and indexing the vector
+
+Computing `to_tsvector` on every row per query is slow. Store it in a **generated column** and index it with **GIN**.
+
+```sql
+CREATE TABLE articles (
+  id        bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  title     text NOT NULL,
+  body      text NOT NULL,
+  tags      text[] DEFAULT '{}',
+  published timestamptz DEFAULT now(),
+  search    tsvector GENERATED ALWAYS AS (
+              setweight(to_tsvector('english', coalesce(title, '')), 'A') ||
+              setweight(to_tsvector('english', coalesce(body,  '')), 'B')
+            ) STORED
+);
+
+CREATE INDEX articles_search_idx ON articles USING gin (search);
+```
+
+Query it:
+
+```sql
+SELECT id, title
+FROM articles
+WHERE search @@ websearch_to_tsquery('english', 'vacuum bloat')
+ORDER BY published DESC
+LIMIT 20;
+```
+
+`EXPLAIN` should show a `Bitmap Index Scan on articles_search_idx`. Details on reading plans are in [EXPLAIN ANALYZE deep dive](/sql/explain-analyze-deep-dive), and GIN internals are covered in [PostgreSQL indexes](/sql/postgres-indexes).
+
+<Callout type="info" title="GIN versus GiST for tsvector">
+GIN is the default choice: faster lookups, larger and slower to update. GiST indexes on `tsvector` are lossy (results must be rechecked) but smaller and faster to update. Prefer GIN unless write throughput on the indexed column dominates. GIN's `fastupdate` option and `gin_pending_list_limit` buffer inserts to soften write cost.
+</Callout>
+
+An alternative to a generated column is an **expression index**: `CREATE INDEX ON articles USING gin (to_tsvector('english', title || ' ' || body));`. The query must repeat the exact expression to use it, which is easy to get wrong, so the generated column is usually cleaner.
+
+## Ranking
+
+Matching filters rows; ranking orders them by relevance.
+
+- **`ts_rank(vector, query)`**: based on how often query terms appear.
+- **`ts_rank_cd(vector, query)`**: "cover density", rewards terms appearing close together.
+
+Both respect **weights**. `setweight` labels lexemes A, B, C or D (A highest). Default weight multipliers are `{0.1, 0.2, 0.4, 1.0}` for D, C, B, A.
+
+```sql
+SELECT id, title,
+       ts_rank_cd(search, q) AS rank
+FROM articles, websearch_to_tsquery('english', 'autovacuum tuning') AS q
+WHERE search @@ q
+ORDER BY rank DESC
+LIMIT 10;
+```
+
+A normalization argument adjusts for document length: `ts_rank(search, q, 32)` divides rank by itself + 1 to scale into 0..1; `1` divides by 1 + log(length). Ranking requires reading the `tsvector` of each matching row, so it is expensive for queries matching hundreds of thousands of rows. Filter first, rank the top candidates.
+
+### Mixing relevance with recency or popularity
+
+Real search usually blends signals:
+
+```sql
+SELECT id, title,
+       ts_rank_cd(search, q) * 0.7
+     + 0.3 / (1 + extract(epoch FROM now() - published) / 86400 / 30) AS score
+FROM articles, websearch_to_tsquery('english', $1) q
+WHERE search @@ q
+ORDER BY score DESC
+LIMIT 20;
+```
+
+## Highlighting results
+
+`ts_headline` returns a snippet with matches wrapped in markers:
+
+```sql
+SELECT title,
+       ts_headline('english', body, q,
+         'StartSel=<mark>, StopSel=</mark>, MaxWords=35, MinWords=15, MaxFragments=2')
+FROM articles, websearch_to_tsquery('english', 'logical replication') q
+WHERE search @@ q
+LIMIT 10;
+```
+
+`ts_headline` re-parses the original text and does not use the index, so call it only on the final page of results (wrap the ranked query in a subquery with `LIMIT`, then apply `ts_headline` outside).
+
+## Fuzzy matching with pg_trgm
+
+FTS handles linguistic variation, not typos. "postgers" will not match "postgres". The `pg_trgm` extension splits strings into three-character **trigrams** and measures similarity.
+
+```sql
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
+
+SELECT similarity('postgres', 'postgers');   -- about 0.45
+SELECT show_trgm('cat');                     -- {"  c"," ca","at ","cat"}
+
+CREATE INDEX products_name_trgm ON products USING gin (name gin_trgm_ops);
+
+-- Typo-tolerant lookup, uses the index
+SELECT name FROM products WHERE name % 'iphnoe' ORDER BY similarity(name, 'iphnoe') DESC LIMIT 5;
+
+-- Trigram indexes also accelerate LIKE / ILIKE with leading wildcards
+SELECT name FROM products WHERE name ILIKE '%phone%';
+```
+
+`%` uses `pg_trgm.similarity_threshold` (default 0.3). `word_similarity` and `<%` compare against the best-matching substring, better for matching a short query against long text. A GiST trigram index supports `ORDER BY name <-> 'query'` nearest-neighbour ordering.
+
+A common pattern: FTS for documents, trigrams for names, titles and autocomplete, and a fallback "did you mean" query that uses trigram similarity against a table of known terms when FTS returns nothing.
+
+## Multilingual content
+
+Stemming is language-specific. Options:
+
+1. Store a `lang regconfig` column and build the vector with it: `to_tsvector(lang, body)`. Queries must use the same config per row, so filter by language.
+2. Use `simple` for everything: no stemming, works across languages, worse recall.
+3. For CJK languages, which do not separate words with spaces, the built-in parser is weak; extensions such as `pg_bigm` or `zhparser`, or an external engine, are needed.
+
+```sql
+ALTER TABLE articles ADD COLUMN lang regconfig NOT NULL DEFAULT 'english';
+-- generated column cannot reference a non-immutable cast cleanly; use a trigger or app code
+```
+
+Because generated columns require immutable expressions, per-row configurations are typically maintained with a trigger (see [triggers in PostgreSQL](/sql/triggers-in-postgres)) using `tsvector_update_trigger_column`.
+
+## Phrase and proximity search
+
+```sql
+SELECT to_tsvector('english', 'write ahead log') @@ to_tsquery('english', 'write <-> ahead <-> log');  -- true
+SELECT to_tsvector('english', 'write the log')   @@ to_tsquery('english', 'write <2> log');          -- true, distance 2
+```
+
+Positions are stored in the vector, so phrase queries work with the same GIN index (with a recheck step).
+
+## Performance checklist
+
+| Problem | Fix |
+|---|---|
+| Sequential scan despite index | Config mismatch between index and query; use the same column or exact expression |
+| Ranking slow | Rank fewer rows: filter, `LIMIT` candidates in a subquery, then rank |
+| `ts_headline` slow | Apply only to final page |
+| Index huge, inserts slow | Consider GiST, tune `gin_pending_list_limit`, or exclude long fields |
+| Very common terms slow | Ensure stop words are removed; large posting lists are costly |
+| Writes stalled on GIN cleanup | Autovacuum flushes the pending list; tune autovacuum on the table |
+
+## When to leave Postgres for a search engine
+
+PostgreSQL FTS is a strong fit when search is one feature of a transactional app, data size is in the millions to low hundreds of millions of documents, and consistency with the main data matters (no sync pipeline). Consider Elasticsearch, OpenSearch, Meilisearch, Typesense or Vespa when you need:
+
+- BM25 relevance tuning, learning-to-rank, rich analyzers per field.
+- Faceted aggregations over huge result sets at low latency.
+- Search traffic isolated from the OLTP primary.
+- Typo tolerance and synonyms as first-class features across many languages.
+
+Extensions such as ParadeDB's `pg_search` bring BM25 and Tantivy-based indexing into Postgres; check current maturity before adopting. Hybrid search, combining FTS with vector similarity from pgvector, is covered in [PostgreSQL extensions](/sql/postgres-extensions).
+
+<KeyPoints>
+- `tsvector` stores normalized lexemes with positions; `tsquery` expresses boolean, phrase and prefix searches; `@@` matches them.
+- Always pass the text search configuration explicitly so indexes and queries agree.
+- `websearch_to_tsquery` is the safe default for user-entered search text.
+- Store the vector in a generated column with `setweight` for field importance and index it with GIN.
+- `ts_rank` and `ts_rank_cd` order by relevance; rank a filtered candidate set, not millions of rows.
+- `ts_headline` is expensive; apply it only to the rows you display.
+- `pg_trgm` adds typo tolerance and indexed `ILIKE '%x%'`; combine it with FTS for autocomplete and "did you mean".
+- Move to a dedicated search engine when you need advanced relevance, heavy faceting or workload isolation.
+</KeyPoints>
+
+<Interview>
+<QA q="Why can't a normal B-tree index speed up ILIKE '%term%' or word search?" level="easy">A B-tree orders whole values, so it can only help with prefix matches anchored at the start. A leading wildcard or a search for a word in the middle of text has no ordered range to scan. GIN indexes on `tsvector` (word lookup) or trigram GIN indexes (substring lookup) index the pieces of the text instead.</QA>
+<QA q="What is the difference between to_tsquery, plainto_tsquery and websearch_to_tsquery?" level="medium">`to_tsquery` takes full operator syntax and raises errors on malformed input. `plainto_tsquery` ANDs all words and ignores operators. `websearch_to_tsquery` accepts search-engine syntax (quoted phrases, `-` for NOT, `or`) and never raises a syntax error, which makes it the right choice for user input.</QA>
+<QA q="Your FTS query does a sequential scan even though a GIN index exists. What do you check?" level="medium">Check that the query uses the same expression and configuration as the index: an expression index on `to_tsvector('english', body)` is not used by `to_tsvector(body)` with the default config. Check statistics are current with ANALYZE, that the query is selective enough, and that the operator is `@@` against the indexed column.</QA>
+<QA q="How do you make title matches count more than body matches?" level="easy">Build the vector with `setweight(to_tsvector(title), 'A') || setweight(to_tsvector(body), 'B')`. `ts_rank` and `ts_rank_cd` multiply matches by per-weight factors, so A-labelled lexemes rank higher. The weight array can be customized as the first argument to the rank functions.</QA>
+<QA q="How would you add typo tolerance to a product search in Postgres?" level="medium">Enable `pg_trgm`, create a GIN index with `gin_trgm_ops` on the name, and query with the `%` similarity operator ordered by `similarity()` or with `<->` via a GiST index. Use FTS for exact linguistic matches first and fall back to trigram similarity when results are empty or for autocomplete.</QA>
+<QA q="When would you choose Elasticsearch over Postgres full-text search?" level="hard">When relevance needs BM25 tuning, per-field analyzers, synonyms and learning-to-rank; when heavy faceted aggregations must stay fast over large result sets; when search load must be isolated from the transactional database; or when data volume and query rate exceed what one Postgres primary and replicas handle. The cost is a sync pipeline (often CDC) and eventual consistency.</QA>
+</Interview>

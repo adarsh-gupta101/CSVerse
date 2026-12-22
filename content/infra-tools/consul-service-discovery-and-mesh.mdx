@@ -1,0 +1,308 @@
+---
+title: "Consul: Service Discovery, KV and Service Mesh"
+description: "How HashiCorp Consul works in production: server and client agents, Raft and gossip (Serf/SWIM), service registration and health checks, DNS and HTTP discovery, the KV store with sessions and locks, consul-template, ACLs and tokens, Connect service mesh with Envoy sidecars, intentions, Kubernetes integration, multi-datacenter WAN federation and cluster peering, and operational practices like snapshots and Autopilot."
+difficulty: intermediate
+tags: [consul, hashicorp, service discovery, service mesh, envoy, raft, gossip, kv]
+---
+
+Consul is HashiCorp's answer to a question every distributed system eventually asks: *where is the service I need, and is it healthy?* It started as a service catalog with DNS and health checks, grew a key-value store for configuration and locking, and later added **Consul Connect**, a service mesh using Envoy sidecars with mutual TLS and identity-based authorization. It runs equally well on VMs, bare metal, Nomad and Kubernetes, which is its main differentiator from Kubernetes-only meshes covered in [service mesh with Istio and Linkerd](/containers/service-mesh-istio-and-linkerd).
+
+## Architecture: servers, clients and two protocols
+
+A Consul datacenter has two kinds of agents:
+
+| Role | Count | Responsibilities |
+|---|---|---|
+| **Server** | 3 or 5 per datacenter | Store the catalog, KV, ACLs and config entries; run **Raft** consensus; answer queries forwarded from clients; replicate across datacenters |
+| **Client** | One per node (thousands) | Register local services, run health checks locally, forward RPCs to servers, participate in gossip |
+
+Two different protocols do two different jobs:
+
+- **Raft** (among servers only) provides a strongly consistent, replicated log. One server is leader; writes go through it and commit when a majority acknowledges. Three servers tolerate one failure, five tolerate two. More than five rarely helps because every write needs more acknowledgements.
+- **Gossip** (Serf, based on SWIM) runs among all agents. It provides membership ("which nodes exist") and failure detection with constant per-node load: each agent periodically probes a random peer, and if the probe fails it asks a few others to probe indirectly before declaring the peer suspect. There is a **LAN gossip pool** per datacenter and a **WAN pool** that only servers join.
+
+The key design insight is that health checks run *on the client agent next to the service*, not centrally. A server never polls ten thousand endpoints; each client checks its own few services and pushes state changes. Combined with gossip-based node failure detection, this scales to very large clusters. See [consensus and Raft](/distributed-systems/consensus-and-raft) if you want the underlying algorithm.
+
+```hcl
+# /etc/consul.d/server.hcl
+datacenter       = "dc1"
+data_dir         = "/opt/consul"
+server           = true
+bootstrap_expect = 3
+retry_join       = ["provider=aws tag_key=consul tag_value=server"]
+ui_config { enabled = true }
+
+encrypt = "pUqJrVyVRj5jsiYEkM/tFQYfWyJIv4s3XkvDwy7Cu5s="   # gossip key: consul keygen
+
+tls {
+  defaults {
+    ca_file   = "/etc/consul.d/ca.pem"
+    cert_file = "/etc/consul.d/server.pem"
+    key_file  = "/etc/consul.d/server-key.pem"
+    verify_incoming = true
+    verify_outgoing = true
+  }
+  internal_rpc { verify_server_hostname = true }
+}
+
+acl {
+  enabled                  = true
+  default_policy           = "deny"
+  enable_token_persistence = true
+}
+
+connect { enabled = true }
+ports   { grpc_tls = 8503 }
+```
+
+`retry_join` with cloud auto-join means servers discover each other by tag rather than hardcoded IPs, so replacing a server is just launching a new instance.
+
+## Registering services and health checks
+
+A service definition tells the local agent what runs on the node and how to check it:
+
+```hcl
+# /etc/consul.d/web.hcl
+service {
+  name = "web"
+  id   = "web-1"
+  port = 8080
+  tags = ["v2", "primary"]
+  meta = { version = "2.4.1" }
+
+  check {
+    id       = "web-http"
+    http     = "http://localhost:8080/healthz"
+    interval = "10s"
+    timeout  = "2s"
+    deregister_critical_service_after = "5m"
+  }
+}
+```
+
+Check types include `http`, `tcp`, `grpc`, `script` (disabled by default because it executes commands), `ttl` (the app must call `PUT /v1/agent/check/pass/<id>` periodically), `docker`, and `alias` (mirror another service's health). A service is returned by discovery only if all its checks and its node's `serfHealth` check pass.
+
+```bash
+consul services register web.hcl     # or: consul reload
+consul catalog services -tags
+consul members                       # gossip view of nodes
+```
+
+## Discovering services: DNS and HTTP
+
+Consul exposes the catalog over **DNS** on port 8600, which means unmodified applications can use it:
+
+```bash
+dig @127.0.0.1 -p 8600 web.service.consul            # A records of healthy instances
+dig @127.0.0.1 -p 8600 v2.web.service.consul         # filter by tag
+dig @127.0.0.1 -p 8600 web.service.dc2.consul SRV    # other datacenter, with ports
+```
+
+In production you forward the `.consul` domain from the system resolver (systemd-resolved, dnsmasq or CoreDNS) to the local agent. DNS answers are randomized for crude load balancing, and the TTL is 0 by default; set `dns_config { service_ttl { "*" = "5s" } allow_stale = true }` so reads can be served by any server rather than only the leader.
+
+The HTTP API is richer and supports **blocking queries**, Consul's long-poll mechanism:
+
+```bash
+# Returns immediately with X-Consul-Index: 1234
+curl -s localhost:8500/v1/health/service/web?passing
+
+# Blocks up to 5 minutes until something changes past index 1234
+curl -s "localhost:8500/v1/health/service/web?passing&index=1234&wait=5m"
+```
+
+Every read returns an `X-Consul-Index`; passing it back makes the request wait for a change. This is how consul-template, Envoy configuration, and client libraries watch the catalog without hammering servers.
+
+Read **consistency modes** matter at scale: `default` (leader serves, small staleness window during leader changes), `consistent` (leader verifies quorum first, slowest), and `stale` (any server answers, possibly a little behind, scales horizontally). Use `?stale` for most discovery reads.
+
+## The KV store, sessions and locks
+
+Consul's KV store holds small values (up to 512 KB) in a hierarchical namespace, replicated by Raft:
+
+```bash
+consul kv put config/web/max_conns 200
+consul kv get -recurse config/web/
+consul kv put -cas -modify-index=57 config/web/max_conns 300   # check-and-set
+```
+
+**Sessions** tie KV operations to node and check health. A lock is acquired by writing with `?acquire=<session>`; if the holder's node dies or its check fails, the session is invalidated and the lock released. This gives leader election for any app:
+
+```bash
+consul lock -n 1 locks/report-job ./run-nightly-report.sh
+```
+
+Only one instance across the fleet runs the script; if it crashes, another acquires the lock. Treat Consul KV as configuration and coordination storage, not a database; for comparison with other coordination stores see [etcd operations](/infra-tools/etcd-operations) and [ZooKeeper operations](/infra-tools/zookeeper-operations).
+
+### consul-template
+
+consul-template renders files from catalog and KV data and runs a command on change. The classic use is regenerating a load balancer config:
+
+```go-template
+# haproxy.ctmpl
+backend web
+  balance roundrobin{{ range service "web" }}
+  server {{ .Node }}-{{ .Port }} {{ .Address }}:{{ .Port }} check{{ end }}
+```
+
+```bash
+consul-template -template "haproxy.ctmpl:/etc/haproxy/haproxy.cfg:systemctl reload haproxy"
+```
+
+It uses blocking queries, so updates propagate within a second of a health change.
+
+## ACLs
+
+With `default_policy = "deny"`, every request needs a token. Policies grant rules on resources; roles group policies; tokens reference policies or roles.
+
+```hcl
+# web-policy.hcl
+service "web"        { policy = "write" }
+service_prefix ""    { policy = "read" }
+node_prefix ""       { policy = "read" }
+key_prefix "config/web/" { policy = "read" }
+```
+
+```bash
+consul acl bootstrap                                   # once: creates the initial management token
+consul acl policy create -name web -rules @web-policy.hcl
+consul acl token create -description "web on node-12" -policy-name web
+```
+
+Each agent needs an agent token (`acl { tokens { agent = "..." } }`) to register itself. On Kubernetes and Nomad, auth methods exchange platform identities (service account JWTs, workload identity) for short-lived Consul tokens, so you never copy tokens around by hand. Vault's Consul secrets engine can also mint tokens dynamically; see [Vault architecture and dynamic secrets](/infra-tools/vault-architecture-auth-and-dynamic-secrets).
+
+## Consul service mesh (Connect)
+
+Discovery tells you *where* a service is; the mesh controls *how* services talk. Consul's mesh gives every service an identity (a SPIFFE-format certificate, e.g. `spiffe://<trust-domain>/ns/default/dc/dc1/svc/web`), issued by Consul's built-in CA or by Vault. An Envoy sidecar next to each instance terminates and originates mTLS, and Consul pushes Envoy configuration over xDS (see [Envoy and xDS](/infra-tools/envoy-proxy-and-xds-in-depth)).
+
+```hcl
+service {
+  name = "web"
+  port = 8080
+  connect {
+    sidecar_service {
+      proxy {
+        upstreams = [{
+          destination_name = "api"
+          local_bind_port  = 9191
+        }]
+      }
+    }
+  }
+}
+```
+
+```bash
+consul connect envoy -sidecar-for web-1 &
+# web now calls http://localhost:9191; Envoy dials api with mTLS
+```
+
+**Intentions** are the authorization layer: which service may talk to which.
+
+```hcl
+Kind = "service-intentions"
+Name = "api"
+Sources = [
+  { Name = "web",   Action = "allow" },
+  { Name = "*",     Action = "deny" }
+]
+```
+
+```bash
+consul config write api-intentions.hcl
+```
+
+L7 intentions can match HTTP paths, methods and headers. Other config entries control traffic: `service-defaults` (protocol), `service-router` (path-based routing), `service-splitter` (weighted canaries), and `service-resolver` (subsets, failover to another datacenter).
+
+```hcl
+Kind = "service-splitter"
+Name = "api"
+Splits = [
+  { Weight = 90, ServiceSubset = "v1" },
+  { Weight = 10, ServiceSubset = "v2" },
+]
+```
+
+Ingress gateways admit external traffic, terminating gateways let mesh services reach non-mesh services (a legacy database) with policy, and mesh gateways route between datacenters or partitions without flattening the network.
+
+<Callout type="info" title="Consul Dataplane">
+Recent Consul versions on Kubernetes use **Consul Dataplane** instead of a client agent per node: a lightweight process bundled with Envoy talks to servers directly over gRPC. Fewer moving parts, no gossip on Kubernetes nodes. VMs still typically run client agents.
+</Callout>
+
+## Consul on Kubernetes
+
+The official Helm chart installs servers, the connect injector and catalog sync:
+
+```yaml
+# values.yaml
+global:
+  name: consul
+  datacenter: dc1
+  tls: { enabled: true }
+  acls: { manageSystemACLs: true }
+server:
+  replicas: 3
+connectInject:
+  enabled: true
+  default: false
+syncCatalog:
+  enabled: true      # mirror k8s Services into Consul and vice versa
+```
+
+```bash
+helm install consul hashicorp/consul -n consul --create-namespace -f values.yaml
+```
+
+Annotate pods with `consul.hashicorp.com/connect-inject: "true"`. Config entries become CRDs (`ServiceIntentions`, `ServiceRouter`, ...). The main reason to choose Consul over Istio on Kubernetes is a mixed estate: VMs and Kubernetes in one mesh with one identity system.
+
+## Multi-datacenter
+
+- **WAN federation**: servers in each datacenter join a WAN gossip pool. Queries for `web.service.dc2.consul` are forwarded to dc2's servers. Each datacenter keeps its own Raft cluster; there is no cross-datacenter consensus, so a WAN partition doesn't stop local writes. ACLs and CA roots replicate from a primary datacenter.
+- **Cluster peering** (newer, preferred for independent teams): two clusters establish a peering with an exchanged token and explicitly export services to each other. No shared gossip or primary datacenter.
+- **Prepared queries** implement automatic failover: "return healthy `db` instances locally, else the nearest datacenter by network coordinates."
+
+Consul estimates round-trip times with **network coordinates** (Vivaldi), so `consul rtt node-a node-b` and `?near=_agent` sorting work without active pinging.
+
+## Operating Consul
+
+```bash
+consul operator raft list-peers          # leader, voters
+consul snapshot save backup-$(date +%F).snap   # point-in-time backup of all state
+consul snapshot restore backup.snap
+consul operator autopilot get-config
+```
+
+Practices that matter:
+
+| Area | Practice |
+|---|---|
+| Servers | 3 or 5 on fast SSDs; disk fsync latency directly affects Raft commit time |
+| Backups | Scheduled snapshots (the enterprise snapshot agent or a cron job) shipped off-box |
+| Autopilot | Enables dead server cleanup and "server stabilization" before promoting new voters |
+| Upgrades | One server at a time, followers first, leader last; check `list-peers` between steps |
+| Metrics | `consul.raft.commitTime`, `consul.raft.leader.lastContact`, `consul.serf.member.flap`, RPC rate limits; scrape with Prometheus via `telemetry { prometheus_retention_time = "60s" }` |
+| Gossip | Firewall ports 8301 TCP/UDP (LAN) and 8302 (WAN); UDP blocked causes flapping |
+
+<Callout type="warning" title="Losing quorum">
+If a majority of servers is lost permanently, the cluster cannot elect a leader. Recovery means stopping the survivors, writing a `raft/peers.json` listing the remaining servers, and restarting. This is a last resort; avoid it by running five servers across three availability zones for critical clusters.
+</Callout>
+
+Licensing note: HashiCorp moved its products to the Business Source License in 2023 and was later acquired by IBM. The community edition remains free to use for most internal purposes; check current licensing terms if you build a competing product.
+
+<KeyPoints>
+- Consul servers (3 or 5) run Raft for consistent state; every node runs a client agent that joins a gossip pool for membership and failure detection.
+- Health checks execute on the local agent beside the service, which is why Consul scales to large fleets without central polling.
+- Discovery works over DNS (`web.service.consul`) for legacy apps and over HTTP with blocking queries for watchers like consul-template and Envoy.
+- The KV store with sessions provides configuration storage, check-and-set updates and distributed locks or leader election.
+- ACLs with `default_policy = "deny"` and platform auth methods give every workload a scoped, short-lived token.
+- Consul service mesh issues SPIFFE identities, configures Envoy sidecars over xDS, and authorizes traffic with intentions; config entries handle routing, splitting and failover.
+- Multi-datacenter works through WAN federation or cluster peering, with each datacenter keeping its own Raft cluster.
+- Operate with snapshots, Autopilot, careful rolling upgrades and Raft latency metrics.
+</KeyPoints>
+
+<Interview>
+<QA q="Why does Consul use both Raft and gossip?" level="medium">They solve different problems. Raft gives a small set of servers a strongly consistent replicated log for the catalog, KV and ACLs, but it does not scale to thousands of participants. Gossip (SWIM) gives every node cheap membership and failure detection with constant per-node overhead, and spreads events like node failure quickly. Clients use gossip to know who is alive and RPC to the servers for consistent data.</QA>
+<QA q="How does a Consul blocking query work and why does it matter?" level="medium">Every read returns an X-Consul-Index. Passing that index back with a wait parameter makes the server hold the request until the data changes past that index or the wait expires. This turns polling into efficient long-polling, so thousands of watchers get near-instant updates without flooding servers.</QA>
+<QA q="What happens to service discovery if a node running a service crashes?" level="easy">Gossip peers fail to probe it, run indirect probes, then mark it failed. The serfHealth check goes critical, so all services on that node drop out of DNS and health API results within seconds. With deregister_critical_service_after, the registration is removed entirely after a timeout.</QA>
+<QA q="How would you implement leader election for a cron job across ten VMs with Consul?" level="medium">Create a session tied to the node and its health check, then try to acquire a KV key with that session. Only one holder succeeds; others watch the key with blocking queries. If the leader's node or check fails, the session is invalidated, the lock released, and another instance acquires it. The consul lock command wraps this pattern.</QA>
+<QA q="When would you choose Consul's mesh over Istio?" level="hard">When the estate is mixed: VMs, bare metal, Nomad and Kubernetes need one service identity and policy system, or several datacenters must be connected with mesh gateways and failover. Istio is Kubernetes-centric and richer in L7 features within a cluster; Consul's strength is platform-agnostic discovery plus mesh.</QA>
+<QA q="Why use stale reads for DNS?" level="medium">Default reads go to the leader, making it a bottleneck. With allow_stale, any server answers from its local state, which may lag by milliseconds. For discovery this staleness is harmless and the read load spreads across all servers.</QA>
+</Interview>

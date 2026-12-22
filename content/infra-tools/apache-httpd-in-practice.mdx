@@ -1,0 +1,269 @@
+---
+title: "Apache httpd in Practice"
+description: "Operating the Apache HTTP Server today: the MPMs (prefork, worker, event) and how to size them, configuration contexts and merge order, virtual hosts, .htaccess and its cost, mod_rewrite, mod_proxy and mod_proxy_balancer as a reverse proxy, PHP-FPM via proxy_fcgi, TLS with mod_ssl and mod_md, security hardening, logging, mod_status and when httpd still makes sense next to NGINX."
+difficulty: intermediate
+tags: [apache, httpd, web server, reverse proxy, php, mod_rewrite, tls]
+---
+
+Apache httpd served the majority of websites for two decades and still runs a large share of them, especially shared hosting, PHP applications, enterprise middleware (it is the base of IBM HTTP Server and Oracle HTTP Server), and anything relying on `.htaccess`. Engineers inherit httpd configurations constantly. This lesson explains how httpd processes connections, how its configuration actually merges, and how to run it as a modern reverse proxy. For comparison with NGINX see [NGINX configuration deep dive](/infra-tools/nginx-configuration-deep-dive).
+
+## Multi-Processing Modules
+
+An MPM decides how httpd maps connections to processes and threads. Exactly one is loaded.
+
+| MPM | Model | Notes |
+|---|---|---|
+| `prefork` | one single-threaded process per connection | needed for non-thread-safe modules such as `mod_php`; memory heavy |
+| `worker` | multiple processes, each with many threads; a thread per connection | keep-alive connections tie up threads |
+| `event` | like worker, but idle keep-alive and lingering-close connections are handed to a listener thread | default on most distributions; best for modern use |
+
+```bash
+httpd -V | grep -i mpm          # or apachectl -V
+apachectl -M | grep mpm
+```
+
+Sizing the event MPM:
+
+```apache
+<IfModule mpm_event_module>
+    StartServers             4
+    ServerLimit             16
+    ThreadsPerChild         64
+    MaxRequestWorkers     1024     # ServerLimit * ThreadsPerChild
+    MinSpareThreads         64
+    MaxSpareThreads        256
+    MaxConnectionsPerChild   0     # >0 recycles processes (leaky modules)
+    AsyncRequestWorkerFactor 2
+</IfModule>
+```
+
+`MaxRequestWorkers` is the number of simultaneous requests being processed. When it is reached, new connections wait in the kernel listen backlog and the error log reports `server reached MaxRequestWorkers setting`. With prefork, estimate it as available RAM divided by the resident size of one child; with mod_php, children can be 50 to 100 MB each, which is why prefork servers fall over under traffic spikes.
+
+The modern recommendation for PHP is the **event MPM plus PHP-FPM**, removing mod_php and prefork entirely.
+
+## Configuration contexts and merge order
+
+httpd's config is hierarchical. Directives live in contexts:
+
+- **server config**: main file outside any container.
+- **virtual host**: inside `<VirtualHost>`.
+- **directory**: `<Directory>`, `<DirectoryMatch>`, `<Files>`, `<FilesMatch>`, `<Location>`, `<LocationMatch>`, `<If>`.
+- **.htaccess**: per-directory files read at request time.
+
+Sections merge in this order (later wins):
+
+1. `<Directory>` (non-regex) and `.htaccess`, shortest path to longest
+2. `<DirectoryMatch>` and `<Directory ~>`
+3. `<Files>` and `<FilesMatch>`
+4. `<Location>` and `<LocationMatch>`
+5. `<If>`
+
+Because `<Location>` is applied last, it overrides filesystem-based sections. Use `<Directory>` for filesystem content and `<Location>` for URL spaces that do not map to files (proxied paths, handlers). The canonical safe default:
+
+```apache
+<Directory />
+    AllowOverride None
+    Require all denied
+</Directory>
+
+<Directory "/var/www/example/public">
+    Options -Indexes +FollowSymLinks
+    AllowOverride None
+    Require all granted
+</Directory>
+```
+
+## Virtual hosts
+
+Name-based virtual hosting chooses a `<VirtualHost>` by `Host` header (or SNI) among those matching the IP and port. The **first** vhost defined for an `IP:port` is the default for unmatched names, so define a catch-all first:
+
+```apache
+<VirtualHost *:80>
+    ServerName default.invalid
+    Redirect 404 /
+</VirtualHost>
+
+<VirtualHost *:443>
+    ServerName www.example.com
+    ServerAlias example.com
+    DocumentRoot /var/www/example/public
+
+    Protocols h2 http/1.1
+    SSLEngine on
+    SSLCertificateFile    /etc/ssl/example/fullchain.pem
+    SSLCertificateKeyFile /etc/ssl/example/privkey.pem
+
+    ErrorLog  ${APACHE_LOG_DIR}/example-error.log
+    CustomLog ${APACHE_LOG_DIR}/example-access.log combined
+</VirtualHost>
+```
+
+Debian and Ubuntu split config into `sites-available` and `mods-available` with `a2ensite`, `a2enmod`, `a2enconf`; RHEL uses `/etc/httpd/conf.d/*.conf`. `apachectl -S` prints the parsed vhost map and is the first command to run when the wrong site answers.
+
+## .htaccess: power and cost
+
+`.htaccess` lets users change configuration per directory without access to the main config, which is why shared hosting and many CMSs (WordPress, Laravel templates) rely on it. The cost: with `AllowOverride` enabled, httpd checks for `.htaccess` in **every directory along the path on every request**. A request for `/a/b/c/file.css` checks `/.htaccess`, `/a/.htaccess` and so on. On servers you control, move the rules into the vhost and set `AllowOverride None`.
+
+## mod_rewrite
+
+```apache
+RewriteEngine On
+
+# Force HTTPS
+RewriteCond %{HTTPS} !=on
+RewriteRule ^ https://%{HTTP_HOST}%{REQUEST_URI} [R=301,L]
+
+# Front controller: route non-files to index.php
+RewriteCond %{REQUEST_FILENAME} !-f
+RewriteCond %{REQUEST_FILENAME} !-d
+RewriteRule ^ index.php [L]
+
+# Pretty URL to query string
+RewriteRule ^products/([0-9]+)/?$ /product.php?id=$1 [L,QSA]
+```
+
+Flags: `L` last rule in this pass, `R=301` external redirect, `QSA` append query string, `NC` case-insensitive, `P` proxy (uses mod_proxy), `PT` pass through to other URL mappers, `END` stop all further rewriting (prevents loops in per-directory context). Debug with `LogLevel alert rewrite:trace3`.
+
+Prefer simpler directives where possible: `Redirect` and `RedirectMatch` (mod_alias) for redirects, and `FallbackResource /index.php` for front controllers.
+
+## Reverse proxy with mod_proxy
+
+```apache
+# a2enmod proxy proxy_http proxy_balancer lbmethod_byrequests headers proxy_wstunnel
+<VirtualHost *:443>
+    ServerName api.example.com
+    ProxyPreserveHost On
+    ProxyRequests Off            # never enable: makes an open forward proxy
+    RequestHeader set X-Forwarded-Proto "https"
+
+    <Proxy "balancer://apicluster">
+        BalancerMember http://10.0.1.10:8080 route=a1 connectiontimeout=3 retry=30
+        BalancerMember http://10.0.1.11:8080 route=a2 connectiontimeout=3 retry=30
+        BalancerMember http://10.0.1.12:8080 status=+H   # hot standby
+        ProxySet lbmethod=bybusyness stickysession=ROUTEID timeout=60
+    </Proxy>
+
+    Header add Set-Cookie "ROUTEID=.%{BALANCER_WORKER_ROUTE}e; path=/" env=BALANCER_ROUTE_CHANGED
+
+    ProxyPass        "/ws/" "ws://10.0.1.20:9000/ws/"
+    ProxyPass        "/"    "balancer://apicluster/"
+    ProxyPassReverse "/"    "balancer://apicluster/"
+
+    <Location "/balancer-manager">
+        SetHandler balancer-manager
+        Require ip 10.0.0.0/8
+    </Location>
+</VirtualHost>
+```
+
+- `lbmethod`: `byrequests` (weighted count), `bytraffic` (bytes), `bybusyness` (active requests), `heartbeat`.
+- `ProxyPassReverse` rewrites `Location` headers in redirects from the backend so clients do not see internal addresses.
+- `retry=30` keeps a failed member out for 30 seconds. Active health checks need `mod_proxy_hcheck` (`hcmethod=GET hcuri=/healthz` on members).
+- `balancer-manager` lets operators drain or disable members at runtime; restrict it tightly.
+- For WebSockets, `mod_proxy_wstunnel` or, since 2.4.47, `ProxyPass ... upgrade=websocket` with mod_proxy_http.
+- `mod_proxy_ajp` talks AJP to Tomcat; prefer HTTP unless required, and never expose AJP ports publicly (Ghostcat, CVE-2020-1938).
+
+## PHP-FPM via proxy_fcgi
+
+```apache
+<FilesMatch "\.php$">
+    SetHandler "proxy:unix:/run/php/php8.3-fpm.sock|fcgi://localhost"
+</FilesMatch>
+<Proxy "fcgi://localhost" enablereuse=on max=32>
+</Proxy>
+DirectoryIndex index.php index.html
+```
+
+PHP runs in its own pool of processes (sized in the FPM pool config with `pm = dynamic`, `pm.max_children`), so httpd can use the event MPM and serve static files with threads.
+
+## TLS with mod_ssl and mod_md
+
+`mod_md` (Managed Domains) is httpd's built-in ACME client, similar to Caddy's automatic HTTPS:
+
+```apache
+MDomain example.com www.example.com
+MDCertificateAgreement accepted
+MDContactEmail ops@example.com
+
+<VirtualHost *:443>
+    ServerName example.com
+    SSLEngine on
+    # no SSLCertificateFile needed: mod_md supplies it
+</VirtualHost>
+```
+
+After a certificate renews, a graceful reload activates it (`MDMessageCmd` can trigger notifications). Recommended TLS directives:
+
+```apache
+SSLProtocol -all +TLSv1.2 +TLSv1.3
+SSLHonorCipherOrder off
+SSLSessionCache "shmcb:/run/httpd/sslcache(512000)"
+SSLUseStapling on
+SSLStaplingCache "shmcb:/run/httpd/stapling(128000)"
+Header always set Strict-Transport-Security "max-age=63072000"
+```
+
+## Hardening
+
+```apache
+ServerTokens Prod
+ServerSignature Off
+TraceEnable Off
+FileETag MTime Size
+Timeout 30
+KeepAliveTimeout 5
+LimitRequestBody 10485760
+RequestReadTimeout header=20-40,MinRate=500 body=20,MinRate=500   # slowloris
+Header always set X-Content-Type-Options "nosniff"
+Header always set Content-Security-Policy "default-src 'self'"
+```
+
+Disable unused modules (`mod_status` exposed publicly, `mod_info`, `mod_autoindex`, `mod_userdir`, `mod_cgi`). `mod_security` (with the OWASP Core Rule Set) provides a WAF in-process, and `mod_evasive` or `mod_qos` add basic rate limiting.
+
+## Logging and status
+
+```apache
+LogFormat "%h %l %u %t \"%r\" %>s %b \"%{Referer}i\" \"%{User-agent}i\" %D %{X-Request-ID}i" timed
+CustomLog "|/usr/bin/rotatelogs -l /var/log/httpd/access.%Y%m%d 86400" timed
+
+<Location "/server-status">
+    SetHandler server-status
+    Require local
+</Location>
+ExtendedStatus On
+```
+
+`%D` is request duration in microseconds. `/server-status?auto` gives machine-readable worker counts used by Prometheus exporters (`apache_exporter`). The scoreboard shows each worker's state: `_` waiting, `R` reading, `W` writing, `K` keep-alive, `L` logging, `G` graceful finishing. A scoreboard full of `W` with high request times means slow backends; full of `R` suggests slow clients or a slowloris attack.
+
+## Operations commands
+
+```bash
+apachectl configtest           # syntax check
+apachectl -S                   # vhost and listen map
+apachectl -M                   # loaded modules
+apachectl graceful             # reload, finish in-flight requests
+apachectl graceful-stop
+journalctl -u apache2 -f
+```
+
+<Callout type="tip" title="When httpd still fits">
+httpd remains a reasonable choice when you need `.htaccess` delegation, rich auth modules (`mod_auth_openidc`, `mod_auth_mellon` for SAML, Kerberos via `mod_auth_gssapi`), mod_security, or you run legacy apps built around it. For a new high-concurrency reverse proxy, NGINX, HAProxy, Envoy or Caddy are usually simpler.
+</Callout>
+
+<KeyPoints>
+- The MPM defines concurrency: prefork is process per connection, worker is thread per connection, event offloads idle keep-alive connections and is the modern default.
+- `MaxRequestWorkers` caps concurrent requests; prefork with mod_php exhausts memory quickly, so use event plus PHP-FPM.
+- Config sections merge Directory, DirectoryMatch, Files, Location, If, with later ones winning; Location overrides filesystem rules.
+- The first vhost for an address and port is the default; `apachectl -S` shows the map.
+- `.htaccess` is checked in every path component on every request; disable `AllowOverride` on servers you control.
+- mod_proxy with mod_proxy_balancer provides load balancing, sticky sessions, hot standby and runtime management.
+- mod_md gives built-in ACME certificate management; harden with ServerTokens, RequestReadTimeout and module minimization.
+</KeyPoints>
+
+<Interview>
+<QA q="What are the differences between the prefork, worker and event MPMs?" level="medium">Prefork uses one single-threaded process per connection, which is safe for non-thread-safe modules but memory heavy. Worker uses multiple threaded processes with a thread per connection. Event extends worker by passing idle keep-alive connections to a dedicated listener thread so worker threads only handle active requests, improving concurrency.</QA>
+<QA q="Why is .htaccess bad for performance?" level="easy">When overrides are allowed, httpd must look for and parse `.htaccess` in every directory along the requested path for each request, adding filesystem lookups. Putting the same directives in the main config parses them once at startup.</QA>
+<QA q="A request reaches the wrong virtual host. How do you debug it?" level="medium">Run `apachectl -S` to see each address and port with its default vhost and name-based vhosts. Check that the request's Host header or SNI matches a ServerName or ServerAlias, that the vhost listens on the same address syntax, and remember that unmatched names go to the first vhost for that address.</QA>
+<QA q="What does ProxyPassReverse do?" level="easy">It rewrites the `Location`, `Content-Location` and `URI` headers in backend responses, so a redirect generated by the backend pointing at its internal address is translated to the public URL.</QA>
+<QA q="Why should ProxyRequests stay off?" level="medium">`ProxyRequests On` enables forward proxying, letting anyone use the server to reach arbitrary hosts, which turns it into an open proxy abused for spam, scanning and anonymity. Reverse proxying with ProxyPass does not require it.</QA>
+</Interview>

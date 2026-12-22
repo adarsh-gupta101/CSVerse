@@ -1,0 +1,228 @@
+---
+title: "Memcached in Practice"
+description: "Memcached as a production cache: its multi-threaded architecture, slab allocator and LRU segmentation, the text and meta protocols, client-side sharding with consistent hashing, cache-aside and lease patterns, stampede and hot-key mitigation, mcrouter and replicated pools at Facebook scale, extstore, sizing and memory tuning, stats-driven monitoring, security, and when to choose Memcached over Redis."
+difficulty: intermediate
+tags: [memcached, caching, distributed systems, mcrouter, performance, consistent hashing]
+---
+
+Memcached is a distributed in-memory key-value cache with a deliberately tiny feature set: get, set, delete, a few atomic operations and expiry. No persistence, no replication, no data structures. That minimalism makes it extremely fast, predictable and easy to scale horizontally, which is why it sits underneath Facebook, Wikipedia, Pinterest, Slack and many others, and why AWS ElastiCache and Google Memorystore offer it. For general caching patterns see [caching](/system-design/caching); for the Redis alternative see [Redis in depth](/databases/redis-in-depth).
+
+## Architecture
+
+- **Multi-threaded**: a listener thread accepts connections and hands them to worker threads (`-t`, default 4), each with its own libevent loop. Operations take fine-grained item locks, so Memcached scales across cores far better than single-threaded command execution.
+- **Pure cache**: when memory is full it evicts by LRU. Data can vanish at any time; applications must tolerate misses.
+- **Servers do not know about each other**. Distribution is entirely the client's job: the client hashes the key to pick a server.
+- **O(1) operations** everywhere; no command can block the server for long.
+
+```bash
+memcached -d -u memcache -m 16384 -c 10240 -t 8 -p 11211 -l 10.0.1.5 \
+  -o modern -I 2m -U 0
+# -m MB of item memory, -c max connections, -t threads, -I max item size, -U 0 disables UDP
+```
+
+Disable UDP (`-U 0`). Memcached over UDP was abused in 2018 for amplification DDoS attacks reaching terabits per second; modern versions disable it by default.
+
+## The slab allocator
+
+Memcached avoids `malloc` fragmentation with a **slab allocator**. Memory is divided into 1 MB **pages**. Each page is assigned to a **slab class**, and each class stores items of a fixed **chunk** size. Chunk sizes grow by a factor (`-f`, default 1.25): 96 bytes, 120, 152, ... up to the max item size.
+
+An item goes into the smallest chunk that fits key plus value plus about 50 bytes of header. A 130-byte item uses a 152-byte chunk, wasting 22 bytes.
+
+Consequences:
+
+- **Slab calcification**: if traffic patterns change (values grow from 200 bytes to 2 KB), old pages stay assigned to small classes while the large class starves and evicts aggressively, even though total memory looks free. Modern Memcached runs a **slab rebalancer** (`slab_reassign`, `slab_automove`, enabled by `-o modern` defaults) that moves pages between classes.
+- Evictions are **per slab class**, so `evictions` can be high in one class while others hold cold data.
+- Inspect with `stats slabs` and `stats items`.
+
+### Segmented LRU
+
+Each slab class has an LRU split into **HOT**, **WARM** and **COLD** segments, plus a **TEMP** queue for very short TTL items. New items enter HOT; items accessed again are moved to WARM by a background **LRU maintainer** thread rather than on every hit, avoiding lock contention. Evictions come from the tail of COLD. An **LRU crawler** reclaims expired items proactively. The result is scan resistance: a one-time bulk read does not flush the hot working set.
+
+## Protocols
+
+The classic **text protocol**:
+
+```text
+set user:42 0 300 15
+{"name":"Ana"}
+STORED
+get user:42
+VALUE user:42 0 15
+{"name":"Ana"}
+END
+gets user:42                 # returns CAS token
+cas user:42 0 300 15 9876    # update only if unchanged
+add lock:job7 0 30 1         # set only if absent
+incr counter:views 1
+delete user:42
+touch user:42 600
+```
+
+Format: `set <key> <flags> <exptime> <bytes>`. Keys are up to 250 bytes with no spaces or control characters. `exptime` is seconds if at most 30 days, otherwise a Unix timestamp.
+
+The **meta protocol** (`mg`, `ms`, `md`, `ma`, `mn`) is the modern replacement, with flags that enable advanced patterns in one round trip:
+
+```text
+mg user:42 v t c f          # value, remaining TTL, CAS, client flags
+ms user:42 15 T300 F0
+md user:42 I T30            # invalidate: mark stale instead of delete
+mg user:42 v R30 N30        # recache if TTL < 30s; vivify on miss
+```
+
+Meta flags implement **stale-while-revalidate** and **anti-stampede** semantics server-side: on a miss with `N` (vivify), the first client gets a "win" flag (`W`) and should fetch from the database, while concurrent clients see a "Z" flag meaning someone else is refilling. With `md ... I`, deletion marks the item stale so readers get the old value plus a win token for one refresher.
+
+Binary protocol is deprecated; use text or meta.
+
+## Client-side sharding
+
+```python
+from pymemcache.client.hash import HashClient
+
+client = HashClient(
+    [("10.0.1.5", 11211), ("10.0.1.6", 11211), ("10.0.1.7", 11211)],
+    use_pooling=True,
+    connect_timeout=0.2,
+    timeout=0.1,
+    ignore_exc=True,       # treat server errors as misses
+    retry_attempts=2,
+    dead_timeout=30,
+)
+client.set("user:42", b'{"name":"Ana"}', expire=300)
+client.get("user:42")
+client.get_many(["user:1", "user:2", "user:3"])  # batched per server
+```
+
+Clients use **consistent hashing** (ketama) so adding or removing a server remaps only about 1/N of keys; naive `hash(key) % N` remaps nearly all keys and causes a miss storm when the pool resizes. See [consistent hashing](/system-design/consistent-hashing).
+
+When a node dies, its share of keys becomes misses that hit the database. Size the database to survive losing one cache node, or use replicated pools.
+
+## Usage patterns
+
+### Cache-aside
+
+```python
+def get_user(uid):
+    key = f"user:v3:{uid}"
+    data = mc.get(key)
+    if data is not None:
+        return json.loads(data)
+    row = db.fetch_user(uid)
+    mc.set(key, json.dumps(row), expire=3600 + random.randint(0, 300))  # TTL jitter
+    return row
+
+def update_user(uid, fields):
+    db.update_user(uid, fields)
+    mc.delete(f"user:v3:{uid}")      # delete, don't set: avoids races
+```
+
+- **Delete on write, not set**: two concurrent writers setting the cache can leave the older value last. Deletion lets the next read fetch fresh data.
+- **Version prefixes** (`user:v3:`) let you invalidate a whole class by bumping the version when the schema changes.
+- **TTL jitter** prevents synchronized expiry of keys written together.
+
+### Leases (Facebook's approach)
+
+The "Scaling Memcache at Facebook" paper introduced **leases** to fix two problems: stale sets (a slow reader writes an old value after a delete) and thundering herds. On a miss, the server returns a lease token; only the holder can set the value, and a delete invalidates outstanding leases. Other clients that miss within a short window are told to wait and retry. The meta protocol's win/stale flags provide equivalent behavior in open-source Memcached.
+
+### Hot keys
+
+A single key read millions of times per second saturates one server's NIC. Mitigations:
+
+- An in-process L1 cache with a short TTL (seconds) in each application instance.
+- Replicate the key under several names (`hotkey:1`..`hotkey:8`) and read a random one.
+- mcrouter's replicated pools for specific key prefixes.
+
+### Batch reads
+
+`get_many` sends one multi-get per server. Fan-out to many servers increases tail latency (the slowest server dominates); group related keys with a **hash tag** in your key scheme so they live on the same server when appropriate.
+
+## mcrouter and large deployments
+
+**mcrouter** (from Meta) is a Memcached protocol router. Applications talk to a local mcrouter, which handles:
+
+- consistent hashing across pools,
+- **prefix routing** (`user:*` to one pool, `feed:*` to another),
+- **replicated pools**: writes go to all replicas, reads to one,
+- failover to a gutter pool when a server fails (a small pool that temporarily holds keys from dead servers with short TTLs, protecting the database),
+- **cold cache warmup**: read from a warm pool on miss and backfill a new cluster,
+- cross-region invalidation broadcast.
+
+```json
+{
+  "pools": {
+    "main": { "servers": ["10.0.1.5:11211", "10.0.1.6:11211", "10.0.1.7:11211"] },
+    "gutter": { "servers": ["10.0.2.5:11211"] }
+  },
+  "route": {
+    "type": "FailoverRoute",
+    "children": ["PoolRoute|main", "PoolRoute|gutter"]
+  }
+}
+```
+
+At Meta, deletes from database commit logs (via a daemon tailing MySQL binlogs) are broadcast to all regional caches, keeping caches consistent with the source of truth. Newer Memcached releases include a built-in **proxy** mode (configured in Lua) offering similar routing without a separate binary.
+
+## extstore
+
+`extstore` lets Memcached keep keys and metadata in RAM while moving large values to flash (SSD or NVMe). It extends effective cache size by an order of magnitude at modest latency cost, useful when values are large and the working set exceeds RAM budgets.
+
+```bash
+memcached -m 8192 -o ext_path=/mnt/nvme/extstore:200G,ext_wbuf_size=16
+```
+
+## Monitoring
+
+```bash
+echo stats | nc 10.0.1.5 11211 | egrep 'get_hits|get_misses|evictions|curr_items|bytes |limit_maxbytes|curr_connections|rejected_conn'
+echo "stats slabs" | nc 10.0.1.5 11211
+echo "lru_crawler metadump all" | nc 10.0.1.5 11211 | head
+```
+
+| Stat | Watch for |
+|---|---|
+| `get_hits / (get_hits + get_misses)` | hit ratio; a drop means invalidation bugs or too little memory |
+| `evictions` | rising evictions with low TTLs means memory pressure |
+| `curr_connections`, `rejected_connections` | connection limits (`-c`) |
+| `bytes` vs `limit_maxbytes` | fill level |
+| `cmd_get` per server | hot keys or uneven hashing |
+| `expired_unfetched`, `evicted_unfetched` | items written but never read: wasted cache |
+
+Use `memcached_exporter` for Prometheus. Track hit ratio per key prefix in the application, because a global ratio hides problems.
+
+## Security
+
+Memcached has no authentication by default. Bind to private interfaces, firewall port 11211, disable UDP, and enable SASL or TLS (`-Z` with `ssl_chain_cert` and `ssl_key`) where networks are shared. Never expose it to the internet.
+
+## Memcached versus Redis
+
+| Aspect | Memcached | Redis |
+|---|---|---|
+| Data model | opaque blobs | strings, hashes, lists, sets, sorted sets, streams |
+| Threads | multi-threaded | single command thread (I/O threads optional) |
+| Persistence and replication | none | RDB, AOF, replicas, Cluster |
+| Memory efficiency for simple blobs | very good (slabs) | good |
+| Use case | large, simple look-aside cache | cache plus data structures, queues, locks, leaderboards |
+
+Choose Memcached for a pure, horizontally scaled look-aside cache of serialized objects. Choose Redis when you need data structures, persistence or pub/sub. Valkey, the open fork of Redis, is now common in managed offerings; check current licensing and service options.
+
+<Callout type="warning" title="Cache is not a database">
+Every cached value must be reconstructible from the source of truth. Design for a cold cache: what happens to your database if the entire Memcached tier restarts? Warm-up strategies, gutter pools and request coalescing are what prevent a cache restart from becoming a database outage.
+</Callout>
+
+<KeyPoints>
+- Memcached is a multi-threaded, non-persistent, LRU key-value cache; servers are independent and clients shard keys.
+- The slab allocator stores items in fixed chunk sizes per class; slab automove fixes calcification when value sizes change.
+- Segmented LRU (hot, warm, cold) with background maintenance provides scan resistance and low lock contention.
+- The meta protocol supports stale-while-revalidate and stampede protection in one round trip.
+- Use consistent hashing so pool changes remap only a fraction of keys; plan database capacity for node loss.
+- Delete on write, version key prefixes, jitter TTLs, and use leases or win tokens to avoid stale sets and herds.
+- mcrouter or the built-in proxy add pools, prefix routing, replication, gutter failover and warmup at large scale.
+</KeyPoints>
+
+<Interview>
+<QA q="How is data distributed across Memcached servers?" level="easy">The client hashes each key to choose a server, usually with consistent hashing such as ketama. The servers do not communicate with each other or know about the cluster.</QA>
+<QA q="What is slab calcification?" level="medium">Memory pages are assigned to slab classes by item size. If the size distribution changes, pages remain stuck in old classes while the class now in demand evicts heavily, even though memory overall is available. The slab rebalancer moves pages between classes to fix it.</QA>
+<QA q="Why delete the cache entry on update rather than setting the new value?" level="medium">Concurrent writers can race: writer A updates the DB, writer B updates the DB and cache, then A writes its older value to cache, leaving stale data indefinitely. Deleting makes the next reader load the current value. Leases further protect against a slow reader repopulating stale data after the delete.</QA>
+<QA q="How do you prevent a thundering herd when a popular key expires?" level="hard">Allow only one client to recompute: Memcached leases or meta protocol win flags, a short `add`-based lock, or serving a stale value while one client refreshes. Add TTL jitter so many keys do not expire simultaneously, and use an L1 in-process cache for extreme hot keys.</QA>
+<QA q="When would you choose Memcached over Redis?" level="medium">When the need is a simple, large, horizontally scaled look-aside cache of serialized objects, where multi-threaded throughput and memory efficiency matter and persistence or data structures are not needed.</QA>
+<QA q="What is a gutter pool?" level="hard">A small set of spare cache servers that temporarily take over keys when a primary server fails, with short TTLs. It stops the failed server's keys from all becoming database reads and avoids rehashing them onto the remaining servers, which would shift load and churn.</QA>
+</Interview>

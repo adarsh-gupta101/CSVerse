@@ -1,0 +1,296 @@
+---
+title: "Celery in Depth"
+description: "Running Celery reliably in production: architecture with brokers (RabbitMQ, Redis, SQS) and result backends, task definition and serialization, acks_late, prefetch and visibility timeouts, retries with backoff, idempotency, routing and dedicated queues, canvas primitives (chain, group, chord), Celery beat and periodic tasks, worker pools (prefork, threads, gevent), concurrency and memory limits, time limits, monitoring with Flower and Prometheus, Django and FastAPI integration, testing, and common failure modes."
+difficulty: intermediate
+tags: [celery, python, task queue, rabbitmq, redis, background jobs, django]
+---
+
+Celery is the default background job system for Python: Django and Flask apps send emails, resize images, call slow APIs and run nightly reports through it. A five-line hello-world hides a lot of distributed systems behavior, and most Celery incidents come from defaults that are wrong for production. This lesson assumes you have seen the basics in [Redis Streams and background job queues](/messaging/redis-streams-and-background-job-queues) and goes deeper into delivery semantics, configuration, workflows and operations.
+
+## Architecture
+
+```
+ web app ──apply_async──► broker (RabbitMQ / Redis / SQS) ──► worker processes ──► result backend (optional)
+                                    ▲                                          
+                              celery beat (scheduler)                          
+```
+
+| Component | Role | Options |
+|---|---|---|
+| **Producer** | Your app; serializes a task message and publishes it | Any process importing the Celery app |
+| **Broker** | Stores messages until a worker takes them | RabbitMQ (most complete), Redis (simple, popular), Amazon SQS |
+| **Worker** | Long-running process that consumes and executes tasks | `celery -A proj worker` |
+| **Result backend** | Stores return values and states | Redis, database, RPC, S3; often unnecessary |
+| **Beat** | Sends periodic tasks on a schedule | Exactly one instance |
+
+A task message contains the task name, args, kwargs, an ID, retries count, ETA and headers. Workers look up the task by name in their registry, so producer and worker code must agree on names and signatures.
+
+```python
+# proj/celery_app.py
+from celery import Celery
+
+app = Celery("proj", broker="amqp://user:pass@rabbitmq:5672//", backend="redis://redis:6379/1")
+app.conf.update(
+    task_serializer="json",
+    accept_content=["json"],
+    result_serializer="json",
+    result_expires=3600,
+    timezone="UTC",
+    task_acks_late=True,
+    task_reject_on_worker_lost=True,
+    worker_prefetch_multiplier=1,
+    task_time_limit=300,
+    task_soft_time_limit=270,
+    broker_connection_retry_on_startup=True,
+    task_default_queue="default",
+)
+app.autodiscover_tasks(["proj.emails", "proj.media"])
+```
+
+Every line of that config is a deliberate choice explained below.
+
+## Delivery semantics: acks, prefetch and visibility
+
+By default Celery **acknowledges a message when the worker receives it**, before running the task (`acks_late=False`). If the worker is killed mid-task, that task is lost. This is at-most-once delivery.
+
+With `task_acks_late=True`, the ack happens **after** the task finishes. A crash means the broker redelivers the message to another worker: **at-least-once**. The price is that tasks may run more than once, so they must be idempotent. `task_reject_on_worker_lost=True` ensures a task whose worker process died (OOM kill, SIGKILL) is requeued rather than acknowledged.
+
+**Prefetch**: each worker process reserves `worker_prefetch_multiplier × concurrency` messages ahead. The default of 4 is good for many tiny tasks but terrible for long ones: a worker holding four reserved 10-minute jobs leaves other workers idle. For long or uneven tasks, set the multiplier to 1 (with acks_late, a process reserves just one extra).
+
+**Redis and SQS visibility timeout**: these brokers lack real AMQP acknowledgements. Celery emulates them: an unacknowledged message becomes visible again after `visibility_timeout` (Redis default is 1 hour). If a task takes longer, it gets **delivered a second time while still running**. ETA and countdown tasks longer than the timeout are also redelivered. Set it above your longest task plus ETA:
+
+```python
+app.conf.broker_transport_options = {"visibility_timeout": 4 * 3600}
+```
+
+RabbitMQ has true acks and consumer timeouts (`consumer_timeout`, default 30 minutes in recent RabbitMQ); tasks running longer than that need the timeout raised on the server.
+
+## Writing tasks properly
+
+```python
+# proj/emails/tasks.py
+import requests
+from celery import shared_task
+from celery.utils.log import get_task_logger
+from django.db import transaction
+
+logger = get_task_logger(__name__)
+
+@shared_task(
+    bind=True,
+    autoretry_for=(requests.ConnectionError, requests.Timeout),
+    retry_backoff=True,          # 1s, 2s, 4s, ...
+    retry_backoff_max=600,
+    retry_jitter=True,
+    max_retries=8,
+    acks_late=True,
+    rate_limit="50/m",           # per worker, not global
+)
+def send_receipt(self, order_id: int) -> None:
+    order = Order.objects.get(pk=order_id)
+    if order.receipt_sent_at:                     # idempotency guard
+        logger.info("receipt already sent", extra={"order_id": order_id})
+        return
+    resp = requests.post(
+        "https://mail.example/api/send",
+        json={"to": order.email, "template": "receipt", "order": order_id},
+        headers={"Idempotency-Key": f"receipt-{order_id}"},
+        timeout=10,
+    )
+    if resp.status_code == 429:
+        raise self.retry(countdown=int(resp.headers.get("Retry-After", 30)))
+    resp.raise_for_status()
+    Order.objects.filter(pk=order_id, receipt_sent_at__isnull=True).update(receipt_sent_at=now())
+```
+
+Rules embodied here:
+
+- **Pass IDs, not objects.** Arguments are serialized; a model instance becomes stale or unserializable. Fetch fresh state inside the task.
+- **Use JSON**, never pickle, for messages: pickle deserialization of broker data is remote code execution if anyone can write to the broker.
+- **Idempotency**: check-then-act with a guarded update, plus an idempotency key for the external API. See [exactly-once and idempotency](/distributed-systems/exactly-once-idempotency-and-delivery-semantics).
+- **Timeouts on every network call** inside tasks.
+
+### Enqueue after commit
+
+The classic Celery race: a view creates an order and enqueues `send_receipt(order.id)` inside a transaction. The worker picks it up before the commit and gets `DoesNotExist`. Enqueue after commit:
+
+```python
+def checkout(request):
+    with transaction.atomic():
+        order = Order.objects.create(...)
+        transaction.on_commit(lambda: send_receipt.delay(order.id))
+```
+
+Even this can lose a task if the process dies between commit and publish. For must-not-lose work, use a **transactional outbox**: write a row in the same transaction and have a relay publish it.
+
+### Time limits
+
+`task_soft_time_limit` raises `SoftTimeLimitExceeded` inside the task so it can clean up; `task_time_limit` kills the process hard. Always set both globally and override per task.
+
+```python
+from celery.exceptions import SoftTimeLimitExceeded
+
+@shared_task(soft_time_limit=60, time_limit=75)
+def render_pdf(doc_id):
+    try:
+        ...
+    except SoftTimeLimitExceeded:
+        mark_failed(doc_id)
+        raise
+```
+
+## Routing and queues
+
+Putting everything in one queue means a burst of slow video transcodes delays password reset emails. Route by task type and run dedicated workers:
+
+```python
+app.conf.task_routes = {
+    "proj.emails.tasks.*": {"queue": "emails"},
+    "proj.media.tasks.transcode": {"queue": "media"},
+    "proj.reports.*": {"queue": "low"},
+}
+```
+
+```bash
+celery -A proj worker -Q emails -c 16 -n emails@%h
+celery -A proj worker -Q media  -c 2  -n media@%h --max-memory-per-child=1500000
+celery -A proj worker -Q default,low -c 8 -n general@%h
+```
+
+RabbitMQ also supports **priority queues** (`x-max-priority`), but separate queues are easier to reason about and scale independently, for example via KEDA scaling on queue length in Kubernetes.
+
+## Canvas: composing tasks
+
+Canvas primitives build workflows from **signatures** (a task plus arguments, serializable):
+
+```python
+from celery import chain, group, chord
+
+# chain: output of one becomes first arg of the next
+chain(fetch.s(url), parse.s(), store.s()).apply_async()
+
+# group: run in parallel
+group(resize.s(img_id, size) for size in (64, 256, 1024)).apply_async()
+
+# chord: group, then a callback with the list of results
+chord(
+    (count_words.s(chunk_id) for chunk_id in chunk_ids),
+    merge_counts.s(report_id),
+).apply_async()
+
+# immutable signature: ignore the parent's result
+chain(charge.s(order_id), send_receipt.si(order_id))
+```
+
+Chords require a result backend and are a frequent source of trouble: the callback fires only when every header task finishes, each completion polls or counts in the backend, and one header task failing errors the chord. For multi-step business processes that need compensation, timers or human steps, a durable workflow engine like [Temporal](/infra-tools/temporal-durable-workflows) is safer than a deep canvas.
+
+Error callbacks: `task.apply_async(link=on_success.s(), link_error=on_failure.s())`.
+
+## Periodic tasks with beat
+
+```python
+from celery.schedules import crontab
+
+app.conf.beat_schedule = {
+    "cleanup-sessions": {"task": "proj.maint.cleanup_sessions", "schedule": 3600.0},
+    "nightly-report": {
+        "task": "proj.reports.nightly",
+        "schedule": crontab(hour=2, minute=0),
+        "options": {"queue": "low", "expires": 3600},
+    },
+}
+```
+
+```bash
+celery -A proj beat --loglevel=info
+```
+
+Run **exactly one** beat process; two beats send every periodic task twice. In Kubernetes use a Deployment with one replica and `strategy: Recreate`. `django-celery-beat` stores schedules in the database so they can be edited in the admin. Set `expires` so a backlog does not run a stale hourly task 30 times when workers recover, and make periodic tasks idempotent or guard them with a lock.
+
+## Worker pools and concurrency
+
+| Pool | Model | Best for |
+|---|---|---|
+| `prefork` (default) | Child processes via billiard | CPU-bound and general work; isolates crashes and memory |
+| `threads` | Thread pool | I/O-bound tasks with thread-safe libraries |
+| `gevent` / `eventlet` | Green threads, monkey-patched I/O | Thousands of concurrent I/O waits (HTTP calls) |
+| `solo` | Single thread, in the main process | Debugging, or one-task-per-container setups |
+
+```bash
+celery -A proj worker --pool=prefork --concurrency=8 --max-tasks-per-child=500 --max-memory-per-child=400000
+celery -A proj worker --pool=gevent  --concurrency=500 -Q webhooks
+```
+
+`--max-tasks-per-child` and `--max-memory-per-child` (in KB) recycle children to contain memory leaks from libraries like image processors. In containers, set concurrency explicitly: the default is the host CPU count, which may be 64 on a node where the pod has a 2-CPU limit. Python's GIL means CPU-bound work needs processes, not threads (see [Python concurrency](/python/python-concurrency-and-asyncio)).
+
+**Graceful shutdown**: SIGTERM is a warm shutdown, finishing current tasks. Set Kubernetes `terminationGracePeriodSeconds` above your task time limit; with acks_late, anything killed is redelivered anyway.
+
+## Monitoring
+
+```bash
+celery -A proj inspect active            # running tasks per worker
+celery -A proj inspect reserved          # prefetched
+celery -A proj inspect stats
+celery -A proj control rate_limit proj.emails.tasks.send_receipt 10/m
+celery -A proj purge -Q low              # destructive: drops queued messages
+celery -A proj events                    # live event stream (enable with -E)
+```
+
+- **Flower**: web UI for workers, tasks and rate limits, plus a Prometheus metrics endpoint. Protect it with auth; it can revoke tasks and shut workers down.
+- **celery-exporter** or Flower metrics into Prometheus; alert on **queue depth and age of oldest message** per queue, task failure rate, and runtime percentiles. Queue depth comes from the broker (RabbitMQ management API or Redis `LLEN`).
+- **Sentry** has a Celery integration that captures exceptions with task context (see [Sentry](/infra-tools/sentry-and-error-tracking)); OpenTelemetry instrumentation links the HTTP request trace to the task trace.
+
+## Framework integration
+
+Django: create `proj/celery.py`, load settings with `app.config_from_object("django.conf:settings", namespace="CELERY")`, and import it in `proj/__init__.py`. Then settings like `CELERY_TASK_ACKS_LATE = True` apply.
+
+FastAPI and async code: Celery tasks are synchronous functions. Calling `asyncio.run()` inside a task works for occasional async calls; for heavily async workloads consider async-native alternatives such as **Dramatiq**, **arq** (Redis, asyncio), **Taskiq**, or **RQ** for simplicity.
+
+## Testing
+
+```python
+# Unit test the function directly
+def test_send_receipt_idempotent(order_with_receipt):
+    send_receipt.run(order_with_receipt.id)     # .run bypasses the broker
+
+# Integration test with a real worker thread
+from celery.contrib.testing.worker import start_worker
+
+def test_chain(celery_app):
+    with start_worker(celery_app, perform_ping_check=False):
+        assert add.delay(2, 3).get(timeout=10) == 5
+```
+
+`task_always_eager=True` runs tasks inline but hides serialization and transaction bugs; prefer calling the function directly for units and a real worker for integration.
+
+## Failure modes cheat sheet
+
+| Symptom | Likely cause |
+|---|---|
+| Tasks run twice | Redis visibility timeout shorter than task or ETA; acks_late redelivery after crash; two beats |
+| Tasks vanish on deploy | acks_early default with workers killed mid-task |
+| One worker busy, others idle | Prefetch multiplier too high for long tasks |
+| DoesNotExist in task | Enqueued before transaction commit |
+| Memory grows until OOM | Leaky library; set max-memory-per-child |
+| Result backend fills up | Storing results nobody reads; set `ignore_result=True` or `result_expires` |
+| Chord never completes | A header task lost or failing, backend eviction |
+
+<KeyPoints>
+- Celery has producers, a broker, workers, an optional result backend and a single beat scheduler.
+- Default early acks give at-most-once delivery; acks_late with reject_on_worker_lost gives at-least-once and requires idempotent tasks.
+- Lower prefetch to 1 for long tasks, and set the Redis or SQS visibility timeout above the longest task plus ETA.
+- Pass IDs, use JSON, enqueue with on_commit or an outbox, and set soft and hard time limits plus network timeouts.
+- Route task types to separate queues with dedicated workers so slow work cannot starve urgent work.
+- Canvas chains, groups and chords compose tasks; complex business workflows belong in a durable workflow engine.
+- Choose prefork for CPU-bound work and gevent or threads for I/O-bound, set concurrency explicitly in containers, and recycle children.
+- Monitor queue depth and oldest message age, failures and runtime with Flower, Prometheus and Sentry.
+</KeyPoints>
+
+<Interview>
+<QA q="What does task_acks_late do and what is the trade-off?" level="medium">It acknowledges the message only after the task completes instead of when it is received. If the worker crashes mid-task, the broker redelivers it, giving at-least-once rather than at-most-once delivery. The trade-off is possible duplicate execution, so tasks must be idempotent.</QA>
+<QA q="Why might a Celery task with the Redis broker run twice even without any crash?" level="hard">Redis emulates acknowledgements with a visibility timeout. If a task, or its ETA or countdown delay, exceeds visibility_timeout (one hour by default), the message is considered unacknowledged and redelivered to another worker while the original is still running. Raise the timeout or use RabbitMQ.</QA>
+<QA q="A task fails with DoesNotExist for an object the view just created. Why?" level="medium">The task was enqueued inside the database transaction and the worker picked it up before the commit, so the row was not yet visible. Enqueue with transaction.on_commit, or use a transactional outbox for guaranteed delivery.</QA>
+<QA q="How do you stop slow reports from delaying password-reset emails?" level="easy">Route task types to separate queues and run dedicated workers per queue with suitable concurrency, and lower prefetch for long tasks. The email queue then always has free workers regardless of the report backlog.</QA>
+<QA q="When would you choose gevent over prefork?" level="medium">For I/O-bound tasks that spend most of their time waiting on network calls, such as webhooks. gevent can run hundreds of concurrent tasks per process cheaply. For CPU-bound work, prefork is necessary because the GIL prevents threads or greenlets from using multiple cores.</QA>
+<QA q="What goes wrong if you run two beat instances?" level="easy">Each sends every periodic task, so all scheduled jobs run twice. Run exactly one beat, use a Recreate deployment strategy, or a beat scheduler with locking.</QA>
+</Interview>

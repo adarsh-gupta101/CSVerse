@@ -1,0 +1,279 @@
+---
+title: "Apache Flink in Depth"
+description: "How Apache Flink works and how to build with it: the JobManager and TaskManager runtime, task slots, operator chaining and parallelism, the DataStream API with sources, keyed streams, process functions and timers, connectors, event time, the Table API, deployment modes on Kubernetes with the Flink operator, rescaling with savepoints, monitoring backpressure, and managed Flink services."
+difficulty: advanced
+tags: [flink, stream processing, datastream api, kubernetes, stateful streaming, java]
+---
+
+**Apache Flink** is the most complete open-source stream processor: true record-at-a-time processing, event-time semantics, exactly-once state with terabytes of local state, and SQL on top. It runs at Alibaba (which processes billions of events per second through it during Singles' Day), Uber, Netflix, Apple, Stripe, LinkedIn and most large streaming platforms, and it is offered as a managed service by AWS, Confluent, Alibaba Cloud and Ververica.
+
+This lesson covers Flink's runtime and DataStream API. [Flink SQL and state management](/data-engineering/flink-sql-and-state-management) covers SQL and state backends. Concepts like watermarks and checkpoints are explained in [windowing](/data-engineering/windowing-watermarks-and-late-data) and [exactly-once](/data-engineering/exactly-once-in-stream-processing).
+
+## Runtime architecture
+
+```text
+             ┌──────────────── JobManager ─────────────────┐
+ client ───► │ Dispatcher · ResourceManager · JobMaster    │
+ (submit)    │ (scheduling, checkpoint coordinator)        │
+             └──────────────┬──────────────────────────────┘
+                            │ deploy tasks, trigger checkpoints
+         ┌──────────────────┼──────────────────┐
+         ▼                  ▼                  ▼
+   TaskManager 1      TaskManager 2      TaskManager 3
+   [slot][slot]       [slot][slot]       [slot][slot]
+   local state         local state        local state
+         └──── network shuffle (credit-based flow control) ────┘
+                            │
+                durable checkpoint storage (S3/HDFS/GCS)
+```
+
+| Component | Responsibility |
+|---|---|
+| JobManager | Coordinates a job: builds the execution graph, schedules tasks, coordinates checkpoints, handles failover. HA via Kubernetes or ZooKeeper leader election |
+| TaskManager | JVM worker process that runs tasks in **task slots**, holds local state, exchanges data with other TaskManagers |
+| Task slot | A share of a TaskManager's resources; one slot can run one parallel pipeline of chained operators |
+| Checkpoint storage | Durable location for state snapshots |
+
+### From program to execution graph
+
+1. Your code builds a **StreamGraph** of operators.
+2. Flink **chains** compatible adjacent operators (same parallelism, forward partitioning) into one task to avoid serialization and thread hand-offs: `source → map → filter` becomes one task.
+3. The **JobGraph** is expanded by parallelism into the **ExecutionGraph**: each operator with parallelism 8 has 8 subtasks.
+4. Subtasks are deployed into slots. By default, slot sharing lets one slot hold one subtask of every operator in the pipeline, so a job needs as many slots as its maximum parallelism.
+
+### Parallelism
+
+```java
+env.setParallelism(8);                     // job default
+stream.map(...).setParallelism(16);        // per operator
+stream.keyBy(...).process(...).setMaxParallelism(720);
+```
+
+**Max parallelism** sets the number of **key groups**, the unit in which keyed state is distributed. It cannot be changed after the job starts without losing state compatibility, and parallelism can never exceed it. Choose a value with many divisors well above any expected parallelism (Flink's default is 128 minimum; values like 720 or 1440 are common in large jobs).
+
+Source parallelism should match the number of Kafka partitions or divide it: extra source subtasks sit idle (and can stall watermarks unless idleness is configured).
+
+## The DataStream API
+
+```xml
+<dependency>
+  <groupId>org.apache.flink</groupId>
+  <artifactId>flink-streaming-java</artifactId>
+  <version>${flink.version}</version>
+  <scope>provided</scope>
+</dependency>
+<dependency>
+  <groupId>org.apache.flink</groupId>
+  <artifactId>flink-connector-kafka</artifactId>
+  <version>${kafka.connector.version}</version>
+</dependency>
+```
+
+Connectors are released separately from Flink core; match connector versions to your Flink version (check the compatibility table in the docs). Flink 2.0 (2025) removed several deprecated APIs, including the legacy `SourceFunction`/`SinkFunction` and the Scala DataStream API, and introduced disaggregated state; much online material targets 1.x.
+
+### A complete job: card velocity alerts
+
+```java
+public class CardVelocityJob {
+  public static void main(String[] args) throws Exception {
+    StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
+    env.enableCheckpointing(60_000, CheckpointingMode.EXACTLY_ONCE);
+
+    KafkaSource<Payment> source = KafkaSource.<Payment>builder()
+        .setBootstrapServers("kafka:9092")
+        .setTopics("payments")
+        .setGroupId("card-velocity")
+        .setStartingOffsets(OffsetsInitializer.committedOffsets(OffsetResetStrategy.EARLIEST))
+        .setValueOnlyDeserializer(new PaymentDeserializer())
+        .build();
+
+    WatermarkStrategy<Payment> wm = WatermarkStrategy
+        .<Payment>forBoundedOutOfOrderness(Duration.ofSeconds(5))
+        .withTimestampAssigner((p, ts) -> p.eventTimeMillis)
+        .withIdleness(Duration.ofMinutes(1));
+
+    DataStream<Payment> payments = env.fromSource(source, wm, "payments-source")
+        .filter(p -> p.amountCents > 0)
+        .name("valid-payments");
+
+    DataStream<Alert> alerts = payments
+        .keyBy(p -> p.cardId)
+        .process(new VelocityDetector(5, Duration.ofMinutes(1)))
+        .name("velocity-detector")
+        .uid("velocity-detector-v1");          // stable ID for savepoint compatibility
+
+    alerts.sinkTo(alertSink()).name("alerts-sink").uid("alerts-sink");
+    env.execute("card-velocity");
+  }
+}
+```
+
+Always set `.uid()` on stateful operators. Savepoints map state to operator UIDs; auto-generated IDs change when the topology changes, making old state unrestorable.
+
+### Keyed process functions and timers
+
+`KeyedProcessFunction` is Flink's lowest-level and most powerful API: per-key state plus event-time and processing-time **timers**.
+
+```java
+public class VelocityDetector extends KeyedProcessFunction<String, Payment, Alert> {
+  private final int threshold;
+  private final long windowMs;
+  private transient ListState<Long> recentTimestamps;
+
+  public VelocityDetector(int threshold, Duration window) {
+    this.threshold = threshold;
+    this.windowMs = window.toMillis();
+  }
+
+  @Override
+  public void open(OpenContext ctx) {
+    ListStateDescriptor<Long> desc = new ListStateDescriptor<>("recent", Long.class);
+    desc.enableTimeToLive(StateTtlConfig.newBuilder(Duration.ofMinutes(10)).build());
+    recentTimestamps = getRuntimeContext().getListState(desc);
+  }
+
+  @Override
+  public void processElement(Payment p, Context ctx, Collector<Alert> out) throws Exception {
+    long now = p.eventTimeMillis;
+    List<Long> kept = new ArrayList<>();
+    for (Long ts : recentTimestamps.get()) if (ts > now - windowMs) kept.add(ts);
+    kept.add(now);
+    recentTimestamps.update(kept);
+
+    if (kept.size() >= threshold) {
+      out.collect(new Alert(p.cardId, kept.size(), now));
+    }
+    // clean up this key's state once the window has fully passed
+    ctx.timerService().registerEventTimeTimer(now + windowMs);
+  }
+
+  @Override
+  public void onTimer(long timestamp, OnTimerContext ctx, Collector<Alert> out) throws Exception {
+    List<Long> kept = new ArrayList<>();
+    for (Long ts : recentTimestamps.get()) if (ts > timestamp - windowMs) kept.add(ts);
+    if (kept.isEmpty()) recentTimestamps.clear(); else recentTimestamps.update(kept);
+  }
+}
+```
+
+- State handles (`ValueState`, `ListState`, `MapState`, `ReducingState`, `AggregatingState`) are automatically scoped to the current key.
+- Event-time timers fire when the watermark passes their timestamp; processing-time timers fire on the wall clock. Timers are checkpointed with state.
+- `open(OpenContext)` is the Flink 2.x signature; 1.x uses `open(Configuration)`.
+
+### Other building blocks
+
+| API | Use |
+|---|---|
+| `window(...).aggregate/reduce/process` | Windowed aggregations with incremental `AggregateFunction` (efficient) or full `ProcessWindowFunction` (has all elements) |
+| `connect(...)` + `CoProcessFunction` | Two streams sharing keyed state (control stream plus data stream) |
+| Broadcast state | Broadcast rules or config to all parallel instances; dynamic rules engines |
+| `intervalJoin` | Join keyed streams within a relative time interval |
+| `AsyncDataStream.unorderedWait` | Non-blocking enrichment lookups against databases or services |
+| Side outputs | Multiple output streams from one operator (late data, errors) |
+| CEP library | Pattern detection: "login failure three times then success within 5 minutes" |
+
+**Async I/O** is essential for enrichment: a synchronous database call per record caps throughput at a few hundred records per second per subtask, while async I/O keeps many requests in flight:
+
+```java
+DataStream<EnrichedPayment> enriched = AsyncDataStream.unorderedWait(
+    payments, new MerchantLookup(), 500, TimeUnit.MILLISECONDS, 200);   // 200 in-flight per subtask
+```
+
+## Connectors
+
+Common connectors: Kafka, Kinesis, Pulsar, files (S3, HDFS, with Parquet/Avro/ORC formats), JDBC, Elasticsearch/OpenSearch, Cassandra, MongoDB, RabbitMQ, Iceberg, Paimon, Delta, Hudi, and **Flink CDC**, which reads database change logs (MySQL binlog, PostgreSQL logical replication) directly with an initial snapshot plus streaming, without a separate Debezium/Kafka Connect deployment. See [CDC with Debezium](/data-engineering/cdc-with-debezium-for-data-pipelines) for the trade-offs.
+
+## Batch on Flink
+
+Flink treats batch as bounded streaming. Setting `env.setRuntimeMode(RuntimeExecutionMode.BATCH)` on a bounded source switches to batch scheduling, sort-based shuffles and no checkpoints, with the same code. In practice, Spark remains more common for large-scale batch, but unified code is valuable for backfills.
+
+## Deployment
+
+| Mode | Description | Use |
+|---|---|---|
+| Application mode | A dedicated cluster per application; `main()` runs on the JobManager | Production standard |
+| Session mode | Long-running cluster, many jobs share it | Dev, many small jobs; weak isolation |
+| Per-job mode | Deprecated in favour of application mode | Legacy |
+
+On Kubernetes, use the **Flink Kubernetes Operator**:
+
+```yaml
+apiVersion: flink.apache.org/v1beta1
+kind: FlinkDeployment
+metadata:
+  name: card-velocity
+spec:
+  image: registry.example.com/card-velocity:1.4.0
+  flinkVersion: v2_0
+  flinkConfiguration:
+    taskmanager.numberOfTaskSlots: "4"
+    state.backend.type: rocksdb
+    execution.checkpointing.interval: 60s
+    state.checkpoints.dir: s3://flink-state/card-velocity/checkpoints
+    state.savepoints.dir: s3://flink-state/card-velocity/savepoints
+    high-availability.type: kubernetes
+    high-availability.storageDir: s3://flink-state/card-velocity/ha
+  serviceAccount: flink
+  jobManager:
+    resource: { memory: "2048m", cpu: 1 }
+  taskManager:
+    resource: { memory: "8192m", cpu: 4 }
+  job:
+    jarURI: local:///opt/flink/usrlib/card-velocity.jar
+    parallelism: 16
+    upgradeMode: savepoint
+    state: running
+```
+
+With `upgradeMode: savepoint`, changing the image or parallelism makes the operator take a savepoint, stop the job, and restart the new version from it. The operator also supports an **autoscaler** that adjusts per-vertex parallelism based on observed processing rates and backpressure.
+
+Check configuration key names against your Flink version: many keys were renamed between 1.x and 2.x.
+
+## Rescaling and upgrades
+
+Keyed state is stored in key groups; on rescale, each new subtask takes a contiguous range of key groups. The workflow:
+
+```bash
+flink stop --savepointPath s3://flink-state/savepoints <jobId>        # stop with savepoint
+flink run -s s3://flink-state/savepoints/savepoint-abc -p 32 job.jar   # restart, new parallelism
+```
+
+State compatibility rules: keep operator UIDs stable; state schema evolution is supported for POJOs and Avro types (adding/removing fields), not for arbitrary Kryo-serialized classes, so avoid generic Kryo serialization for state. Use `--allowNonRestoredState` only when deliberately dropping an operator's state.
+
+## Monitoring and tuning
+
+The Flink web UI and metrics (exported to Prometheus via the Prometheus reporter) show:
+
+| Signal | Meaning |
+|---|---|
+| Backpressure / busy time per vertex | Which operator is the bottleneck: the first backpressured-free operator downstream of backpressured ones |
+| Records in/out per second | Throughput per subtask; skew shows as uneven rates |
+| Watermark per subtask | Lagging or stuck event time |
+| Checkpoint duration, size, alignment time | State growth and backpressure effects |
+| Kafka consumer lag (`records-lag-max`, pending records) | Falling behind |
+| GC time, heap, managed memory | JVM pressure; RocksDB uses managed (off-heap) memory |
+
+Tuning levers: increase parallelism of bottleneck operators, fix key skew (salting, two-phase aggregation), use async I/O, prefer incremental `AggregateFunction` over `ProcessWindowFunction`, use efficient serializers (POJOs, Avro) instead of Kryo, enable object reuse where safe, and tune RocksDB memory (see the state lesson).
+
+## Managed Flink
+
+Amazon Managed Service for Apache Flink, Confluent Cloud for Apache Flink (SQL-first, serverless), Ververica Platform (from Flink's original creators), Alibaba Realtime Compute, Aiven and Decodable offer hosted Flink. They remove cluster operations; check supported versions, connector availability and pricing.
+
+<KeyPoints>
+- Flink runs a JobManager that schedules and coordinates checkpoints and TaskManagers that execute chained operator subtasks in slots with local state.
+- Operator chaining avoids serialization between compatible operators; max parallelism fixes the number of key groups and must be chosen up front.
+- The DataStream API offers sources with watermark strategies, keyed streams, windows, joins, broadcast state, async I/O and CEP.
+- KeyedProcessFunction combines per-key state with event-time and processing-time timers for custom logic; always add state TTL or timer-based cleanup.
+- Set stable uid() on stateful operators so savepoints survive topology changes; use POJO or Avro types for evolvable state.
+- Deploy in application mode, on Kubernetes via the Flink operator with savepoint-based upgrades and optional autoscaling.
+- Monitor backpressure, watermarks, checkpoint duration and size, and consumer lag; fix skew and synchronous I/O first.
+</KeyPoints>
+
+<Interview>
+<QA q="What is operator chaining in Flink and why does it matter?" level="medium">Flink fuses adjacent operators with the same parallelism and forward connections into a single task executed by one thread. Records pass between chained operators as method calls without serialization, buffering or network transfer, which significantly improves throughput and latency. Chaining can be disabled for debugging or to isolate heavy operators.</QA>
+<QA q="What is max parallelism and why can't you change it freely?" level="hard">Max parallelism defines the number of key groups into which keyed state is hashed. Key groups are the atomic unit redistributed when rescaling, so a job can scale up to max parallelism without reshuffling individual keys. Changing it alters key-to-key-group mapping, making existing keyed state incompatible, so it must be chosen up front with headroom.</QA>
+<QA q="Why should you set uid() on operators?" level="easy">Savepoint state is mapped to operators by ID. Without explicit UIDs, Flink generates IDs from the topology, which change if you add or reorder operators, so the new job cannot match old state. Stable UIDs make savepoints restorable across code changes.</QA>
+<QA q="How would you enrich a high-volume stream with data from a database in Flink?" level="medium">Options: async I/O with a non-blocking client and caching to keep many lookups in flight; loading the reference data as a stream (CDC) and using a keyed or broadcast join so lookups are local state; or a temporal join in Flink SQL. Avoid synchronous per-record database calls, which throttle throughput and overload the database.</QA>
+<QA q="How do you find the bottleneck in a backpressured Flink job?" level="hard">In the web UI, look at backpressure and busy-time metrics per vertex; operators upstream of the bottleneck show backpressure, while the bottleneck itself is busy near 100 percent and its downstream is not backpressured. Then check for skew across its subtasks, synchronous I/O, expensive serialization, GC pressure or a slow sink, and scale or optimize that operator.</QA>
+<QA q="Describe how you would upgrade a stateful Flink job to new code and higher parallelism without losing state." level="medium">Ensure stateful operators have stable UIDs and compatible state types. Stop the job with a savepoint, deploy the new version starting from that savepoint with the new parallelism (not exceeding max parallelism). With the Kubernetes operator, set upgradeMode to savepoint and change the image and parallelism; the operator performs the savepoint and restore automatically.</QA>
+</Interview>

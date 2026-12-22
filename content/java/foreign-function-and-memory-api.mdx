@@ -1,0 +1,222 @@
+---
+title: "The Foreign Function & Memory API (Project Panama)"
+description: "Java's FFM API from first principles: why JNI was replaced, Arena lifetimes, MemorySegment and bounds-checked off-heap memory, MemoryLayout and VarHandles for structs, Linker and downcalls into C, upcalls from C back into Java, jextract, performance characteristics, safety guarantees and when to use FFM versus ByteBuffer or JNI."
+difficulty: advanced
+tags: [java, panama, ffm, foreign memory, native interop, jni, off-heap, jextract]
+---
+
+For most of Java's history, there were two ways to step outside the managed heap: **JNI** (the Java Native Interface) to call C code, and **`ByteBuffer.allocateDirect`** or `sun.misc.Unsafe` to manage off-heap memory. Both worked, and both were painful. JNI needs hand-written C glue compiled per platform. Direct buffers are limited to 2 GB, are freed only when the GC gets round to it, and `Unsafe` is unsupported and has no bounds checks.
+
+The **Foreign Function & Memory API** (package `java.lang.foreign`, final since **Java 22** via JEP 454) replaces both. It lets pure Java code allocate and free native memory deterministically, describe C structs, and call native functions with no C glue at all. Libraries such as Lucene, Netty and many database drivers now use it.
+
+## Why JNI was replaced
+
+| Concern | JNI | FFM API |
+| --- | --- | --- |
+| Glue code | C stubs per function, compiled per OS/arch | None; pure Java |
+| Memory lifetime | Manual in C, or GC-driven for direct buffers | Explicit `Arena` scopes, deterministic |
+| Safety | Any bug crashes the JVM | Bounds and lifetime checks on every access |
+| Size limit | `ByteBuffer` capped at `Integer.MAX_VALUE` | 64-bit offsets |
+| Performance | Transition overhead plus hand-written marshalling | JIT-intrinsified downcalls, comparable or better |
+| Restriction | Unrestricted | "Restricted methods" warn unless `--enable-native-access` is granted |
+
+## Memory: Arena and MemorySegment
+
+A **`MemorySegment`** is a contiguous region of memory (on-heap or off-heap) with a base address, a size and a lifetime. Every access is checked against both: reading past the end throws `IndexOutOfBoundsException`, and reading after the memory is freed throws `IllegalStateException` instead of corrupting the process.
+
+Lifetimes are managed by an **`Arena`**:
+
+| Arena | Freed when | Thread access |
+| --- | --- | --- |
+| `Arena.ofConfined()` | `close()` (try-with-resources) | Owner thread only |
+| `Arena.ofShared()` | `close()` | Any thread (close is more expensive) |
+| `Arena.ofAuto()` | GC finds it unreachable | Any thread |
+| `Arena.global()` | Never | Any thread |
+
+```java
+import java.lang.foreign.*;
+import static java.lang.foreign.ValueLayout.*;
+
+try (Arena arena = Arena.ofConfined()) {
+    MemorySegment ints = arena.allocate(JAVA_INT, 1_000);   // 4,000 bytes off-heap
+    for (int i = 0; i < 1_000; i++) {
+        ints.setAtIndex(JAVA_INT, i, i * i);
+    }
+    long sum = 0;
+    for (int i = 0; i < 1_000; i++) sum += ints.getAtIndex(JAVA_INT, i);
+    System.out.println(sum);
+} // memory freed here, deterministically
+```
+
+Slicing produces views that share the parent's lifetime:
+
+```java
+MemorySegment header = segment.asSlice(0, 16);
+MemorySegment body   = segment.asSlice(16);
+```
+
+<Callout type="tip" title="Mapping files bigger than 2 GB">
+`FileChannel.map(mode, offset, size, arena)` returns a `MemorySegment`, so you can memory-map a 50 GB file as one segment with `long` offsets. This is exactly what Lucene moved to for its index files.
+</Callout>
+
+## Describing structs with MemoryLayout
+
+C code works with structs. A **`MemoryLayout`** describes the shape so you never compute offsets by hand:
+
+```c
+// C side
+struct Point { int x; int y; };
+```
+
+```java
+static final StructLayout POINT = MemoryLayout.structLayout(
+        JAVA_INT.withName("x"),
+        JAVA_INT.withName("y"));
+
+static final VarHandle X = POINT.varHandle(MemoryLayout.PathElement.groupElement("x"));
+static final VarHandle Y = POINT.varHandle(MemoryLayout.PathElement.groupElement("y"));
+
+try (Arena arena = Arena.ofConfined()) {
+    MemorySegment p = arena.allocate(POINT);
+    X.set(p, 0L, 3);      // segment, base offset, value
+    Y.set(p, 0L, 4);
+    System.out.println((int) X.get(p, 0L) + "," + (int) Y.get(p, 0L));
+}
+```
+
+Layouts also handle **padding and alignment**: `MemoryLayout.paddingLayout(n)` inserts gaps so the Java description matches the C ABI exactly. An array of structs is `MemoryLayout.sequenceLayout(100, POINT)`.
+
+## Calling C: the Linker and downcalls
+
+The **`Linker`** knows the platform's calling convention (System V on Linux/macOS x64, AAPCS64 on ARM, Windows x64). A **downcall** turns a native function address into a `MethodHandle`:
+
+```java
+Linker linker = Linker.nativeLinker();
+SymbolLookup stdlib = linker.defaultLookup();
+
+MethodHandle strlen = linker.downcallHandle(
+        stdlib.find("strlen").orElseThrow(),
+        FunctionDescriptor.of(JAVA_LONG, ADDRESS));     // size_t strlen(const char*)
+
+try (Arena arena = Arena.ofConfined()) {
+    MemorySegment cString = arena.allocateFrom("Hello, Panama");   // UTF-8, NUL-terminated
+    long len = (long) strlen.invokeExact(cString);
+    System.out.println(len); // 13
+}
+```
+
+To load your own library:
+
+```java
+SymbolLookup mylib = SymbolLookup.libraryLookup("libcompress.so", arena);
+```
+
+<Steps>
+1. Find the symbol with a `SymbolLookup`.
+2. Describe its signature with a `FunctionDescriptor` (return layout, then argument layouts).
+3. Get a `MethodHandle` from `linker.downcallHandle`.
+4. Allocate arguments in an `Arena` and call `invokeExact`.
+</Steps>
+
+`invokeExact` requires the exact static types, including the cast on the return value. Store handles in `static final` fields so the JIT can inline them; a downcall through a constant handle costs only a few nanoseconds more than a plain call.
+
+### Linker options
+
+- `Linker.Option.critical(false)` marks short, non-blocking functions so the JVM skips the thread-state transition. Use it for tiny functions like `abs` or hashing routines, never for anything that can block or call back into Java.
+- `Linker.Option.captureCallState("errno")` captures `errno` (or `GetLastError` on Windows) right after the call, before the JVM can overwrite it.
+- `Linker.Option.firstVariadicArg(n)` is required for variadic functions such as `printf`.
+
+## Upcalls: C calling Java
+
+Some C APIs take function pointers, such as `qsort`'s comparator. An **upcall stub** wraps a Java method as a native function pointer:
+
+```java
+static int compare(MemorySegment a, MemorySegment b) {
+    return Integer.compare(a.get(JAVA_INT, 0), b.get(JAVA_INT, 0));
+}
+
+MethodHandle qsort = linker.downcallHandle(stdlib.find("qsort").orElseThrow(),
+        FunctionDescriptor.ofVoid(ADDRESS, JAVA_LONG, JAVA_LONG, ADDRESS));
+
+FunctionDescriptor cmpDesc = FunctionDescriptor.of(JAVA_INT,
+        ADDRESS.withTargetLayout(JAVA_INT), ADDRESS.withTargetLayout(JAVA_INT));
+MethodHandle cmp = MethodHandles.lookup().findStatic(Main.class, "compare",
+        MethodType.methodType(int.class, MemorySegment.class, MemorySegment.class));
+
+try (Arena arena = Arena.ofConfined()) {
+    MemorySegment fnPtr = linker.upcallStub(cmp, cmpDesc, arena);
+    MemorySegment array = arena.allocateFrom(JAVA_INT, 5, 3, 9, 1);
+    qsort.invokeExact(array, 4L, 4L, fnPtr);
+    System.out.println(Arrays.toString(array.toArray(JAVA_INT))); // [1, 3, 5, 9]
+}
+```
+
+An exception thrown out of an upcall crashes the JVM, because C has no way to unwind it. Catch everything inside the upcall.
+
+## jextract: generating bindings
+
+Writing descriptors for a large C header by hand is tedious and error-prone. **jextract** (a separate tool from the OpenJDK project) reads a header and generates Java classes with the layouts, handles and wrapper methods:
+
+```bash
+jextract --output src/main/java --target-package org.zlib \
+         --library z /usr/include/zlib.h
+```
+
+```java
+import static org.zlib.zlib_h.*;
+long bound = compressBound(1024);   // generated wrapper around the downcall
+```
+
+Commit the generated sources or generate them in the build; check the current jextract release for the matching JDK version.
+
+## Restricted methods and integrity
+
+Methods that can break memory safety, such as `Linker.downcallHandle` or `MemorySegment.reinterpret` (which changes a segment's size), are **restricted**. Since JDK 24 they print a warning unless enabled, in line with the platform's "integrity by default" direction:
+
+```bash
+java --enable-native-access=ALL-UNNAMED -jar app.jar
+# or, for modular apps
+java --enable-native-access=com.example.native -m com.example.app
+```
+
+In a JAR manifest: `Enable-Native-Access: ALL-UNNAMED`. Future releases are expected to turn the warning into an error, so set the flag now.
+
+<Callout type="warning" title="reinterpret is the escape hatch">
+A pointer returned by C comes back as a zero-length segment, because Java cannot know how big the pointee is. `ptr.reinterpret(size)` asserts a size. If you assert wrongly, you are back to C-level undefined behaviour. Keep `reinterpret` calls rare and close to the C API they describe.
+</Callout>
+
+## Performance notes
+
+- **Allocation**: `Arena.allocate` calls `malloc` and zeroes memory. For hot paths, allocate once and reuse, or use a custom `SegmentAllocator` (for example, slicing from a large pre-allocated segment).
+- **Access**: `get`/`set` with constant layouts are intrinsified by C2. Bounds checks are usually hoisted out of loops, so tight loops run at near-native speed.
+- **Shared arena close** requires a handshake with all threads, which is expensive. Prefer confined arenas for short-lived memory.
+- **Heap segments**: `MemorySegment.ofArray(byte[])` wraps a Java array without copying, but heap segments cannot be passed to native code unless the downcall uses `Linker.Option.critical(true)`, which allows heap access.
+
+## When to use what
+
+| Need | Choose |
+| --- | --- |
+| Call an existing C library | FFM downcalls (plus jextract) |
+| Large off-heap caches or memory-mapped files | `MemorySegment` with `Arena` |
+| Small NIO I/O buffers | `ByteBuffer` is still fine; `MemorySegment.asByteBuffer()` bridges them |
+| Legacy native code already written in JNI | Keep it, migrate when you touch it |
+| Lock-free field access on heap objects | `VarHandle` (see [VarHandles and memory ordering](/java/varhandles-and-memory-ordering)) |
+
+<KeyPoints>
+- The FFM API (`java.lang.foreign`, final in Java 22) replaces JNI and `Unsafe`-style off-heap access with pure Java code.
+- `MemorySegment` is bounds-checked and lifetime-checked; misuse throws exceptions instead of crashing the JVM.
+- `Arena` controls deallocation: confined and shared arenas free on `close()`, auto arenas on GC, the global arena never.
+- `MemoryLayout` describes C structs, including padding and alignment, and produces `VarHandle`s for fields.
+- `Linker.downcallHandle` turns a native symbol into a `MethodHandle`; `upcallStub` turns a Java method into a C function pointer.
+- jextract generates bindings from C headers so you rarely write descriptors by hand.
+- Restricted methods need `--enable-native-access`; `reinterpret` is the one place you can reintroduce undefined behaviour.
+</KeyPoints>
+
+<Interview>
+<QA q="What problems with JNI does the FFM API solve?" level="easy">JNI needs C glue code compiled per platform, has no memory safety, and relies on GC-driven or manual memory management. FFM is pure Java, checks bounds and lifetimes on every access, frees memory deterministically through arenas, supports 64-bit sizes, and its downcalls are optimized by the JIT.</QA>
+<QA q="Explain the difference between a confined and a shared arena." level="medium">A confined arena can only be accessed and closed by the thread that created it, so closing is cheap. A shared arena can be accessed by any thread; closing it requires a handshake so no other thread is mid-access, which makes close more expensive. Both free memory deterministically on close.</QA>
+<QA q="How does the FFM API prevent use-after-free?" level="medium">Every MemorySegment is tied to an arena's scope. Each access checks that the scope is still alive; after close, access throws IllegalStateException. For shared arenas, close uses a thread-local handshake so no thread is in the middle of an access when memory is released.</QA>
+<QA q="What happens if a Java upcall throws an exception?" level="hard">The exception cannot propagate through native frames, so the JVM terminates. Upcall targets must catch all throwables and translate them into return codes.</QA>
+<QA q="Why does a pointer returned from C come back as a zero-length segment?" level="hard">Java has no information about the size of the memory the pointer refers to. A zero-length segment prevents any access until the code asserts a size with reinterpret, which is a restricted operation because a wrong size is unchecked.</QA>
+<QA q="When would you still use ByteBuffer instead of MemorySegment?" level="easy">For small, short-lived NIO buffers with existing APIs such as channels that expect ByteBuffer. Segments can be viewed as ByteBuffers when bridging is needed.</QA>
+</Interview>

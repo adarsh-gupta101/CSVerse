@@ -1,0 +1,262 @@
+---
+title: "Building a Transformer from Scratch in PyTorch"
+description: "Implement a GPT-style decoder-only transformer step by step: token embeddings, positional encodings (sinusoidal, learned, RoPE), causal multi-head attention, the SwiGLU feed-forward network, pre-norm residual blocks with RMSNorm, weight tying, a training loop on text, sampling with temperature, top-k and top-p, and how encoder-only and encoder-decoder variants differ."
+difficulty: advanced
+tags: [transformer, gpt, pytorch, rope, swiglu, language model]
+---
+
+The best way to understand transformers is to write one. This lesson builds a modern decoder-only language model, the architecture behind GPT and LLaMA, in about 150 lines, explaining every design choice. It assumes the [attention](/deep-learning/attention-mechanisms-explained) lesson.
+
+## Architecture overview
+
+```
+token ids (B, T)
+  -> token embedding (B, T, D)
+  -> N x [ x = x + Attn(Norm(x));  x = x + FFN(Norm(x)) ]
+  -> final Norm
+  -> LM head (D -> vocab) -> logits (B, T, V)
+```
+
+Three families:
+
+| Family | Attention | Example | Use |
+|---|---|---|---|
+| Encoder-only | Bidirectional | BERT, RoBERTa | Classification, embeddings, NER |
+| Decoder-only | Causal | GPT, LLaMA, Mistral | Generation; nearly all modern LLMs |
+| Encoder-decoder | Encoder bidirectional, decoder causal + cross-attention | T5, BART, Whisper | Translation, summarization, speech |
+
+## Positional information
+
+Attention is permutation-equivariant: shuffle the tokens and outputs shuffle identically. Order must be injected.
+
+- **Sinusoidal** (original transformer): fixed sines and cosines at geometric frequencies, added to embeddings.
+- **Learned absolute**: one trained vector per position (GPT-2, BERT). Cannot extrapolate beyond the trained length.
+- **RoPE (rotary)**: rotate query and key vectors by an angle proportional to position. Dot products then depend only on **relative** position. Used by LLaMA, Mistral, Qwen and most modern LLMs, and extendable to longer contexts by rescaling frequencies (position interpolation, NTK scaling, YaRN).
+- **ALiBi**: add a linear distance penalty to attention scores.
+
+RoPE pairs dimensions $(x_{2i}, x_{2i+1})$ and rotates each pair by angle $m\theta_i$ at position $m$, with $\theta_i = 10000^{-2i/d}$:
+
+```python
+import torch, torch.nn as nn, torch.nn.functional as F, math
+
+def rope_cache(T, d, base=10000.0, device=None):
+    inv = 1.0 / base ** (torch.arange(0, d, 2, device=device).float() / d)
+    ang = torch.outer(torch.arange(T, device=device).float(), inv)   # (T, d/2)
+    return ang.cos(), ang.sin()
+
+def apply_rope(x, cos, sin):            # x: (B, h, T, d)
+    x1, x2 = x[..., 0::2], x[..., 1::2]
+    out = torch.stack([x1 * cos - x2 * sin, x1 * sin + x2 * cos], dim=-1)
+    return out.flatten(-2).type_as(x)
+```
+
+## The model
+
+```python
+from dataclasses import dataclass
+
+@dataclass
+class GPTConfig:
+    vocab: int = 50304          # padded to a multiple of 64 for efficiency
+    ctx: int = 1024
+    d: int = 768
+    n_layer: int = 12
+    n_head: int = 12
+    n_kv_head: int = 4          # grouped-query attention
+    ffn_mult: float = 8 / 3     # SwiGLU hidden size ~ 8/3 * d keeps params like a 4d GELU MLP
+    dropout: float = 0.0
+
+class CausalSelfAttention(nn.Module):
+    def __init__(self, c):
+        super().__init__()
+        self.h, self.kvh, self.dk = c.n_head, c.n_kv_head, c.d // c.n_head
+        self.q = nn.Linear(c.d, c.n_head * self.dk, bias=False)
+        self.kv = nn.Linear(c.d, 2 * c.n_kv_head * self.dk, bias=False)
+        self.o = nn.Linear(c.d, c.d, bias=False)
+        self.drop = c.dropout
+    def forward(self, x, cos, sin):
+        B, T, D = x.shape
+        q = self.q(x).view(B, T, self.h, self.dk).transpose(1, 2)
+        k, v = self.kv(x).view(B, T, 2, self.kvh, self.dk).permute(2, 0, 3, 1, 4)
+        q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)
+        rep = self.h // self.kvh
+        k, v = k.repeat_interleave(rep, 1), v.repeat_interleave(rep, 1)
+        y = F.scaled_dot_product_attention(q, k, v, is_causal=True,
+                                           dropout_p=self.drop if self.training else 0.0)
+        return self.o(y.transpose(1, 2).reshape(B, T, D))
+
+class SwiGLU(nn.Module):
+    def __init__(self, c):
+        super().__init__()
+        hidden = int(c.ffn_mult * c.d); hidden = 64 * ((hidden + 63) // 64)
+        self.w1 = nn.Linear(c.d, hidden, bias=False)   # gate
+        self.w3 = nn.Linear(c.d, hidden, bias=False)   # up
+        self.w2 = nn.Linear(hidden, c.d, bias=False)   # down
+    def forward(self, x):
+        return self.w2(F.silu(self.w1(x)) * self.w3(x))
+
+class Block(nn.Module):
+    def __init__(self, c):
+        super().__init__()
+        self.n1, self.n2 = nn.RMSNorm(c.d), nn.RMSNorm(c.d)
+        self.attn, self.ffn = CausalSelfAttention(c), SwiGLU(c)
+    def forward(self, x, cos, sin):
+        x = x + self.attn(self.n1(x), cos, sin)
+        return x + self.ffn(self.n2(x))
+
+class GPT(nn.Module):
+    def __init__(self, c):
+        super().__init__()
+        self.c = c
+        self.emb = nn.Embedding(c.vocab, c.d)
+        self.blocks = nn.ModuleList(Block(c) for _ in range(c.n_layer))
+        self.norm = nn.RMSNorm(c.d)
+        self.head = nn.Linear(c.d, c.vocab, bias=False)
+        self.head.weight = self.emb.weight                 # weight tying
+        cos, sin = rope_cache(c.ctx, c.d // c.n_head)
+        self.register_buffer("cos", cos, persistent=False)
+        self.register_buffer("sin", sin, persistent=False)
+        self.apply(self._init)
+        for n, p in self.named_parameters():
+            if n.endswith("o.weight") or n.endswith("w2.weight"):
+                nn.init.normal_(p, std=0.02 / math.sqrt(2 * c.n_layer))
+
+    def _init(self, m):
+        if isinstance(m, (nn.Linear, nn.Embedding)):
+            nn.init.normal_(m.weight, std=0.02)
+
+    def forward(self, idx, targets=None):
+        B, T = idx.shape
+        x = self.emb(idx)
+        cos, sin = self.cos[:T], self.sin[:T]
+        for b in self.blocks:
+            x = b(x, cos, sin)
+        logits = self.head(self.norm(x))
+        loss = None
+        if targets is not None:
+            loss = F.cross_entropy(logits.view(-1, logits.size(-1)).float(), targets.view(-1), ignore_index=-100)
+        return logits, loss
+```
+
+### Design choices explained
+
+- **Pre-norm with RMSNorm**: stable training at depth (see [normalization](/deep-learning/batchnorm-layernorm-and-rmsnorm)).
+- **SwiGLU FFN**: a gated MLP; consistently better than GELU MLPs at equal parameters. The FFN holds about two thirds of the parameters and is where much "knowledge" is stored.
+- **No biases**: slightly simpler and more stable; common in modern LLMs.
+- **Weight tying**: input embedding and output head share weights, saving $V \times D$ parameters (39M for GPT-2 small). Large models often untie them.
+- **GQA**: smaller KV cache at inference.
+- **Vocab padded to a multiple of 64**: better matmul efficiency.
+- **Loss in fp32**: the softmax over a large vocabulary is numerically sensitive.
+
+## Parameter count
+
+For each layer: attention $\approx 2D^2 + 2D \cdot D_{kv}$ (Q and O, plus smaller K and V), FFN $3 \cdot D \cdot D_{ff}$. With full MHA and a $4D$ MLP, the classic estimate is about $12 D^2$ per layer, so total $\approx 12 L D^2 + VD$. GPT-2 small (L=12, D=768) gives 85M + 39M = 124M.
+
+## Training on text
+
+```python
+import numpy as np, tiktoken
+
+enc = tiktoken.get_encoding("gpt2")
+tokens = np.array(enc.encode_ordinary(open("input.txt").read()), dtype=np.uint16)
+split = int(0.9 * len(tokens)); train_data, val_data = tokens[:split], tokens[split:]
+
+def get_batch(data, B, T, device="cuda"):
+    ix = np.random.randint(0, len(data) - T - 1, B)
+    x = torch.from_numpy(np.stack([data[i:i + T] for i in ix]).astype(np.int64))
+    y = torch.from_numpy(np.stack([data[i + 1:i + T + 1] for i in ix]).astype(np.int64))
+    return x.to(device, non_blocking=True), y.to(device, non_blocking=True)
+
+cfg = GPTConfig(ctx=256, d=384, n_layer=6, n_head=6, n_kv_head=2)
+model = torch.compile(GPT(cfg).cuda())
+opt = torch.optim.AdamW(model.parameters(), lr=1e-3, betas=(0.9, 0.95), weight_decay=0.1, fused=True)
+for step in range(5000):
+    x, y = get_batch(train_data, 64, cfg.ctx)
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        _, loss = model(x, y)
+    opt.zero_grad(set_to_none=True); loss.backward()
+    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0); opt.step()
+    if step % 500 == 0: print(step, loss.item())
+```
+
+Inputs and targets are the same sequence shifted by one: each position predicts the next token, so one forward pass gives $T$ training examples. That parallelism is what made transformer language modeling so efficient.
+
+## Sampling
+
+```python
+@torch.no_grad()
+def generate(model, idx, max_new=200, temperature=0.8, top_k=50, top_p=0.95):
+    model.eval()
+    for _ in range(max_new):
+        logits, _ = model(idx[:, -model.c.ctx:])
+        logits = logits[:, -1, :] / max(temperature, 1e-5)
+        if top_k:
+            v, _ = torch.topk(logits, top_k)
+            logits[logits < v[:, [-1]]] = -float("inf")
+        if top_p < 1.0:
+            sorted_l, sorted_i = logits.sort(descending=True)
+            cum = sorted_l.softmax(-1).cumsum(-1)
+            remove = cum - sorted_l.softmax(-1) > top_p
+            sorted_l[remove] = -float("inf")
+            logits = torch.full_like(logits, -float("inf")).scatter(1, sorted_i, sorted_l)
+        nxt = torch.multinomial(logits.softmax(-1), 1)
+        idx = torch.cat([idx, nxt], dim=1)
+    return idx
+
+print(enc.decode(generate(model, torch.tensor([enc.encode("ROMEO:")], device="cuda"))[0].tolist()))
+```
+
+| Strategy | Effect |
+|---|---|
+| Greedy (argmax) | Deterministic, repetitive |
+| Temperature < 1 | Sharper, safer; > 1 more random |
+| Top-k | Sample only from k most likely tokens |
+| Top-p (nucleus) | Sample from the smallest set with cumulative probability p |
+| Min-p | Keep tokens with probability at least a fraction of the top token's |
+| Beam search | Track several hypotheses; good for translation, bland for open-ended text |
+| Repetition penalties | Down-weight already generated tokens |
+
+This naive loop recomputes the whole prefix every step: $O(T^2)$ work per token. Real inference caches keys and values; see [KV cache and vLLM](/deep-learning/llm-inference-kv-cache-and-vllm).
+
+## Encoder-only and encoder-decoder differences
+
+- **BERT**: no causal mask, so each token sees both sides; trained with masked language modeling (predict 15% masked tokens). A [CLS] representation or mean pooling feeds classification heads.
+- **T5**: encoder processes the input bidirectionally; decoder blocks add a **cross-attention** sublayer (queries from decoder, keys and values from encoder output) between self-attention and FFN.
+
+```python
+# cross-attention inside a decoder block
+q = self.q(norm(x)); k, v = self.kv(encoder_out)
+y = F.scaled_dot_product_attention(q, k, v, attn_mask=src_padding_mask)  # no causal mask
+```
+
+## Mixture of experts (preview)
+
+Many frontier models replace the dense FFN with a **mixture of experts**: a router picks the top-k of many expert FFNs per token. Parameters grow massively while per-token compute stays roughly constant. Training requires load-balancing losses and expert parallelism (see [tensor and pipeline parallelism](/deep-learning/tensor-and-pipeline-parallelism)).
+
+<KeyPoints>
+- A decoder-only transformer is token embedding, N pre-norm blocks of causal attention plus FFN with residuals, a final norm, and an LM head.
+- Attention needs explicit position information; RoPE encodes relative positions by rotating queries and keys and dominates modern LLMs.
+- Modern blocks use RMSNorm, SwiGLU feed-forward layers, no biases, and GQA.
+- Parameters are roughly 12·L·D² plus V·D; the FFN holds about two thirds of block parameters.
+- Training shifts targets by one so each forward pass yields T next-token predictions in parallel.
+- Sampling uses temperature, top-k, top-p or min-p; real inference needs a KV cache.
+- Encoder-only models are bidirectional, and encoder-decoder models add cross-attention in the decoder.
+</KeyPoints>
+
+<Interview>
+<QA q="Why do transformers need positional encodings?" level="easy">
+Self-attention treats its input as a set: permuting tokens permutes outputs identically, so without positional information the model cannot distinguish word order.
+</QA>
+<QA q="Explain how RoPE encodes relative position." level="hard">
+RoPE rotates each pair of query and key dimensions by an angle proportional to the token's position, with different frequencies per pair. The dot product between a rotated query at position m and key at position n depends only on the angle difference, which is a function of m minus n, so attention scores depend on relative position.
+</QA>
+<QA q="Estimate the parameter count of a transformer with 32 layers, d_model 4096 and vocab 32000." level="medium">
+Using about 12·L·D², that is 12 × 32 × 16.8M ≈ 6.4B, plus embeddings 32000 × 4096 ≈ 131M, or twice that if untied. About 6.5 to 6.7B, close to LLaMA-7B.
+</QA>
+<QA q="What is the difference between top-k and top-p sampling?" level="easy">
+Top-k keeps a fixed number of the highest-probability tokens. Top-p keeps the smallest set whose cumulative probability exceeds p, so the candidate set adapts: small when the model is confident, large when uncertain.
+</QA>
+<QA q="Why is the SwiGLU FFN preferred over a standard GELU MLP?" level="medium">
+The gating, multiplying a SiLU-activated projection by a linear projection, gives more expressive multiplicative interactions and empirically lower loss at equal parameter and compute budgets. The hidden size is reduced to about 8/3 of d to keep parameters equal.
+</QA>
+</Interview>

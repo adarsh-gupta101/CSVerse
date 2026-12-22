@@ -1,0 +1,203 @@
+---
+title: "Sagas and Long-Running Transactions"
+description: "Why two-phase commit does not fit microservices, how the saga pattern splits a business transaction into local transactions with compensations, choreography versus orchestration, designing compensating actions, semantic locks and isolation anomalies, pivot and retriable steps, idempotency and the outbox, implementing sagas with Temporal and message brokers, and failure scenarios to test."
+difficulty: advanced
+tags: [distributed systems, sagas, microservices, transactions, compensation, orchestration]
+---
+
+A business operation such as "book a trip" touches several services: payments, flights, hotels, notifications. Each owns its own database. You cannot wrap them in one ACID transaction, and [two-phase commit](/distributed-systems/distributed-transactions) across independent services blocks on coordinator failure, holds locks across network calls, and is rarely supported by modern datastores and brokers. The **saga**, described by Garcia-Molina and Salem in 1987 for long-lived database transactions, is the standard answer.
+
+## Definition
+
+A saga is a sequence of **local transactions** `T1, T2, ..., Tn`. Each `Ti` commits in its own service. For each step there is a **compensating transaction** `Ci` that semantically undoes `Ti`. If step `Tk` fails, the saga runs `C(k-1), ..., C1` in reverse.
+
+```
+T1 reserve flight ─► T2 reserve hotel ─► T3 charge card ─✗ fails
+                                   ◄── C2 cancel hotel ◄── C1 cancel flight
+```
+
+The saga guarantees: either all steps complete, or the completed steps are compensated. It does **not** guarantee isolation: other transactions can see intermediate state.
+
+## Choreography versus orchestration
+
+<Compare left="Choreography" right="Orchestration">
+<div>
+
+Each service listens for events and emits its own. `FlightReserved` triggers the hotel service; `HotelReserved` triggers payments; `PaymentFailed` triggers hotel and flight compensation.
+
+- No central coordinator
+- Loose coupling, easy for 2-3 steps
+- Flow is implicit, spread across services
+- Hard to see state, risk of cyclic dependencies
+
+</div>
+<div>
+
+A saga orchestrator (a state machine) sends commands: `ReserveFlight`, waits for the reply, then `ReserveHotel`, and on failure sends compensation commands.
+
+- Flow is explicit in one place
+- Easy to monitor, test and change
+- Orchestrator is an extra component
+- Risk of putting business logic in the orchestrator
+
+</div>
+</Compare>
+
+Most teams start with choreography and move to orchestration once a saga exceeds three or four steps or needs timeouts and human approval.
+
+## Classifying steps
+
+Chris Richardson's model divides steps into three kinds, which dictates ordering:
+
+| Kind | Meaning | Example |
+|---|---|---|
+| **Compensatable** | Can be undone by a compensation | Reserve seat, place hold on card |
+| **Pivot** | The go/no-go point; after it the saga must complete | Capture payment |
+| **Retriable** | After the pivot; guaranteed to eventually succeed with retries | Send confirmation email, update loyalty points |
+
+Put compensatable steps first, then the pivot, then retriable steps. This way you never need to compensate something that is hard or impossible to undo (sending an email, shipping a parcel).
+
+## Designing compensations
+
+Compensations are business operations, not database rollbacks.
+
+- **Semantic, not physical.** You cannot "un-charge" a card; you issue a refund. You cannot "un-send" an email; you send a correction.
+- **Must be idempotent and retriable.** A compensation may run twice after a crash; it must eventually succeed. A compensation that can fail permanently leaves the system inconsistent and needs a human escalation path.
+- **Must commute with late messages.** If `CancelHotel` arrives before `ReserveHotel` (reordering, retries), the hotel service must record the cancellation so a later reserve is rejected. This is sometimes called a tombstone or "cancelled before created" record.
+- **Prefer reservations to final actions.** Authorize a card (hold) instead of capturing, reserve inventory instead of decrementing it. Holds are cheap to release.
+
+## The isolation problem
+
+Because each step commits immediately, sagas lack the "I" in ACID. Anomalies include:
+
+- **Lost updates:** one saga overwrites changes from another without reading them.
+- **Dirty reads:** another transaction reads a hotel booking that will soon be compensated.
+- **Fuzzy reads:** a saga reads the same data twice and gets different results.
+
+Countermeasures:
+
+| Countermeasure | Idea |
+|---|---|
+| **Semantic lock** | Mark records with a state like `PENDING`; other operations treat pending records specially (reject or wait) |
+| **Commutative updates** | Design operations so order does not matter (credit/debit deltas instead of set-balance) |
+| **Pessimistic view** | Reorder steps to reduce the risk of dirty reads (do the risky step last) |
+| **Reread value** | Before overwriting, reread and verify it has not changed (optimistic check with a version) |
+| **Version file** | Record operations as they arrive so they can be reordered correctly |
+| **By value** | Choose strategy per request based on risk: high-value orders use 2PC-like locking, low-value use sagas |
+
+An order with status `APPROVAL_PENDING` is a semantic lock: the UI shows "processing", and a cancel request knows to wait or to trigger compensation.
+
+## Reliable messaging is required
+
+Each step must atomically commit its local change **and** publish the event or reply. Otherwise a crash between the two leaves the saga stuck. Use the [transactional outbox](/messaging/messaging-patterns-outbox-inbox-and-idempotency): write the event to an outbox table in the same local transaction, and relay it to the broker. Consumers must be idempotent, deduplicating by message ID, because the relay delivers at least once (see [exactly-once and idempotency](/distributed-systems/exactly-once-idempotency-and-delivery-semantics)).
+
+## Orchestration with a workflow engine
+
+Writing a durable state machine by hand (persisted state, timers, retries) is error prone. Durable execution engines such as Temporal, AWS Step Functions and Azure Durable Functions make the orchestrator ordinary code. See [Temporal and durable execution](/distributed-systems/temporal-and-durable-execution).
+
+```go
+func BookTrip(ctx workflow.Context, req TripRequest) error {
+    ao := workflow.ActivityOptions{
+        StartToCloseTimeout: 30 * time.Second,
+        RetryPolicy: &temporal.RetryPolicy{MaximumAttempts: 5},
+    }
+    ctx = workflow.WithActivityOptions(ctx, ao)
+
+    var compensations []func(workflow.Context) error
+
+    if err := workflow.ExecuteActivity(ctx, ReserveFlight, req).Get(ctx, nil); err != nil {
+        return err
+    }
+    compensations = append(compensations, func(c workflow.Context) error {
+        return workflow.ExecuteActivity(c, CancelFlight, req).Get(c, nil)
+    })
+
+    if err := workflow.ExecuteActivity(ctx, ReserveHotel, req).Get(ctx, nil); err != nil {
+        return compensate(ctx, compensations, err)
+    }
+    compensations = append(compensations, func(c workflow.Context) error {
+        return workflow.ExecuteActivity(c, CancelHotel, req).Get(c, nil)
+    })
+
+    // Pivot: after this succeeds, we only move forward.
+    if err := workflow.ExecuteActivity(ctx, CapturePayment, req).Get(ctx, nil); err != nil {
+        return compensate(ctx, compensations, err)
+    }
+    return workflow.ExecuteActivity(ctx, SendConfirmation, req).Get(ctx, nil) // retriable
+}
+
+func compensate(ctx workflow.Context, cs []func(workflow.Context) error, cause error) error {
+    dctx, _ := workflow.NewDisconnectedContext(ctx)
+    for i := len(cs) - 1; i >= 0; i-- {
+        _ = cs[i](dctx) // each compensation retried by its own policy
+    }
+    return cause
+}
+```
+
+The engine persists every step, so if the worker crashes after `ReserveHotel`, a new worker replays history and continues from the same point. Timeouts ("cancel the hold if payment does not arrive in 15 minutes") become durable timers.
+
+## Choreography example with events
+
+```
+Order Service:   create order (PENDING) + outbox OrderCreated
+Payment Service: on OrderCreated → authorize → outbox PaymentAuthorized | PaymentFailed
+Inventory:       on PaymentAuthorized → reserve → outbox StockReserved | StockUnavailable
+Payment Service: on StockUnavailable → void authorization (compensation)
+Order Service:   on StockReserved → APPROVED; on PaymentFailed|StockUnavailable → REJECTED
+```
+
+To keep a choreographed saga debuggable, put a `sagaId` / correlation ID in every event header and trace it with distributed tracing.
+
+## Failure scenarios to test
+
+<Steps>
+
+### Step fails cleanly
+
+Hotel returns "no rooms". Verify flight compensation runs and the order ends `REJECTED`.
+
+### Service crashes after committing but before replying
+
+The outbox delivers the reply after restart. Verify the orchestrator handles the late reply and does not double-book.
+
+### Duplicate messages
+
+Replay every message twice. Every handler and compensation must be idempotent.
+
+### Compensation arrives before the action
+
+Deliver `CancelHotel` before `ReserveHotel`. The hotel service must reject the late reservation.
+
+### Compensation fails permanently
+
+The refund API rejects. The saga must park in a `NEEDS_ATTENTION` state with an alert, not loop forever.
+
+### Timeout
+
+Payment never responds. The orchestrator's timer fires and compensates.
+
+</Steps>
+
+<Callout type="info" title="Sagas versus 2PC in one sentence">
+2PC gives atomicity and isolation by holding locks and blocking on the coordinator; sagas give eventual atomicity without blocking, at the price of visible intermediate states and hand-written compensations.
+</Callout>
+
+<KeyPoints>
+- A saga is a sequence of local transactions with compensating actions run in reverse on failure.
+- Choreography uses events and no coordinator; orchestration uses an explicit state machine and scales better beyond a few steps.
+- Order steps as compensatable, then the pivot, then retriable steps so irreversible actions happen only after success is certain.
+- Compensations are semantic, idempotent and must tolerate reordering with the original action.
+- Sagas lack isolation; use semantic locks, commutative updates, rereads and step ordering to limit anomalies.
+- Every step needs atomic state change plus messaging, typically via the transactional outbox and idempotent consumers.
+- Durable execution engines like Temporal turn orchestrators into ordinary code with persisted state and timers.
+</KeyPoints>
+
+<Interview>
+<QA q="Why not use two-phase commit across microservices?" level="medium">2PC requires every participant to support prepare/commit, holds locks across network round trips, and blocks if the coordinator fails after prepare. Many datastores and brokers do not support XA, and coupling service availability together hurts. Sagas avoid blocking at the cost of isolation.</QA>
+<QA q="What is a pivot transaction?" level="medium">The step that decides whether the saga will commit. Steps before it are compensatable; steps after it are retriable and must eventually succeed. Placing irreversible actions after the pivot avoids needing to compensate them.</QA>
+<QA q="How do you handle the lack of isolation in sagas?" level="hard">Use semantic locks (PENDING states that other operations respect), commutative operations, reordering steps so risky ones come last, rereading values with versions before writing, and per-request strategy selection. Also design the UI to expose intermediate states honestly.</QA>
+<QA q="Choreography or orchestration for a 7-step order workflow with timeouts?" level="medium">Orchestration. The flow is explicit, timeouts and retries are centralized, state is queryable, and adding steps does not require changing many services. Choreography with seven steps becomes hard to follow and debug.</QA>
+<QA q="A compensation message arrives before the action it compensates. What should happen?" level="hard">The receiving service records the cancellation for that saga ID even though nothing exists yet. When the original action arrives later, it sees the cancellation and rejects it. Without this, the late action would succeed and never be compensated.</QA>
+<QA q="How do you ensure a step's database change and its event are not lost on crash?" level="medium">Use the transactional outbox: insert the event into an outbox table in the same local transaction as the business change, and have a relay or CDC publish it. Consumers deduplicate by message ID since delivery is at least once.</QA>
+</Interview>

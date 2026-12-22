@@ -1,0 +1,202 @@
+---
+title: "Multi-Cluster Kubernetes and Cluster API"
+description: "Running fleets instead of a single cluster: why organisations split clusters, topologies (per environment, per region, per tenant, cell-based), cluster lifecycle with Cluster API, fleet GitOps with Argo CD ApplicationSets, cross-cluster service discovery and traffic (MCS API, Cilium Cluster Mesh, Istio multi-primary), global load balancing, and multi-cluster failure modes."
+difficulty: advanced
+tags: [kubernetes, multi-cluster, cluster api, fleet management, argo cd, applicationset, cilium, istio, platform engineering]
+---
+
+One Kubernetes cluster can hold thousands of nodes, yet most large organisations run dozens or hundreds of clusters. The reasons are rarely about raw scale:
+
+- **Blast radius.** A bad CRD upgrade, an etcd problem or a mistaken `kubectl delete` affects one cluster, not the company.
+- **Regions and latency.** A cluster lives in one region; serving users globally or surviving a region outage needs several.
+- **Isolation and compliance.** PCI workloads, regulated data, or noisy tenants are easier to fence off with a cluster boundary than with namespaces and policy.
+- **Upgrade safety.** You can upgrade a canary cluster first, then roll through the fleet.
+- **Organisational boundaries.** Business units with different needs, budgets and on-call rotations.
+
+The cost: every cluster has a control plane to pay for, add-ons to keep in sync, credentials to manage and traffic to route between them. Multi-cluster is a platform engineering problem.
+
+## Common topologies
+
+| Topology | Description | Fits |
+| --- | --- | --- |
+| Per environment | dev, staging, prod clusters | Small to mid orgs; the default starting point |
+| Per region | prod-us-east, prod-eu-west | Global apps, regional data residency |
+| Per tenant / team | One cluster per customer or business unit | SaaS with strong isolation needs |
+| **Cell-based** | Many identical clusters, each serving a slice of users; a router assigns users to cells | Very large scale; limits blast radius to one cell |
+| Hub and spoke | A management cluster runs fleet tooling (Argo CD, Cluster API, policy) that controls workload clusters | Almost every fleet uses this alongside one of the above |
+
+<Callout type="info" title="Cells">
+Cell-based architecture is how AWS, Slack and others contain failures: each cell is a complete copy of the stack with its own data partition. A bad deploy rolled to cell 1 affects only that cell's users. Kubernetes clusters are a natural cell boundary.
+</Callout>
+
+## Cluster lifecycle with Cluster API
+
+Creating clusters by hand or with one-off Terraform runs does not scale to a fleet. **Cluster API (CAPI)**, a Kubernetes SIG project, manages clusters **declaratively from another Kubernetes cluster**. You apply YAML describing a cluster; controllers in the management cluster create the machines, bootstrap Kubernetes and keep it reconciled.
+
+Core resources:
+
+| Resource | Purpose |
+| --- | --- |
+| `Cluster` | Top-level object linking control plane and infrastructure |
+| `KubeadmControlPlane` (or managed variants) | Control-plane machines, version, rolling upgrades |
+| `MachineDeployment` | Worker machines, like a Deployment for nodes |
+| `Machine` | One node |
+| Infrastructure resources (`AWSCluster`, `AzureCluster`, `VSphereCluster`, ...) | Provider-specific networking and VMs |
+| `ClusterClass` | Reusable template; clusters become short "topology" specs |
+
+Providers exist for AWS (CAPA, including EKS), Azure (CAPZ, including AKS), GCP, vSphere, OpenStack, bare metal (Metal3), Docker (CAPD, for local testing) and more.
+
+```bash
+# bootstrap a management cluster locally, then install providers
+kind create cluster --name mgmt
+export AWS_B64ENCODED_CREDENTIALS=$(clusterawsadm bootstrap credentials encode-as-profile)
+clusterctl init --infrastructure aws
+
+# generate and apply a workload cluster
+clusterctl generate cluster team-a-prod --kubernetes-version v1.33.2 \
+  --control-plane-machine-count 3 --worker-machine-count 5 > team-a-prod.yaml
+kubectl apply -f team-a-prod.yaml
+clusterctl describe cluster team-a-prod
+clusterctl get kubeconfig team-a-prod > team-a-prod.kubeconfig
+```
+
+With a `ClusterClass`, a new cluster is a small object:
+
+```yaml
+apiVersion: cluster.x-k8s.io/v1beta1
+kind: Cluster
+metadata:
+  name: team-b-prod
+  labels: { env: prod, region: eu-west-1 }
+spec:
+  topology:
+    class: standard-aws
+    version: v1.33.2
+    controlPlane: { replicas: 3 }
+    workers:
+      machineDeployments:
+        - class: general
+          name: md-0
+          replicas: 6
+```
+
+Upgrading is editing `version`; CAPI rolls control-plane machines then workers, replacing nodes rather than patching them in place. Because the management cluster now holds credentials for everything, it must be protected, backed up and itself highly available. Alternatives with the same declarative idea: Crossplane compositions, Terraform with a module per cluster, GKE Fleet, Azure Kubernetes Fleet Manager, Rancher and managed products like EKS Anywhere.
+
+## Fleet GitOps
+
+Once clusters exist, every one needs the same baseline add-ons (CNI, ingress, cert-manager, policy engine, monitoring agents) plus some workloads. Argo CD **ApplicationSets** generate one Application per cluster from a template.
+
+```yaml
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: platform-addons
+  namespace: argocd
+spec:
+  goTemplate: true
+  generators:
+    - matrix:
+        generators:
+          - clusters:
+              selector:
+                matchLabels: { fleet: "true" }
+          - git:
+              repoURL: https://git.example.com/platform/addons.git
+              revision: main
+              directories:
+                - path: addons/*
+  template:
+    metadata:
+      name: '{{.path.basename}}-{{.name}}'
+    spec:
+      project: platform
+      source:
+        repoURL: https://git.example.com/platform/addons.git
+        targetRevision: main
+        path: '{{.path.path}}'
+        helm:
+          valueFiles: ['values.yaml', 'values-{{index .metadata.labels "env"}}.yaml']
+      destination:
+        server: '{{.server}}'
+        namespace: '{{.path.basename}}'
+      syncPolicy:
+        automated: { prune: true, selfHeal: true }
+  strategy:
+    type: RollingSync
+    rollingSync:
+      steps:
+        - matchExpressions: [{ key: env, operator: In, values: [dev] }]
+        - matchExpressions: [{ key: env, operator: In, values: [staging] }]
+        - matchExpressions: [{ key: env, operator: In, values: [prod] }]
+          maxUpdate: 25%
+```
+
+Cluster labels (`env`, `region`, `tier`) become the targeting language. The `RollingSync` strategy turns a Git change into a staged rollout across the fleet. Flux achieves the same with Kustomizations per cluster and a repo layout of `clusters/<name>/`. Details on Argo CD itself are in [GitOps and Argo CD](/cicd-tools/gitops-and-argocd).
+
+## Cross-cluster networking
+
+Services in one cluster sometimes need to reach services in another. Options, from simplest:
+
+1. **Through public or internal load balancers.** Each cluster exposes services; callers use DNS names. Simple, works everywhere, adds hops.
+2. **Multi-Cluster Services API (MCS)**, a SIG Multicluster standard: export a Service with a `ServiceExport`, consume it in other clusters as `<svc>.<ns>.svc.clusterset.local`. Implemented by GKE multi-cluster services, Submariner, Cilium and others.
+3. **Cilium Cluster Mesh**: pod-to-pod connectivity across clusters with flat routing, global services (annotate `service.cilium.io/global: "true"`) and network policy spanning clusters. Needs non-overlapping pod CIDRs.
+4. **Service mesh multi-cluster**: Istio multi-primary or primary-remote, with shared trust roots so mTLS identities work across clusters and locality-aware failover.
+
+```yaml
+apiVersion: multicluster.x-k8s.io/v1alpha1
+kind: ServiceExport
+metadata:
+  name: payments
+  namespace: payments
+```
+
+<Callout type="warning" title="Plan IP space first">
+Flat multi-cluster networking requires pod and service CIDRs that do not overlap across clusters and with on-premises ranges. Retrofitting this means rebuilding clusters. Allocate ranges per cluster from an IPAM plan before creating the second cluster.
+</Callout>
+
+## Global traffic management
+
+User traffic is distributed with:
+
+- **DNS-based global load balancing** (Route 53 latency or failover records, Azure Traffic Manager, Cloudflare Load Balancing) pointing at each cluster's ingress.
+- **Anycast global load balancers** (Google Cloud global external Application Load Balancer, Azure Front Door, AWS Global Accelerator, Cloudflare), which send users to the nearest healthy backend.
+- **Multi-cluster Gateway** implementations (GKE multi-cluster Gateway) that attach one Gateway to services across clusters.
+
+Health checks must test the application path, not just the load balancer, or traffic will keep flowing to a cluster whose pods are failing.
+
+## Data is the hard part
+
+Stateless services replicate across clusters easily. Stateful data does not. Choose per dataset:
+
+- **Active-passive**: one region writes, others replicate; failover promotes a replica (RDS cross-region read replicas, Cloud SQL replicas).
+- **Active-active with partitioned ownership**: each cell or region owns a subset of users.
+- **Globally distributed databases** (Spanner, CockroachDB, Cosmos DB, DynamoDB global tables) with their consistency trade-offs.
+
+Kubernetes multi-cluster does not solve data replication; it only moves compute.
+
+## Failure modes
+
+- **Management cluster outage** stops reconciliation and new deployments but should not affect running workloads. Design so it is not on the request path.
+- **Fleet-wide bad rollout** from GitOps with no staging waves. Always roll by wave.
+- **Configuration drift** between clusters when people `kubectl apply` by hand. Enforce Git as the only writer and alert on out-of-sync apps.
+- **Credential sprawl**: hundreds of kubeconfigs. Use SSO with short-lived tokens (OIDC, cloud IAM) and central RBAC.
+- **Version skew**: clusters left on old Kubernetes versions. Track versions as fleet metrics and automate upgrades.
+
+<KeyPoints>
+- Multiple clusters exist mainly for blast radius, regions, isolation and safer upgrades, not raw scale.
+- Cell-based designs use identical clusters each serving a slice of users to bound failures.
+- Cluster API manages clusters declaratively from a management cluster, with ClusterClass templates and rolling upgrades.
+- Argo CD ApplicationSets or Flux generate per-cluster deployments from cluster labels and roll changes in waves.
+- Cross-cluster service traffic uses load balancers, the MCS API, Cilium Cluster Mesh or multi-cluster service mesh.
+- Non-overlapping IP ranges must be planned before the second cluster.
+- Data replication, not compute, is the hard part of multi-region Kubernetes.
+</KeyPoints>
+
+<Interview>
+<QA q="Why would a company run 50 clusters instead of one large one?" level="easy">To limit blast radius, serve multiple regions, isolate tenants or regulated workloads, upgrade gradually, and align clusters with team ownership. One cluster is a single point of failure for control-plane and add-on problems.</QA>
+<QA q="What is Cluster API and what is a management cluster?" level="medium">Cluster API is a Kubernetes project that represents clusters and machines as Kubernetes resources reconciled by controllers. Those controllers run in a management cluster, which creates and upgrades workload clusters on a chosen infrastructure provider.</QA>
+<QA q="How would you roll a new version of an ingress controller to 80 clusters safely?" level="medium">Manage it via GitOps with an ApplicationSet targeting clusters by label, and use staged waves: dev, then a canary set of prod clusters, then the rest in percentages. Monitor health between waves and keep rollback as a Git revert.</QA>
+<QA q="How can a service in cluster A call a service in cluster B?" level="medium">Through an internal load balancer and DNS, through the Multi-Cluster Services API with ServiceExport and clusterset.local names, through Cilium Cluster Mesh global services, or through a multi-cluster service mesh with shared mTLS trust. The choice depends on latency, security and operational complexity.</QA>
+<QA q="Your management cluster is down. What is the impact?" level="hard">Workload clusters keep serving traffic since the management plane is not on the request path. However, no new clusters, upgrades, node replacements by CAPI or GitOps syncs happen until it returns. It should be highly available, backed up (including CAPI objects and secrets) and restorable via `clusterctl move` or re-creation.</QA>
+<QA q="Design multi-region active-active for a stateless API with a relational database." level="hard">Run identical clusters per region behind an anycast or latency-based global load balancer with application-level health checks. For data, either partition users by home region with a regional primary, or use a globally distributed SQL database; replicate asynchronously for reads and define failover runbooks. Deploy via GitOps waves, and test region evacuation regularly.</QA>
+</Interview>

@@ -1,0 +1,306 @@
+---
+title: "HAProxy in Depth"
+description: "Running HAProxy in production: the frontend/backend/listen model, L4 versus L7 modes, ACLs and routing, load-balancing algorithms, active and passive health checks, stick tables for rate limiting and session affinity, TLS termination, timeouts, the runtime API for draining servers, DNS service discovery, logging, the stats page and Prometheus metrics, and high availability with keepalived."
+difficulty: advanced
+tags: [haproxy, load balancing, proxy, tcp, http, high availability, rate limiting]
+---
+
+HAProxy is a load balancer first and a proxy second. Where NGINX grew from a web server, HAProxy was built to move bytes between clients and pools of backends as fast and observably as possible. It fronts many of the largest sites, powers load balancers inside cloud providers and appliances, and is the default ingress for some Kubernetes distributions (OpenShift routers are HAProxy). This lesson covers configuration, health checking, stick tables, the runtime API and HA. For load-balancing theory see [load balancing](/system-design/load-balancing).
+
+## Process model
+
+Modern HAProxy (2.x and 3.x) runs a **single process with multiple threads** (`nbthread`, defaulting to the number of available CPUs). Each thread runs its own event loop, and threads share state such as stick tables and server health. Reloads use a master-worker mode: the master starts a new worker, the listening sockets are passed over (`expose-fd listeners` with seamless reload), and the old worker finishes active connections.
+
+```haproxy
+global
+    log /dev/log local0
+    master-worker
+    nbthread 8
+    maxconn 100000
+    stats socket /run/haproxy/admin.sock mode 660 level admin expose-fd listeners
+    ssl-default-bind-options ssl-min-ver TLSv1.2
+    ssl-default-bind-ciphersuites TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256
+
+defaults
+    mode http
+    log global
+    option httplog
+    option dontlognull
+    option forwardfor
+    option http-server-close   # or rely on default keep-alive
+    timeout connect 3s
+    timeout client  30s
+    timeout server  30s
+    timeout http-request 10s
+    timeout http-keep-alive 5s
+    timeout queue 10s
+    retries 2
+    option redispatch
+```
+
+## Sections: frontend, backend, listen
+
+- **frontend**: where clients connect (bind addresses, TLS, ACLs, routing decisions).
+- **backend**: a pool of servers plus balancing algorithm and health checks.
+- **listen**: frontend and backend combined, handy for simple TCP services.
+- **defaults**: inherited settings; you can have several named `defaults` sections.
+
+```haproxy
+frontend fe_https
+    bind :80
+    bind :443 ssl crt /etc/haproxy/certs/ alpn h2,http/1.1
+    http-request redirect scheme https code 301 unless { ssl_fc }
+
+    acl host_api  hdr(host) -i api.example.com
+    acl path_ws   path_beg /ws
+    acl is_admin  path_beg /admin
+    acl office    src 203.0.113.0/24
+
+    http-request deny if is_admin !office
+    http-request set-header X-Forwarded-Proto https if { ssl_fc }
+
+    use_backend be_ws  if path_ws
+    use_backend be_api if host_api
+    default_backend be_web
+
+backend be_api
+    balance leastconn
+    option httpchk
+    http-check send meth GET uri /healthz ver HTTP/1.1 hdr Host api.example.com
+    http-check expect status 200
+    default-server inter 2s fall 3 rise 2 maxconn 500 check
+    server api1 10.0.1.10:8080
+    server api2 10.0.1.11:8080
+    server api3 10.0.1.12:8080 backup
+```
+
+`crt /etc/haproxy/certs/` loads every PEM in the directory and selects by SNI. Each PEM contains the certificate chain and key concatenated.
+
+## L4 versus L7
+
+In `mode tcp`, HAProxy proxies bytes: it can balance databases, Redis, MQTT, or pass TLS through without terminating it. Routing can still use the TLS SNI by inspecting the ClientHello:
+
+```haproxy
+frontend fe_tls_passthrough
+    mode tcp
+    bind :8443
+    tcp-request inspect-delay 5s
+    tcp-request content accept if { req_ssl_hello_type 1 }
+    use_backend be_k8s_api if { req_ssl_sni -i k8s.example.com }
+    default_backend be_other
+
+backend be_postgres
+    mode tcp
+    option pgsql-check user haproxy
+    server pg1 10.0.2.10:5432 check
+    server pg2 10.0.2.11:5432 check backup
+```
+
+In `mode http`, HAProxy parses requests, which enables header routing, rewrites, HTTP health checks, compression, caching (small built-in cache) and HTTP/2 to clients and servers.
+
+## Load-balancing algorithms
+
+| Algorithm | Behavior | Use for |
+|---|---|---|
+| `roundrobin` | weighted, dynamic weight changes allowed | default stateless HTTP |
+| `static-rr` | weighted, no runtime weight changes, no server limit | very large pools |
+| `leastconn` | fewest active connections | long-lived connections, uneven request cost |
+| `first` | fill first server up to maxconn, then next | consolidating to fewer servers |
+| `source` | hash of client IP | crude affinity |
+| `uri`, `url_param`, `hdr(name)` | hash of request attribute | cache affinity |
+| `random(2)` | power of two random choices | large, dynamic pools |
+
+Add `hash-type consistent` to hashing algorithms so adding or removing a server only remaps a fraction of keys.
+
+### maxconn and queueing
+
+Per-server `maxconn` is one of HAProxy's best features. If a server allows 500 concurrent requests, request 501 waits in HAProxy's queue (bounded by `timeout queue`) instead of overloading the server. The backend stays at its efficient concurrency, and queued requests can be dispatched to whichever server frees up first. This turns overload into latency rather than cascading failure.
+
+## Health checks
+
+Active checks run on an interval: `inter` (normal), `fastinter` (while transitioning), `downinter` (while down), with `fall` failures to mark down and `rise` successes to mark up. Check types include TCP connect, `httpchk`, `ssl-hello-chk`, `mysql-check`, `pgsql-check`, `redis-check`, `smtpchk` and scripted `tcp-check` sequences:
+
+```haproxy
+backend be_redis
+    mode tcp
+    option tcp-check
+    tcp-check send PING\r\n
+    tcp-check expect string +PONG
+    tcp-check send info\ replication\r\n
+    tcp-check expect string role:master
+    server r1 10.0.3.10:6379 check inter 1s
+    server r2 10.0.3.11:6379 check inter 1s
+```
+
+This routes only to the Redis primary. **Passive** health checking uses `observe layer7` with `error-limit` and `on-error mark-down` to react to real traffic errors between active checks. **Agent checks** (`agent-check agent-port 9999`) let the backend report its own weight or state, for example "drain" or "50%" when CPU is high.
+
+## Stick tables
+
+Stick tables are in-memory key/value tables with counters and expiry. They power session affinity, rate limiting, abuse detection and can be synced between peers.
+
+```haproxy
+backend st_abuse
+    stick-table type ip size 1m expire 10m store http_req_rate(10s),conn_cur,http_err_rate(10s),gpc0
+
+frontend fe_https
+    http-request track-sc0 src table st_abuse
+    http-request deny deny_status 429 if { sc_http_req_rate(0) gt 100 }
+    http-request deny deny_status 429 if { sc_conn_cur(0) gt 50 }
+    http-request deny if { sc_http_err_rate(0) gt 20 }   # scanners producing 404s
+```
+
+Track per API key instead of IP:
+
+```haproxy
+backend st_keys
+    stick-table type string len 64 size 500k expire 1h store http_req_rate(1m)
+
+frontend fe_api
+    http-request track-sc1 req.hdr(x-api-key) table st_keys
+    http-request return status 429 content-type application/json string '{"error":"rate limited"}' if { sc_http_req_rate(1) gt 600 }
+```
+
+Session affinity with a cookie inserted by HAProxy:
+
+```haproxy
+backend be_app
+    balance roundrobin
+    cookie SRV insert indirect nocache httponly secure
+    server app1 10.0.1.20:8080 check cookie a1
+    server app2 10.0.1.21:8080 check cookie a2
+```
+
+Peers replicate stick tables between HAProxy nodes so failover does not reset counters or affinity:
+
+```haproxy
+peers lb_peers
+    peer lb1 10.0.0.2:10000
+    peer lb2 10.0.0.3:10000
+
+backend st_abuse
+    stick-table type ip size 1m expire 10m peers lb_peers store http_req_rate(10s)
+```
+
+## Timeouts that matter
+
+| Timeout | Meaning |
+|---|---|
+| `timeout client` | client inactivity |
+| `timeout server` | server inactivity |
+| `timeout connect` | TCP connect to server |
+| `timeout http-request` | time to receive complete request headers (slowloris defense) |
+| `timeout http-keep-alive` | idle time between requests on a kept-alive connection |
+| `timeout queue` | max time in queue before 503 |
+| `timeout tunnel` | inactivity for WebSocket/CONNECT tunnels after upgrade |
+| `timeout client-fin`, `server-fin` | half-closed connections |
+
+A common bug is WebSockets dropping after 30 seconds: once upgraded, `timeout tunnel` applies, so set it to something like `1h` in the WebSocket backend.
+
+## Runtime API: operate without reloads
+
+The admin socket changes state live:
+
+```bash
+SOCK=/run/haproxy/admin.sock
+echo "show stat" | socat stdio $SOCK | cut -d, -f1,2,18 | column -s, -t
+echo "show servers state be_api" | socat stdio $SOCK
+echo "set server be_api/api1 state drain" | socat stdio $SOCK   # finish existing, no new
+echo "set server be_api/api1 state maint" | socat stdio $SOCK   # out of rotation
+echo "set server be_api/api1 weight 50%" | socat stdio $SOCK
+echo "set server be_api/api1 addr 10.0.1.99 port 8080" | socat stdio $SOCK
+echo "show table st_abuse" | socat stdio $SOCK
+echo "clear table st_abuse key 198.51.100.7" | socat stdio $SOCK
+echo "show info" | socat stdio $SOCK
+```
+
+Deployment scripts drain a server, wait until `scur` (current sessions) reaches zero, deploy, then set it to `ready`. Dynamic servers (`add server` / `del server`) let orchestration add backends without touching the config file.
+
+## Service discovery with DNS
+
+```haproxy
+resolvers internal
+    nameserver dns1 10.0.0.53:53
+    resolve_retries 3
+    hold valid 10s
+    accepted_payload_size 8192
+
+backend be_svc
+    balance roundrobin
+    server-template svc 10 _http._tcp.api.service.consul resolvers internal resolve-prefer ipv4 check init-addr none
+```
+
+`server-template` pre-allocates ten slots and fills them from DNS SRV records, so instances can scale without reloads. This pairs well with Consul or Kubernetes headless services.
+
+## Observability
+
+Enable the stats page and the built-in Prometheus exporter:
+
+```haproxy
+frontend stats
+    bind :8404
+    http-request use-service prometheus-exporter if { path /metrics }
+    stats enable
+    stats uri /stats
+    stats refresh 10s
+```
+
+Useful metrics: `haproxy_backend_current_queue`, `haproxy_server_check_status`, `haproxy_backend_http_responses_total{code="5xx"}`, `haproxy_backend_response_time_average_seconds`, and `haproxy_frontend_current_sessions` versus `maxconn`.
+
+The HTTP log line contains a **termination state** code like `--`, `cD`, `sH`, `SC`, `PR`. The first character says who ended the session (`c` client timeout, `s` server timeout, `S` server aborted, `P` proxy denied, `C` client aborted), the second says at which phase (`R` request, `Q` queue, `C` connect, `H` headers, `D` data). `sH` means the server took too long to send headers; `SC` means connection to the server was refused. Learn these codes; they cut debugging time dramatically. Timer fields `Tq/Tw/Tc/Tr/Ta` split time across request receive, queue wait, connect, response headers and total.
+
+## High availability with keepalived
+
+HAProxy itself is a single point of failure unless paired. The classic setup is two nodes sharing a virtual IP via VRRP:
+
+```conf
+vrrp_script chk_haproxy {
+    script "/usr/bin/killall -0 haproxy"
+    interval 2
+    weight -20
+}
+vrrp_instance VI_1 {
+    state MASTER
+    interface eth0
+    virtual_router_id 51
+    priority 110
+    advert_int 1
+    virtual_ipaddress { 10.0.0.100/24 }
+    track_script { chk_haproxy }
+}
+```
+
+The backup has a lower priority; if the master's HAProxy dies, its priority drops and the backup claims the VIP with a gratuitous ARP. In clouds where VRRP is not allowed, put HAProxy behind the cloud network load balancer or use BGP/ECMP (for example with anycast) so multiple active nodes share traffic.
+
+<Callout type="tip" title="Validate before reload">
+Run `haproxy -c -f /etc/haproxy/haproxy.cfg` in CI and before every reload. Combine with `systemctl reload haproxy` (seamless reload) instead of restart so listening sockets are never closed.
+</Callout>
+
+## HAProxy versus alternatives
+
+| Need | HAProxy | NGINX | Envoy |
+|---|---|---|---|
+| L4 and L7 balancing | excellent | good | excellent |
+| Queueing per server maxconn | built in | limited | via circuit breakers |
+| Runtime changes | admin socket, dynamic servers | reload (Plus has API) | xDS APIs |
+| Rate limiting state sync | peers | per instance | external service |
+| Serving static files | no | excellent | no |
+
+<KeyPoints>
+- HAProxy uses frontends (client side), backends (server pools) and listen sections; modern versions run one multi-threaded process with seamless reloads.
+- `mode tcp` balances any TCP protocol and can route TLS by SNI without terminating it; `mode http` adds header routing and HTTP checks.
+- Per-server `maxconn` with queueing converts overload into bounded latency instead of backend collapse.
+- Active checks support HTTP, TCP scripts and protocol-specific checks such as Redis role or Postgres; agent checks let servers report their own weight.
+- Stick tables provide rate limiting, abuse detection and affinity, and can be replicated between nodes with peers.
+- The runtime API drains, disables, reweights and adds servers without reloads; `server-template` plus DNS SRV gives service discovery.
+- Termination state codes and timers in logs pinpoint who closed a connection and where time was spent.
+- Pair nodes with keepalived VRRP or put them behind a cloud NLB or anycast for HA.
+</KeyPoints>
+
+<Interview>
+<QA q="What is the difference between frontend, backend and listen in HAProxy?" level="easy">A frontend defines where clients connect and how requests are routed. A backend is a pool of servers with an algorithm and health checks. A listen section combines both and is convenient for simple services, typically TCP.</QA>
+<QA q="How does HAProxy protect backends from overload?" level="medium">Each server gets a `maxconn`. When it is reached, extra requests wait in HAProxy's queue rather than hitting the server, up to `timeout queue`, after which a 503 is returned. Servers stay at their efficient concurrency and queued requests go to whichever server frees first.</QA>
+<QA q="How would you implement per-IP rate limiting in HAProxy?" level="medium">Define a stick table keyed by IP storing `http_req_rate(10s)`, track the client with `http-request track-sc0 src`, and deny with status 429 when `sc_http_req_rate(0)` exceeds a threshold. Use peers to sync tables across nodes.</QA>
+<QA q="How do you deploy a new version to one backend server without dropping requests?" level="medium">Use the runtime API to set the server to `drain`, which stops new connections but lets existing ones finish. Wait until its current sessions reach zero, deploy, verify health, then set it back to `ready`.</QA>
+<QA q="A log line shows termination state sH. What does it mean?" level="hard">The server side timeout (`s`) expired while HAProxy was waiting for the response headers (`H`). The backend accepted the request but did not respond within `timeout server`, indicating slow backend processing rather than network issues.</QA>
+<QA q="How would you make HAProxy route TCP traffic only to the current Redis primary?" level="hard">Use `mode tcp` with a `tcp-check` sequence that sends `PING`, expects `+PONG`, sends `info replication` and expects `role:master`. Replicas fail the check and are marked down, so after a Sentinel failover the new primary passes and receives traffic.</QA>
+</Interview>

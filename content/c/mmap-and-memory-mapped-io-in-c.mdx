@@ -1,0 +1,208 @@
+---
+title: "mmap and Memory-Mapped I/O in C"
+description: "How mmap maps files and anonymous memory into a process: MAP_SHARED versus MAP_PRIVATE, page faults and the page cache, msync and durability, madvise hints, huge pages, shared memory between processes with shm_open, mprotect guard pages, and when mmap beats read() and when it does not."
+difficulty: advanced
+tags: [c, mmap, posix, virtual memory, page cache, shared memory, madvise, systems programming]
+---
+
+`mmap` is the system call that lets a program treat a file, a device or a chunk of zeroed memory as an ordinary array. It is how the dynamic loader maps shared libraries, how `malloc` gets large blocks, how databases like LMDB and SQLite (optionally) read pages, and how processes share memory. Understanding it means understanding how virtual memory and the page cache actually work.
+
+## The signature
+
+```c
+#include <sys/mman.h>
+
+void *mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset);
+int   munmap(void *addr, size_t length);
+```
+
+| Argument | Meaning |
+|---|---|
+| `addr` | Hint for placement; pass `NULL` and let the kernel choose |
+| `length` | Bytes to map; rounded up to whole pages |
+| `prot` | `PROT_READ`, `PROT_WRITE`, `PROT_EXEC`, or `PROT_NONE` |
+| `flags` | `MAP_SHARED` or `MAP_PRIVATE`, plus `MAP_ANONYMOUS`, `MAP_FIXED_NOREPLACE`, `MAP_POPULATE`, `MAP_HUGETLB` |
+| `fd`, `offset` | File and page-aligned offset; `fd = -1` for anonymous mappings |
+
+On failure `mmap` returns `MAP_FAILED` (that is `(void *)-1`), not `NULL`. Checking against `NULL` is a classic bug.
+
+## Reading a file through a mapping
+
+```c
+#include <fcntl.h>
+#include <stdio.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+int main(int argc, char **argv) {
+    int fd = open(argv[1], O_RDONLY);
+    if (fd < 0) { perror("open"); return 1; }
+
+    struct stat st;
+    if (fstat(fd, &st) < 0) { perror("fstat"); return 1; }
+    if (st.st_size == 0) { puts("0 lines"); return 0; }   /* mmap of 0 bytes fails */
+
+    const char *p = mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (p == MAP_FAILED) { perror("mmap"); return 1; }
+    close(fd);                       /* the mapping keeps the file referenced */
+
+    size_t lines = 0;
+    for (off_t i = 0; i < st.st_size; i++)
+        lines += (p[i] == '\n');
+    printf("%zu lines\n", lines);
+
+    munmap((void *)p, st.st_size);
+    return 0;
+}
+```
+
+Nothing is read at `mmap` time. The kernel only records a *virtual memory area* (VMA). The first touch of each page triggers a **page fault**; the kernel finds the page in the page cache (or reads it from disk), installs a page table entry and resumes the instruction. Subsequent accesses are plain memory loads.
+
+## Shared versus private
+
+| | `MAP_SHARED` | `MAP_PRIVATE` |
+|---|---|---|
+| Writes visible to other mappers | Yes | No |
+| Writes reach the file | Yes (eventually) | Never |
+| Mechanism | Writes dirty the page cache page directly | Copy-on-write: first write copies the page |
+| Typical use | Shared memory, databases, IPC | Loading executables, read-mostly data |
+
+The loader maps a library's `.text` as `MAP_PRIVATE | PROT_READ | PROT_EXEC`, so all processes share the same physical pages until somebody writes, which code never does.
+
+## Durability: msync
+
+Writes into a `MAP_SHARED` mapping land in the page cache. The kernel writes them back on its own schedule. To force them to disk:
+
+```c
+memcpy(map + off, record, len);
+if (msync(map + (off & ~(pagesz - 1)), len + (off & (pagesz - 1)), MS_SYNC) < 0)
+    perror("msync");
+```
+
+`msync` requires a page-aligned address. `MS_SYNC` blocks until written; `MS_ASYNC` just schedules. Even after `msync`, file metadata (size) may need `fsync` on the descriptor.
+
+<Callout type="warning" title="Errors arrive as signals">
+With `read()`, an I/O error is a return value. With `mmap`, a failing disk read or a file truncated by another process delivers **SIGBUS** when you touch the page. Robust mmap-based code either controls the file exclusively or installs a SIGBUS handler. This is one reason many databases (the CMU paper "Are You Sure You Want to Use MMAP in Your DBMS?" makes the case) prefer explicit buffer pools.
+</Callout>
+
+## Growing a mapped file
+
+A mapping cannot extend past the end of a file usefully: touching a page entirely beyond EOF raises SIGBUS. To grow:
+
+```c
+ftruncate(fd, new_size);                       /* extend the file first */
+void *np = mremap(old, old_size, new_size, MREMAP_MAYMOVE);  /* Linux-only */
+```
+
+Portable code calls `munmap` and `mmap` again. Any pointers into the old mapping are invalid if it moved, so store offsets, not pointers, inside mapped data structures.
+
+## Anonymous memory
+
+```c
+size_t n = 1 << 30;  /* 1 GiB */
+char *buf = mmap(NULL, n, PROT_READ | PROT_WRITE,
+                 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+```
+
+The kernel hands out zero-filled pages lazily, so reserving a gigabyte costs nothing until pages are touched. glibc's `malloc` uses this for allocations above `M_MMAP_THRESHOLD` (128 KiB by default, adjusted dynamically), which is why freeing a big block returns memory to the OS immediately while small frees do not.
+
+## Guard pages with mprotect
+
+```c
+long pg = sysconf(_SC_PAGESIZE);
+char *stack = mmap(NULL, 16 * pg, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+mprotect(stack, pg, PROT_NONE);   /* lowest page: any access faults */
+```
+
+Thread stacks, coroutine stacks and hardened allocators use `PROT_NONE` pages to turn silent overflows into immediate SIGSEGV. Electric Fence and the guard-page mode of some allocators place every allocation against such a page.
+
+## Shared memory between processes
+
+```c
+/* producer.c */
+int fd = shm_open("/ring", O_CREAT | O_RDWR, 0600);
+ftruncate(fd, sizeof(struct ring));
+struct ring *r = mmap(NULL, sizeof *r, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+/* consumer opens the same name without O_CREAT and maps it too */
+```
+
+Both processes now see the same physical pages. Synchronize with C11 atomics placed in the shared region, or with process-shared pthread mutexes (`pthread_mutexattr_setpshared(&a, PTHREAD_PROCESS_SHARED)`). Call `shm_unlink` when finished; the object lives in `/dev/shm` until then. A `MAP_SHARED | MAP_ANONYMOUS` mapping made before `fork` is a simpler way to share memory with a child.
+
+## madvise and huge pages
+
+```c
+madvise(p, len, MADV_SEQUENTIAL);  /* aggressive readahead, drop pages behind */
+madvise(p, len, MADV_RANDOM);      /* disable readahead */
+madvise(p, len, MADV_WILLNEED);    /* prefetch now */
+madvise(p, len, MADV_DONTNEED);    /* anonymous: discard, next touch gets zeros */
+madvise(p, len, MADV_HUGEPAGE);    /* request transparent huge pages */
+```
+
+With 4 KiB pages, a 64 GiB mapping needs 16 million page table entries and thrashes the TLB. 2 MiB huge pages cut that by 512x. Transparent Huge Pages (THP) do this automatically for eligible anonymous memory; `MAP_HUGETLB` uses a pre-reserved hugetlbfs pool for deterministic behaviour. Latency-sensitive systems sometimes disable THP because background compaction causes stalls; measure both ways.
+
+## mmap versus read
+
+| Situation | Better choice |
+|---|---|
+| Random access to a large, read-mostly file | `mmap`: no copies, page cache shared across processes |
+| Sequential streaming of a file once | `read` with a large buffer, or `mmap` + `MADV_SEQUENTIAL`; roughly similar |
+| Many small files | `read`: mapping setup and teardown (TLB shootdowns on `munmap`) cost more than the copy |
+| Need precise error handling or async I/O | `read`/`pread`/`io_uring` |
+| Data larger than address space (32-bit) | `read`, or map windows |
+| Database buffer pool with eviction control | Explicit buffer pool; the kernel's eviction choices are not yours |
+
+`munmap` on multithreaded programs triggers TLB shootdowns: an inter-processor interrupt to every CPU that ran the process. Frequent map/unmap is a scalability problem.
+
+## Inspecting mappings
+
+```bash
+cat /proc/$PID/maps        # every VMA: address range, perms, offset, file
+cat /proc/$PID/smaps       # per-VMA RSS, PSS, dirty, swap, THP
+pmap -x $PID
+```
+
+Columns like `r-xp` show permissions and `p`rivate versus `s`hared. RSS counts resident pages; PSS divides shared pages among sharers, which is the honest number for "how much memory does this process use".
+
+## Pitfalls checklist
+
+- Compare with `MAP_FAILED`, not `NULL`.
+- `offset` must be a multiple of the page size (`sysconf(_SC_PAGESIZE)`); lengths need not be.
+- Mapping a zero-length file fails with `EINVAL`.
+- Do not store raw pointers inside a mapped file; the base address differs per process and per run.
+- Use `MAP_FIXED_NOREPLACE` rather than `MAP_FIXED`; the latter silently replaces existing mappings.
+- Files on network filesystems may not give coherent `MAP_SHARED` semantics.
+
+For how virtual addresses map to physical frames, see the [process memory layout lesson](/c/process-memory-layout-stack-and-heap).
+
+<KeyPoints>
+- `mmap` creates a virtual memory area; pages are loaded lazily on page faults from the page cache.
+- `MAP_SHARED` writes go to the page cache and file; `MAP_PRIVATE` uses copy-on-write and never touches the file.
+- Durability needs `msync` (page-aligned) and sometimes `fsync`; I/O errors arrive as SIGBUS.
+- Anonymous mappings provide lazy zeroed memory; `malloc` uses them for large blocks.
+- `mprotect` with `PROT_NONE` builds guard pages; `shm_open` plus `MAP_SHARED` shares memory across processes.
+- `madvise` tunes readahead and huge pages; huge pages reduce TLB pressure.
+- `mmap` shines for random access to large read-mostly files; `read` is often better for small or streaming files.
+</KeyPoints>
+
+<Interview>
+<QA q="What does mmap return on failure and why does it matter?" level="easy">
+`MAP_FAILED`, which is `(void *)-1`. Address 0 can in principle be a valid mapping, so checking for `NULL` misses errors and dereferences an invalid pointer.
+</QA>
+<QA q="Explain the difference between MAP_SHARED and MAP_PRIVATE." level="medium">
+Shared mappings write directly into page cache pages that back the file, so other mappers and the file see changes. Private mappings are copy-on-write: reads share page cache pages, but the first write to a page copies it into anonymous memory owned by the process, and the file never changes.
+</QA>
+<QA q="What happens on the first access to a freshly mmapped file page?" level="medium">
+The MMU finds no valid page table entry and raises a page fault. The kernel locates the VMA, looks up the page in the page cache, reads it from storage if absent (a major fault) or just maps it (a minor fault), installs the PTE and restarts the faulting instruction.
+</QA>
+<QA q="Why do some databases avoid mmap for their buffer pool?" level="hard">
+The kernel controls eviction and write-back order, which breaks write-ahead logging guarantees unless carefully managed; I/O errors surface as SIGBUS; page faults stall threads unpredictably with no async option; and TLB shootdowns on unmap limit multicore scalability. An explicit buffer pool gives control over all of these.
+</QA>
+<QA q="How would you share a ring buffer between two unrelated processes?" level="medium">
+Create a named object with `shm_open`, size it with `ftruncate`, map it `MAP_SHARED` in both processes, and coordinate with C11 atomics or process-shared mutexes placed inside the region. Store offsets rather than pointers and `shm_unlink` it when done.
+</QA>
+<QA q="Why are huge pages useful and what are their risks?" level="hard">
+They let one TLB entry cover 2 MiB or 1 GiB instead of 4 KiB, cutting TLB misses and page table memory for large working sets. Risks include memory bloat from internal fragmentation and latency spikes from THP compaction and khugepaged, so latency-critical systems often use explicit hugetlbfs pools instead.
+</QA>
+</Interview>

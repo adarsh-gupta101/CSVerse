@@ -1,0 +1,269 @@
+---
+title: "Async Rust Internals: Futures, Pinning and Wakers"
+description: "What async fn compiles to: the Future trait and poll, state machines, why self-referential futures need Pin and Unpin, how Wakers and Context drive progress, writing a manual future and a tiny executor, cancellation by drop, and how Tokio's reactor and scheduler fit together."
+difficulty: advanced
+tags: [rust, async, futures, pin, waker, executor, tokio, internals]
+---
+
+Async Rust is a zero-cost abstraction built from three small pieces: the `Future` trait, `Pin`, and the `Waker`. The language turns `async fn` into state machines; a runtime such as Tokio supplies the executor and I/O reactor. Once you can write a future by hand, every confusing async error becomes explainable.
+
+## The `Future` trait
+
+```rust
+pub trait Future {
+    type Output;
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output>;
+}
+
+pub enum Poll<T> { Ready(T), Pending }
+```
+
+- An executor calls `poll`. The future either finishes (`Ready(value)`) or returns `Pending`.
+- Before returning `Pending`, the future must arrange for `cx.waker().wake()` to be called when it can make progress. Otherwise it is never polled again (a hang).
+- Futures are **lazy**: creating one does nothing until polled. `let f = fetch();` without `.await` or spawning performs no work.
+
+## async fn is a state machine
+
+```rust
+async fn add_later(a: u32) -> u32 {
+    let b = fetch_number().await;   // suspension point 1
+    let c = fetch_number().await;   // suspension point 2
+    a + b + c
+}
+```
+
+The compiler turns this into roughly:
+
+```rust
+enum AddLater {
+    Start { a: u32 },
+    WaitingB { a: u32, fut: FetchNumber },
+    WaitingC { a: u32, b: u32, fut: FetchNumber },
+    Done,
+}
+
+impl Future for AddLater {
+    type Output = u32;
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<u32> {
+        // loop { match state { ... poll the inner future;
+        //   if Pending -> return Pending;
+        //   if Ready -> move to the next state } }
+        unimplemented!()
+    }
+}
+```
+
+Each `.await` becomes a state; locals that live across an `.await` become fields of the enum. The future's size is the size of its largest state, which is why huge stack arrays held across awaits produce huge futures (check with `std::mem::size_of_val(&fut)`). No heap allocation is needed unless you box or spawn.
+
+## Why pinning exists
+
+Consider an async block that borrows its own local:
+
+```rust
+async {
+    let data = [0u8; 1024];
+    let slice = &data[..];        // reference into the future's own state
+    some_io().await;              // suspend: both data and slice saved in the state
+    println!("{}", slice.len());
+}
+```
+
+The generated state machine contains `data` and a pointer into `data`: it is **self-referential**. If the future were moved in memory after the first poll, `slice` would point to the old location. `Pin<P>` is the guarantee that the pointee will not move again until dropped.
+
+- `Pin<&mut T>` / `Pin<Box<T>>`: a pointer whose target is promised not to move.
+- Safe code cannot get `&mut T` out of `Pin<&mut T>` unless `T: Unpin`, since `&mut T` would allow `mem::swap`.
+- `Unpin` is an auto trait meaning "moving me is fine even when pinned". Almost every type is `Unpin`; compiler-generated futures generally are not (`!Unpin`) because they might be self-referential.
+
+### How to pin
+
+| Way | Where | Cost |
+| --- | --- | --- |
+| `Box::pin(fut)` | heap | one allocation, works everywhere, gives `Pin<Box<..>>` which is `Unpin` |
+| `std::pin::pin!(fut)` | stack | free; pinned for the current scope |
+| `tokio::pin!(fut)` | stack | same idea, older macro |
+
+```rust
+use std::pin::pin;
+use tokio::time::{sleep, Duration};
+
+#[tokio::main]
+async fn main() {
+    let mut timer = pin!(sleep(Duration::from_secs(1)));
+    loop {
+        tokio::select! {
+            _ = &mut timer => { println!("done"); break; }  // polling by &mut requires pinning
+            _ = tokio::task::yield_now() => {}
+        }
+    }
+}
+```
+
+The error "`X` cannot be unpinned" means you tried to poll a `!Unpin` future through `&mut` without pinning it first; the fix is `pin!` or `Box::pin`.
+
+### Pin projection
+
+When you write a future that wraps another future, you must get `Pin<&mut Inner>` from `Pin<&mut Self>`. Doing it by hand needs `unsafe`; the `pin-project` (or `pin-project-lite`) crate generates safe projections:
+
+```rust
+use pin_project_lite::pin_project;
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+use std::time::Instant;
+
+pin_project! {
+    pub struct Timed<F> {
+        #[pin] inner: F,
+        start: Option<Instant>,
+    }
+}
+
+impl<F: Future> Future for Timed<F> {
+    type Output = (F::Output, std::time::Duration);
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.project();                   // inner: Pin<&mut F>, start: &mut Option<Instant>
+        let start = *this.start.get_or_insert_with(Instant::now);
+        match this.inner.poll(cx) {
+            Poll::Ready(v) => Poll::Ready((v, start.elapsed())),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+```
+
+## Wakers and Context
+
+`Context` currently carries a `&Waker`. A `Waker` is a cheap, cloneable handle that says "poll task X again". Leaf futures (sockets, timers, channels) store a clone of the waker and call `wake()` when the event happens.
+
+A minimal timer future using a thread:
+
+```rust
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
+use std::thread;
+use std::time::Duration;
+
+struct Shared { done: bool, waker: Option<Waker> }
+pub struct Delay { shared: Arc<Mutex<Shared>> }
+
+impl Delay {
+    pub fn new(d: Duration) -> Self {
+        let shared = Arc::new(Mutex::new(Shared { done: false, waker: None }));
+        let s2 = shared.clone();
+        thread::spawn(move || {
+            thread::sleep(d);
+            let mut s = s2.lock().unwrap();
+            s.done = true;
+            if let Some(w) = s.waker.take() { w.wake(); } // tell the executor
+        });
+        Delay { shared }
+    }
+}
+
+impl Future for Delay {
+    type Output = ();
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let mut s = self.shared.lock().unwrap();
+        if s.done {
+            Poll::Ready(())
+        } else {
+            // Always store the *latest* waker: the task may have moved executors
+            s.waker = Some(cx.waker().clone());
+            Poll::Pending
+        }
+    }
+}
+```
+
+## A tiny executor
+
+```rust
+use std::future::Future;
+use std::pin::pin;
+use std::sync::Arc;
+use std::task::{Context, Poll, Wake};
+use std::thread::{self, Thread};
+
+struct ThreadWaker(Thread);
+impl Wake for ThreadWaker {
+    fn wake(self: Arc<Self>) { self.0.unpark(); }
+}
+
+fn block_on<F: Future>(fut: F) -> F::Output {
+    let mut fut = pin!(fut);
+    let waker = Arc::new(ThreadWaker(thread::current())).into();
+    let mut cx = Context::from_waker(&waker);
+    loop {
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(v) => return v,
+            Poll::Pending => thread::park(), // sleep until wake() unparks us
+        }
+    }
+}
+
+fn main() {
+    block_on(async {
+        Delay::new(std::time::Duration::from_millis(200)).await;
+        println!("woke up");
+    });
+}
+```
+
+That is a complete, correct single-future executor in ~20 lines. Real runtimes add task queues, many worker threads, and an I/O reactor.
+
+## How Tokio fits together
+
+| Component | Role |
+| --- | --- |
+| Tasks | Spawned futures (`tokio::spawn`), each heap-allocated with its own state machine |
+| Scheduler | Multi-threaded work-stealing: each worker has a local run queue plus a global queue; idle workers steal |
+| Reactor (I/O driver) | Wraps epoll / kqueue / IOCP via `mio`; maps readiness events to wakers |
+| Timer driver | Hierarchical timing wheel for `sleep` and timeouts |
+| Waker | Pushes the task back onto a run queue |
+| Blocking pool | `spawn_blocking` threads for blocking code |
+
+When a `TcpStream::read` would block, the leaf future registers interest with the reactor and returns `Pending`. The worker polls other tasks. When epoll reports the socket readable, the reactor calls the stored waker, the task is rescheduled, and `read` is polled again. Tokio also uses **cooperative budgeting**: after a task performs a number of operations, resources return `Pending` to force a yield, preventing one busy task from starving others.
+
+## Cancellation is drop
+
+Dropping a future cancels it: its state machine is destroyed at whatever `.await` it was suspended on, running destructors of live locals. `select!`, `timeout`, and aborted tasks all cancel this way.
+
+<Callout type="warning" title="Cancellation safety">
+If a future is dropped between two awaits, any work after the first await never happens. For example, reading into a local buffer then awaiting a write: cancelling mid-way loses the buffered data. Tokio documents which methods are cancel-safe (e.g. `mpsc::Receiver::recv` is; `AsyncReadExt::read_exact` is not). In `select!` loops, use cancel-safe operations or pin a long-lived future outside the loop.
+</Callout>
+
+## Common pitfalls explained by internals
+
+| Symptom | Cause |
+| --- | --- |
+| Future "does nothing" | Never polled: missing `.await` or spawn |
+| Task hangs forever | A hand-written future returned `Pending` without registering the waker |
+| `future cannot be sent between threads safely` | A `!Send` value (e.g. `Rc`, `MutexGuard` from std) is held across an `.await`, so it's a field of the state machine |
+| Huge memory per task | Large locals live across awaits; box them or narrow scopes |
+| Whole runtime stalls | Blocking call (`std::thread::sleep`, heavy CPU) inside `poll` keeps the worker busy; use `spawn_blocking` |
+| "cannot be unpinned" | Polling a `!Unpin` future by `&mut` without `pin!` |
+
+## Async closures and traits
+
+Since Rust 1.85, **async closures** (`async || { ... }`) and the `AsyncFn`, `AsyncFnMut`, `AsyncFnOnce` traits are stable, allowing closures whose futures borrow from the closure's captures. `async fn` in traits has been stable since 1.75; dyn dispatch of async traits still needs boxing (the `async-trait` crate) at the time of writing.
+
+<KeyPoints>
+- A future is a state machine polled by an executor; `Pending` must come with a registered waker.
+- `async fn` compiles to an enum with one variant per suspension point; locals across awaits become fields.
+- Self-referential state machines are why `poll` takes `Pin<&mut Self>`; `Unpin` types opt out.
+- Pin on the heap with `Box::pin` or on the stack with `pin!`; use pin-project for wrappers.
+- Wakers are handles that requeue a task; leaf futures store the latest one.
+- Tokio = work-stealing scheduler + mio-based reactor + timer wheel + blocking pool.
+- Dropping a future cancels it at its current await; design for cancellation safety.
+</KeyPoints>
+
+<Interview>
+<QA q="Why does Future::poll take Pin&lt;&amp;mut Self&gt;?" level="hard">Compiler-generated futures can hold references into their own fields across awaits. Pin guarantees the future will not move after it is first polled, keeping those internal references valid.</QA>
+<QA q="What happens if a future returns Pending without storing the waker?" level="medium">Nothing will ever wake the task, so the executor never polls it again; the task hangs silently.</QA>
+<QA q="What is Unpin?" level="medium">An auto trait meaning the type does not care about being moved even when pinned. For Unpin types Pin is a no-op wrapper and you can get &amp;mut T freely.</QA>
+<QA q="How is an async task cancelled in Rust?" level="medium">By dropping its future. The state machine is destroyed at its current suspension point and destructors of live locals run; no further code executes.</QA>
+<QA q="Why does holding a std MutexGuard across .await make a future !Send?" level="hard">Locals live across an await are stored in the future's state; MutexGuard is !Send, so the whole future is !Send and cannot be spawned on a multi-threaded runtime. It can also deadlock; drop the guard before awaiting or use tokio::sync::Mutex.</QA>
+<QA q="Describe how Tokio wakes a task waiting on a socket." level="hard">The read future registers the socket with the mio-based reactor and stores the waker, then returns Pending. When epoll/kqueue/IOCP signals readiness, the reactor calls wake, which pushes the task onto a worker run queue, and the worker polls it again.</QA>
+</Interview>

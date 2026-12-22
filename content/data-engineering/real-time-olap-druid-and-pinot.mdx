@@ -1,0 +1,239 @@
+---
+title: "Real-Time OLAP: Apache Druid and Apache Pinot"
+description: "Serving sub-second analytics on fresh event data to thousands of concurrent users: why warehouses fall short for user-facing analytics, Druid and Pinot architecture (segments, real-time and offline ingestion, brokers, servers, deep storage), Kafka ingestion, indexes (bitmap, inverted, star-tree, bloom), rollup and pre-aggregation, upserts, query patterns, comparison with ClickHouse and StarRocks, and sizing and operations."
+difficulty: advanced
+tags: [druid, pinot, olap, real-time analytics, kafka, user-facing analytics]
+---
+
+A cloud warehouse answers a complex query over a billion rows in a few seconds, and that is fine for an analyst. It is not fine for a dashboard embedded in a product used by a million customers, where each page load fires ten queries, latency must be under 100 ms at p99, data must be seconds fresh, and concurrency is thousands of queries per second. That workload, **user-facing** or **operational analytics**, is what **real-time OLAP** databases such as **Apache Druid** and **Apache Pinot** are built for.
+
+LinkedIn built Pinot to power "Who viewed your profile" and ad analytics; Uber uses Pinot for restaurant manager dashboards and real-time ops; Druid was born at Metamarkets for ad-tech analytics and powers analytics at Netflix, Airbnb and many others. This lesson explains how they achieve this and when to use them. Compare with [ClickHouse](/data-engineering/clickhouse-in-depth), the other main contender.
+
+## The workload
+
+| Property | Warehouse (Snowflake, BigQuery) | Real-time OLAP (Druid, Pinot) |
+|---|---|---|
+| Users | Tens to hundreds of analysts | Thousands to millions of end users |
+| Queries per second | Low | Hundreds to hundreds of thousands |
+| Latency target | Seconds to minutes | Tens to hundreds of milliseconds |
+| Freshness | Minutes to hours (batch loads) | Seconds (streaming ingestion) |
+| Query shape | Arbitrary, complex joins | Filtered aggregations over time, few joins |
+| Cost model | Per query / per compute second | Always-on cluster |
+
+The trick is to trade generality for speed: restrict query shapes to mostly single-table filtered aggregations, pre-index everything, pre-aggregate where possible, and keep hot data in memory or on local SSD.
+
+## Shared core ideas
+
+Both systems share a design lineage:
+
+- **Segments.** Data is partitioned (almost always by time first) into immutable columnar files called segments, typically a few hundred MB to ~1 GB, each with its own dictionary-encoded columns and indexes.
+- **Real-time plus offline.** Streaming ingestion builds segments in memory from Kafka/Kinesis, makes rows queryable immediately, then seals and persists them. Batch jobs (Spark, Hadoop, SQL ingestion) can build and replace historical segments.
+- **Deep storage.** Sealed segments are copied to S3, GCS, HDFS, which is the durable source of truth; serving nodes load segments from deep storage onto local disk and memory-map them.
+- **Scatter-gather queries.** A broker receives a query, prunes segments by time and partition, fans out to servers holding relevant segments, and merges partial results.
+- **Indexes everywhere.** Dictionary encoding, bitmap/inverted indexes for filters, and specialized structures for pre-aggregation.
+
+## Apache Druid architecture
+
+```text
+              ┌───────────┐
+  queries ──► │  Router   │ ──► Broker(s) ──► Historicals (sealed segments, local cache)
+              └───────────┘          └──────► Real-time tasks on MiddleManagers/Indexers
+                                                 (consume Kafka, serve fresh rows)
+  Coordinator: assigns segments to historicals, balances, applies retention rules
+  Overlord:    schedules ingestion tasks
+  Metadata DB: PostgreSQL/MySQL (segment registry)   ZooKeeper or HTTP-based discovery
+  Deep storage: S3/GCS/HDFS
+```
+
+| Process | Role |
+|---|---|
+| Broker | Receives SQL/native queries, plans, scatters to data nodes, merges |
+| Historical | Serves immutable segments from local disk cache |
+| MiddleManager / Indexer | Runs ingestion tasks, including real-time Kafka consumers that serve the newest data |
+| Coordinator | Segment placement, replication, load/drop rules, compaction scheduling |
+| Overlord | Ingestion task management and locking |
+| Router | Optional API gateway and web console |
+
+Druid also has a **multi-stage query (MSQ) engine** used for SQL-based batch ingestion (`INSERT`/`REPLACE ... SELECT` from external files) and for longer-running queries that read directly from deep storage, which lets cold data be queried without loading onto historicals. Check the current docs for its maturity in your version.
+
+### Druid ingestion from Kafka
+
+A supervisor spec defines a continuous Kafka ingestion:
+
+```json
+{
+  "type": "kafka",
+  "spec": {
+    "ioConfig": {
+      "type": "kafka",
+      "topic": "page_views",
+      "consumerProperties": { "bootstrap.servers": "kafka:9092" },
+      "taskCount": 4,
+      "taskDuration": "PT1H",
+      "useEarliestOffset": false
+    },
+    "dataSchema": {
+      "dataSource": "page_views",
+      "timestampSpec": { "column": "ts", "format": "iso" },
+      "dimensionsSpec": { "dimensions": ["country", "device", "page", "user_id"] },
+      "metricsSpec": [
+        { "type": "count", "name": "views" },
+        { "type": "longSum", "name": "time_spent_ms", "fieldName": "time_spent_ms" },
+        { "type": "HLLSketchBuild", "name": "users_sketch", "fieldName": "user_id" }
+      ],
+      "granularitySpec": {
+        "segmentGranularity": "HOUR",
+        "queryGranularity": "MINUTE",
+        "rollup": true
+      }
+    },
+    "tuningConfig": { "type": "kafka", "maxRowsInMemory": 150000 }
+  }
+}
+```
+
+Druid tracks Kafka offsets in its metadata store, committed atomically with segment publication, so ingestion is exactly-once from Kafka into Druid.
+
+### Rollup
+
+With `rollup: true` and `queryGranularity: MINUTE`, all rows sharing the same minute and the same dimension values collapse into one row, with metrics aggregated. A stream of 1 million page views per minute might roll up to 50,000 rows. The cost: you lose the raw events and cannot query below minute granularity or by dimensions you did not keep. Sketches (HyperLogLog, Theta, quantiles) preserve approximate distinct counts and percentiles across rollup. Excluding high-cardinality dimensions like `user_id` from the dimension list (keeping them only inside a sketch) is what makes rollup effective.
+
+### Querying Druid
+
+```sql
+SELECT
+  TIME_FLOOR(__time, 'PT5M') AS bucket,
+  country,
+  SUM(views) AS views,
+  APPROX_COUNT_DISTINCT_DS_HLL(users_sketch) AS users
+FROM page_views
+WHERE __time >= CURRENT_TIMESTAMP - INTERVAL '1' HOUR
+  AND device = 'mobile'
+GROUP BY 1, 2
+ORDER BY views DESC
+LIMIT 20
+```
+
+Always filter on `__time`: it is the primary partition and prunes segments before anything else.
+
+## Apache Pinot architecture
+
+```text
+ queries ──► Broker ──► Servers (real-time consuming segments + offline segments)
+                ▲
+ Controller (Helix): cluster state, segment assignment, table config, ZooKeeper
+ Minion: background tasks (merge/rollup, purge, realtime-to-offline conversion)
+ Deep store: S3/GCS/HDFS
+```
+
+| Component | Role |
+|---|---|
+| Controller | Manages cluster metadata via Apache Helix and ZooKeeper; segment assignment |
+| Broker | Routes queries using the routing table, merges results |
+| Server | Hosts segments; real-time servers consume from Kafka directly |
+| Minion | Runs maintenance tasks such as merging small segments |
+
+A Pinot **table** can be REALTIME, OFFLINE, or a **hybrid** of both with the same name: the broker uses a time boundary to send recent ranges to the real-time table and older ranges to offline segments built by batch jobs.
+
+### Pinot indexes
+
+Pinot's strength is its menu of per-column indexes, chosen in the table config:
+
+| Index | Use |
+|---|---|
+| Sorted | One column per table physically sorted; fastest equality/range filter |
+| Inverted (bitmap) | Equality filters on low/medium-cardinality columns |
+| Range | Range predicates on numeric columns |
+| Bloom filter | Prune segments that cannot contain a value |
+| Text / JSON / geospatial (H3) | Search, nested fields, geo queries |
+| Star-tree | Pre-aggregated cube over chosen dimensions |
+| Timestamp | Fast time-bucket queries |
+
+```json
+"tableIndexConfig": {
+  "sortedColumn": ["restaurant_id"],
+  "invertedIndexColumns": ["city", "status"],
+  "rangeIndexColumns": ["order_total"],
+  "bloomFilterColumns": ["order_id"],
+  "starTreeIndexConfigs": [{
+    "dimensionsSplitOrder": ["city", "restaurant_id", "status"],
+    "functionColumnPairs": ["COUNT__*", "SUM__order_total"],
+    "maxLeafRecords": 10000
+  }]
+}
+```
+
+The **star-tree index** is a tree of pre-aggregated records: for each combination along `dimensionsSplitOrder` (plus a "star" node meaning "any value") it stores aggregates, stopping when a node has fewer than `maxLeafRecords` raw rows. A query like `SUM(order_total) WHERE city = 'SF' GROUP BY status` reads a handful of pre-aggregated nodes instead of millions of rows. Unlike Druid rollup, the raw data remains available for other queries.
+
+### Upserts
+
+Pinot supports **upsert** tables on real-time ingestion: given a primary key, the latest record (by a comparison column) wins and older versions are masked via validity bitmaps. This handles changelog streams such as order status updates. It requires that the Kafka topic be partitioned by primary key so all versions of a key land on the same server. Partial upserts merge individual columns. Druid historically handled updates via batch reindexing; check the current docs for its evolving support.
+
+## Druid versus Pinot versus ClickHouse versus StarRocks
+
+| | Druid | Pinot | ClickHouse | StarRocks / Doris |
+|---|---|---|---|---|
+| Ingestion from Kafka | Native, exactly-once | Native, low latency | Kafka engine or ClickPipes/connectors | Routine Load |
+| Pre-aggregation | Rollup at ingest | Star-tree index | Materialized views, AggregatingMergeTree | Materialized views, aggregate tables |
+| Upserts | Limited (batch) | Native | ReplacingMergeTree (eventual) | Primary key tables |
+| Joins | Limited (broadcast, lookups) | Lookup and multi-stage engine joins | Good | Strong (MPP) |
+| Ops complexity | Many process types | Helix/ZK plus several roles | Fewer components, simpler | Moderate |
+| Concurrency at low latency | High | Very high | High with care | High |
+| Managed offerings | Imply | StarTree | ClickHouse Cloud, others | CelerData, others |
+
+In practice, ClickHouse has become the default choice for many new real-time analytics projects because of its simplicity, performance and SQL breadth. Pinot remains strongest at very high-QPS, latency-critical user-facing queries with upserts. Druid is mature for time-series event analytics with rollup. Benchmark with your own queries before committing.
+
+## Designing for user-facing analytics
+
+<Steps>
+
+1. **Start from queries.** List every chart and API: filters, group-bys, time range, expected QPS and latency SLO. Real-time OLAP rewards known query shapes.
+2. **Choose the time column and segment granularity.** Hourly or daily segments; aim for segment sizes in the hundreds of MB.
+3. **Pick the partition key.** Partition the Kafka topic and table by the main tenant filter (for example `restaurant_id` or `customer_id`) so queries hit a few segments or servers.
+4. **Decide raw versus pre-aggregated.** Druid rollup, Pinot star-tree, or a separate pre-aggregated table for the hottest dashboards.
+5. **Denormalize upstream.** Joins at query time are expensive; enrich events in a stream processor (Flink) before ingestion. See [Apache Flink in depth](/data-engineering/apache-flink-in-depth).
+6. **Set retention and tiering.** Keep recent days on SSD-backed servers, older data on cheaper nodes or queried from deep storage, drop beyond retention.
+7. **Load test** with production-like concurrency and data volume before launch.
+
+</Steps>
+
+<Callout type="warning" title="Common failure modes">
+High-cardinality dimensions destroy rollup ratios and bloat dictionaries. Too many tiny segments (from low-volume real-time partitions) inflate per-query overhead; schedule compaction or merge tasks. Queries without a time filter scan everything. And Kafka partitions that are unevenly loaded cause some ingestion tasks to lag while others idle.
+</Callout>
+
+## Operations
+
+Watch ingestion lag (Kafka consumer lag per partition), segment counts and sizes, query latency percentiles per table, broker and server CPU and GC, and deep-storage load failures. Both systems scale horizontally: add servers or historicals and rebalance segments. Replication factor 2 or more on serving nodes provides availability during node loss; deep storage provides durability, so a lost node is recovered by reloading its segments.
+
+Architecture for a typical pipeline:
+
+```text
+apps ─► Kafka (raw events) ─► Flink (clean, enrich, dedupe) ─► Kafka (enriched)
+                                                              │
+                                     ┌────────────────────────┴───────────┐
+                                     ▼                                    ▼
+                             Pinot / Druid (real-time)             Iceberg lake (history)
+                                     │                                    │
+                         product dashboards, APIs                 batch backfill segments
+```
+
+For a full worked design see [case study: real-time analytics pipeline](/data-engineering/case-study-real-time-analytics-pipeline).
+
+<KeyPoints>
+- Real-time OLAP targets user-facing analytics: thousands of QPS, sub-second p99, seconds-fresh data, mostly filtered aggregations.
+- Druid and Pinot store time-partitioned immutable columnar segments, backed by deep storage, served by scatter-gather brokers.
+- Streaming ingestion from Kafka makes rows queryable within seconds; batch jobs build historical segments; hybrid tables combine both.
+- Druid's rollup pre-aggregates at ingest (losing raw rows); Pinot's star-tree index pre-aggregates while keeping raw data.
+- Pinot offers rich per-column indexes and native upserts keyed by primary key, which require key-partitioned topics.
+- Denormalize upstream, partition by the main tenant filter, always filter on time, and compact small segments.
+- ClickHouse and StarRocks are strong alternatives; choose by benchmarking your actual query patterns.
+</KeyPoints>
+
+<Interview>
+<QA q="Why not just serve customer-facing dashboards from Snowflake or BigQuery?" level="easy">Warehouses optimize throughput for complex analytical queries by relatively few users; per-query latency is often seconds, concurrency is limited or expensive, data is typically loaded in batches, and per-query pricing at thousands of QPS is costly. Real-time OLAP systems keep indexed data on local storage with streaming ingestion to hit sub-second latency at high concurrency.</QA>
+<QA q="What is rollup in Druid and what do you give up?" level="medium">At ingestion, rows with the same truncated timestamp (query granularity) and identical dimension values are merged into one row with aggregated metrics. It can reduce storage and scan size by orders of magnitude. You lose raw events, cannot query finer than the granularity, and cannot filter or group by dimensions that were not kept; distinct counts and percentiles must use sketches.</QA>
+<QA q="How does Pinot's star-tree index work?" level="hard">It builds a tree over an ordered list of dimensions, where each level splits by a dimension's values plus a special star node representing all values. Each node stores pre-computed aggregates for configured function-column pairs, and splitting stops when a node has at most maxLeafRecords raw rows. A query whose filters and group-bys are covered by those dimensions traverses a few nodes and reads pre-aggregated values, bounding work regardless of raw data size, while unsupported queries still use raw columns.</QA>
+<QA q="How do Pinot upserts work and what constraint do they impose?" level="hard">Each real-time server keeps a primary-key-to-location map; when a newer record for a key arrives (by a comparison column, usually time), the old row is marked invalid in a validity bitmap and queries skip it. Because the map is local, all records for a key must land on the same server, so the input topic must be partitioned by the primary key. Memory for the key map and handling out-of-order data are the main operational concerns.</QA>
+<QA q="How do Druid and Pinot achieve durability if serving nodes use local disks?" level="medium">Sealed segments are written to deep storage such as S3 and registered in metadata. Local copies on historicals or servers are a cache; if a node dies, the coordinator or controller reassigns its segments and other nodes load them from deep storage. For not-yet-sealed real-time data, Kafka is the durable log: ingestion resumes from committed offsets.</QA>
+<QA q="You need p99 under 100 ms for per-merchant dashboards with 20K merchants. How would you design the table?" level="hard">Partition the Kafka topic and table by merchant_id so each query touches one partition; sort or index segments on merchant_id (Pinot sorted column) plus time; always filter on time; denormalize dimensions upstream in Flink; add a star-tree or rollup for the common aggregations; size segments in the hundreds of MB and compact small ones; replicate segments for availability; and load test at peak QPS with realistic merchant skew, isolating the largest merchants if needed.</QA>
+</Interview>

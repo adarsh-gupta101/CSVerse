@@ -1,0 +1,232 @@
+---
+title: "libuv and the Thread Pool Internals"
+description: "How libuv actually works under Node.js: handles and requests, the per-platform I/O backends (epoll, kqueue, IOCP, io_uring), what runs on the thread pool and why, UV_THREADPOOL_SIZE sizing, DNS lookup pitfalls, measuring pool saturation and how the loop decides when to block."
+difficulty: advanced
+tags: [nodejs, libuv, event loop, thread pool, epoll, kqueue, iocp, io_uring, dns, performance]
+---
+
+The [event loop lesson](/nodejs/nodejs-event-loop-in-depth) covers the phases a Node.js process walks through on every tick. This lesson goes one level down, into **libuv**, the C library that implements that loop. Knowing its data structures and its thread pool explains a whole class of production mysteries: why `fs.readFile` slows down when you hash passwords, why `dns.lookup` can stall HTTP clients, why a process refuses to exit, and why the same code behaves differently on Linux, macOS and Windows.
+
+## What libuv is
+
+libuv started as the portability layer for Node.js and is now used by other projects as well (Julia, Luvit, pyuv, and parts of various tools). It gives you one API over very different operating system primitives:
+
+| Concern | Linux | macOS / BSD | Windows |
+|---|---|---|---|
+| Socket readiness | epoll (io_uring for some ops in newer releases) | kqueue | IOCP (completion based) |
+| File I/O | thread pool (io_uring for some ops where enabled) | thread pool | thread pool |
+| File watching | inotify | FSEvents / kqueue | ReadDirectoryChangesW |
+| Child processes | fork/exec, signalfd-like self-pipe | fork/exec | CreateProcess |
+| Timers | min-heap in userland | min-heap | min-heap |
+
+The important asymmetry: **network sockets are truly asynchronous at the OS level** on every platform, so libuv just asks the kernel "tell me when any of these 10,000 sockets is ready" and blocks once. **Regular files are not** reliably asynchronous through epoll or kqueue (a disk file is always "ready" to epoll), so libuv runs blocking `read`/`write`/`open`/`stat` calls on worker threads and posts the result back to the loop.
+
+## Handles and requests
+
+libuv has two core abstractions, and Node's internals map directly onto them.
+
+- **Handles** are long-lived objects that can produce events repeatedly while active: TCP servers and sockets (`uv_tcp_t`), timers (`uv_timer_t`), signal handlers, child processes, `fs.watch` watchers, and the idle/prepare/check handles used internally to implement `setImmediate`.
+- **Requests** are short-lived operations that complete once: a write to a socket (`uv_write_t`), a filesystem call (`uv_fs_t`), a DNS lookup (`uv_getaddrinfo_t`), or a generic work item (`uv_work_t`) queued to the thread pool.
+
+The loop stays alive while there are **active, referenced handles or pending requests**. That is the whole rule for "why will my process not exit". A listening server, an interval timer, an open socket or a pending file read each keep the loop running.
+
+```javascript
+const t = setInterval(() => console.log('tick'), 1000);
+t.unref();            // handle no longer keeps the loop alive
+// process exits immediately: no referenced handles remain
+
+const server = require('node:net').createServer().listen(0);
+server.unref();       // same idea for a server
+```
+
+`unref()` exists on timers, servers, sockets, child processes and workers. It is useful for background housekeeping (metrics flush, cache cleanup) that should never on its own keep a CLI tool running. To find what is keeping a process alive, `process.getActiveResourcesInfo()` returns a list of resource type names such as `TCPServerWrap`, `Timeout` or `FSReqCallback`.
+
+```javascript
+setTimeout(() => {}, 10_000);
+require('node:fs').readFile(__filename, () => {});
+console.log(process.getActiveResourcesInfo());
+// [ 'FSReqCallback', 'Timeout' ]
+```
+
+## Inside one loop iteration
+
+The `uv_run` function is a small loop. Simplified:
+
+```c
+while (loop_alive(loop)) {
+  uv__update_time(loop);
+  uv__run_timers(loop);          // expired timers from the min-heap
+  uv__run_pending(loop);         // deferred I/O callbacks
+  uv__run_idle(loop);
+  uv__run_prepare(loop);
+  timeout = uv_backend_timeout(loop);   // 0 if immediates are queued,
+                                        // else time to next timer, else infinite
+  uv__io_poll(loop, timeout);    // epoll_wait / kevent / GetQueuedCompletionStatus
+  uv__run_check(loop);           // setImmediate callbacks
+  uv__run_closing_handles(loop); // 'close' callbacks
+}
+```
+
+Two things follow from this:
+
+1. **The poll timeout is computed.** If any `setImmediate` is pending, the timeout is zero, so the loop does not block. Otherwise it blocks until the nearest timer expires or I/O arrives. An idle Node process with one timer five minutes away uses no CPU at all: it sits in `epoll_wait`.
+2. **Thread pool results come back through poll.** A worker thread finishing a file read signals the loop through an async handle (an `eventfd` on Linux, a pipe elsewhere). The loop wakes from poll, sees the signal, and runs the completion callbacks.
+
+Node layers its own queues on top. After each callback libuv runs, Node drains `process.nextTick` and the promise microtask queue before returning control. That is why microtasks are not a libuv phase: they are V8 and Node bookkeeping between libuv callbacks.
+
+## The thread pool
+
+The pool is a fixed set of worker threads, **4 by default**, created lazily on first use. It is shared by everything in the process. These operations use it:
+
+| Category | APIs |
+|---|---|
+| Filesystem | almost all async `fs` APIs (`readFile`, `stat`, `open`, `readdir`, `fs.promises.*`) |
+| DNS | `dns.lookup` (and therefore `http.get`, `net.connect` by hostname by default) and `dns.lookupService` |
+| Crypto | `crypto.pbkdf2`, `scrypt`, `randomBytes` (async form), `randomFill`, `generateKeyPair`, some `subtle` ops |
+| Compression | async `zlib` (`gzip`, `deflate`, `brotliCompress`) |
+| Native addons | any addon that uses `uv_queue_work` or Node-API async work |
+
+What does **not** use it: TCP, UDP, pipes, TLS socket I/O (encryption runs on the main thread), timers, `dns.resolve*` (c-ares, which does its own non-blocking sockets), and `fetch` network I/O.
+
+### Why four threads cause real outages
+
+Each operation occupies a thread for its full duration. A pool of four with these submitted at once:
+
+```javascript
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+
+const start = Date.now();
+for (let i = 0; i < 4; i++) {
+  crypto.pbkdf2('pw', 'salt', 600_000, 64, 'sha512', () =>
+    console.log('hash', i, Date.now() - start));
+}
+fs.readFile(__filename, () => console.log('file read', Date.now() - start));
+```
+
+On a typical machine the four hashes finish around the same time, and the file read, which should take well under a millisecond, prints **after** them, because it waited in the queue. Scale this to a login endpoint hashing passwords under load, and every static file read, every `stat` and every outbound HTTP connection using hostname lookup now waits for hashing. Latency for unrelated endpoints spikes and nobody suspects the login route.
+
+### Sizing UV_THREADPOOL_SIZE
+
+```bash
+UV_THREADPOOL_SIZE=16 node server.js
+```
+
+Rules for this variable:
+
+- It must be set **before the pool is first used**. Setting `process.env.UV_THREADPOOL_SIZE` at the very top of the entry file usually works, but the environment variable at launch is the reliable way.
+- The maximum is 1024 in current libuv (check your version's docs).
+- More threads help when work is **blocking on I/O** (slow network filesystems, DNS servers) because threads mostly sleep. For CPU-bound work like hashing, more threads than cores just adds contention.
+- A reasonable starting point for an API server doing file and DNS work is cores × 2 to 4, then measure.
+
+For CPU-heavy work like password hashing or image resizing, a dedicated [worker thread pool](/nodejs/nodejs-worker-threads-and-child-processes) is usually better than enlarging the libuv pool, because it isolates that work from filesystem and DNS operations.
+
+<Callout type="warning" title="Containers and core counts">
+`os.availableParallelism()` reports what the process may use and is the right input for pool sizing. Older code used `os.cpus().length`, which on some container setups reports host cores rather than the CPU quota. Always confirm what your runtime sees inside the container.
+</Callout>
+
+## DNS: the most common thread pool trap
+
+`dns.lookup` calls the OS resolver `getaddrinfo`, which is blocking, so it runs on the pool. Because `http.request`, `net.connect` and most HTTP clients use `dns.lookup` by default (it honours `/etc/hosts` and the system resolver config), a slow DNS server can tie up all four threads. Then **file I/O also stalls**.
+
+Mitigations:
+
+```javascript
+const dns = require('node:dns');
+const http = require('node:http');
+
+// 1. Use c-ares (non-blocking, no thread pool) for a specific client
+const agent = new http.Agent({
+  keepAlive: true,                       // reuse connections, fewer lookups
+  lookup: (host, opts, cb) => {
+    dns.resolve4(host, (err, addrs) => {
+      if (err) return cb(err);
+      cb(null, opts.all ? addrs.map(a => ({ address: a, family: 4 })) : addrs[0], 4);
+    });
+  },
+});
+```
+
+2. Use keep-alive agents so connections are reused and lookups happen rarely.
+3. Cache lookups (libraries like `cacheable-lookup`) since Node does not cache DNS itself.
+4. Run a local caching resolver (systemd-resolved, dnsmasq, NodeLocal DNSCache in Kubernetes).
+
+Note that `dns.resolve*` bypasses `/etc/hosts`, which matters in tests and some service-discovery setups.
+
+## Measuring pool saturation
+
+Node does not expose the pool's queue length directly. Practical signals:
+
+- **Latency of a tiny fs op.** Periodically time `fs.stat` on a known file. If it jumps from microseconds to tens of milliseconds while CPU is low, the pool is saturated.
+- **Async hooks / diagnostics_channel** tracing of `FSREQCALLBACK`, `GETADDRINFOREQWRAP`, `PBKDF2REQUEST` resource durations.
+- **Event loop utilisation** (`performance.eventLoopUtilization()`) staying low while latency rises is a classic sign that work is queued off-thread, not on the main thread.
+
+```javascript
+const fs = require('node:fs');
+setInterval(() => {
+  const t = process.hrtime.bigint();
+  fs.stat(__filename, () => {
+    const ms = Number(process.hrtime.bigint() - t) / 1e6;
+    if (ms > 20) console.warn(`thread pool slow: stat took ${ms.toFixed(1)}ms`);
+  });
+}, 5000).unref();
+```
+
+## io_uring and the future of file I/O
+
+On Linux, io_uring offers true asynchronous file I/O through shared ring buffers between user space and kernel. libuv added io_uring support for a subset of filesystem operations, which can remove the thread pool hop for those calls. It has been toggled and adjusted across releases because of kernel bugs and security concerns in some environments (several container platforms restrict io_uring via seccomp). Treat it as an optimisation that may or may not be active; libuv exposes `UV_USE_IO_URING` to control it. Check the release notes for your Node version before relying on it.
+
+## Windows differences
+
+Windows uses IOCP, which is **completion based**: you submit an operation and are told when it has finished, rather than being told a socket is ready. libuv hides this, but the differences leak in places:
+
+- Pipes and TTYs have different semantics; `process.stdout` writes may be synchronous or asynchronous depending on whether it is a file, pipe or TTY, and this differs by platform.
+- `fs.watch` uses different backends with different event reliability.
+- Signals are emulated; only a few (`SIGINT`, `SIGBREAK`, `SIGHUP` on console close) are meaningful.
+
+## stdout, stderr and synchronous writes
+
+A frequent surprise: `process.stdout` and `process.stderr` are **synchronous for files and TTYs on POSIX**, asynchronous for pipes on POSIX. Heavy logging to a pipe (for example, a container runtime capturing output) can buffer memory if the reader is slow; heavy logging to a TTY blocks the event loop. Structured loggers like pino write asynchronously via worker threads or `sonic-boom` to avoid this.
+
+## A mental model to keep
+
+<Steps>
+
+1. JavaScript runs on one thread inside V8.
+2. Network I/O is registered with the kernel and multiplexed through a single blocking poll call.
+3. Blocking operations (files, `getaddrinfo`, crypto, zlib) are shipped to a small shared thread pool.
+4. Completions wake the poll, callbacks run on the main thread, then Node drains nextTick and microtasks.
+5. The process lives as long as any referenced handle or pending request exists.
+
+</Steps>
+
+<KeyPoints>
+- libuv provides the event loop and abstracts epoll, kqueue and IOCP; network sockets are truly async, regular files are not and go to the thread pool.
+- Handles are long-lived event sources, requests are one-shot operations; the loop runs while any referenced handle or pending request exists, and `unref()` opts a handle out.
+- The thread pool defaults to 4 threads shared by fs, dns.lookup, async crypto, zlib and many native addons, so one hot workload can stall unrelated ones.
+- Set UV_THREADPOOL_SIZE at launch; size up for blocking I/O, but isolate CPU-heavy work in dedicated worker threads instead.
+- dns.lookup uses the blocking getaddrinfo on the pool; keep-alive agents, DNS caching or c-ares based resolve reduce the risk.
+- Detect pool saturation by timing tiny fs operations while event loop utilisation is low.
+- io_uring can bypass the pool for some Linux file ops but availability depends on kernel, platform restrictions and Node version.
+</KeyPoints>
+
+<Interview>
+<QA q="Why do file operations use a thread pool while sockets do not?" level="medium">
+Sockets support readiness notification through epoll, kqueue or IOCP, so one thread can wait on thousands of them. Regular files always report as ready to epoll and kqueue, and the reads themselves block on disk, so libuv runs them on worker threads and posts completions back to the loop. io_uring can change this on Linux for some operations.
+</QA>
+<QA q="A Node service has low CPU and low event loop utilisation but high latency for file reads and outbound HTTP calls. What would you suspect?" level="hard">
+Thread pool saturation. Something like pbkdf2, zlib or slow dns.lookup calls is occupying all four pool threads, so fs operations and hostname lookups queue. Confirm by timing a tiny fs.stat, then fix by moving CPU work to worker threads, raising UV_THREADPOOL_SIZE, using keep-alive and DNS caching.
+</QA>
+<QA q="Why might a Node CLI tool hang instead of exiting after finishing its work?" level="easy">
+A referenced handle is still active: an open socket, a database pool, a setInterval, a file watcher or a server. Close it, or call unref() on handles that should not keep the process alive. process.getActiveResourcesInfo() helps identify the culprit.
+</QA>
+<QA q="When does UV_THREADPOOL_SIZE take effect and what is a sensible value?" level="medium">
+It is read when the pool is first created, so it must be set before any pool-using operation, ideally as an environment variable at launch. A sensible start is a few times the core count for I/O-bound work, but CPU-bound work gains nothing beyond core count; measure under load.
+</QA>
+<QA q="Does dns.resolve4 behave the same as dns.lookup?" level="medium">
+No. dns.lookup calls the OS getaddrinfo on the thread pool and honours /etc/hosts and nsswitch config. dns.resolve4 uses c-ares, sends DNS queries over non-blocking sockets without the pool, and ignores /etc/hosts.
+</QA>
+<QA q="How does libuv decide how long to block in the poll phase?" level="hard">
+It computes a timeout: zero if there are pending immediates or idle handles, otherwise the time until the nearest timer in the min-heap, or infinite if there are no timers. It then blocks in epoll_wait, kevent or the IOCP equivalent for at most that long, waking early on I/O or thread pool completions.
+</QA>
+</Interview>

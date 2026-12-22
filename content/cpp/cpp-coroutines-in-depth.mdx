@@ -1,0 +1,275 @@
+---
+title: "C++ Coroutines in Depth: Promise Types, Awaiters and Tasks"
+description: "How C++20 coroutines work under the hood: the coroutine frame, promise_type and its customization points, awaitables and awaiters with await_ready/await_suspend/await_resume, symmetric transfer, writing a generator and a lazy Task, std::generator in C++23, lifetime pitfalls with references, and how libraries like Asio and cppcoro use them."
+difficulty: advanced
+tags: [cpp, coroutines, cpp20, async, generator, promise type, awaitable, asio]
+---
+
+C++20 added coroutines as a **language mechanism**, not a library. The standard specifies how `co_await`, `co_yield` and `co_return` transform a function, and leaves it to library authors to define what a task, generator or future means. That makes coroutines flexible and initially confusing. This lesson builds the mental model from the compiler's transformation upward, then writes a generator and an async task. For a broader tour of C++20 features, see [ranges, coroutines and modules](/cpp/cpp20-ranges-coroutines-and-modules).
+
+## What makes a function a coroutine
+
+Any function whose body contains `co_await`, `co_yield` or `co_return` is a coroutine. Its return type must name a type with a nested `promise_type` (found via `std::coroutine_traits`). The compiler then rewrites the function roughly like this:
+
+```cpp
+ReturnType f(Args args) {
+    auto* frame = new CoroutineFrame{args...};      // heap allocation (may be elided)
+    auto& p = frame->promise;                       // promise_type constructed
+    ReturnType result = p.get_return_object();
+    co_await p.initial_suspend();
+    try {
+        /* original body, with co_return x -> p.return_value(x); goto final; */
+    } catch (...) {
+        p.unhandled_exception();
+    }
+final:
+    co_await p.final_suspend();                     // must be noexcept
+    /* frame destroyed when resumed past here or via handle.destroy() */
+    return result;   // actually returned to the caller at the first suspension
+}
+```
+
+The **coroutine frame** holds parameters (copied or moved), local variables alive across suspension points, the promise and the current suspension point index. The caller gets `ReturnType` back as soon as the coroutine first suspends.
+
+## The handle
+
+`std::coroutine_handle<Promise>` is a non-owning pointer to a frame:
+
+| Operation | Meaning |
+|---|---|
+| `h.resume()` / `h()` | Continue execution from the last suspension point |
+| `h.done()` | True if suspended at final suspend |
+| `h.destroy()` | Destroy the frame (locals, promise) |
+| `h.promise()` | Access the promise |
+| `coroutine_handle<P>::from_promise(p)` | Get the handle from inside the promise |
+
+Someone must call `destroy()` exactly once, usually the RAII return object's destructor.
+
+## Awaitables and awaiters
+
+`co_await expr` obtains an **awaiter** (via `operator co_await` or the expression itself, after `promise.await_transform` if defined) and calls three methods:
+
+```cpp
+struct Awaiter {
+    bool await_ready();                         // true: don't suspend at all
+    void/bool/coroutine_handle<> await_suspend(std::coroutine_handle<> h);
+    T    await_resume();                        // result of the co_await expression
+};
+```
+
+1. If `await_ready()` returns true, skip suspension and call `await_resume()`.
+2. Otherwise the coroutine is suspended (state saved), then `await_suspend(h)` runs:
+   - returns `void`: stay suspended, return to caller/resumer;
+   - returns `bool`: `false` means resume immediately;
+   - returns a handle: **symmetric transfer**, resume that coroutine instead (tail call).
+3. When resumed, `await_resume()` provides the value.
+
+The standard library provides two trivial awaiters: `std::suspend_always` (`await_ready` returns false) and `std::suspend_never` (returns true).
+
+## A generator from scratch
+
+```cpp
+#include <coroutine>
+#include <exception>
+#include <iostream>
+#include <utility>
+
+template <class T>
+class Generator {
+public:
+    struct promise_type {
+        T current;
+        std::exception_ptr error;
+
+        Generator get_return_object() {
+            return Generator{std::coroutine_handle<promise_type>::from_promise(*this)};
+        }
+        std::suspend_always initial_suspend() noexcept { return {}; }   // lazy start
+        std::suspend_always final_suspend() noexcept { return {}; }     // keep frame for done()
+        std::suspend_always yield_value(T v) { current = std::move(v); return {}; }
+        void return_void() {}
+        void unhandled_exception() { error = std::current_exception(); }
+    };
+
+    explicit Generator(std::coroutine_handle<promise_type> h) : h_(h) {}
+    Generator(Generator&& o) noexcept : h_(std::exchange(o.h_, {})) {}
+    ~Generator() { if (h_) h_.destroy(); }
+
+    bool next() {
+        h_.resume();
+        if (h_.promise().error) std::rethrow_exception(h_.promise().error);
+        return !h_.done();
+    }
+    const T& value() const { return h_.promise().current; }
+
+private:
+    std::coroutine_handle<promise_type> h_;
+};
+
+Generator<unsigned long long> fib() {
+    unsigned long long a = 0, b = 1;
+    for (;;) { co_yield a; a = std::exchange(b, a + b); }
+}
+
+int main() {
+    auto g = fib();
+    for (int i = 0; i < 10 && g.next(); ++i) std::cout << g.value() << ' ';
+}
+```
+
+`co_yield x` is `co_await promise.yield_value(x)`. The infinite loop is fine: the frame is suspended between values and destroyed by `~Generator`.
+
+C++23 ships `std::generator<T>` in `<generator>`, a range you can use in `for` loops and with views, with recursive yielding via `co_yield std::ranges::elements_of(sub)`. Use it when your standard library supports it (check your compiler version).
+
+## A lazy Task with continuation
+
+An async task must resume whoever awaited it when it finishes. The trick is storing the awaiting coroutine's handle in the promise and transferring to it at final suspend.
+
+```cpp
+template <class T>
+class Task {
+public:
+    struct promise_type;
+    using handle = std::coroutine_handle<promise_type>;
+
+    struct promise_type {
+        T value;
+        std::exception_ptr error;
+        std::coroutine_handle<> continuation = std::noop_coroutine();
+
+        Task get_return_object() { return Task{handle::from_promise(*this)}; }
+        std::suspend_always initial_suspend() noexcept { return {}; }
+
+        struct FinalAwaiter {
+            bool await_ready() noexcept { return false; }
+            std::coroutine_handle<> await_suspend(handle h) noexcept {
+                return h.promise().continuation;     // symmetric transfer to awaiter
+            }
+            void await_resume() noexcept {}
+        };
+        FinalAwaiter final_suspend() noexcept { return {}; }
+        void return_value(T v) { value = std::move(v); }
+        void unhandled_exception() { error = std::current_exception(); }
+    };
+
+    explicit Task(handle h) : h_(h) {}
+    Task(Task&& o) noexcept : h_(std::exchange(o.h_, {})) {}
+    ~Task() { if (h_) h_.destroy(); }
+
+    // Awaiting a Task: start it, and arrange to be resumed when it completes.
+    bool await_ready() const noexcept { return false; }
+    std::coroutine_handle<> await_suspend(std::coroutine_handle<> awaiting) noexcept {
+        h_.promise().continuation = awaiting;
+        return h_;                                  // start the child right away
+    }
+    T await_resume() {
+        if (h_.promise().error) std::rethrow_exception(h_.promise().error);
+        return std::move(h_.promise().value);
+    }
+private:
+    handle h_;
+};
+
+Task<int> answer()  { co_return 42; }
+Task<int> doubled() { int x = co_await answer(); co_return x * 2; }
+```
+
+Symmetric transfer matters: if `await_suspend` called `h.resume()` directly instead of returning the handle, a long chain of synchronously completing tasks would grow the stack until it overflowed. Returning the handle makes the compiler perform a tail call.
+
+To start the top-level task from ordinary code you need a driver: an event loop, `sync_wait`, or an executor such as Asio's `co_spawn`.
+
+## Awaiting real I/O
+
+A useful awaiter registers the handle with an event source and returns, leaving the coroutine suspended:
+
+```cpp
+struct ReadAwaiter {
+    EventLoop& loop; int fd; std::span<std::byte> buf; ssize_t result{};
+    bool await_ready() { return false; }
+    void await_suspend(std::coroutine_handle<> h) {
+        loop.on_readable(fd, [this, h] {
+            result = ::read(fd, buf.data(), buf.size());
+            h.resume();
+        });
+    }
+    ssize_t await_resume() { return result; }
+};
+```
+
+The event loop (epoll, io_uring, IOCP) calls the callback, which resumes the coroutine. This is exactly how Asio, libunifex/stdexec integrations and Seastar-style frameworks bridge coroutines to I/O.
+
+### With Asio
+
+```cpp
+asio::awaitable<void> echo(tcp::socket s) {
+    char data[1024];
+    for (;;) {
+        std::size_t n = co_await s.async_read_some(asio::buffer(data), asio::use_awaitable);
+        co_await asio::async_write(s, asio::buffer(data, n), asio::use_awaitable);
+    }
+}
+// asio::co_spawn(io_ctx, echo(std::move(sock)), asio::detached);
+```
+
+See [network programming with Asio](/cpp/network-programming-with-asio).
+
+## Lifetime pitfalls
+
+Coroutines outlive their call expression, which breaks intuitions about references.
+
+```cpp
+Task<void> log(const std::string& msg) {     // DANGER: reference parameter
+    co_await sleep_for(1s);
+    std::cout << msg;                         // msg may be dangling
+}
+log("temporary");                             // temporary std::string destroyed at ;
+```
+
+Rules:
+
+- Take parameters **by value** in coroutines that suspend; the frame stores the copy.
+- Lambdas that are coroutines: captures live in the lambda object, not the frame. If the lambda object dies before the coroutine finishes, captures dangle. Pass state as parameters instead (C++23 deducing `this` helps).
+- `std::string_view` and `std::span` parameters have the same problem.
+- Never `co_await` while holding a `std::lock_guard` on a mutex if the coroutine may resume on another thread; standard mutexes must be unlocked by the thread that locked them.
+
+## Performance notes
+
+- Each coroutine call allocates a frame with `operator new` unless the compiler proves the lifetime is nested within the caller (HALO, heap allocation elision). Elision is unreliable across translation units.
+- `promise_type` can define `operator new`/`operator delete` to use pools or arenas, and can receive the coroutine's arguments (for example an allocator).
+- A suspend/resume costs about as much as an indirect function call: far cheaper than a thread context switch, so millions of concurrent coroutines are practical.
+- C++ coroutines are **stackless**: only the coroutine's own frame is saved, so you can only suspend from the coroutine body itself, not from a nested normal function. Stackful alternatives (Boost.Context, Boost.Fiber) allow that at the cost of a stack per fiber.
+
+## Senders/receivers
+
+C++26 adopts `std::execution` (P2300, senders and receivers) as the standard asynchronous model. Coroutines interoperate with it: senders are awaitable inside a coroutine task, and `std::execution::task` (proposed for C++26 and later) provides a standard task type. Track your standard library's support.
+
+<KeyPoints>
+- A coroutine is any function using `co_await`, `co_yield` or `co_return`; its return type supplies a `promise_type`.
+- The compiler allocates a frame holding parameters, locals and the promise; `coroutine_handle` resumes and destroys it.
+- Awaiters implement `await_ready`, `await_suspend` and `await_resume`; returning a handle from `await_suspend` performs symmetric transfer.
+- Generators use `yield_value`; tasks store a continuation and transfer to it at final suspend.
+- C++23 provides `std::generator`; Asio and other libraries provide awaitable task types and event loops.
+- Pass parameters by value to suspending coroutines; beware lambda captures and views.
+- Coroutines are stackless and cheap, but frames usually heap-allocate unless elided or pooled.
+</KeyPoints>
+
+<Interview>
+<QA q="What does the promise_type control?" level="medium">
+The object returned to the caller (`get_return_object`), whether the coroutine starts eagerly or lazily (`initial_suspend`), what happens at the end (`final_suspend`), how `co_return` and `co_yield` values are stored, exception handling (`unhandled_exception`), optional `await_transform`, and frame allocation.
+</QA>
+<QA q="Explain await_ready, await_suspend and await_resume." level="medium">
+`await_ready` lets the awaiter skip suspension if the result is already available. `await_suspend` runs after the coroutine is suspended and receives its handle to schedule resumption, possibly returning another handle to transfer to. `await_resume` runs on resumption and yields the value of the `co_await` expression.
+</QA>
+<QA q="What is symmetric transfer and why is it needed?" level="hard">
+Returning a coroutine handle from `await_suspend` so the compiler tail-calls into it. Without it, resuming the next coroutine from inside `await_suspend` nests stack frames, and long chains of synchronously completing coroutines overflow the stack.
+</QA>
+<QA q="Why is taking a const reference parameter dangerous in a coroutine?" level="medium">
+The frame stores the reference, not the object. If the caller passed a temporary or the referent dies while the coroutine is suspended, resuming reads a dangling reference.
+</QA>
+<QA q="What is the difference between stackless and stackful coroutines?" level="hard">
+Stackless coroutines save only their own frame and can suspend only in their own body, which needs compiler support but costs little memory. Stackful coroutines (fibers) have their own stack and can suspend from any nested call, but each needs a stack allocation and context-switch code.
+</QA>
+<QA q="When does a coroutine frame not need a heap allocation?" level="hard">
+When the compiler can prove the coroutine's lifetime is strictly nested within the caller's and knows the frame size (typically when it can inline the coroutine), it can place the frame in the caller's frame (HALO). Otherwise a custom `operator new` on the promise can redirect allocation to a pool.
+</QA>
+</Interview>

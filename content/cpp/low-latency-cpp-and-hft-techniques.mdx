@@ -1,0 +1,221 @@
+---
+title: "Low-Latency C++: Techniques from High-Frequency Trading"
+description: "How latency-critical C++ systems are built: measuring tail latency, avoiding allocation, exceptions and syscalls on the hot path, cache-friendly data structures, lock-free SPSC queues, busy polling and core pinning with isolcpus, kernel bypass networking, branch and template tricks, warming caches, and the system tuning that matters."
+difficulty: advanced
+tags: [cpp, low latency, hft, performance, lock-free, kernel bypass, cache, trading systems]
+---
+
+In a trading system, the time from a market data packet arriving to an order leaving the machine ("tick-to-trade") is measured in single-digit microseconds or less. Similar constraints apply to ad bidding, game servers, telecom and robotics. Low-latency C++ is less about clever algorithms than about **removing every source of unpredictability** from the hot path: allocations, locks, syscalls, cache misses, page faults, context switches and branch mispredictions.
+
+## Latency, not throughput
+
+Throughput-optimized code batches work and accepts occasional stalls. Latency-optimized code cares about the **tail**: the 99th, 99.9th percentile and the maximum. A system with a 2 µs median and a 500 µs p99.9 loses money on exactly the busy moments that matter most.
+
+Measure with a histogram, not an average:
+
+```cpp
+#include <x86intrin.h>
+inline uint64_t rdtsc() {
+    unsigned aux;
+    return __rdtscp(&aux);   // serializing-ish read of the time-stamp counter
+}
+// record (end - start) cycles into an HdrHistogram; report p50/p99/p99.9/max
+```
+
+On modern x86 the TSC is invariant (constant rate) so cycles convert to nanoseconds with a calibrated factor. In production, timestamps from NIC hardware (PTP-synchronized) measure true wire-to-wire latency.
+
+## Rule 1: no allocation on the hot path
+
+`new`/`malloc` can take a lock, touch cold memory, or call `mmap`/`brk` and page-fault. Instead:
+
+- Preallocate everything at startup: object pools, ring buffers, fixed-capacity containers.
+- Use arenas or `std::pmr::monotonic_buffer_resource` reset per event.
+- Avoid `std::string`, `std::function` (may allocate), `std::map` node allocation and growth of `std::vector` in the loop.
+- Reserve capacity; use `std::array`, `boost::static_vector`, or `std::inplace_vector` (C++26).
+
+```cpp
+template <class T, size_t N>
+class Pool {
+    alignas(T) std::byte storage_[N][sizeof(T)];
+    T* free_[N];
+    size_t top_ = N;
+public:
+    Pool() { for (size_t i = 0; i < N; ++i) free_[i] = reinterpret_cast<T*>(storage_[i]); }
+    template <class... A> T* make(A&&... a) {
+        if (top_ == 0) [[unlikely]] return nullptr;
+        return std::construct_at(free_[--top_], std::forward<A>(a)...);
+    }
+    void destroy(T* p) { std::destroy_at(p); free_[top_++] = p; }
+};
+```
+
+Verify with a custom global `operator new` that counts or aborts when called after startup.
+
+## Rule 2: no syscalls, no blocking
+
+Any syscall can cost microseconds and invite a context switch. On the hot path:
+
+- No logging to files directly: write binary log records into a lock-free queue drained by another thread (as in NanoLog or Quill-style loggers).
+- No `std::mutex`: contention means a futex syscall and a sleeping thread.
+- Use `clock_gettime(CLOCK_MONOTONIC)` (vDSO, no syscall) or `rdtsc`, not anything that traps.
+- Networking via kernel bypass (below), not `recv`.
+
+## Rule 3: own a core and never sleep
+
+```bash
+# kernel command line: isolate CPUs 2-7 from the scheduler and timer ticks
+isolcpus=2-7 nohz_full=2-7 rcu_nocbs=2-7 irqaffinity=0-1
+```
+
+```cpp
+cpu_set_t set; CPU_ZERO(&set); CPU_SET(3, &set);
+pthread_setaffinity_np(pthread_self(), sizeof set, &set);
+for (;;) {                       // busy-poll: never yield, never block
+    if (auto* msg = rx.poll()) handle(*msg);
+    else _mm_pause();            // be polite to the sibling hyperthread
+}
+```
+
+Busy polling burns a core at 100% but avoids wake-up latency (often 5-50 µs for a futex wake plus scheduling). Disable hyperthreading on latency cores or ensure siblings are idle, set the CPU governor to `performance`, disable deep C-states, and keep the core's interrupts elsewhere.
+
+## Rule 4: everything in cache
+
+A DRAM miss is ~80-100 ns, an eternity at this scale.
+
+- **Compact data**: an order book level as a few contiguous arrays (prices, quantities) rather than a `std::map<Price, Level>` of heap nodes.
+- **Struct of arrays** for scanned fields; pack hot fields together, move cold ones out.
+- **Avoid pointer chasing**: indices into arrays, open-addressing hash maps (`absl::flat_hash_map`, `boost::unordered_flat_map`) instead of `std::unordered_map`.
+- **Align to cache lines** and separate data written by different threads to avoid false sharing:
+
+```cpp
+struct alignas(std::hardware_destructive_interference_size) Counter { std::atomic<uint64_t> v; };
+```
+
+- **Huge pages** for large tables reduce TLB misses; lock memory with `mlockall(MCL_CURRENT | MCL_FUTURE)` and pre-touch pages so no page faults occur later.
+
+### Keep caches warm
+
+When markets are quiet, the hot path does not run, and its code and data are evicted. When a burst arrives, the first events pay for cold caches and branch predictors. Teams send dummy "warm-up" events through the full decision path continuously, stopping just short of sending an order.
+
+## Rule 5: lock-free communication
+
+Threads hand work over through **single-producer single-consumer ring buffers**:
+
+```cpp
+template <class T, size_t N>   // N power of two
+class SpscQueue {
+    static_assert((N & (N - 1)) == 0);
+    alignas(64) std::atomic<size_t> head_{0};   // written by consumer
+    alignas(64) size_t cached_tail_ = 0;
+    alignas(64) std::atomic<size_t> tail_{0};   // written by producer
+    alignas(64) size_t cached_head_ = 0;
+    T buf_[N];
+public:
+    bool push(const T& v) {
+        size_t t = tail_.load(std::memory_order_relaxed);
+        if (t - cached_head_ == N) {
+            cached_head_ = head_.load(std::memory_order_acquire);
+            if (t - cached_head_ == N) return false;   // full
+        }
+        buf_[t & (N - 1)] = v;
+        tail_.store(t + 1, std::memory_order_release);
+        return true;
+    }
+    bool pop(T& out) {
+        size_t h = head_.load(std::memory_order_relaxed);
+        if (h == cached_tail_) {
+            cached_tail_ = tail_.load(std::memory_order_acquire);
+            if (h == cached_tail_) return false;       // empty
+        }
+        out = buf_[h & (N - 1)];
+        head_.store(h + 1, std::memory_order_release);
+        return true;
+    }
+};
+```
+
+Each index lives on its own cache line; each side caches the other's index to avoid touching the shared line on every operation. The release/acquire pair guarantees the consumer sees the element written before the tail moved. See [lock-free programming](/cpp/lock-free-programming-and-atomics) and the LMAX Disruptor for the broader pattern.
+
+## Rule 6: kernel bypass networking
+
+The Linux network stack costs several microseconds per packet: interrupts, softirqs, socket buffers, copies, syscalls. Options:
+
+| Technology | How |
+|---|---|
+| Solarflare/AMD **OpenOnload**, **ef_vi** | User-space TCP/UDP stack or raw NIC access; `LD_PRELOAD` socket acceleration |
+| **DPDK** | Poll-mode drivers own the NIC from user space |
+| **Exablaze/Cisco** and other low-latency NICs | Vendor APIs, hardware timestamps |
+| **AF_XDP** | Kernel-supported fast path into user space rings |
+| **FPGAs** | Parse market data and send orders in hardware (sub-microsecond) |
+
+Market data usually arrives as UDP multicast; feed handlers parse exchange binary protocols (ITCH, SBE) with zero-copy views over the packet buffer.
+
+## Rule 7: make the compiler's job easy
+
+- **No exceptions on the hot path**: the happy path is zero-cost, but throwing costs microseconds. Use error codes or `std::expected` there.
+- **No virtual dispatch** in tight loops: use templates, CRTP or `std::variant` with known types so calls inline.
+- **Compile-time configuration**: strategies selected via template parameters rather than runtime flags; `if constexpr` removes dead branches entirely.
+- **Branch layout**: `[[likely]]`/`[[unlikely]]`, and PGO with representative traffic.
+- **Precompute**: lookup tables, prices as fixed-point integers (`int64_t` ticks) instead of `double`.
+- **Avoid `std::shared_ptr`** in hot code: atomic refcounts cause cache-line contention.
+- Build with `-O3 -march=native` (if you control the hardware), LTO and PGO; check the assembly.
+
+```cpp
+template <class Strategy, class Gateway>
+class Engine {
+    Strategy s_; Gateway g_;
+public:
+    void on_tick(const Tick& t) {
+        if (auto o = s_.decide(t)) [[unlikely]] g_.send(*o);   // fully inlined
+    }
+};
+```
+
+## Rule 8: control the system
+
+- Disable transparent huge page compaction and NUMA balancing if they cause stalls; allocate memory on the NIC's NUMA node.
+- Turn off swap; pin IRQs; disable irqbalance on isolated cores.
+- Avoid `fork`, page faults, and large `munmap` (TLB shootdowns hit every core running the process).
+- Monitor with tools like `perf`, `hwlat` detector (SMIs and firmware stalls), and latency histograms per stage.
+
+<Callout type="info" title="The real art is measurement">
+Every rule here has exceptions. Teams keep a replay harness that feeds recorded market data through the system and reports latency histograms per commit, so a regression of a few hundred nanoseconds is caught before deployment.
+</Callout>
+
+## Interview focus
+
+HFT interviews probe: the memory model and atomics, cache behaviour and false sharing, how `std::vector`, `std::unordered_map` and `std::shared_ptr` work internally, virtual dispatch cost, move semantics, templates, and designing an order book or a lock-free queue. Be able to estimate costs in nanoseconds.
+
+<KeyPoints>
+- Low-latency systems optimize tail latency, measured with histograms of TSC or hardware timestamps.
+- Preallocate: no heap allocation, locks, syscalls or exceptions on the hot path.
+- Pin threads to isolated cores and busy-poll instead of sleeping.
+- Keep hot data compact, contiguous and cache-aligned; prevent false sharing; pre-fault and lock memory.
+- Use SPSC ring buffers with acquire/release ordering for thread handoff.
+- Kernel bypass (Onload, DPDK, AF_XDP) or FPGAs remove the network stack from the path.
+- Prefer static polymorphism, compile-time configuration, fixed-point prices and PGO.
+</KeyPoints>
+
+<Interview>
+<QA q="Why avoid malloc on the hot path?" level="easy">
+It may lock, walk free lists in cold memory, or call into the kernel and page-fault, all of which add unpredictable microseconds. Preallocated pools give constant, cache-friendly allocation.
+</QA>
+<QA q="Why busy-poll instead of blocking on a condition variable?" level="medium">
+Blocking requires a futex syscall to sleep and another to wake, plus scheduler latency, typically tens of microseconds. Busy polling on a dedicated isolated core responds within nanoseconds at the cost of a fully used core.
+</QA>
+<QA q="How does an SPSC queue avoid locks?" level="medium">
+Only the producer writes the tail and only the consumer writes the head. The producer writes the element then publishes the tail with release ordering; the consumer reads the tail with acquire ordering before reading the element, so no mutual exclusion is needed.
+</QA>
+<QA q="What is false sharing and how do you avoid it in a ring buffer?" level="medium">
+Different cores writing different variables on the same cache line force the line to bounce between them. Place head and tail (and cached copies) on separate cache lines with `alignas(64)` or `hardware_destructive_interference_size`.
+</QA>
+<QA q="Why represent prices as integers?" level="easy">
+Fixed-point integers (ticks) are exact, compare and hash cheaply, avoid floating-point rounding surprises and are faster for the arithmetic involved.
+</QA>
+<QA q="What is kernel bypass and why use it?" level="hard">
+User-space code accesses NIC queues directly (DPDK, ef_vi, AF_XDP) instead of going through interrupts, the kernel network stack and syscalls, cutting per-packet latency from several microseconds to around a microsecond or less and eliminating jitter from the kernel.
+</QA>
+<QA q="How would you design an order book for low latency?" level="hard">
+Use price-indexed arrays (prices as ticks relative to a reference) or a small sorted array for top levels, with intrusive FIFO lists of orders per level from preallocated pools, an open-addressing map from order ID to order, and no allocation or pointer-heavy trees on updates.
+</QA>
+</Interview>

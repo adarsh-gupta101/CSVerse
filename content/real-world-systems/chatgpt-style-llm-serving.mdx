@@ -1,0 +1,140 @@
+---
+title: "How ChatGPT-Style LLM Serving Works"
+description: "What happens when a chat request hits a large language model service: tokenization, the prefill and decode phases, the KV cache and why memory bandwidth dominates, continuous batching, PagedAttention in vLLM, prefix caching, speculative decoding, tensor and pipeline parallelism, quantization, disaggregated prefill and decode, streaming over SSE, routing and rate limits, and what OpenAI, Anthropic and others have published."
+difficulty: advanced
+tags: [llm, inference, gpu, vllm, kv cache, ai infrastructure]
+---
+
+A chat request to ChatGPT, Claude or Gemini looks like a simple HTTP call that streams text back. Underneath, it is one of the most expensive and carefully optimized serving problems in computing: each response needs billions of floating-point operations per token on accelerators that cost tens of thousands of dollars each. Providers do not publish full architectures, but the core techniques are public through papers (vLLM/PagedAttention, Orca, FlashAttention, speculative decoding, DistServe, Splitwise), open-source engines (vLLM, SGLang, TensorRT-LLM, TGI), and provider docs on prompt caching and rate limits. This lesson assembles that public picture. For the product-level design, see [design LLM chat application](/system-design/design-llm-chat-application).
+
+## The request path
+
+```
+Client ─HTTPS─► API gateway (auth, rate limits, usage metering)
+                   │
+              Router / scheduler (pick model replica, prefer one with cached prefix)
+                   │
+              Inference server (vLLM / SGLang / TensorRT-LLM / in-house)
+                   ├─ tokenizer
+                   ├─ prefill on GPU(s)
+                   └─ decode loop, token by token ──► stream SSE back
+                   │
+              Safety classifiers, logging, billing
+```
+
+Responses stream as **Server-Sent Events** so the user sees tokens as they are produced:
+
+```bash
+curl https://api.anthropic.com/v1/messages \
+  -H "x-api-key: $ANTHROPIC_API_KEY" -H "anthropic-version: 2023-06-01" \
+  -H "content-type: application/json" \
+  -d '{"model":"claude-sonnet-5-5","max_tokens":256,"stream":true,
+       "messages":[{"role":"user","content":"Explain KV caching"}]}'
+# event: content_block_delta
+# data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"KV"}}
+```
+
+## Tokens, prefill and decode
+
+Text is split into **tokens** (subword units, roughly three-quarters of an English word on average) by a BPE-style tokenizer. Generation has two phases with very different hardware behavior:
+
+| Phase | What happens | Bottleneck | Metric |
+|---|---|---|---|
+| **Prefill** | All prompt tokens processed in parallel through every layer | Compute (matrix-matrix multiplies) | Time to first token (TTFT) |
+| **Decode** | One new token per step, each step reads all weights | Memory bandwidth (matrix-vector) | Time per output token (TPOT), tokens/sec |
+
+During decode, generating each token for a single sequence means streaming every model weight from GPU HBM through the compute units. A 70B-parameter model in 16-bit weights is about 140 GB; at roughly 3 to 5 TB/s HBM bandwidth per modern GPU, a single sequence is bandwidth-bound to a modest token rate per GPU group. The fix is **batching**: one weight read serves many sequences.
+
+## The KV cache
+
+Attention for a new token needs the keys and values of all previous tokens. Recomputing them each step would be quadratic, so they are cached in GPU memory: the **KV cache**.
+
+Size per token ≈ `2 (K and V) × layers × kv_heads × head_dim × bytes`. For a Llama-3-70B-like model (80 layers, 8 KV heads with grouped-query attention, head dim 128, fp16): `2 × 80 × 8 × 128 × 2 ≈ 320 KB per token`. A 32k-token context is about 10 GB for one sequence. KV cache memory, not compute, usually limits how many requests a GPU serves at once.
+
+Techniques to shrink it: **grouped-query and multi-query attention** (fewer KV heads), **multi-head latent attention** (DeepSeek-V2/V3, compresses KV into a latent), KV quantization to 8-bit, sliding-window attention.
+
+## Continuous batching
+
+Static batching waits until every sequence in a batch finishes, wasting GPUs on short answers. **Continuous (iteration-level) batching**, introduced by Orca (OSDI 2022), schedules at each decode step: finished sequences leave, new ones join immediately. All major engines do this; it typically multiplies throughput substantially over static batching.
+
+## PagedAttention (vLLM)
+
+The vLLM paper (SOSP 2023, "Efficient Memory Management for Large Language Model Serving with PagedAttention") observed that allocating a contiguous max-length KV buffer per request wasted most KV memory to fragmentation and over-reservation. PagedAttention borrows OS virtual memory:
+
+- KV cache is split into fixed **blocks** (e.g., 16 tokens).
+- Each sequence has a **block table** mapping logical blocks to physical blocks anywhere in GPU memory.
+- Blocks are allocated on demand and can be **shared** copy-on-write between sequences (parallel sampling, beam search, common prefixes).
+
+The paper reported 2 to 4x throughput improvement over prior systems at the same latency.
+
+```bash
+pip install vllm
+vllm serve meta-llama/Llama-3.1-8B-Instruct --max-model-len 16384 \
+  --enable-prefix-caching --gpu-memory-utilization 0.90
+curl localhost:8000/v1/chat/completions -H 'content-type: application/json' \
+  -d '{"model":"meta-llama/Llama-3.1-8B-Instruct","messages":[{"role":"user","content":"hi"}]}'
+```
+
+## Prefix caching
+
+Many requests share long prefixes: the same system prompt, the same document, earlier turns of a conversation. Keeping their KV blocks around (hashed by content) lets a new request skip prefill for the shared part. SGLang's **RadixAttention** keeps a radix tree of cached prefixes. Providers expose this commercially: Anthropic's prompt caching (explicit `cache_control` breakpoints, discounted cached reads), OpenAI's automatic prompt caching, Gemini context caching. Check current pricing and minimum lengths in each provider's docs. Routers try to send a conversation back to the replica holding its prefix (cache-aware or "sticky" routing).
+
+## Speculative decoding
+
+Decode is bandwidth-bound, so the GPU has spare compute. **Speculative decoding** (Leviathan et al. 2023; Chen et al. 2023) lets a small, fast **draft** model propose several tokens; the large model verifies them in one parallel pass, accepting the longest correct prefix. The output distribution is provably unchanged. Variants: Medusa (extra decoding heads), EAGLE (feature-level drafting), n-gram/prompt lookup (copy from context). Speedups of 2 to 3x are commonly reported on suitable workloads.
+
+## Parallelism across GPUs
+
+Frontier models do not fit on one GPU.
+
+| Strategy | Splits | Cost |
+|---|---|---|
+| Tensor parallelism | Each layer's matrices across GPUs | All-reduce every layer; needs NVLink-class interconnect within a node |
+| Pipeline parallelism | Layers across GPUs/nodes | Pipeline bubbles; good across nodes |
+| Expert parallelism | Mixture-of-Experts experts across GPUs | All-to-all token routing |
+| Data parallelism | Whole replicas | Just more replicas |
+
+Mixture-of-Experts models (Mixtral, DeepSeek-V3, and reportedly many frontier models) activate only a few experts per token, cutting compute per token while total parameters stay huge; serving them relies heavily on expert parallelism.
+
+## Quantization
+
+Weights in 8-bit (FP8, INT8) or 4-bit (AWQ, GPTQ, FP4 on newer hardware) halve or quarter memory and bandwidth per token, raising throughput, with small accuracy loss when done carefully. FP8 inference is standard on H100-class and newer hardware.
+
+## Disaggregated prefill and decode
+
+Prefill (compute heavy, bursty) and decode (bandwidth heavy, steady) interfere when co-located: a big prefill stalls everyone's decode, causing latency spikes. DistServe (OSDI 2024), Splitwise and Mooncake (Moonshot AI's Kimi serving, 2024) run them on **separate GPU pools** and transfer KV cache between them over fast networks. Chunked prefill (splitting long prompts into pieces interleaved with decode steps) is the simpler co-located alternative used in vLLM and others.
+
+## Kernels: FlashAttention
+
+FlashAttention (Dao et al., 2022; v2 2023; v3 2024 for Hopper) computes attention in tiles inside on-chip SRAM without materializing the full attention matrix in HBM, making attention IO-aware and much faster for long contexts. Decode-specific kernels (FlashDecoding, FlashInfer) parallelize across the sequence length.
+
+## The platform around the model
+
+- **Rate limits** in requests and tokens per minute per organization and tier, enforced at the gateway; 429 with retry headers.
+- **Priority and batch tiers**: batch APIs (OpenAI Batch, Anthropic Message Batches) run within 24 hours at a discount, letting providers fill idle capacity.
+- **Capacity**: Microsoft has publicly described the Azure supercomputers OpenAI uses; Anthropic has publicly announced compute partnerships with AWS (Trainium, Project Rainier) and Google (TPUs). Traffic is spread across regions and accelerator types.
+- **Safety**: input and output classifiers run alongside generation.
+- **Observability**: TTFT, TPOT, queue time, KV cache utilization, tokens/sec per GPU, and goodput (requests meeting SLO).
+
+<Callout type="tip" title="Back-of-envelope">
+Cost per token is roughly GPU-hour price divided by tokens per GPU-hour. Everything in this lesson (batching, paging, caching, speculation, quantization) exists to raise tokens per GPU-hour without breaking latency SLOs.
+</Callout>
+
+<KeyPoints>
+- Prefill is compute-bound and sets time to first token; decode is memory-bandwidth-bound and sets tokens per second.
+- The KV cache stores past keys and values and is usually the limit on concurrent requests.
+- Continuous batching admits and retires sequences every step, greatly raising throughput.
+- PagedAttention manages KV memory in blocks with page tables, eliminating fragmentation and enabling sharing.
+- Prefix caching reuses KV for shared prompts; providers sell it as prompt caching.
+- Speculative decoding uses spare compute to verify several draft tokens per large-model pass without changing outputs.
+- Large models use tensor, pipeline and expert parallelism, quantization, and sometimes separate prefill and decode pools.
+</KeyPoints>
+
+<Interview>
+<QA q="Why is LLM decoding memory-bandwidth-bound?" level="medium">Each decode step generates one token per sequence and must read every weight from HBM, doing little arithmetic per byte loaded. Batching many sequences amortizes the weight reads, raising arithmetic intensity.</QA>
+<QA q="What is the KV cache and how large is it?" level="medium">Cached attention keys and values for all previous tokens, avoiding recomputation. Size per token is 2 × layers × KV heads × head dimension × bytes per value, often hundreds of KB per token for large models, gigabytes per long sequence.</QA>
+<QA q="What problem does PagedAttention solve?" level="medium">Contiguous per-request KV allocation wastes memory through over-reservation and fragmentation. Paging KV into fixed-size blocks mapped by a block table allocates on demand and allows sharing, fitting more concurrent sequences.</QA>
+<QA q="How does speculative decoding keep outputs identical to the large model?" level="hard">The large model scores all draft tokens in one pass and accepts each with a probability based on the ratio of target and draft probabilities, resampling from an adjusted distribution on rejection, which provably preserves the target distribution.</QA>
+<QA q="Why might you separate prefill and decode onto different GPUs?" level="hard">They have different bottlenecks and interfere: long prefills stall decodes, hurting per-token latency. Separate pools can be sized and tuned independently, with KV cache transferred between them over fast interconnects.</QA>
+<QA q="How would you reduce cost for an app sending the same long system prompt each time?" level="easy">Use prompt or prefix caching so the shared prefix's KV is reused, cutting prefill compute, latency and (with provider caching) price on cached input tokens.</QA>
+</Interview>

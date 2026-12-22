@@ -1,0 +1,187 @@
+---
+title: "Stripe Payments and Idempotency"
+description: "How Stripe's public API and engineering blog describe safe payments: the PaymentIntent state machine, idempotency keys and how the server stores and replays results, retries with exponential backoff, webhooks with signatures and at-least-once delivery, API versioning by date, double-entry ledgers for money movement, and how to build an idempotent payment backend yourself."
+difficulty: intermediate
+tags: [stripe, payments, idempotency, api design, webhooks, fintech]
+---
+
+Stripe's API is a reference design for anyone building systems where retrying a request could cost someone real money. Much of what follows comes directly from Stripe's public documentation and engineering blog posts ("Designing robust and predictable APIs with idempotency", "Implementing Stripe-like idempotency keys in Postgres" by Brandur Leach, posts on API versioning and their ledger). Stripe's internals beyond what they have published are not described here. For card network mechanics, see [how card payments work](/real-world-systems/how-card-payments-work).
+
+## The problem: networks fail mid-request
+
+A client sends "charge $50". Then the connection drops. Did the charge happen? Three possibilities:
+
+1. Request never reached the server.
+2. Server processed it, response was lost.
+3. Server crashed mid-processing.
+
+The client cannot tell which. Retrying blindly may charge twice; not retrying may lose a sale. The fix is to make the operation **idempotent**: performing it twice has the same effect as once.
+
+## Idempotency keys
+
+Stripe lets clients send a header on any POST:
+
+```bash
+curl https://api.stripe.com/v1/payment_intents \
+  -u sk_test_xxx: \
+  -H "Idempotency-Key: 8e03978e-40d5-43e8-bc93-6894a57f9324" \
+  -d amount=5000 -d currency=usd -d "payment_method_types[]=card"
+```
+
+Documented behavior:
+
+- The server saves the status code and body of the first request with that key (success or failure, once processing started).
+- Subsequent requests with the same key return the **same saved result**, including errors like a 402 decline.
+- If parameters differ from the original for the same key, Stripe returns an error.
+- Keys expire after a period (documented as at least 24 hours) and can then be reused.
+- If a request with the key is still in flight, a concurrent retry gets a conflict error rather than double execution.
+
+Client libraries generate keys automatically for retries. The client must generate the key **before** the first attempt and reuse it across retries.
+
+```python
+import stripe, uuid
+stripe.api_key = "sk_test_..."
+stripe.max_network_retries = 3      # library retries with the same key
+
+key = str(uuid.uuid4())             # persist with your order before calling
+intent = stripe.PaymentIntent.create(
+    amount=5000, currency="usd",
+    automatic_payment_methods={"enabled": True},
+    idempotency_key=key,
+)
+```
+
+## Building idempotency keys yourself
+
+Brandur's public post shows a Postgres design built around **atomic phases** and **recovery points**:
+
+```sql
+CREATE TABLE idempotency_keys (
+  id              BIGSERIAL PRIMARY KEY,
+  user_id         BIGINT NOT NULL,
+  idempotency_key TEXT   NOT NULL,
+  created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+  locked_at       TIMESTAMPTZ,
+  request_params  JSONB  NOT NULL,
+  response_code   INT,
+  response_body   JSONB,
+  recovery_point  TEXT   NOT NULL DEFAULT 'started',
+  UNIQUE (user_id, idempotency_key)
+);
+```
+
+The handler:
+
+<Steps>
+
+### Insert or load the key
+
+`INSERT ... ON CONFLICT DO NOTHING`, then `SELECT ... FOR UPDATE`. If params differ, reject. If it has a response, return it. If `locked_at` is recent, return 409 (another attempt is running).
+
+### Run each local phase in a transaction
+
+E.g. phase 1: create the `rides` and `audit` rows and set `recovery_point = 'ride_created'` in the same transaction.
+
+### Call the external service
+
+Call the payment processor, passing a derived idempotency key so the foreign call is also idempotent. Foreign calls cannot be in your DB transaction, which is why recovery points exist.
+
+### Record the result
+
+In a final transaction, store response and set `recovery_point = 'finished'`.
+
+### Resume on retry
+
+A retry with the same key jumps to the saved recovery point and continues. A background "completer" finishes abandoned keys.
+
+</Steps>
+
+The general rule: **every side effect is either inside a database transaction with the state change, or itself idempotent with a deterministic key.**
+
+## Retries done right
+
+Stripe's guidance and client libraries:
+
+- Retry on network errors, 409 conflicts on idempotency locks, and 5xx; do not retry 4xx validation errors.
+- Use **exponential backoff with jitter** so thousands of clients do not retry in lockstep.
+- Stripe returns a `Stripe-Should-Retry` header to tell clients explicitly.
+
+```python
+import random, time
+def backoff(attempt, base=0.5, cap=8.0):
+    return random.uniform(0, min(cap, base * 2 ** attempt))   # full jitter
+```
+
+## PaymentIntents: payments as a state machine
+
+Older Stripe "Charges" assumed a single synchronous call. Card payments now often need asynchronous steps (3-D Secure challenges, bank redirects, delayed methods). Stripe's PaymentIntent models this as an explicit state machine:
+
+```
+requires_payment_method → requires_confirmation → requires_action (3DS)
+        → processing → succeeded
+                     ↘ requires_payment_method (failed, retry with new card)
+requires_capture (auth only, capture later)        canceled
+```
+
+Each transition is driven by an API call or an asynchronous event. The client polls or listens for webhooks; the server is the source of truth. This is a good pattern for any long-running business process.
+
+## Webhooks: at-least-once, signed, unordered
+
+Stripe sends events (`payment_intent.succeeded`, `charge.refunded`, `invoice.paid`) to your endpoint. Documented properties:
+
+- **At-least-once delivery** with retries over up to three days on failure. Duplicates can happen, so dedupe by event `id`.
+- **No ordering guarantee**. Do not assume `created` arrives before `updated`; refetch the object if you need current state.
+- **Signed** with HMAC-SHA256 in the `Stripe-Signature` header including a timestamp to prevent replay.
+
+```python
+from flask import request
+import stripe
+@app.post("/webhook")
+def webhook():
+    event = stripe.Webhook.construct_event(
+        request.data, request.headers["Stripe-Signature"], ENDPOINT_SECRET)
+    if seen_event(event["id"]):          # idempotent consumer
+        return "", 200
+    if event["type"] == "payment_intent.succeeded":
+        fulfill_order(event["data"]["object"]["metadata"]["order_id"])
+    mark_seen(event["id"])
+    return "", 200
+```
+
+Return 2xx quickly and do heavy work asynchronously.
+
+## API versioning by date
+
+Stripe pins each account to an API version like `2024-06-20`. Requests can override with a `Stripe-Version` header. Their blog post "APIs as infrastructure: future-proofing Stripe with versioning" describes how: the core code works with the latest version, and a chain of **version change modules** transforms responses backward step by step to the version a client expects. Old integrations keep working for years without the core code carrying branching logic everywhere.
+
+## The ledger
+
+Stripe has written about its internal ledger system that records money movements as immutable double-entry records and is used to detect discrepancies between what should have happened and what external banks report. The principle is general: money is never stored as a mutable balance alone; balances are derived from append-only entries that must sum to zero. See [how banks and ledgers work](/real-world-systems/how-banks-and-ledgers-work).
+
+## Rate limiting
+
+Stripe described using four kinds of limiters (request rate, concurrent requests, fleet-usage load shedding, and worker utilization load shedding) in a public post. That is covered in [rate limiting at Stripe](/real-world-systems/rate-limiting-at-stripe).
+
+<Callout type="tip" title="Interview pattern">
+For any "design a payment system" question: idempotency key on every mutating request, a state machine per payment, an outbox or recovery point for external calls, at-least-once webhooks with idempotent consumers, a double-entry ledger, and daily reconciliation against processor reports. That is basically Stripe's public playbook.
+</Callout>
+
+<KeyPoints>
+- Network failures make it impossible to know if a request was applied; idempotency keys make retries safe.
+- Stripe stores the first result per key and replays it, rejecting mismatched parameters and concurrent duplicates.
+- Build your own with a unique key table, atomic phases, recovery points and idempotent foreign calls.
+- Retry with exponential backoff and jitter, only on retryable errors.
+- PaymentIntents model payments as an explicit state machine to handle 3DS and async methods.
+- Webhooks are at-least-once, unordered and signed; consumers must dedupe and verify.
+- Date-based API versions plus backward transformation modules keep old integrations working.
+- Money is tracked in immutable double-entry ledgers and reconciled against external records.
+</KeyPoints>
+
+<Interview>
+<QA q="What does an idempotency key guarantee?" level="easy">That repeating the same request with the same key produces the same result and side effects as performing it once; the server stores and replays the original response.</QA>
+<QA q="Who should generate the idempotency key, client or server?" level="easy">The client, before the first attempt, so that it can reuse the same key on every retry. Ideally it is persisted with the client's own record (e.g. the order).</QA>
+<QA q="Why can't you put a call to an external payment processor inside your database transaction?" level="medium">The external call cannot be rolled back with your transaction, and holding a DB transaction open during a slow network call hurts concurrency. Instead you split work into atomic local phases, record recovery points, and make the external call idempotent with its own key.</QA>
+<QA q="Your webhook handler fulfilled an order twice. Why, and how do you fix it?" level="medium">Webhooks are at-least-once and may be retried or duplicated. Record processed event IDs (or make fulfillment idempotent on order ID with a unique constraint) and skip duplicates.</QA>
+<QA q="What happens if two retries with the same key arrive concurrently?" level="hard">The server must lock the key row; the second request sees it in progress and gets a 409 conflict to retry later, rather than running the operation twice.</QA>
+<QA q="How does date-based API versioning let Stripe evolve without breaking clients?" level="hard">Each account is pinned to a version. Core code produces the newest representation; a chain of small transformation modules rewrites responses (and requests) backward to the client's pinned version, isolating compatibility logic from business logic.</QA>
+</Interview>

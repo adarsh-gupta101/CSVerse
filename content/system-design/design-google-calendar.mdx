@@ -1,0 +1,217 @@
+---
+title: "Case Study: Calendar and Scheduling (Google Calendar)"
+description: "Design a calendar service end to end: requirements and estimates, the event data model, recurring events with RRULE and exceptions, time zones and DST, free/busy queries and finding meeting slots, invitations and RSVPs fan-out, conflict detection for rooms, reminders at scale with a delayed job system, sync protocols (CalDAV, sync tokens), sharing permissions and trade-offs."
+difficulty: intermediate
+tags: [system design interview, calendar, scheduling, recurring events, time zones, reminders, case study]
+---
+
+A calendar looks like CRUD on events. The interesting parts are **recurring events** (one row that means thousands of occurrences), **time zones**, **free/busy search across many people**, **invitation fan-out**, and **reminders that must fire on time** for hundreds of millions of users.
+
+## 1. Requirements
+
+**Functional**
+
+- Create, edit, delete events with title, time, location, attendees, description.
+- Recurring events ("every weekday at 9:30", "last Friday of each month") with exceptions ("skip this one", "move this one").
+- Invite attendees; they RSVP; organizer sees responses.
+- View day/week/month for one or several calendars.
+- Free/busy lookup and "find a time" for a group; book meeting rooms without double booking.
+- Reminders (push, email) N minutes before.
+- Sync across web, mobile and third-party clients.
+
+**Non-functional**
+
+- Read-heavy: views far outnumber writes.
+- Low latency for week views (&lt; 200 ms).
+- Reminders fire within seconds of their time.
+- Strong consistency for room booking; eventual consistency acceptable for attendee views.
+- Correct across time zones and daylight-saving changes.
+
+## 2. Estimates
+
+500M users, ~5 event writes/user/week → ~4K writes/s average. Views: 500M × 10/day ≈ 60K reads/s, peaking at several hundred thousand around 9 a.m. in each region. Average 3 attendees per event; recurring series expand to many instances but are stored once. Event rows ~1–2 KB; a few hundred events per user per year → hundreds of TB over years, partitionable by calendar.
+
+## 3. API
+
+```http
+POST   /v1/calendars/{calId}/events
+GET    /v1/calendars/{calId}/events?timeMin=...&timeMax=...&singleEvents=true
+PATCH  /v1/calendars/{calId}/events/{eventId}            # whole series
+PATCH  /v1/calendars/{calId}/events/{eventId}_20270115T093000Z   # one instance
+POST   /v1/freeBusy   { timeMin, timeMax, items: [calIds] }
+POST   /v1/events/{eventId}/rsvp { response: accepted|declined|tentative }
+GET    /v1/calendars/{calId}/events?syncToken=...          # incremental sync
+```
+
+## 4. Data model
+
+```sql
+CREATE TABLE events (
+  event_id       uuid PRIMARY KEY,
+  calendar_id    uuid NOT NULL,           -- organizer's calendar
+  title          text,
+  start_utc      timestamptz,             -- first occurrence
+  end_utc        timestamptz,
+  start_tz       text,                    -- IANA zone, e.g. 'America/New_York'
+  all_day        boolean,
+  rrule          text,                    -- 'FREQ=WEEKLY;BYDAY=MO,WE;UNTIL=20271231T000000Z'
+  recur_until    timestamptz,             -- precomputed end (or 'infinity')
+  version        bigint,
+  updated_at     timestamptz
+);
+
+CREATE TABLE event_exceptions (            -- per-instance overrides
+  event_id       uuid,
+  original_start timestamptz,              -- which occurrence
+  cancelled      boolean,
+  new_start_utc  timestamptz, new_end_utc timestamptz, title text,
+  PRIMARY KEY (event_id, original_start)
+);
+
+CREATE TABLE attendees (
+  event_id uuid, calendar_id uuid, rsvp text,
+  PRIMARY KEY (event_id, calendar_id)
+);
+
+CREATE TABLE calendar_events (             -- index: which events appear on a calendar
+  calendar_id uuid, event_id uuid, start_utc timestamptz, recur_until timestamptz,
+  PRIMARY KEY (calendar_id, event_id)
+);
+```
+
+Partition by `calendar_id`. The `calendar_events` table puts an event on every attendee's calendar without copying the event body (fan-out on write of a small pointer).
+
+## 5. Recurring events
+
+Store the **rule**, not the instances. RFC 5545 (iCalendar) RRULE describes frequency, interval, BYDAY, BYMONTHDAY, COUNT and UNTIL. To render a week:
+
+1. Query events on the calendar whose `start_utc < timeMax` and `recur_until > timeMin`.
+2. Expand each RRULE within the window (libraries: `rrule` in Python, `ical4j` in Java, `rrule.js`).
+3. Apply exceptions: drop cancelled instances, substitute modified ones.
+
+```python
+from dateutil.rrule import rrulestr
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+tz = ZoneInfo("America/New_York")
+rule = rrulestr("FREQ=WEEKLY;BYDAY=MO,WE;COUNT=10",
+                dtstart=datetime(2027, 1, 4, 9, 30, tzinfo=tz))
+week = rule.between(datetime(2027, 3, 8, tzinfo=tz), datetime(2027, 3, 15, tzinfo=tz))
+```
+
+**Expand in the event's own time zone.** A 9:30 New York meeting stays at 9:30 local time across the DST switch, so its UTC time shifts by an hour. Storing only UTC instances would drift.
+
+**Editing "this and following"**: split the series — set UNTIL on the original rule to just before the chosen instance and create a new series from that instance onward.
+
+**Infinite series**: never materialize them. For search and free/busy, either expand on the fly or maintain a materialized instance table for a rolling horizon (e.g. 1–2 years) refreshed by a background job.
+
+## 6. Time zones
+
+- Store instants in UTC plus the IANA zone the event was created in; render in the viewer's zone.
+- All-day events are dates, not instants ("2027-07-04"), and must not shift when viewed from another zone.
+- Keep the tz database updated; governments change DST rules with little notice. See [Dates, Times and Time Zones](/foundations/dates-times-and-time-zones).
+
+## 7. Free/busy and finding a time
+
+Free/busy for a person over a range = union of their busy intervals (accepted and tentative events, expanded). For a group:
+
+1. Fetch busy intervals for each attendee in parallel (from a per-user cache of expanded instances for the next few weeks).
+2. Merge all intervals (sort + sweep, as in [Merge Intervals](/patterns/merge-intervals)).
+3. Gaps within working hours (respecting each person's zone and working-hours setting) of at least the meeting length are candidate slots; rank by fewest conflicts or preferred times.
+
+Free/busy hides details: only intervals are returned unless the requester has read access.
+
+## 8. Rooms: preventing double booking
+
+Rooms are resources with their own calendars, and booking must be strongly consistent:
+
+```sql
+CREATE TABLE room_bookings (
+  room_id uuid, event_id uuid, during tstzrange,
+  EXCLUDE USING gist (room_id WITH =, during WITH &&)
+);
+```
+
+PostgreSQL exclusion constraints reject overlapping ranges atomically. For recurring room bookings, materialize instances for the booking horizon and insert them in one transaction. Alternatives: a per-room lock or a single-writer service per room partition.
+
+## 9. Invitations and RSVPs
+
+On create or update, the event service writes the event, inserts `calendar_events` rows for each internal attendee, and emits an `EventChanged` message. Consumers:
+
+- send email invites (with an `.ics` attachment) to external attendees,
+- push notifications to internal attendees,
+- update search indexes and free/busy caches.
+
+RSVPs update the `attendees` row and notify the organizer. For events with thousands of attendees (all-hands), the fan-out runs asynchronously; for very large events, attendees read the organizer's copy instead of receiving pointers.
+
+## 10. Reminders at scale
+
+Each instance can have reminders ("10 minutes before"). With hundreds of millions of users, that is billions of future triggers.
+
+- Store reminders in a time-bucketed table: `(fire_minute, shard) → [(user, event, instance)]`.
+- Generate reminder rows only for the next ~24–48 hours, using a rolling job that expands recurring events.
+- A scheduler polls the current minute's bucket per shard and pushes jobs to a queue; workers re-check the event (not cancelled, still accepted) and send notifications.
+- Edits delete and re-create affected reminder rows; workers' re-check handles races.
+
+See [Design a Job Scheduler](/system-design/design-job-scheduler) and [Design a Notification System](/system-design/design-notification-system).
+
+## 11. Sync
+
+Clients keep local copies for offline use. Incremental sync uses a per-calendar change log: each write increments a version; the client sends its last `syncToken` and receives events changed since (including tombstones for deletes). If the token is too old, the server returns 410 and the client does a full sync. External clients use **CalDAV** (WebDAV + iCalendar) with ETags and `sync-collection` reports. Concurrent edits use optimistic concurrency on `version` (ETag / If-Match).
+
+## 12. Sharing and permissions
+
+ACLs per calendar: free/busy only, read details, edit, manage sharing. Check on read paths with a cached ACL lookup. Domain-wide policies (organization admins) can restrict external sharing. Private events show as "busy" to others.
+
+## 13. Architecture
+
+```
+clients ─► API gateway ─► Event service ─► Events DB (partitioned by calendar)
+                              │                └─ change log (sync tokens)
+                              ├─► Kafka: EventChanged
+                              │      ├─► Invite/notification workers (email, push)
+                              │      ├─► Free/busy cache updater (expanded instances)
+                              │      ├─► Search indexer
+                              │      └─► Reminder planner ─► reminder buckets ─► scheduler ─► queue ─► senders
+                              └─► Room booking service ─► Postgres with exclusion constraints
+```
+
+## 14. Trade-offs
+
+| Decision | Choice | Why |
+|---|---|---|
+| Recurring storage | rule + exceptions | compact; edits apply to whole series |
+| Search/free-busy | rolling materialized instances | fast range queries without expanding every time |
+| Attendee copies | pointer rows per attendee calendar | cheap fan-out, single source of truth |
+| Room booking | exclusion constraint or single writer | must never double book |
+| Reminders | generate 24–48 h ahead in time buckets | bounded storage, handles edits |
+| Sync | version log + sync tokens | cheap incremental updates for clients |
+
+<KeyPoints>
+- Store recurring events as an RRULE plus per-instance exceptions; expand within the query window.
+- Expand recurrences in the event's IANA time zone so local times survive DST changes; all-day events are dates.
+- Free/busy merges expanded busy intervals across attendees; "find a time" searches gaps in working hours.
+- Room booking needs strong consistency: exclusion constraints, locks or single-writer partitions.
+- Invites fan out as pointer rows per attendee calendar plus async notifications.
+- Reminders are generated a day or two ahead into time buckets and re-validated before sending.
+- Clients sync incrementally with version-based sync tokens or CalDAV.
+</KeyPoints>
+
+<Interview>
+<QA q="How do you store a weekly meeting that repeats forever?" level="medium">
+Store one event row with an RRULE and the original time zone, plus an exceptions table for cancelled or modified instances. Expand occurrences only for the requested time window, and keep a rolling materialized horizon for searches and reminders.
+</QA>
+<QA q="A 9 a.m. New York meeting repeats weekly across a DST change. What breaks if you store only UTC times?" level="medium">
+Instances stored as fixed UTC offsets would show at 8 a.m. or 10 a.m. local time after the switch. Expanding the rule in America/New_York keeps the local time at 9 a.m. while the UTC instant changes.
+</QA>
+<QA q="How do you find a common free slot for 8 people?" level="medium">
+Fetch each person's busy intervals for the range, merge them by sorting and sweeping, then scan for gaps that fit the meeting length within the intersection of everyone's working hours, adjusted for their time zones.
+</QA>
+<QA q="How do you prevent double-booking a conference room?" level="hard">
+Make the room a resource with a strongly consistent booking store. In PostgreSQL, an exclusion constraint on (room_id, time range) with overlap rejects conflicting inserts atomically; recurring bookings insert all instances in one transaction. Alternatively serialize bookings per room through a single-writer partition.
+</QA>
+<QA q="How would you deliver billions of reminders on time?" level="hard">
+Precompute reminder triggers for the next day or two into minute-level buckets sharded across workers. Schedulers read the current bucket and enqueue jobs; senders re-check that the event and attendance are still valid. Edits update the affected bucket rows, and a rolling job extends the horizon for recurring events.
+</QA>
+</Interview>

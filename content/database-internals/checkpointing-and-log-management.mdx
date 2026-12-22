@@ -1,0 +1,180 @@
+---
+title: "Checkpointing and Log Management"
+description: "How databases bound recovery time and reclaim log space: why checkpoints exist, consistent versus fuzzy checkpoints, PostgreSQL checkpoints with checkpoint_timeout, max_wal_size and spread checkpoints, InnoDB sharp and fuzzy checkpoints with checkpoint age and adaptive flushing, redo log capacity sizing, WAL recycling and archiving, checkpoint-induced latency spikes and full-page write storms, and monitoring and tuning."
+difficulty: advanced
+tags: [database internals, checkpoint, wal, postgresql, innodb, recovery]
+---
+
+Without checkpoints, a database's log would grow forever and crash recovery would replay it from the beginning of time. A **checkpoint** establishes a point in the log before which every change is known to be on disk, so older log can be recycled and recovery can start later. Checkpoints are also one of the most common sources of periodic latency spikes, so understanding them matters operationally.
+
+## What a checkpoint guarantees
+
+After a checkpoint completes with redo point R, every data page change described by log records before R is on disk. Therefore:
+
+- **Recovery** need only start at R (or the oldest recLSN, for fuzzy checkpoints).
+- **Log segments before R** are unnecessary for crash recovery and can be recycled or deleted (unless needed for archiving or replication).
+
+## Kinds of checkpoints
+
+| Kind | How | Trade-off |
+|---|---|---|
+| **Consistent (sharp, quiescent)** | Stop new transactions, wait for active ones, flush all dirty pages, write checkpoint record | Simple recovery; stalls the system |
+| **Action-consistent** | Pause updates briefly, flush, resume | Shorter pause, still disruptive |
+| **Fuzzy** | Record active transactions and dirty pages without stopping; pages flushed in the background | No pause; recovery must handle in-flight state (ARIES) |
+
+Production systems use fuzzy or **spread** checkpoints.
+
+## PostgreSQL checkpoints
+
+A PostgreSQL checkpoint:
+
+1. Records the current WAL insert position as the **redo point**.
+2. Writes all buffers that were dirty at the start, **spread out over time** (`checkpoint_completion_target`, default 0.9 of the interval), and fsyncs the data files.
+3. Writes a checkpoint record to WAL and updates `pg_control` with its location.
+4. Removes or recycles WAL segments older than the previous checkpoint's redo point (subject to `wal_keep_size`, replication slots, and archiving).
+
+Triggers:
+
+- `checkpoint_timeout` elapsed (default 5 min).
+- WAL generated since the last checkpoint approaches `max_wal_size` (default 1 GB).
+- Manual `CHECKPOINT`, shutdown, start of a base backup.
+
+```ini
+checkpoint_timeout = 15min
+max_wal_size = 16GB
+min_wal_size = 2GB
+checkpoint_completion_target = 0.9
+log_checkpoints = on            # default on since PostgreSQL 15
+```
+
+### Requested versus timed checkpoints
+
+If WAL volume forces checkpoints before the timeout, they happen too often. Check:
+
+```sql
+-- PostgreSQL 17+: pg_stat_checkpointer; older: pg_stat_bgwriter
+SELECT num_timed, num_requested, write_time, sync_time, buffers_written
+FROM pg_stat_checkpointer;
+```
+
+A high `num_requested` ratio means `max_wal_size` is too small. The server log also warns: `checkpoints are occurring too frequently (24 seconds apart)`.
+
+### The full-page write effect
+
+Right after a checkpoint, every first modification of a page logs a full 8 KiB image. WAL volume spikes, replication lag can jump, and write latency increases. Longer checkpoint intervals reduce FPIs dramatically for workloads that update the same pages repeatedly. The trade-off is longer crash recovery (more WAL to replay) and more `pg_wal` disk space.
+
+### Checkpoint log line
+
+```
+LOG:  checkpoint complete: wrote 48213 buffers (18.4%); 0 WAL file(s) added, 0 removed,
+      31 recycled; write=809.912 s, sync=0.418 s, total=810.512 s; sync files=212,
+      longest=0.087 s, average=0.002 s; distance=512033 kB, estimate=530112 kB; lsn=...
+```
+
+`write` close to `checkpoint_timeout × completion_target` shows a properly spread checkpoint; large `sync` times indicate the OS had too many dirty pages to flush at once.
+
+## InnoDB checkpoints
+
+InnoDB's redo log is circular and fixed size. The **checkpoint LSN** is the oldest LSN whose change may not yet be on disk (the minimum `oldest_modification` across dirty pages in the flush lists). The distance between the current LSN and the checkpoint LSN is the **checkpoint age**.
+
+```
+redo log capacity:  |---------------------------------------------|
+                    ^checkpoint LSN            ^current LSN
+                    <------- checkpoint age ------>
+```
+
+If checkpoint age approaches capacity, InnoDB must flush dirty pages urgently to advance the checkpoint. Thresholds:
+
+- **Async flush point** (~75% of capacity): aggressive flushing begins.
+- **Sync flush point** (~87.5%): user threads block until flushing frees space. This is the dreaded "furious flushing" stall.
+
+**Adaptive flushing** (`innodb_adaptive_flushing`) increases page cleaner activity based on redo generation rate and checkpoint age, aiming to keep age well below the thresholds. Knobs:
+
+```ini
+innodb_redo_log_capacity = 8G           # MySQL 8.0.30+; older: innodb_log_file_size * files
+innodb_io_capacity = 2000               # baseline background I/O budget
+innodb_io_capacity_max = 4000
+innodb_page_cleaners = 4
+innodb_max_dirty_pages_pct = 90
+```
+
+```sql
+SHOW ENGINE INNODB STATUS\G
+-- LOG
+-- Log sequence number          123456789012
+-- Log flushed up to            123456789012
+-- Pages flushed up to          123400000000
+-- Last checkpoint at           123400000000
+SELECT * FROM performance_schema.global_status WHERE VARIABLE_NAME LIKE 'Innodb_redo_log%';
+```
+
+A rule of thumb: size redo capacity to hold roughly an hour of peak redo generation, so checkpoint age never pressures the sync flush point. MySQL 8.0.30+ resizes redo online.
+
+**Sharp checkpoints** in InnoDB happen at clean shutdown (`innodb_fast_shutdown=0` additionally runs purge and change buffer merge), flushing everything.
+
+## RocksDB and LSM engines
+
+LSM trees have no in-place dirty pages, so "checkpointing" is simply **flushing memtables**. A WAL file can be deleted once every column family's memtable containing its entries has been flushed. Long-lived, rarely written column families can pin WAL files; RocksDB's `max_total_wal_size` forces flushes of the oldest memtables to release WAL. (RocksDB also uses "checkpoint" for its hard-linked snapshot feature, an unrelated concept.)
+
+## SQLite checkpoints
+
+In WAL mode, SQLite appends changed pages to the `-wal` file. A checkpoint copies those pages back into the main database file. By default an automatic checkpoint runs when the WAL exceeds 1000 pages. Readers holding old snapshots can prevent the checkpoint from reaching the end of the WAL, letting it grow.
+
+```sql
+PRAGMA wal_autocheckpoint = 1000;
+PRAGMA wal_checkpoint(TRUNCATE);   -- PASSIVE, FULL, RESTART, TRUNCATE
+```
+
+## Log management beyond checkpoints
+
+Even after a checkpoint, WAL may be retained for:
+
+- **Archiving** for point-in-time recovery: segments are not recycled until `archive_command` succeeds. A failing archive command fills `pg_wal`.
+- **Streaming replicas:** `wal_keep_size` or replication slots keep WAL for lagging standbys.
+- **Logical replication / CDC** slots.
+- **InnoDB binlog** retention (`binlog_expire_logs_seconds`) is separate from redo.
+
+```sql
+SELECT count(*) AS segments, pg_size_pretty(sum(size)) FROM pg_ls_waldir();
+SELECT archived_count, failed_count, last_failed_wal FROM pg_stat_archiver;
+```
+
+## Checkpoint tuning checklist
+
+<Steps>
+1. Turn on checkpoint logging and measure WAL generation per minute at peak.
+2. Set the checkpoint interval (`checkpoint_timeout`, or redo capacity for InnoDB) so checkpoints are time-triggered, not space-triggered.
+3. Spread writes: `checkpoint_completion_target = 0.9`; for InnoDB, set `innodb_io_capacity` to what the storage sustains.
+4. Ensure the OS does not accumulate huge dirty page caches (Linux `vm.dirty_background_bytes`) that cause long fsyncs at checkpoint end.
+5. Balance recovery time objective: estimate redo replay rate (often hundreds of MB/s) times WAL per interval.
+6. Watch WAL and redo disk space, archive failures, and replication slot retention.
+</Steps>
+
+## Why checkpoints cause latency spikes
+
+- Bursts of data file writes compete with foreground reads.
+- fsync at the end flushes a large OS dirty cache at once.
+- Full-page writes inflate WAL just after a checkpoint, increasing commit latency and replication lag.
+- In InnoDB, reaching the sync flush point stalls user threads directly.
+
+Spreading writes, smoothing background flushing, using faster storage, and sizing the log generously are the cures.
+
+<KeyPoints>
+- A checkpoint guarantees all changes before its redo point are on disk, bounding recovery and allowing log reclamation.
+- Production databases use fuzzy or spread checkpoints instead of quiescent ones.
+- PostgreSQL checkpoints trigger on checkpoint_timeout or max_wal_size; requested checkpoints indicate max_wal_size is too small.
+- Full-page writes after each checkpoint inflate WAL; longer intervals reduce them at the cost of recovery time.
+- InnoDB tracks checkpoint age in a circular redo log; approaching capacity forces furious flushing that stalls users.
+- Adaptive flushing and adequate redo capacity keep InnoDB smooth.
+- LSM engines checkpoint by flushing memtables; SQLite WAL mode checkpoints by copying WAL pages back.
+- Archiving, replicas and slots can retain WAL beyond checkpoints.
+</KeyPoints>
+
+<Interview>
+<QA q="Why do databases need checkpoints?" level="easy">To bound crash recovery time and reclaim log space. After a checkpoint, changes before its redo point are known to be on disk, so recovery starts there and older log can be recycled.</QA>
+<QA q="What is the trade-off in choosing a checkpoint interval?" level="medium">Frequent checkpoints shorten recovery and reduce log disk usage but cause more data writes and more full-page images in the WAL. Infrequent checkpoints improve steady-state throughput and reduce WAL volume but lengthen recovery and need more log space.</QA>
+<QA q="What is checkpoint age in InnoDB and why does it matter?" level="hard">It is the distance in the redo log between the current LSN and the oldest unflushed modification. The redo log is circular, so if checkpoint age nears capacity InnoDB must flush dirty pages urgently, and at the sync point it blocks user threads. Adequate redo capacity and adaptive flushing prevent this.</QA>
+<QA q="How would you diagnose checkpoints occurring too often in PostgreSQL?" level="medium">Check the server log for warnings about frequent checkpoints and compare requested versus timed checkpoints in pg_stat_checkpointer or pg_stat_bgwriter. A high share of requested checkpoints means WAL volume reaches max_wal_size before checkpoint_timeout, so increase max_wal_size.</QA>
+<QA q="What does checkpoint_completion_target do?" level="medium">It spreads the checkpoint's page writes over that fraction of the checkpoint interval, so I/O is smooth rather than a burst. The default of 0.9 means writes are paced to finish at 90 percent of the way to the next checkpoint.</QA>
+<QA q="Why might the SQLite WAL file keep growing?" level="medium">A checkpoint cannot copy pages back beyond the point still needed by an active reader's snapshot, and cannot reset the WAL while readers use it. Long-running read transactions or constant overlapping readers prevent checkpoints from completing, so the WAL grows.</QA>
+</Interview>

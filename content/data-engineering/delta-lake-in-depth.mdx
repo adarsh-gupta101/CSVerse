@@ -1,0 +1,245 @@
+---
+title: "Delta Lake in Depth"
+description: "Delta Lake internals and usage: the _delta_log transaction log, JSON commits and Parquet checkpoints, add and remove actions, optimistic concurrency and conflict types, MERGE and upserts, time travel and RESTORE, schema enforcement and evolution, OPTIMIZE, Z-ordering and liquid clustering, deletion vectors, change data feed, VACUUM and retention, table features and protocol versions, UniForm and delta-rs."
+difficulty: advanced
+tags: [delta lake, databricks, lakehouse, spark, merge, table formats, acid]
+---
+
+Delta Lake is a table format that adds a transaction log to a directory of Parquet files. Databricks created it in 2017 to bring reliability to Spark workloads on cloud storage, open-sourced it in 2019, and it is now governed by the Linux Foundation. It is the default table format on Databricks and is widely used outside it through open-source Spark, delta-rs (Rust and Python), and connectors for Trino, Flink and others. This lesson explains how the log works, how to use Delta's features, and how to keep tables healthy. Compare it with Iceberg in [open table formats](/data-engineering/open-table-formats-iceberg-delta-hudi).
+
+## The transaction log
+
+A Delta table is a directory:
+
+```text
+s3://lake/sales/orders/
+  _delta_log/
+    00000000000000000000.json
+    00000000000000000001.json
+    ...
+    00000000000000000010.checkpoint.parquet
+    00000000000000000011.json
+    _last_checkpoint
+  part-00000-a1b2....snappy.parquet
+  part-00001-c3d4....snappy.parquet
+  order_date=2026-12-01/part-....parquet   (if partitioned)
+```
+
+Each numbered JSON file is one **commit**. It contains newline-delimited **actions**:
+
+```json
+{"commitInfo":{"timestamp":1734567890000,"operation":"MERGE","operationParameters":{...}}}
+{"add":{"path":"part-00007-....parquet","size":134217728,"partitionValues":{},
+        "modificationTime":1734567890000,"dataChange":true,
+        "stats":"{\"numRecords\":1048576,\"minValues\":{\"order_id\":1},\"maxValues\":{\"order_id\":99999},\"nullCount\":{\"order_id\":0}}"}}
+{"remove":{"path":"part-00002-....parquet","deletionTimestamp":1734567890000,"dataChange":true}}
+```
+
+Action types include `metaData` (schema, partition columns, configuration), `protocol` (required reader and writer versions and features), `add` and `remove` (files entering or leaving the table), `txn` (application transaction IDs for idempotent streaming writes), `commitInfo`, and `cdc`.
+
+**Table state at version N** = replay all actions from 0 to N. The set of live files is every `add` not later cancelled by a `remove`. Because replaying thousands of JSON files is slow, every 10 commits by default Delta writes a **checkpoint**: a Parquet file containing the full reconstructed state. Readers find the latest checkpoint via `_last_checkpoint`, load it, and replay only the JSON commits after it. Newer protocol versions support multi-part and V2 checkpoints and log compaction for very large tables.
+
+Removed files are not deleted immediately; they remain for time travel until `VACUUM`.
+
+## Optimistic concurrency
+
+To commit version N+1, a writer creates `00000000000000000(N+1).json` with **put-if-absent** semantics. Exactly one writer can create a given version file. On HDFS and Azure this uses atomic rename or create-exclusive; S3 historically lacked put-if-absent, so multi-cluster writes needed a DynamoDB-based LogStore. S3 added conditional writes in 2024, and Delta and managed platforms use coordinated commits or catalog-managed commits for this as well.
+
+If a writer loses the race, it reads the winning commits and checks for logical conflicts:
+
+| Conflict | Example |
+|---|---|
+| `ConcurrentAppendException` | Your operation read a partition that another commit appended to (under serializable isolation) |
+| `ConcurrentDeleteReadException` | Another commit removed a file you read |
+| `ConcurrentDeleteDeleteException` | Both commits removed the same file |
+| `MetadataChangedException` | Another commit changed the schema or table properties |
+
+If there is no conflict, it retries with the next version number. Two blind appends never conflict. Two `MERGE` jobs touching the same partitions do. Partitioning or clustering so concurrent jobs touch disjoint files, and adding explicit partition predicates in `MERGE` conditions, reduces conflicts. Row-level concurrency on Databricks with deletion vectors reduces them further.
+
+## Core operations
+
+```python
+from delta.tables import DeltaTable
+
+# Create
+df.write.format("delta").mode("overwrite").saveAsTable("sales.orders")
+
+# Append
+new_df.write.format("delta").mode("append").saveAsTable("sales.orders")
+
+# Overwrite only matching rows, atomically
+(day_df.write.format("delta").mode("overwrite")
+   .option("replaceWhere", "order_date = '2026-12-01'")
+   .saveAsTable("sales.orders"))
+```
+
+### MERGE (upsert)
+
+```sql
+MERGE INTO sales.orders AS t
+USING staged_changes AS s
+  ON t.order_id = s.order_id
+ AND t.order_date >= current_date() - INTERVAL 7 DAYS   -- prune target files
+WHEN MATCHED AND s.op = 'DELETE' THEN DELETE
+WHEN MATCHED AND s.updated_at > t.updated_at THEN UPDATE SET *
+WHEN NOT MATCHED AND s.op != 'DELETE' THEN INSERT *
+WHEN NOT MATCHED BY SOURCE AND t.order_date = current_date() THEN DELETE;
+```
+
+```python
+target = DeltaTable.forName(spark, "sales.orders")
+(target.alias("t")
+   .merge(updates.alias("s"), "t.order_id = s.order_id")
+   .whenMatchedUpdateAll()
+   .whenNotMatchedInsertAll()
+   .execute())
+```
+
+Internally, MERGE joins source and target to find files containing matched rows, then rewrites those files (copy-on-write) or writes deletion vectors marking old rows plus new files with updated rows. The source must have at most one row per target key, or MERGE fails with a multiple-match error; deduplicate the source first.
+
+## Time travel and restore
+
+```sql
+SELECT * FROM sales.orders VERSION AS OF 42;
+SELECT * FROM sales.orders TIMESTAMP AS OF '2026-12-01T00:00:00Z';
+DESCRIBE HISTORY sales.orders;
+RESTORE TABLE sales.orders TO VERSION AS OF 42;
+```
+
+`RESTORE` writes a new commit that re-adds the old files and removes the current ones, so the restore itself is reversible. Time travel works only as long as both the log entries (`delta.logRetentionDuration`, default 30 days) and the data files (`VACUUM` retention) exist.
+
+## Schema enforcement and evolution
+
+Delta rejects writes whose schema does not match the table: an extra column or an incompatible type raises an error rather than silently corrupting data. To evolve deliberately:
+
+```python
+(df_with_new_column.write.format("delta")
+   .mode("append")
+   .option("mergeSchema", "true")
+   .saveAsTable("sales.orders"))
+```
+
+```sql
+ALTER TABLE sales.orders ADD COLUMNS (channel STRING);
+SET spark.databricks.delta.schema.autoMerge.enabled = true;  -- for MERGE
+```
+
+Renaming and dropping columns require **column mapping** (`delta.columnMapping.mode = 'name'`), which, like Iceberg's IDs, decouples logical names from physical Parquet column names. Type widening (for example int to long) is a newer table feature.
+
+**Generated columns** and **CHECK constraints** add database-style guarantees:
+
+```sql
+CREATE TABLE sales.events (
+  event_id   STRING NOT NULL,
+  event_ts   TIMESTAMP,
+  event_date DATE GENERATED ALWAYS AS (CAST(event_ts AS DATE)),
+  amount     DECIMAL(12,2)
+) USING delta
+PARTITIONED BY (event_date);
+
+ALTER TABLE sales.events ADD CONSTRAINT positive_amount CHECK (amount >= 0);
+```
+
+## Data layout: OPTIMIZE, Z-order and liquid clustering
+
+Streaming and frequent small writes create small files. `OPTIMIZE` bin-packs them into files of about 1 GB:
+
+```sql
+OPTIMIZE sales.orders WHERE order_date >= '2026-12-01';
+```
+
+**Z-ordering** co-locates related values across multiple columns using a space-filling curve, so min/max statistics on each column become selective:
+
+```sql
+OPTIMIZE sales.orders ZORDER BY (customer_id, product_id);
+```
+
+Z-order has drawbacks: it must rewrite data on every run, it does not compose well with partitioning changes, and its effectiveness drops beyond a few columns.
+
+**Liquid clustering** replaces both partitioning and Z-order for new tables:
+
+```sql
+CREATE TABLE sales.orders (...) USING delta CLUSTER BY (customer_id, order_date);
+ALTER TABLE sales.orders CLUSTER BY (region, order_date);   -- change keys any time
+OPTIMIZE sales.orders;                                      -- incremental clustering
+```
+
+Liquid clustering clusters incrementally (only unclustered data is rewritten), lets you change keys without rewriting existing data, and avoids the small-partition problems of over-partitioning. Databricks also offers automatic clustering key selection. Prefer it over `PARTITIONED BY` for most new tables; reserve partitioning for very large tables with an obvious low-cardinality column, such as date, used for retention.
+
+**Data skipping** uses per-file statistics on the first 32 columns by default (`delta.dataSkippingNumIndexedCols`, or explicitly `delta.dataSkippingStatsColumns`). Put filter columns early or configure them explicitly.
+
+## Deletion vectors
+
+Without deletion vectors, deleting one row rewrites the entire Parquet file. With them (`delta.enableDeletionVectors = true`), Delta writes a compact Roaring bitmap of deleted row positions per file and records it in the `add` action. Readers filter those rows out. `DELETE`, `UPDATE` and `MERGE` become much faster; physical cleanup happens during `OPTIMIZE` or `REORG TABLE ... APPLY (PURGE)`. This is Delta's merge-on-read mechanism.
+
+## Change data feed
+
+```sql
+ALTER TABLE sales.orders SET TBLPROPERTIES (delta.enableChangeDataFeed = true);
+
+SELECT * FROM table_changes('sales.orders', 120, 130);
+```
+
+The change data feed returns row-level changes with `_change_type` (`insert`, `update_preimage`, `update_postimage`, `delete`), `_commit_version` and `_commit_timestamp`. Downstream silver and gold tables can process only changes instead of re-reading the table, and it can feed CDC to external systems.
+
+## VACUUM and retention
+
+```sql
+VACUUM sales.orders;                    -- default retention 7 days
+VACUUM sales.orders RETAIN 168 HOURS DRY RUN;
+```
+
+VACUUM deletes data files no longer referenced by any version within the retention window, plus untracked files. It does not touch the log.
+
+<Callout type="warning" title="Do not shorten retention below your longest job">
+A long-running reader or streaming job may still be reading files from an older version. Vacuuming with a very short retention can delete files under it and fail the job or, worse, return incomplete results. Delta blocks retention under 7 days unless you disable a safety check, which is rarely a good idea.
+</Callout>
+
+## Protocol versions and table features
+
+Each table declares a minimum reader and writer protocol. Newer capabilities (deletion vectors, column mapping, liquid clustering, timestamp without time zone, type widening, variant type, V2 checkpoints, row tracking) are enabled as **table features**. A client that does not support a feature in use cannot read or write the table. Before enabling a feature, confirm every engine that touches the table (Trino, Flink, delta-rs, external readers) supports it.
+
+## UniForm and the wider ecosystem
+
+**UniForm** asynchronously generates Iceberg metadata for a Delta table so Iceberg readers (Snowflake, BigQuery, Trino with an Iceberg catalog) can read it, with Unity Catalog serving as an Iceberg REST catalog:
+
+```sql
+ALTER TABLE sales.orders SET TBLPROPERTIES (
+  'delta.universalFormat.enabledFormats' = 'iceberg',
+  'delta.enableIcebergCompatV2' = 'true'
+);
+```
+
+**delta-rs** (the `deltalake` Python package) reads and writes Delta without Spark, and Polars and DuckDB build on it:
+
+```python
+from deltalake import DeltaTable, write_deltalake
+import polars as pl
+
+write_deltalake("s3://lake/small/orders", pandas_df, mode="append")
+dt = DeltaTable("s3://lake/small/orders")
+print(dt.version(), dt.history(5))
+pl.read_delta("s3://lake/small/orders").filter(pl.col("amount") > 100)
+```
+
+**Delta Kernel** is a library for connector authors so engines implement the protocol consistently.
+
+<KeyPoints>
+- Delta's `_delta_log` holds ordered JSON commits of add, remove and metadata actions, with Parquet checkpoints every 10 commits.
+- Table state is reconstructed by loading the latest checkpoint and replaying later commits.
+- Commits use put-if-absent on the next version file; losers check for logical conflicts and retry.
+- MERGE, replaceWhere, time travel and RESTORE provide database-like operations on Parquet.
+- Schema enforcement rejects mismatched writes; mergeSchema, column mapping and type widening allow controlled evolution.
+- OPTIMIZE compacts files; liquid clustering supersedes partitioning and Z-order for most new tables.
+- Deletion vectors make deletes and updates cheap; change data feed exposes row-level changes.
+- VACUUM removes unreferenced files and must respect the longest reader; table features must be supported by every engine touching the table.
+</KeyPoints>
+
+<Interview>
+<QA q="How does a Delta reader determine which files make up the table?" level="medium">It reads _last_checkpoint to find the latest checkpoint Parquet file, loads the full state from it, then replays subsequent JSON commits in order, applying add and remove actions. The live file set is all adds not cancelled by removes, along with the current metadata and protocol.</QA>
+<QA q="What happens when two jobs try to commit the same version?" level="medium">Both try to create the same numbered JSON file with put-if-absent; only one succeeds. The loser reads the new commits and checks whether they conflict logically with what it read or wrote. If not, it retries as the next version; if so, it throws a concurrency exception like ConcurrentAppendException.</QA>
+<QA q="Why might a MERGE fail with a multiple-match error?" level="easy">More than one source row matched the same target row, making the update ambiguous. Deduplicate the source on the merge key first, typically keeping the latest record per key with a window function.</QA>
+<QA q="Compare Z-ordering and liquid clustering." level="hard">Z-order rewrites data to co-locate values along a space-filling curve on chosen columns, but each run rewrites data and keys cannot change cheaply. Liquid clustering clusters incrementally, only rewriting unclustered data, allows changing clustering keys without rewriting existing files, and replaces partitioning for most tables.</QA>
+<QA q="What are deletion vectors and why do they help?" level="medium">Bitmaps of deleted row positions attached to data files. Deletes and updates write a small bitmap instead of rewriting the whole Parquet file, making row-level changes much faster. Readers filter marked rows, and OPTIMIZE or REORG later purges them physically.</QA>
+<QA q="Why is VACUUM with short retention dangerous?" level="medium">VACUUM deletes files not referenced by versions inside the retention window. Long-running readers or streams may still read older versions, so deleting their files can fail or corrupt their results, and time travel to those versions becomes impossible.</QA>
+</Interview>

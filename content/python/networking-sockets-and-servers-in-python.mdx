@@ -1,0 +1,261 @@
+---
+title: "Networking in Python: Sockets, Protocols and Servers from Scratch"
+description: "How Python programs talk over the network: TCP and UDP sockets, client and server lifecycles, framing messages over a byte stream, blocking vs non-blocking I/O, selectors and epoll, threaded and asyncio servers with streams, timeouts and keepalive, TLS with the ssl module, building a minimal HTTP server, WSGI and ASGI interfaces, gRPC and WebSockets clients, and debugging with tcpdump, ss and Wireshark."
+difficulty: intermediate
+tags: [python, networking, sockets, tcp, asyncio, http, wsgi, asgi]
+---
+
+Every web framework, database driver and HTTP client sits on top of sockets. Understanding the layer below explains timeouts, partial reads, connection pools, and why WSGI and ASGI exist. Pair this with [Concurrency & asyncio](/python/python-concurrency-and-asyncio) and the [networks track](/networks/what-happens-when-you-type-a-url) for protocol theory.
+
+## TCP client and server
+
+```python
+# server.py: echo server, one client at a time
+import socket
+
+with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)   # rebind quickly after restart
+    srv.bind(("127.0.0.1", 9000))
+    srv.listen(128)                                            # backlog of pending connections
+    while True:
+        conn, addr = srv.accept()                              # blocks until a client connects
+        with conn:
+            while data := conn.recv(4096):                     # b"" means peer closed
+                conn.sendall(data)
+```
+
+```python
+# client.py
+import socket
+with socket.create_connection(("127.0.0.1", 9000), timeout=5) as s:
+    s.sendall(b"hello")
+    print(s.recv(4096))
+```
+
+`socket.create_connection` resolves names (trying IPv6 and IPv4 addresses), connects and applies a timeout. `socket.create_server(("", 9000), reuse_port=True, dualstack_ipv6=True)` is the server-side convenience.
+
+## TCP is a byte stream: framing
+
+`send` may send fewer bytes than given (use `sendall`), and `recv(4096)` returns whatever has arrived: half a message or three messages at once. Applications must **frame** messages. Two common schemes:
+
+```python
+import struct, json
+
+def send_msg(sock, obj) -> None:
+    body = json.dumps(obj).encode()
+    sock.sendall(struct.pack("!I", len(body)) + body)   # 4-byte big-endian length prefix
+
+def recv_exact(sock, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise ConnectionError("peer closed mid-message")
+        buf += chunk
+    return bytes(buf)
+
+def recv_msg(sock):
+    (length,) = struct.unpack("!I", recv_exact(sock, 4))
+    return json.loads(recv_exact(sock, length))
+```
+
+The other scheme is delimiters (newline-delimited JSON, HTTP headers ending in `\r\n\r\n`). Always cap message sizes to avoid memory exhaustion from hostile peers.
+
+## UDP
+
+```python
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.sendto(b"metric:1|c", ("127.0.0.1", 8125))           # StatsD-style, fire and forget
+data, addr = s.recvfrom(65535)
+```
+
+UDP preserves message boundaries but may drop, duplicate or reorder datagrams. Used for DNS, metrics, game state, and as the base of QUIC/HTTP/3.
+
+## Timeouts and failure modes
+
+| Situation | What you see |
+|---|---|
+| nothing listening | `ConnectionRefusedError` immediately |
+| host unreachable / firewall dropping | connect hangs until timeout |
+| peer closed cleanly | `recv` returns `b""` |
+| peer crashed or network cut | `recv` hangs forever without timeouts or keepalive |
+| writing to a closed connection | `BrokenPipeError` / `ConnectionResetError` |
+
+Always set timeouts (`sock.settimeout(5)` or `create_connection(..., timeout=)`); the default is to block forever. Separate connect and read timeouts in HTTP clients. TCP keepalive (`SO_KEEPALIVE` plus OS-specific interval options) or application heartbeats detect dead peers on long-lived connections. `TCP_NODELAY` disables Nagle's algorithm for latency-sensitive small writes.
+
+## Serving many clients
+
+Three architectures:
+
+**Thread per connection**:
+
+```python
+import socketserver
+
+class Echo(socketserver.StreamRequestHandler):
+    def handle(self):
+        for line in self.rfile:
+            self.wfile.write(line)
+
+with socketserver.ThreadingTCPServer(("", 9000), Echo) as srv:
+    srv.serve_forever()
+```
+
+Simple, fine for hundreds of connections; threads cost memory and context switches at tens of thousands.
+
+**Event loop with selectors** (readiness notification: epoll on Linux, kqueue on BSD/macOS):
+
+```python
+import selectors, socket
+sel = selectors.DefaultSelector()
+
+def accept(srv):
+    conn, _ = srv.accept()
+    conn.setblocking(False)
+    sel.register(conn, selectors.EVENT_READ, echo)
+
+def echo(conn):
+    data = conn.recv(4096)
+    if data:
+        conn.send(data)          # simplified: real code buffers unsent bytes
+    else:
+        sel.unregister(conn); conn.close()
+
+srv = socket.create_server(("", 9000)); srv.setblocking(False)
+sel.register(srv, selectors.EVENT_READ, accept)
+while True:
+    for key, _ in sel.select():
+        key.data(key.fileobj)
+```
+
+This is the mechanism under asyncio (see [asyncio Internals](/python/asyncio-internals-event-loop-and-coroutines)).
+
+**asyncio streams**, the practical choice for high-concurrency servers:
+
+```python
+import asyncio
+
+async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+    peer = writer.get_extra_info("peername")
+    try:
+        while line := await asyncio.wait_for(reader.readline(), timeout=60):
+            writer.write(line)
+            await writer.drain()             # backpressure: wait if the send buffer is full
+    except (asyncio.TimeoutError, ConnectionError):
+        pass
+    finally:
+        writer.close()
+        await writer.wait_closed()
+
+async def main():
+    server = await asyncio.start_server(handle, "0.0.0.0", 9000, limit=64 * 1024)
+    async with server:
+        await server.serve_forever()
+
+asyncio.run(main())
+```
+
+`await writer.drain()` is essential: without it, a slow client makes your process buffer unbounded data.
+
+## TLS
+
+```python
+import ssl, socket
+
+ctx = ssl.create_default_context()           # verifies certificates and hostnames
+with socket.create_connection(("leafline.io", 443)) as raw:
+    with ctx.wrap_socket(raw, server_hostname="leafline.io") as s:
+        print(s.version(), s.getpeercert()["subject"])
+
+server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+server_ctx.load_cert_chain("cert.pem", "key.pem")
+server_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+```
+
+`create_default_context` is secure by default; never set `check_hostname=False` or `CERT_NONE` outside tests. Python uses OpenSSL; `truststore` lets clients use the OS certificate store (useful behind corporate proxies). In production, TLS usually terminates at a load balancer or proxy.
+
+## HTTP from the bottom
+
+HTTP/1.1 is text framing over TCP:
+
+```python
+import socket
+with socket.create_connection(("example.com", 80)) as s:
+    s.sendall(b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
+    response = b"".join(iter(lambda: s.recv(4096), b""))
+print(response.split(b"\r\n\r\n", 1)[0].decode())
+```
+
+The standard library has `http.client` (low-level client), `urllib.request`, and `http.server` (`python -m http.server 8000` serves a directory; not for production). Real applications use `httpx` or `requests` with connection pooling (see [HTTP Clients](/python/http-clients-and-resilient-api-calls)).
+
+## WSGI and ASGI
+
+Servers and frameworks meet at a standard interface.
+
+```python
+# WSGI (PEP 3333): synchronous callable
+def app(environ, start_response):
+    body = f"Hello {environ['PATH_INFO']}".encode()
+    start_response("200 OK", [("Content-Type", "text/plain"), ("Content-Length", str(len(body)))])
+    return [body]
+# run: gunicorn module:app
+
+# ASGI: async callable handling HTTP, WebSockets and lifespan events
+async def app(scope, receive, send):
+    assert scope["type"] == "http"
+    await send({"type": "http.response.start", "status": 200,
+                "headers": [(b"content-type", b"text/plain")]})
+    await send({"type": "http.response.body", "body": b"Hello"})
+# run: uvicorn module:app
+```
+
+Gunicorn, uWSGI and Waitress are WSGI servers (Flask, Django); uvicorn, Hypercorn, Daphne and Granian are ASGI servers (FastAPI, Starlette, Django async). A WSGI worker handles one request at a time per thread; an ASGI worker multiplexes many on one event loop.
+
+## Other protocols
+
+- **WebSockets**: `websockets` library (asyncio) or framework support; frames over an upgraded HTTP connection.
+- **gRPC**: `grpcio` with protobuf-generated stubs; HTTP/2, streaming, deadlines.
+- **HTTP/2 and HTTP/3**: `httpx[http2]`; `aioquic` for QUIC.
+- **Message brokers**: `aiokafka`, `aio-pika` (RabbitMQ), `redis.asyncio`.
+- **Low-level packets**: `scapy` for crafting and sniffing (requires privileges; use only on networks you are authorised to test).
+
+## Debugging the network
+
+```bash
+ss -tlnp                      # listening TCP sockets and owning processes (Linux)
+ss -tn state established '( dport = :5432 )'
+lsof -i :9000
+nc -v localhost 9000          # interactive TCP client
+curl -v --trace-time https://api.leafline.io/health
+tcpdump -i any -nn port 9000 -A
+```
+
+Wireshark decodes captured traffic. Too many `TIME_WAIT` sockets usually mean connections are not reused: use pools and keep-alive. `EMFILE` (too many open files) means a leak or a low `ulimit -n`.
+
+<KeyPoints>
+- Sockets expose TCP as a byte stream and UDP as datagrams; create_connection and create_server handle common setup.
+- TCP does not preserve message boundaries, so frame messages with length prefixes or delimiters and cap sizes.
+- Always set timeouts; the default blocks forever, and keepalive or heartbeats detect dead peers.
+- Servers scale from thread-per-connection to selector-based event loops; asyncio streams with drain give backpressure.
+- Use ssl.create_default_context for verified TLS; never disable hostname checking in production.
+- WSGI is a synchronous callable interface and ASGI an async one supporting WebSockets and lifespan; servers like gunicorn and uvicorn implement them.
+- ss, lsof, nc, curl -v and tcpdump diagnose connection problems.
+</KeyPoints>
+
+<Interview>
+<QA q="Why can't you assume one recv call returns one message?" level="medium">
+TCP is a byte stream without message boundaries; data can be split or coalesced by the sender's buffering, the network and the receiver's buffer, so recv may return a partial message or several. Applications must frame messages with length prefixes or delimiters.
+</QA>
+<QA q="What is the difference between send and sendall?" level="easy">
+send may transmit only part of the buffer and returns how many bytes were sent; sendall loops until all data is sent or an error occurs.
+</QA>
+<QA q="What is the difference between WSGI and ASGI?" level="medium">
+WSGI is a synchronous interface where the server calls app(environ, start_response) per request, occupying a thread until it returns. ASGI is asynchronous: app(scope, receive, send) coroutines exchange events, enabling many concurrent requests per worker, WebSockets, streaming and lifespan events.
+</QA>
+<QA q="Why is await writer.drain() important in asyncio servers?" level="hard">
+write only appends to a buffer; drain waits until the transport's buffer drops below its high-water mark. Without it, writing to a slow client grows the buffer without bound, exhausting memory.
+</QA>
+<QA q="How does a single-threaded server handle thousands of connections?" level="medium">
+With non-blocking sockets and an OS readiness API such as epoll or kqueue: an event loop waits for any socket to become readable or writable and runs only the handlers that can make progress, so idle connections cost little.
+</QA>
+</Interview>

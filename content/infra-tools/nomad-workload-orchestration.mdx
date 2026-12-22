@@ -1,0 +1,372 @@
+---
+title: "Nomad: Simple Workload Orchestration"
+description: "How HashiCorp Nomad schedules containers, binaries, Java and batch jobs: servers and clients, the evaluation-plan-allocation pipeline with optimistic concurrency, jobspecs with groups and tasks, task drivers, service, batch, system and sysbatch jobs, rolling, canary and blue-green updates, Consul and Vault integration, networking with CNI and bridge mode, CSI volumes, parameterized and periodic jobs, autoscaling, and how Nomad compares with Kubernetes."
+difficulty: intermediate
+tags: [nomad, hashicorp, orchestration, scheduler, containers, batch, consul, vault]
+---
+
+Nomad is a cluster scheduler: you tell it what to run, how many copies, and what resources each needs; it decides which machines run what and keeps that true as machines fail. It solves the same core problem as Kubernetes (see [cluster schedulers](/distributed-systems/cluster-schedulers-borg-yarn-and-kubernetes)) with a different philosophy: **one binary, a small set of concepts, and support for workloads that are not containers**. Cloudflare, Roblox and many others have run very large Nomad fleets. It composes with [Consul](/infra-tools/consul-service-discovery-and-mesh) for discovery and mesh and [Vault](/infra-tools/vault-architecture-auth-and-dynamic-secrets) for secrets instead of building those in.
+
+## Architecture
+
+| Component | Role |
+|---|---|
+| **Servers** (3 or 5 per region) | Raft consensus for cluster state, accept jobs, run schedulers, create allocations |
+| **Clients** (any number) | Fingerprint the node (CPU, memory, drivers, devices), register, run allocations, report status |
+| **Region** | A set of servers with one Raft cluster; regions federate for multi-region jobs |
+| **Datacenter** | A label on clients within a region used for placement |
+
+The same `nomad` binary runs as server, client, or both (dev mode). Clients heartbeat to servers; if a client misses heartbeats, its allocations are marked lost and rescheduled.
+
+```hcl
+# server.hcl
+datacenter = "dc1"
+data_dir   = "/opt/nomad"
+server {
+  enabled          = true
+  bootstrap_expect = 3
+  server_join { retry_join = ["provider=aws tag_key=nomad tag_value=server"] }
+}
+acl { enabled = true }
+tls {
+  http      = true
+  rpc       = true
+  ca_file   = "ca.pem"
+  cert_file = "server.pem"
+  key_file  = "server-key.pem"
+}
+```
+
+```hcl
+# client.hcl
+client {
+  enabled = true
+  servers = ["nomad.service.consul:4647"]
+  node_pool = "general"
+  meta { rack = "r12" }
+  host_volume "pgdata" {
+    path      = "/srv/pgdata"
+    read_only = false
+  }
+}
+plugin "docker" { config { allow_privileged = false } }
+consul { address = "127.0.0.1:8500" }
+```
+
+## How scheduling works
+
+Nomad's scheduler is derived from Google's Omega design: **optimistic, shared-state concurrency**.
+
+1. Submitting, updating or a node failure creates an **evaluation**: a request to reconcile desired and actual state for one job.
+2. Evaluations queue in the **eval broker** on the leader.
+3. **Scheduler workers** on every server dequeue evaluations and, using a snapshot of state, compute a **plan**: which allocations to create, update or stop. Placement uses feasibility checks (constraints, drivers, resources) then ranking (bin packing by default, or spread).
+4. Plans go to the leader's **plan queue**. The leader checks each plan against current state; if a node has filled up meanwhile, that part is rejected and the scheduler retries.
+5. Accepted plans are committed through Raft as **allocations**. Clients watch for allocations assigned to them and run them.
+
+Because many workers schedule in parallel and conflicts are rare, Nomad schedules very quickly; HashiCorp's "million container challenge" placed a million containers in minutes.
+
+## The jobspec
+
+A job contains **groups**, a group contains **tasks**. A group is the unit of placement: all tasks in a group run on the same client, like a Kubernetes pod.
+
+```hcl
+job "web" {
+  datacenters = ["dc1"]
+  type        = "service"
+
+  update {
+    max_parallel      = 2
+    canary            = 1
+    min_healthy_time  = "15s"
+    healthy_deadline  = "3m"
+    auto_revert       = true
+    auto_promote      = false
+  }
+
+  group "app" {
+    count = 6
+
+    spread { attribute = "${node.datacenter}" }
+    constraint {
+      attribute = "${attr.kernel.name}"
+      value     = "linux"
+    }
+
+    network {
+      mode = "bridge"
+      port "http" { to = 8080 }
+    }
+
+    service {
+      name     = "web"
+      port     = "http"
+      provider = "consul"
+      tags     = ["v2"]
+      check {
+        type     = "http"
+        path     = "/healthz"
+        interval = "10s"
+        timeout  = "2s"
+      }
+    }
+
+    restart {
+      attempts = 3
+      interval = "5m"
+      delay    = "15s"
+      mode     = "delay"
+    }
+    reschedule {
+      delay          = "30s"
+      delay_function = "exponential"
+      unlimited      = true
+    }
+
+    task "server" {
+      driver = "docker"
+      config {
+        image = "ghcr.io/acme/web:2.4.1"
+        ports = ["http"]
+      }
+      env { LOG_LEVEL = "info" }
+      resources {
+        cpu    = 500   # MHz
+        memory = 256   # MB
+      }
+    }
+  }
+}
+```
+
+```bash
+nomad job validate web.nomad.hcl
+nomad job plan web.nomad.hcl        # dry run: shows placements and a check index
+nomad job run -check-index 42 web.nomad.hcl
+nomad job status web
+nomad alloc logs -f <alloc-id> server
+nomad alloc exec -i -t <alloc-id> /bin/sh
+```
+
+`nomad job plan` is like `terraform plan`: it shows what will change and whether resources fit, and the check index guards against concurrent modifications.
+
+`restart` handles a task crashing in place; `reschedule` handles moving a failed allocation to another node.
+
+## Task drivers
+
+The driver decides *how* a task runs. This is Nomad's biggest difference from Kubernetes.
+
+| Driver | Runs |
+|---|---|
+| `docker`, `podman` | OCI containers |
+| `exec` / `exec2` | Binaries isolated with cgroups, namespaces and chroot |
+| `raw_exec` | Binaries with no isolation (disabled by default; for trusted system tasks) |
+| `java` | A JAR with a specific JVM |
+| `qemu` | Virtual machines |
+| Community | Firecracker, containerd, Windows IIS and others |
+
+Running a Go binary straight from an artifact without containerizing it:
+
+```hcl
+task "worker" {
+  driver = "exec"
+  artifact {
+    source      = "https://releases.acme.internal/worker/1.8.0/worker_linux_amd64.tar.gz"
+    options { checksum = "sha256:9f2c..." }
+  }
+  config {
+    command = "worker"
+    args    = ["--queue", "emails"]
+  }
+}
+```
+
+This makes Nomad attractive for organizations with legacy apps, Windows services, or GPU batch work that do not fit neatly into containers.
+
+## Job types
+
+- **service**: long-running, restarted and rescheduled forever.
+- **batch**: runs to completion; retries on failure.
+- **system**: one allocation on every eligible client (log shippers, node exporters), like a DaemonSet.
+- **sysbatch**: run-to-completion on every client (patching, cache warming).
+
+Batch jobs gain two powerful stanzas:
+
+```hcl
+job "nightly-report" {
+  type = "batch"
+  periodic {
+    crons            = ["0 2 * * *"]
+    time_zone        = "UTC"
+    prohibit_overlap = true
+  }
+  group "r" {
+    task "t" {
+      driver = "docker"
+      config { image = "acme/report:1.2" }
+    }
+  }
+}
+```
+
+```hcl
+job "transcode" {
+  type = "batch"
+  parameterized {
+    payload       = "required"
+    meta_required = ["video_id"]
+  }
+  group "t" {
+    task "ffmpeg" {
+      driver = "docker"
+      config {
+        image = "acme/transcode:3"
+        args  = ["--id", "${NOMAD_META_video_id}"]
+      }
+      dispatch_payload { file = "input.json" }
+    }
+  }
+}
+```
+
+```bash
+nomad job dispatch -meta video_id=8812 transcode request.json
+```
+
+Parameterized jobs turn Nomad into a lightweight function or job-queue runner.
+
+## Deployments: rolling, canary, blue-green
+
+The `update` stanza controls how changes roll out. With `canary = 1`, a new version first starts one extra allocation alongside the old ones; once healthy, you inspect it and promote:
+
+```bash
+nomad deployment status <deployment-id>
+nomad deployment promote <deployment-id>
+nomad deployment fail <deployment-id>       # roll back
+```
+
+Setting `canary` equal to `count` gives blue-green: a full new set runs beside the old until promotion. `auto_revert = true` returns to the last stable version if the deployment fails health checks. Health is judged by task state and, if present, Consul or Nomad service checks.
+
+## Service discovery, templates and secrets
+
+Nomad has built-in service discovery (`provider = "nomad"`) for simple setups, or registers with Consul for DNS, mesh and multi-platform discovery. The `template` block (powered by consul-template) renders config from services, Nomad variables, Consul KV or Vault, and can signal or restart the task on change:
+
+```hcl
+task "server" {
+  vault {}     # uses workload identity to get a Vault token
+  template {
+    destination = "secrets/app.env"
+    env         = true
+    change_mode = "restart"
+    data = <<EOT
+{{ with secret "database/creds/web" }}
+DB_USER={{ .Data.username }}
+DB_PASS={{ .Data.password }}
+{{ end }}
+{{ range service "redis" }}REDIS_ADDR={{ .Address }}:{{ .Port }}{{ end }}
+EOT
+  }
+}
+```
+
+Recent Nomad versions issue every task a signed **workload identity** JWT, which Consul and Vault accept via their JWT auth methods. That removes the need for Nomad servers to hold powerful Vault tokens. **Nomad Variables** provide a small built-in encrypted secret store for cases without Vault.
+
+## Networking and Consul Connect
+
+Network modes: `host` (share the node network, dynamic ports mapped in), `bridge` (a network namespace per group via CNI, needed for Connect), and custom CNI plugins. A mesh-enabled service:
+
+```hcl
+group "api" {
+  network { mode = "bridge" }
+  service {
+    name = "api"
+    port = "9090"
+    connect {
+      sidecar_service {
+        proxy {
+          upstreams {
+            destination_name = "postgres"
+            local_bind_port  = 5432
+          }
+        }
+      }
+    }
+  }
+  task "api" {
+    driver = "docker"
+    config { image = "acme/api:5" }
+    env { DB = "127.0.0.1:5432" }
+  }
+}
+```
+
+Nomad injects the Envoy sidecar task automatically. Ingress into the cluster is typically Traefik, Fabio or HAProxy reading the Consul catalog (see [Caddy and Traefik](/infra-tools/caddy-and-traefik-in-practice)).
+
+## Storage
+
+- **Host volumes**: directories declared on a client, claimed by jobs via `volume` and `volume_mount`. Simple, pins the job to nodes that have it.
+- **Dynamic host volumes** in newer versions can be created through the API.
+- **CSI volumes**: EBS, Ceph, Portworx and so on, using standard CSI plugins run as Nomad jobs.
+
+## Autoscaling and operations
+
+The **Nomad Autoscaler** (a separate agent) scales group counts using metrics from Prometheus or Datadog, and scales the cluster itself through cloud ASGs:
+
+```hcl
+scaling {
+  min = 2
+  max = 20
+  policy {
+    check "rps" {
+      source = "prometheus"
+      query  = "sum(rate(http_requests_total{job=\"web\"}[1m]))/scalar(nomad_nomad_job_summary_running{exported_job=\"web\"})"
+      strategy "target-value" { target = 200 }
+    }
+  }
+}
+```
+
+Day-2 commands:
+
+```bash
+nomad node status
+nomad node drain -enable -deadline 30m <node-id>    # migrate allocations before maintenance
+nomad node eligibility -disable <node-id>
+nomad operator raft list-peers
+nomad operator snapshot save nomad.snap
+nomad system gc
+```
+
+Use **node pools** to isolate workloads, ACL policies per namespace, and `nomad operator scheduler set-config -scheduler-algorithm=spread` if you prefer spreading over bin packing. Enable **memory oversubscription** (`memory_max`) carefully for bursty services.
+
+## Nomad versus Kubernetes
+
+| | Nomad | Kubernetes |
+|---|---|---|
+| Footprint | Single binary; Consul/Vault optional | Many components; managed services hide this |
+| Workloads | Containers, binaries, JVM, VMs, Windows | Containers (VMs via KubeVirt) |
+| Concepts | Job, group, task, allocation | Dozens of resource kinds |
+| Extensibility | Drivers, plugins | CRDs, operators: huge ecosystem |
+| Ecosystem | Smaller | Industry standard, most tools target it |
+| Scale | Very large clusters, fast scheduling | Large (thousands of nodes per cluster) |
+
+Choose Nomad for a small platform team, heterogeneous workloads, edge or on-premise fleets, or high-throughput batch scheduling. Choose Kubernetes when you need the ecosystem: operators for databases, Helm charts for everything, and hiring familiarity. For Kubernetes internals see [Kubernetes architecture](/containers/kubernetes-architecture).
+
+<KeyPoints>
+- Nomad is a single-binary scheduler: servers run Raft and schedulers, clients fingerprint nodes and run allocations.
+- Scheduling is optimistic and concurrent: evaluations produce plans that the leader validates and commits as allocations.
+- Jobs contain groups (co-located, like pods) that contain tasks; task drivers run containers, plain binaries, JVMs or VMs.
+- Job types are service, batch, system and sysbatch; periodic and parameterized batch jobs cover cron and dispatch use cases.
+- The update stanza provides rolling, canary and blue-green deployments with auto-revert.
+- Consul supplies discovery and mesh, Vault supplies secrets through workload identity, and templates render config dynamically.
+- Operate with node drains, snapshots, node pools, ACLs and the separate Nomad Autoscaler.
+- Nomad trades Kubernetes' ecosystem for simplicity and workload flexibility.
+</KeyPoints>
+
+<Interview>
+<QA q="Explain Nomad's evaluation, plan and allocation flow." level="medium">A change (job submit, node failure) creates an evaluation queued in the leader's eval broker. Scheduler workers on all servers dequeue evaluations and compute a plan against a state snapshot. The leader's plan applier validates the plan against current state, rejecting conflicting placements that the worker retries, then commits accepted allocations via Raft. Clients pick up allocations assigned to them.</QA>
+<QA q="What is the difference between restart and reschedule?" level="easy">restart governs restarting a failed task in place on the same client a limited number of times. reschedule governs moving a failed allocation to a different client, with backoff, once restarts are exhausted or the node is lost.</QA>
+<QA q="How do you run a canary deployment in Nomad?" level="medium">Set canary in the update stanza. A new job version starts that many extra allocations alongside the old ones without stopping them. Once healthy, inspect them and run nomad deployment promote, which proceeds with a rolling update; or fail the deployment to roll back. auto_promote and auto_revert automate the decisions.</QA>
+<QA q="Why might a team choose Nomad over Kubernetes?" level="medium">Operational simplicity with one binary, the ability to run non-containerized workloads like binaries, JARs and Windows services, fast scheduling for large batch workloads, and easier operation on edge or on-premise fleets. The trade-off is a much smaller ecosystem.</QA>
+<QA q="How does a Nomad task get a Vault secret?" level="hard">The task is issued a workload identity JWT signed by Nomad. Vault's JWT auth method trusts Nomad's JWKS endpoint and maps claims (namespace, job, task) to a role and policies. A template block then reads the secret, renders it to a file or environment variables, renews leases, and restarts or signals the task when the secret changes.</QA>
+<QA q="What is a system job and when would you use sysbatch?" level="easy">A system job runs one allocation on every eligible client and is rescheduled as nodes join, like a DaemonSet; used for agents such as log shippers. sysbatch runs a run-to-completion task once on every client, useful for one-off fleet-wide maintenance.</QA>
+</Interview>

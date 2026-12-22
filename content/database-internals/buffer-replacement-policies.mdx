@@ -1,0 +1,193 @@
+---
+title: "Buffer Replacement Policies: LRU, Clock, LRU-K, 2Q and ARC"
+description: "How a buffer pool chooses a victim page: Belady's optimal algorithm, LRU and its sequential flooding problem, the CLOCK and clock-sweep approximations used by PostgreSQL, LRU-K and backward K-distance, 2Q, ARC, InnoDB's young/old LRU, TinyLFU and W-TinyLFU, implementations in code, and how to evaluate a policy with hit-rate simulations."
+difficulty: advanced
+tags: [database internals, buffer pool, lru, clock, cache eviction]
+---
+
+When the buffer pool is full and a new page must be read, some unpinned frame must be evicted. The **replacement policy** decides which. A good policy keeps hot pages resident and evicts pages that will not be needed soon. Because a buffer miss costs a disk read (tens of microseconds to milliseconds) and a hit costs nanoseconds, even a few percent of hit rate matters enormously.
+
+## The optimal baseline: Belady's MIN
+
+Belady's algorithm evicts the page whose **next use is farthest in the future**. It is provably optimal but requires knowing the future, so it serves only as a benchmark in simulations. Every real policy approximates it using the past.
+
+## LRU
+
+**Least recently used** evicts the page whose last access is oldest. Implementation: a doubly linked list plus a hash map; on access, move the page to the head; evict from the tail. O(1) per operation.
+
+```python
+from collections import OrderedDict
+
+class LRU:
+    def __init__(self, capacity):
+        self.cap, self.d = capacity, OrderedDict()
+    def access(self, page) -> bool:
+        if page in self.d:
+            self.d.move_to_end(page); return True     # hit
+        if len(self.d) >= self.cap:
+            self.d.popitem(last=False)                # evict LRU
+        self.d[page] = None; return False
+```
+
+Problems for databases:
+
+1. **Sequential flooding:** a scan of a table larger than the pool reads each page once and evicts everything else, then is itself evicted before reuse. With a loop of N+1 pages through a pool of N frames, LRU has a **0% hit rate**, the worst possible.
+2. **Lock contention:** every hit modifies the shared list, requiring a mutex. At millions of hits per second across many cores, this is a bottleneck.
+3. **Recency without frequency:** a page touched once a moment ago outranks a page touched 1,000 times a minute ago.
+
+## CLOCK
+
+CLOCK approximates LRU cheaply. Frames sit in a circle, each with a **reference bit**. On access, set the bit to 1 (no list manipulation, no lock). To find a victim, a "clock hand" sweeps:
+
+```python
+class Clock:
+    def __init__(self, n):
+        self.pages = [None] * n; self.ref = [0] * n
+        self.where = {}; self.hand = 0
+    def access(self, page) -> bool:
+        if page in self.where:
+            self.ref[self.where[page]] = 1; return True
+        while True:                                 # find victim
+            if self.ref[self.hand] == 0:
+                old = self.pages[self.hand]
+                if old is not None: del self.where[old]
+                self.pages[self.hand] = page; self.ref[self.hand] = 1
+                self.where[page] = self.hand
+                self.hand = (self.hand + 1) % len(self.pages); return False
+            self.ref[self.hand] = 0                 # second chance
+            self.hand = (self.hand + 1) % len(self.pages)
+```
+
+A page survives one sweep if it was referenced since the last pass ("second chance").
+
+### PostgreSQL's clock-sweep
+
+PostgreSQL uses a generalized CLOCK where each buffer has a **usage_count** from 0 to 5 (`BM_MAX_USAGE_COUNT`). Each access increments it (capped at 5); the sweeping hand decrements it; a buffer with usage_count 0 and pin count 0 is evicted. Frequently used pages need several sweeps to reach zero, which adds a frequency component. Combined with ring buffers for bulk scans, this works well in practice and needs only atomic operations on the hit path.
+
+## LRU-K
+
+LRU-K (O'Neil, O'Neil and Weikum, 1993) tracks the times of the last **K** references to each page and evicts the page with the largest **backward K-distance**: the time since its K-th most recent access. Pages with fewer than K references have infinite distance and are evicted first (ties broken by LRU).
+
+LRU-2 is the common choice. A page scanned once has only one reference, so it is evicted before any page referenced twice: scan resistance by construction. Cost: you must keep history for recently evicted pages too (a "retained information period"), and finding the max distance needs a priority queue.
+
+```python
+import heapq, itertools
+class LRUK:
+    def __init__(self, cap, k=2):
+        self.cap, self.k, self.t = cap, k, itertools.count()
+        self.hist = {}            # page -> list of last k access times
+        self.resident = set()
+    def _kdist(self, p, now):
+        h = self.hist[p]
+        return float("inf") if len(h) < self.k else now - h[0]
+    def access(self, p) -> bool:
+        now = next(self.t)
+        h = self.hist.setdefault(p, [])
+        h.append(now); del h[:-self.k]
+        if p in self.resident: return True
+        if len(self.resident) >= self.cap:
+            victim = max(self.resident,
+                         key=lambda q: (self._kdist(q, now), -self.hist[q][-1]))
+            self.resident.remove(victim)
+        self.resident.add(p); return False
+```
+
+(The linear `max` is for clarity; real implementations use a heap or two lists. Building an LRU-K replacer is a classic assignment in CMU 15-445's BusTub project.)
+
+## 2Q
+
+2Q (Johnson and Shasha, 1994) approximates LRU-2 with O(1) operations using queues:
+
+- **A1in:** FIFO for pages seen once recently (about 25% of capacity).
+- **A1out:** a ghost list of page IDs (no data) recently evicted from A1in.
+- **Am:** LRU for pages seen at least twice.
+
+A new page enters A1in. If it is evicted from A1in, its ID goes to A1out. If it is accessed again while in A1out, it is admitted to Am. Scans pass through A1in without disturbing Am.
+
+## ARC
+
+**Adaptive Replacement Cache** (Megiddo and Modha, IBM, 2003) maintains two LRU lists, T1 (seen once) and T2 (seen at least twice), plus ghost lists B1 and B2 of recently evicted IDs. A hit in ghost list B1 means "we evicted a recency page too early", so the target size of T1 grows; a hit in B2 grows T2. ARC thus **self-tunes** the balance between recency and frequency for each workload. It is used in ZFS. (A patent on ARC, now expired, kept some open-source databases from adopting it historically.)
+
+## InnoDB's young/old LRU
+
+InnoDB uses a single LRU list split at a midpoint:
+
+```
+head [ young sublist (5/8) ][ old sublist (3/8) ] tail
+                            ^ new pages inserted here
+```
+
+- New pages enter at the head of the old sublist.
+- A page in the old sublist moves to the young sublist only if accessed again **after** `innodb_old_blocks_time` (default 1000 ms) since its first access. A full scan touches each page several times in quick succession (one per row), so the time window prevents scans from promoting pages.
+- To reduce contention, pages already in the first quarter of the young list are not moved on access.
+
+```sql
+SHOW VARIABLES LIKE 'innodb_old_blocks%';
+-- innodb_old_blocks_pct  = 37
+-- innodb_old_blocks_time = 1000
+```
+
+## TinyLFU and W-TinyLFU
+
+Application caches (Caffeine in Java, Ristretto in Go) popularized **TinyLFU**: an admission filter using a compact frequency sketch (count-min sketch with periodic halving for aging). When a new item would evict a victim, it is admitted only if its estimated frequency exceeds the victim's. **W-TinyLFU** adds a small LRU "window" to give new items a chance. These achieve near-optimal hit rates on many traces and are worth knowing for system design interviews about caches, though most databases still use CLOCK or LRU variants.
+
+## Comparison
+
+| Policy | Hit path cost | Scan resistant | Frequency aware | Used by |
+|---|---|---|---|---|
+| LRU | List move, needs lock | No | No | Many simple caches |
+| CLOCK | Set a bit | Partly | No | OS page replacement |
+| Clock-sweep (usage count) | Atomic increment | With ring buffers | Somewhat | PostgreSQL |
+| LRU-K | Update history | Yes | Yes | Research, SQL Server ideas |
+| 2Q | Queue ops | Yes | Yes | PostgreSQL briefly (8.0) |
+| ARC | List ops | Yes | Adaptive | ZFS, some storage arrays |
+| Midpoint LRU | List move (throttled) | Yes (time window) | Weakly | InnoDB |
+| W-TinyLFU | Sketch increment | Yes | Yes | Caffeine, Ristretto |
+
+## Evaluating a policy
+
+Replacement policies are judged by simulation on access traces:
+
+```python
+import random
+def zipf_trace(n_pages, length, s=1.1):
+    weights = [1 / (i ** s) for i in range(1, n_pages + 1)]
+    return random.choices(range(n_pages), weights, k=length)
+
+def scan_mixed(n_pages, length):
+    t = zipf_trace(n_pages, length)
+    for i in range(0, length, 5000):           # periodic big scans
+        t[i:i] = list(range(n_pages, n_pages + 3000))
+    return t
+
+for policy in (LRU(500), Clock(500), LRUK(500)):
+    hits = sum(policy.access(p) for p in scan_mixed(10_000, 100_000))
+    print(type(policy).__name__, hits)
+```
+
+On a pure Zipf trace LRU and CLOCK perform similarly; once scans are mixed in, LRU-K and 2Q pull ahead.
+
+## Beyond a single policy
+
+- **Priority hints:** index root and inner pages are hotter than leaves; some engines pin them or give them higher priority.
+- **Per-query strategies:** PostgreSQL's ring buffers for scans, VACUUM and bulk writes.
+- **Dirty-page awareness:** evicting a clean page is cheaper than a dirty one; some policies prefer clean victims.
+- **Tiered memory:** with CXL memory or persistent memory, policies decide which tier holds a page.
+
+<KeyPoints>
+- Belady's MIN (evict the page used farthest in the future) is optimal but needs future knowledge; it is a simulation benchmark.
+- LRU suffers sequential flooding and lock contention on every hit.
+- CLOCK approximates LRU with a reference bit and a sweeping hand; PostgreSQL extends it with a 0-5 usage count.
+- LRU-K evicts by backward K-distance, making single-touch scan pages evict first.
+- 2Q and ARC use multiple lists and ghost entries; ARC adapts the recency/frequency balance automatically.
+- InnoDB inserts new pages at a 3/8 midpoint and promotes only after a time window to resist scans.
+- W-TinyLFU uses a frequency sketch for admission and is the state of the art in application caches.
+</KeyPoints>
+
+<Interview>
+<QA q="What is sequential flooding and which policies resist it?" level="medium">A large scan reads many pages once, and under LRU each newly read page evicts a useful hot page, while the scanned pages are never reused. Policies that require more than one access before treating a page as hot, such as LRU-K, 2Q, ARC, InnoDB's midpoint insertion, or using ring buffers for scans, resist it.</QA>
+<QA q="Why does PostgreSQL use clock-sweep rather than true LRU?" level="medium">True LRU requires reordering a shared list on every buffer hit, which needs a lock and does not scale across many cores. Clock-sweep only increments a usage counter atomically on access and does the expensive work during eviction sweeps.</QA>
+<QA q="Explain how LRU-2 decides which page to evict." level="medium">It tracks each page's last two access times and evicts the page with the oldest second-most-recent access. Pages accessed only once have infinite backward distance and are evicted first, with ties broken by plain LRU.</QA>
+<QA q="What are ghost entries in ARC and 2Q?" level="hard">Ghost lists remember the IDs of recently evicted pages without their data. A hit on a ghost entry signals that the page was evicted too early. 2Q uses it to promote the page to the frequent list; ARC uses it to adjust the target sizes of its recency and frequency lists.</QA>
+<QA q="How would you design a cache eviction policy for a CDN or application cache?" level="hard">Consider W-TinyLFU: a small LRU admission window, a main segmented LRU, and a count-min sketch with aging to estimate frequency, admitting a new item only if it is estimated more frequent than the victim. Evaluate with real traces, and consider object size, TTLs, and cost to refetch.</QA>
+</Interview>

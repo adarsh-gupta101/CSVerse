@@ -1,0 +1,277 @@
+---
+title: "CoreDNS in Depth"
+description: "CoreDNS from the Corefile up: server blocks and the plugin chain, plugin ordering, the kubernetes plugin and how cluster DNS names resolve, ndots and search domains, forward and cache plugins, stub domains and split-horizon DNS, NodeLocal DNSCache, autopath, rewrites, hosts and file zones, metrics and debugging, scaling and the classic DNS failure modes in Kubernetes such as conntrack races and 5-second timeouts."
+difficulty: advanced
+tags: [coredns, dns, kubernetes, networking, service discovery, sre]
+---
+
+CoreDNS is a DNS server written in Go, built entirely from plugins. It is the default cluster DNS in Kubernetes, so every service lookup in nearly every cluster passes through it. When CoreDNS is slow, every service looks slow; when it fails, everything fails. This lesson explains how CoreDNS is configured, how Kubernetes DNS names resolve, and the operational problems teams hit at scale. For DNS fundamentals see [DNS](/networks/dns).
+
+## The Corefile
+
+CoreDNS is configured by a **Corefile** made of server blocks. Each block declares zones and ports it is authoritative or responsible for, and a list of plugins.
+
+```corefile
+.:53 {
+    errors
+    health { lameduck 5s }
+    ready
+    log
+    cache 30
+    forward . 1.1.1.1 8.8.8.8 {
+        max_concurrent 1000
+        policy random
+        health_check 5s
+    }
+    prometheus :9153
+    loop
+    reload
+    loadbalance
+}
+
+internal.example.com:53 {
+    file /etc/coredns/db.internal.example.com
+    log
+}
+```
+
+A query is matched to the server block with the **most specific zone**. A query for `db.internal.example.com` goes to the second block; anything else goes to the root `.` block.
+
+### Plugin order is compiled in
+
+The order in which plugins appear in a server block **does not** determine execution order. Execution order is fixed at compile time by `plugin.cfg`. For example, `cache` always runs before `forward` regardless of where you write it. Each plugin either answers the query, passes it to the next plugin, or wraps the next plugin (like `cache` and `log` do). Writing plugins in a logical order still helps readers, but know that rearranging lines changes nothing.
+
+### Commonly used plugins
+
+| Plugin | Purpose |
+|---|---|
+| `errors` | log errors |
+| `log` | query logging (verbose; consider class filters) |
+| `health` | HTTP liveness on :8080 `/health`; `lameduck` delays shutdown |
+| `ready` | readiness on :8181 `/ready` once plugins are ready |
+| `cache` | positive and negative cache with prefetch and serve_stale |
+| `forward` | proxy to upstream resolvers over UDP, TCP, DoT |
+| `kubernetes` | serve records for Services and Pods |
+| `file` | serve a zone from an RFC 1035 zone file |
+| `hosts` | serve from a hosts-format file or inline entries |
+| `rewrite` | rewrite query names or types before resolution |
+| `template` | synthesize answers from regex matches |
+| `autopath` | server-side search path completion |
+| `loop` | detect forwarding loops and stop |
+| `reload` | reload the Corefile on change |
+| `loadbalance` | shuffle A/AAAA order in answers |
+| `prometheus` | metrics on :9153 |
+| `etcd` | serve records from etcd (SkyDNS style) |
+
+## Kubernetes DNS
+
+The default Kubernetes Corefile:
+
+```corefile
+.:53 {
+    errors
+    health { lameduck 5s }
+    ready
+    kubernetes cluster.local in-addr.arpa ip6.arpa {
+        pods insecure
+        fallthrough in-addr.arpa ip6.arpa
+        ttl 30
+    }
+    prometheus :9153
+    forward . /etc/resolv.conf { max_concurrent 1000 }
+    cache 30
+    loop
+    reload
+    loadbalance
+}
+```
+
+The `kubernetes` plugin watches Services, EndpointSlices and Namespaces via the API server and answers:
+
+| Record | Answer |
+|---|---|
+| `my-svc.my-ns.svc.cluster.local` A | ClusterIP of the Service |
+| same, headless Service | A records for every ready pod |
+| `_http._tcp.my-svc.my-ns.svc.cluster.local` SRV | port and target names |
+| `pod-ip-dashed.my-ns.pod.cluster.local` | pod IP (`pods insecure` mode) |
+| `web-0.web.my-ns.svc.cluster.local` | a StatefulSet pod via its headless Service |
+| `my-svc.my-ns.svc.cluster.local` for ExternalName | CNAME to the external name |
+
+Anything not in `cluster.local` falls to `forward`, which uses the node's `/etc/resolv.conf` (the upstream resolver from the VPC or host).
+
+### Pod resolv.conf, search domains and ndots
+
+Kubelet writes each pod's `/etc/resolv.conf`:
+
+```text
+nameserver 10.96.0.10
+search my-ns.svc.cluster.local svc.cluster.local cluster.local ec2.internal
+options ndots:5
+```
+
+`ndots:5` means: if a name has **fewer than five dots**, try it with each search domain appended **before** trying it as is. A lookup for `api.stripe.com` (two dots) becomes:
+
+1. `api.stripe.com.my-ns.svc.cluster.local` → NXDOMAIN
+2. `api.stripe.com.svc.cluster.local` → NXDOMAIN
+3. `api.stripe.com.cluster.local` → NXDOMAIN
+4. `api.stripe.com.ec2.internal` → NXDOMAIN (forwarded upstream!)
+5. `api.stripe.com` → answer
+
+And each is done for both A and AAAA, so one external lookup can be ten queries. At scale this multiplies DNS load and latency. Fixes:
+
+- Use fully qualified names with a trailing dot in configuration: `api.stripe.com.`
+- Lower `ndots` per pod:
+
+```yaml
+spec:
+  dnsConfig:
+    options:
+    - name: ndots
+      value: "2"
+```
+
+  With `ndots:2`, `my-svc.my-ns` still resolves via the search path, but `api.stripe.com` is tried as-is first.
+- Enable `autopath` (below), or cache negative responses aggressively.
+
+`ndots:5` exists so names like `my-svc.my-ns.svc` (three dots) still work via search paths; lowering it is safe if your code uses short names (`my-svc`) or names with at most one dot.
+
+### autopath
+
+```corefile
+kubernetes cluster.local in-addr.arpa ip6.arpa {
+    pods verified
+}
+autopath @kubernetes
+```
+
+With `autopath`, when CoreDNS receives `api.stripe.com.my-ns.svc.cluster.local`, it recognizes the first search-path expansion, walks the rest of the search path server-side and returns the final answer as a CNAME in one round trip. It requires `pods verified`, which makes CoreDNS watch all pods, increasing memory use on large clusters.
+
+## Forwarding, stub domains and split horizon
+
+Route corporate or cloud-private zones to specific resolvers:
+
+```corefile
+corp.example.com:53 {
+    errors
+    cache 60
+    forward . 10.10.0.2 10.10.0.3
+}
+
+amazonaws.com:53 {
+    forward . 169.254.169.253
+}
+
+.:53 {
+    # main block as above
+}
+```
+
+`forward` health-checks upstreams and stops using failed ones, supports `force_tcp`, `prefer_udp`, DNS over TLS (`tls://9.9.9.9` with `tls_servername dns.quad9.net`), and `policy random|round_robin|sequential`. `max_concurrent` limits outstanding queries and returns SERVFAIL beyond it, which protects CoreDNS memory when upstreams are slow.
+
+For **split-horizon** (different answers internally and externally), serve an internal zone with `file` or `hosts` and use `fallthrough` to forward anything not found:
+
+```corefile
+example.com:53 {
+    hosts {
+        10.0.5.20 api.example.com
+        fallthrough
+    }
+    forward . 1.1.1.1
+}
+```
+
+## Rewrites and templates
+
+Rewrite lets a legacy name map to a cluster service without code changes:
+
+```corefile
+rewrite name exact db.legacy.local postgres.data.svc.cluster.local
+rewrite name regex (.*)\.old\.svc\.cluster\.local {1}.new.svc.cluster.local answer auto
+```
+
+`answer auto` rewrites the response name back so clients accept it. `template` synthesizes answers, for example mapping `ip-10-0-0-1.example.com` to 10.0.0.1, useful for wildcard-style test environments.
+
+## Caching
+
+```corefile
+cache {
+    success 9984 300     # capacity, max TTL seconds
+    denial 9984 30       # negative cache
+    prefetch 10 1m 10%   # refresh popular names before expiry
+    serve_stale 1h       # answer stale if upstream fails
+}
+```
+
+`serve_stale` keeps the cluster resolving external names during an upstream DNS outage. Negative caching (`denial`) matters a lot because of the ndots NXDOMAIN storms.
+
+## NodeLocal DNSCache
+
+At scale, cluster DNS has two classic problems:
+
+1. **Load concentration**: all pods query a handful of CoreDNS pods across the network.
+2. **conntrack races**: UDP DNS through kube-proxy's iptables DNAT uses conntrack. When a client sends A and AAAA queries in parallel from the same socket, a race in conntrack entry insertion can drop one packet. glibc then waits the default **5 seconds** and retries. The symptom is sporadic five-second latency on DNS lookups.
+
+NodeLocal DNSCache runs a CoreDNS-based cache as a DaemonSet on every node, listening on a link-local address (commonly `169.254.20.10`). Pods query the local cache, which bypasses DNAT and conntrack for pod-to-cache traffic, and the cache forwards misses to cluster CoreDNS over TCP. It reduces latency, eliminates the conntrack race and cuts CoreDNS load. Other mitigations for the 5-second issue: `options single-request-reopen` or `use-vc` in resolv.conf (glibc), or Alpine/musl images that behave differently, and eBPF-based dataplanes like Cilium that avoid conntrack for these flows.
+
+## Scaling CoreDNS
+
+- Run at least two replicas across zones with a PodDisruptionBudget and anti-affinity.
+- Scale replicas with cluster size: the `cluster-proportional-autoscaler` adjusts replicas by node and core count (`coresPerReplica`, `nodesPerReplica`).
+- Watch memory: the kubernetes plugin caches all Services and EndpointSlices, and `pods verified` caches all pods.
+- Set resource requests so CoreDNS is not CPU throttled; throttling shows up as DNS latency.
+
+## Metrics and debugging
+
+Key Prometheus metrics:
+
+| Metric | Use |
+|---|---|
+| `coredns_dns_requests_total` | QPS by server, zone, type |
+| `coredns_dns_responses_total{rcode}` | SERVFAIL and NXDOMAIN rates |
+| `coredns_dns_request_duration_seconds` | latency histogram |
+| `coredns_cache_hits_total`, `coredns_cache_misses_total` | hit ratio |
+| `coredns_forward_requests_total`, `coredns_forward_healthcheck_failures_total` | upstream health |
+| `coredns_panics_total` | crashes |
+
+Debugging workflow:
+
+```bash
+kubectl -n kube-system get cm coredns -o yaml
+kubectl -n kube-system logs -l k8s-app=kube-dns --tail=100
+kubectl run dnsutils --rm -it --image=registry.k8s.io/e2e-test-images/jessie-dnsutils:1.3 -- bash
+# inside the pod
+cat /etc/resolv.conf
+dig +search my-svc
+dig my-svc.my-ns.svc.cluster.local @10.96.0.10
+dig api.stripe.com +stats
+nslookup kubernetes.default
+```
+
+Common findings:
+
+- **SERVFAIL for external names**: upstream resolver unreachable or `max_concurrent` exceeded.
+- **NXDOMAIN for a Service**: wrong namespace, Service has no selector match, or a typo.
+- **Headless Service returns nothing**: no ready pods (only ready endpoints are published unless `publishNotReadyAddresses` is set).
+- **`loop` plugin crash**: node resolv.conf points to `127.0.0.53` (systemd-resolved), so CoreDNS forwards to itself. Point kubelet's `--resolv-conf` at `/run/systemd/resolve/resolv.conf` instead.
+
+<Callout type="info" title="CoreDNS outside Kubernetes">
+CoreDNS also works as a general resolver or authoritative server: serve zones from files or etcd, act as a caching forwarder with DoT, or front service registries. Consul, by contrast, serves its own DNS interface and CoreDNS can forward `.consul` to it.
+</Callout>
+
+<KeyPoints>
+- CoreDNS is a plugin chain configured by a Corefile; queries go to the server block with the most specific zone.
+- Plugin execution order is fixed at compile time, not by the order written in the Corefile.
+- The kubernetes plugin serves Service, headless pod, SRV and StatefulSet records from API watches; other names go to forward.
+- `ndots:5` with search domains turns one external lookup into many queries; use FQDNs, lower ndots or autopath.
+- Stub domains and split horizon are built from extra server blocks, `forward`, `hosts`, `file` and `fallthrough`.
+- NodeLocal DNSCache removes conntrack races that cause 5-second DNS timeouts and offloads cluster CoreDNS.
+- Scale CoreDNS with cluster size, avoid CPU throttling, and monitor SERVFAIL rates, latency and cache hit ratio.
+</KeyPoints>
+
+<Interview>
+<QA q="What does ndots:5 mean and why does it cause extra DNS traffic?" level="medium">If a name has fewer than five dots, the resolver first tries it with each search domain appended, and only then as an absolute name. External names like `api.example.com` generate several NXDOMAIN queries (doubled for A and AAAA) before the real lookup. Using trailing-dot FQDNs or lowering ndots fixes it.</QA>
+<QA q="How does a pod resolve the name orders inside the shop namespace?" level="easy">The pod's resolv.conf points to the cluster DNS ClusterIP with search domains starting with `shop.svc.cluster.local`. The resolver queries `orders.shop.svc.cluster.local`, which the CoreDNS kubernetes plugin answers with the Service's ClusterIP (or pod IPs for a headless Service).</QA>
+<QA q="Pods see intermittent 5-second DNS delays. What is a likely cause and fix?" level="hard">A conntrack race when parallel A and AAAA UDP queries from the same socket are DNATed to the DNS service, dropping one packet so glibc waits its 5-second timeout. Fixes include NodeLocal DNSCache, the `single-request-reopen` resolver option, or a dataplane that avoids conntrack for DNS.</QA>
+<QA q="Why does the loop plugin sometimes crash CoreDNS on startup?" level="medium">It detects that a forwarded query came back to CoreDNS itself, typically because the node's resolv.conf lists a local stub resolver like 127.0.0.53, which CoreDNS inherits through `forward . /etc/resolv.conf`. Point kubelet at the real upstream resolv.conf or forward to explicit resolvers.</QA>
+<QA q="How would you send queries for a corporate domain to on-premises DNS servers?" level="easy">Add a server block for that zone in the Corefile, for example `corp.example.com:53`, with `forward . 10.10.0.2 10.10.0.3` and a cache. Queries for that zone use the most specific block; everything else uses the default block.</QA>
+</Interview>

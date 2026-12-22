@@ -1,0 +1,297 @@
+---
+title: "Node.js Streams in Depth and Backpressure"
+description: "A deep treatment of Node.js streams: the four stream types, internal buffers and highWaterMark, how backpressure actually propagates, object mode, writing custom Readable, Writable and Transform streams, pipeline and error handling, async iteration, Web Streams interop and common streaming bugs."
+difficulty: advanced
+tags: [nodejs, streams, backpressure, pipeline, transform, async iterators, web streams, performance]
+---
+
+The [async and performance lesson](/nodejs/nodejs-async-streams-and-performance) introduces streams and why they keep memory flat. This lesson goes inside them: how the buffers work, exactly when `write()` returns `false`, how to implement your own streams correctly, and how Node streams relate to the WHATWG Web Streams used by `fetch`.
+
+## Why streams exist
+
+Reading a 4 GB log file with `fs.readFile` allocates 4 GB. A stream reads 64 KiB at a time, processes it, and discards it. Memory use stays roughly constant regardless of input size, and output can start before input finishes (time to first byte). The cost is complexity: producers and consumers run at different speeds, and something has to slow the fast side down. That something is **backpressure**.
+
+## The four types
+
+| Type | Examples | You implement |
+|---|---|---|
+| Readable | `fs.createReadStream`, `http.IncomingMessage`, `process.stdin` | `_read(size)` |
+| Writable | `fs.createWriteStream`, `http.ServerResponse`, `process.stdout` | `_write(chunk, enc, cb)`, optionally `_writev`, `_final` |
+| Duplex | `net.Socket`, TLS sockets | both, independent sides |
+| Transform | `zlib.createGzip`, `crypto.createHash` (as stream) | `_transform(chunk, enc, cb)`, optionally `_flush` |
+
+A Duplex has two independent buffers (bytes you write to a socket are not the bytes you read from it). A Transform is a Duplex where output is computed from input.
+
+## Internal buffers and highWaterMark
+
+Every Readable and Writable has an internal buffer and a **highWaterMark**: a threshold, not a hard limit.
+
+- Byte streams: default 64 KiB in current Node versions (it was 16 KiB before Node 22; `fs` read streams already used 64 KiB). Check `stream.getDefaultHighWaterMark()`.
+- Object mode: default 16 objects.
+
+For a **Writable**, `write(chunk)` appends to the buffer and returns `true` if the buffered length is still below highWaterMark, `false` otherwise. Returning `false` does not reject the chunk; it is still buffered. It is a request: "stop writing until I emit `drain`".
+
+For a **Readable**, the stream calls `_read()` to fill its buffer until it reaches highWaterMark, then stops calling `_read()` until the consumer takes data.
+
+```javascript
+const { Writable } = require('node:stream');
+
+const slow = new Writable({
+  highWaterMark: 4,           // bytes, tiny for demonstration
+  write(chunk, enc, cb) { setTimeout(cb, 100); },
+});
+
+console.log(slow.write('ab'));   // true  (2 < 4)
+console.log(slow.write('cd'));   // false (4 >= 4)
+slow.on('drain', () => console.log('drain'));
+```
+
+## Backpressure, step by step
+
+When you pipe `readable` into `writable`:
+
+<Steps>
+
+1. Readable emits `data` chunks (flowing mode).
+2. The pipe calls `writable.write(chunk)` for each one.
+3. When `write()` returns `false`, the pipe calls `readable.pause()`.
+4. Readable stops pushing; its own buffer fills to its highWaterMark; then it stops calling `_read()`, so the underlying source (file, socket) is no longer read.
+5. For a TCP socket, unread data fills the kernel receive buffer, the TCP window shrinks, and the remote sender slows down. Backpressure has crossed the network.
+6. Writable drains, emits `drain`, pipe calls `readable.resume()`.
+
+</Steps>
+
+The famous bug is ignoring the return value:
+
+```javascript
+// BAD: writes 10 million lines into memory as fast as the loop can go
+const out = fs.createWriteStream('out.txt');
+for (let i = 0; i < 1e7; i++) out.write(`line ${i}\n`);
+```
+
+The disk is slower than the loop, so everything accumulates in the Writable's buffer: gigabytes of RSS and possibly an out-of-memory crash. The fix is to respect `false`:
+
+```javascript
+const { once } = require('node:events');
+
+async function writeLines(out) {
+  for (let i = 0; i < 1e7; i++) {
+    if (!out.write(`line ${i}\n`)) await once(out, 'drain');
+  }
+  out.end();
+  await once(out, 'finish');
+}
+```
+
+## Readable modes
+
+A Readable is in one of two modes:
+
+- **Paused** (default): data is pulled with `read()` or consumed by async iteration.
+- **Flowing**: data is pushed via `data` events. Attaching a `data` listener, calling `resume()`, or piping switches to flowing.
+
+Mixing styles (a `data` listener plus `read()` calls plus async iteration) leads to lost or duplicated data. Pick one consumption style per stream. In modern code, **async iteration** is the clearest:
+
+```javascript
+const fs = require('node:fs');
+const readline = require('node:readline');
+
+async function countErrors(path) {
+  const rl = readline.createInterface({ input: fs.createReadStream(path), crlfDelay: Infinity });
+  let n = 0;
+  for await (const line of rl) if (line.includes('ERROR')) n++;
+  return n;
+}
+```
+
+`for await` respects backpressure automatically: the next chunk is pulled only after your loop body finishes.
+
+## pipeline: the only safe way to connect streams
+
+`a.pipe(b).pipe(c)` has a serious flaw: errors do not propagate, and an error in one stream does not destroy the others, leaking file descriptors and sockets. Use `pipeline`:
+
+```javascript
+const { pipeline } = require('node:stream/promises');
+const fs = require('node:fs');
+const zlib = require('node:zlib');
+
+await pipeline(
+  fs.createReadStream('access.log'),
+  zlib.createGzip(),
+  fs.createWriteStream('access.log.gz'),
+);
+```
+
+`pipeline` wires backpressure, forwards errors, destroys every stream on failure, and resolves when the last stream finishes. It also accepts **async generator functions** as transform stages, which is often simpler than writing a Transform class:
+
+```javascript
+await pipeline(
+  fs.createReadStream('events.ndjson'),
+  async function* (source) {
+    let buf = '';
+    for await (const chunk of source) {
+      buf += chunk;
+      const lines = buf.split('\n');
+      buf = lines.pop();
+      for (const l of lines) if (l) yield JSON.stringify(transform(JSON.parse(l))) + '\n';
+    }
+    if (buf) yield JSON.stringify(transform(JSON.parse(buf))) + '\n';
+  },
+  fs.createWriteStream('out.ndjson'),
+);
+```
+
+You can pass an `AbortSignal` in an options object as the last argument to cancel the whole pipeline.
+
+## Writing custom streams correctly
+
+### Readable
+
+```javascript
+const { Readable } = require('node:stream');
+
+class Counter extends Readable {
+  constructor(max) { super({ objectMode: true }); this.n = 0; this.max = max; }
+  _read() {
+    if (this.n >= this.max) return this.push(null);  // end of stream
+    this.push({ n: this.n++ });
+  }
+}
+```
+
+The contract: `_read()` is called when the consumer wants data. Call `push()` with data; if `push()` returns `false`, stop until `_read()` is called again. `push(null)` signals end. For one-off cases, `Readable.from(iterable)` turns any array, generator or async generator into a stream.
+
+### Writable with batching
+
+```javascript
+const { Writable } = require('node:stream');
+
+class DbSink extends Writable {
+  constructor(db) { super({ objectMode: true, highWaterMark: 500 }); this.db = db; }
+  async _writev(chunks, cb) {
+    try { await this.db.insertMany(chunks.map(c => c.chunk)); cb(); }
+    catch (err) { cb(err); }
+  }
+  _final(cb) { this.db.flush().then(() => cb(), cb); }
+}
+```
+
+`_writev` receives all buffered chunks at once, which is perfect for bulk inserts. Always call the callback exactly once, passing an error on failure; never throw from inside these methods.
+
+### Transform
+
+```javascript
+const { Transform } = require('node:stream');
+
+const upper = new Transform({
+  transform(chunk, enc, cb) { cb(null, chunk.toString().toUpperCase()); },
+});
+```
+
+A subtle bug with text: multi-byte UTF-8 characters can be split across chunks. Use `setEncoding('utf8')` on the readable, or `string_decoder`, rather than calling `chunk.toString()` on raw chunks.
+
+## Object mode
+
+In object mode, each `push`/`write` is one item and highWaterMark counts items. It is useful for record pipelines (parse CSV rows, validate, batch insert). Remember that 16 large objects can still be a lot of memory; tune highWaterMark to your object sizes.
+
+## Stream utilities worth knowing
+
+| Utility | Purpose |
+|---|---|
+| `stream.finished(s)` / `stream/promises` `finished` | wait for end or error, cleanup listeners |
+| `Readable.from()` | iterable to stream |
+| `readable.map/filter/take/toArray` (experimental-to-stable helpers) | functional operators with concurrency option |
+| `stream.compose()` | combine streams into one Duplex |
+| `stream.addAbortSignal()` | destroy a stream when a signal aborts |
+| `readable.destroy(err)` | tear down and release resources |
+
+`readable.map(fn, { concurrency: 8 })` runs async work on up to eight items at once while still respecting backpressure, which is a neat way to fan out HTTP calls per record.
+
+## Web Streams interop
+
+`fetch` returns a WHATWG `ReadableStream`, not a Node stream. Node implements Web Streams globally (`ReadableStream`, `WritableStream`, `TransformStream`, `CompressionStream`, `TextDecoderStream`). Convert between worlds:
+
+```javascript
+const { Readable, Writable } = require('node:stream');
+const { pipeline } = require('node:stream/promises');
+const fs = require('node:fs');
+
+const res = await fetch('https://example.com/big.csv');
+await pipeline(Readable.fromWeb(res.body), fs.createWriteStream('big.csv'));
+
+// and back: Node stream to a Web stream body
+const webStream = Readable.toWeb(fs.createReadStream('big.csv'));
+```
+
+<Compare left="Node streams" right="Web Streams">
+<div>
+
+- Event-emitter based, highWaterMark in bytes or objects
+- `pipeline`, `_read`/`_write` implementation
+- Native to fs, net, http, zlib
+
+</div>
+<div>
+
+- Promise based, queuing strategies with `desiredSize`
+- `pipeTo`, `pipeThrough`, reader/writer locks
+- Native to fetch, browsers, Deno, Bun, Workers
+
+</div>
+</Compare>
+
+Portable libraries (code shared with browsers, Deno, Bun or Cloudflare Workers) increasingly target Web Streams. Node's own core uses Node streams, and they are generally faster inside Node today.
+
+## Common streaming bugs
+
+1. **Ignoring `write()` return value** in loops: unbounded memory.
+2. **Using `.pipe()` without error handling**: leaked fds and hung requests.
+3. **Not handling client abort.** If a client disconnects mid-download, `res` is destroyed; `pipeline` will reject with `ERR_STREAM_PREMATURE_CLOSE`, which you should treat as normal, not a server error.
+4. **Buffering everything anyway**: collecting chunks into an array then `Buffer.concat` defeats the purpose for large bodies.
+5. **Splitting UTF-8 or record boundaries** incorrectly across chunks.
+6. **Async work in `data` handlers** without pausing: handlers run concurrently and unboundedly.
+7. **Calling callbacks twice** or throwing inside `_transform`.
+
+```javascript
+// HTTP download with abort handling
+app.get('/export', async (req, res) => {
+  res.setHeader('Content-Type', 'text/csv');
+  try {
+    await pipeline(db.queryStream('SELECT * FROM orders'), toCsv(), res);
+  } catch (err) {
+    if (err.code === 'ERR_STREAM_PREMATURE_CLOSE') return; // client left
+    req.log.error(err);
+  }
+});
+```
+
+<KeyPoints>
+- Streams process data in chunks so memory stays bounded and output can start early.
+- highWaterMark is a threshold; `write()` returning false means buffer is full and you must wait for `drain`.
+- Backpressure propagates through pause and the readable's buffer down to the source, even across TCP via the receive window.
+- Use `stream/promises` pipeline, not `.pipe()`, to get error propagation, cleanup and abort support.
+- Async iteration and async generator stages are the clearest, backpressure-safe way to consume and transform streams.
+- Implement custom streams by honouring the push and callback contracts; use `_writev` for batching and handle UTF-8 boundaries.
+- Convert between Node streams and Web Streams with `Readable.fromWeb` and `Readable.toWeb`.
+</KeyPoints>
+
+<Interview>
+<QA q="What does it mean when writable.write() returns false?" level="easy">
+The internal buffer has reached highWaterMark. The chunk is still accepted and buffered, but the producer should stop writing until the stream emits drain. Ignoring it causes unbounded buffering in memory.
+</QA>
+<QA q="Why is pipeline preferred over pipe?" level="medium">
+pipe does not forward errors or destroy the other streams when one fails, which leaks file descriptors and sockets and can hang requests. pipeline propagates errors, destroys all streams, supports AbortSignal and gives a promise or callback for completion.
+</QA>
+<QA q="How does backpressure from a slow disk reach a remote HTTP client uploading data?" level="hard">
+The file write stream's buffer fills, write returns false, the pipe pauses the request stream, whose buffer fills so Node stops reading from the socket. Unread bytes accumulate in the kernel receive buffer, the advertised TCP window shrinks toward zero, and the client's TCP stack stops sending.
+</QA>
+<QA q="How would you insert millions of parsed records into a database efficiently with streams?" level="medium">
+Use pipeline with a parsing stage in object mode and a Writable that implements _writev so buffered records are inserted in bulk batches, with highWaterMark tuned to the batch size. Backpressure slows parsing when the database falls behind, and errors abort the pipeline.
+</QA>
+<QA q="What is the difference between paused and flowing modes?" level="medium">
+In paused mode data must be pulled with read or async iteration. In flowing mode data is pushed via data events as fast as it arrives; attaching a data listener, resume or pipe enters flowing mode. Mixing consumption styles causes lost or duplicated data.
+</QA>
+<QA q="How do Node streams relate to the ReadableStream returned by fetch?" level="medium">
+fetch returns a WHATWG Web ReadableStream, which is promise based with reader locks and queuing strategies. Node can convert with Readable.fromWeb and Readable.toWeb so the two can be combined in a pipeline.
+</QA>
+</Interview>

@@ -1,0 +1,211 @@
+---
+title: "net/http Internals: Server, ServeMux, Transport and HTTP/2"
+description: "What happens inside net/http: the accept loop and goroutine-per-connection model, conn state machine, keep-alive, the Go 1.22 ServeMux patterns and precedence, server timeouts and slowloris, graceful Shutdown, the client Transport connection pool and its tuning knobs, response body draining, HTTP/2 multiplexing, and httptrace for debugging."
+difficulty: advanced
+tags: [go, net/http, http server, transport, connection pooling, http2, timeouts, servemux, internals]
+---
+
+`net/http` is production-grade on its own; many large services use it without frameworks. Knowing its internals prevents the most common production incidents: missing timeouts, exhausted connection pools and leaked bodies. Usage is in [Go web services](/go/go-web-services) and [HTTP clients and resilience](/go/http-clients-and-resilience-in-go).
+
+## The server model
+
+```go
+srv := &http.Server{Addr: ":8080", Handler: mux}
+srv.ListenAndServe()
+```
+
+`Serve` runs an **accept loop**: `l.Accept()`, wrap in a `conn`, and `go c.serve(ctx)`. One goroutine per connection. In that goroutine:
+
+<Steps>
+
+### TLS handshake (if HTTPS)
+Then ALPN negotiates `h2` or `http/1.1`. For h2 the connection is handed to the HTTP/2 server.
+
+### Read request
+A bufio.Reader parses the request line and headers (bounded by `MaxHeaderBytes`, default 1 MB).
+
+### Call the handler
+`serverHandler.ServeHTTP(w, req)`. The body is a reader streaming from the connection.
+
+### Finish the response
+Flush the bufio.Writer; if the handler did not read the whole body, the server reads up to a small limit (256 KB) to allow keep-alive, otherwise closes the connection.
+
+### Loop or close
+With keep-alive, wait for the next request (IdleTimeout); HTTP/1.1 processes requests on a connection **sequentially**.
+
+</Steps>
+
+Panics in handlers are recovered per connection: logged, the connection closed, the server survives (except `http.ErrAbortHandler`, used to abort silently).
+
+Connection states are observable through `Server.ConnState` (`StateNew`, `StateActive`, `StateIdle`, `StateHijacked`, `StateClosed`), useful for metrics.
+
+## Server timeouts
+
+The zero-value `http.Server` has **no timeouts**: a slow client can hold a goroutine and file descriptor forever (slowloris).
+
+```go
+srv := &http.Server{
+	Addr:              ":8080",
+	Handler:           mux,
+	ReadHeaderTimeout: 5 * time.Second,  // time to read headers
+	ReadTimeout:       30 * time.Second, // headers + body
+	WriteTimeout:      30 * time.Second, // from end of header read to end of response write
+	IdleTimeout:       120 * time.Second,// keep-alive wait
+	MaxHeaderBytes:    1 << 20,
+}
+```
+
+| Timeout | Covers |
+| --- | --- |
+| `ReadHeaderTimeout` | accept to end of headers (the essential one) |
+| `ReadTimeout` | accept to end of body |
+| `WriteTimeout` | end of headers read to end of response write |
+| `IdleTimeout` | between requests on keep-alive |
+
+Timeouts are implemented as connection deadlines, so a hit `WriteTimeout` does not stop the handler; it makes later writes fail. For per-handler budgets use `http.TimeoutHandler` or a context timeout, and `http.ResponseController` (Go 1.20) to set per-request deadlines, which is how streaming endpoints extend `WriteTimeout`:
+
+```go
+rc := http.NewResponseController(w)
+rc.SetWriteDeadline(time.Now().Add(10 * time.Minute)) // for this long download
+rc.Flush()
+```
+
+Also bound bodies: `r.Body = http.MaxBytesReader(w, r.Body, 1<<20)`.
+
+## ServeMux in Go 1.22+
+
+```go
+mux := http.NewServeMux()
+mux.HandleFunc("GET /users/{id}", getUser)
+mux.HandleFunc("POST /users", createUser)
+mux.HandleFunc("GET /files/{path...}", serveFile) // wildcard rest
+mux.HandleFunc("GET /{$}", home)                  // exact root only
+mux.Handle("api.example.com/", apiHandler)        // host-specific
+
+func getUser(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	...
+}
+```
+
+Precedence rule: the **most specific** pattern wins (a pattern matching a strict subset of requests beats one matching more). Conflicting patterns where neither is more specific **panic at registration**, which catches routing bugs at startup. `GET` also matches `HEAD`. Requests matching the path but not method get 405 with an `Allow` header. Trailing slash patterns (`/static/`) match the subtree.
+
+Middleware is just `func(http.Handler) http.Handler`. Third-party routers (chi, gorilla/mux) remain useful for route groups and middleware stacks but are no longer necessary for path parameters.
+
+## The ResponseWriter contract
+
+- Headers must be set **before** `WriteHeader` or the first `Write` (which implies 200).
+- Calling `WriteHeader` twice logs "superfluous response.WriteHeader call".
+- Without `Content-Length`, small responses get it computed (buffered up to 2048 bytes as of current versions); larger ones use chunked encoding.
+- `Content-Type` is sniffed from the first 512 bytes if not set.
+
+## Graceful shutdown
+
+```go
+go func() {
+	if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+		log.Fatal(err)
+	}
+}()
+ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+defer stop()
+<-ctx.Done()
+
+shutdownCtx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+defer cancel()
+srv.Shutdown(shutdownCtx) // stop accepting, close idle conns, wait for active
+```
+
+`Shutdown` closes listeners, closes idle connections, and polls until active ones become idle. It does not cancel in-flight request contexts; set `BaseContext` to a context you cancel if handlers should abort. Hijacked connections (WebSockets) are not tracked: use `RegisterOnShutdown`. In Kubernetes, fail readiness first, wait a few seconds for endpoints to update, then Shutdown.
+
+## The client: Transport and connection pooling
+
+`http.Client` is a thin policy layer (redirects, cookies, timeout); `http.Transport` does the work and **pools connections**. Both are safe for concurrent use: create **one** and reuse it.
+
+```go
+tr := &http.Transport{
+	Proxy:                 http.ProxyFromEnvironment,
+	DialContext:           (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+	ForceAttemptHTTP2:     true,
+	MaxIdleConns:          200,
+	MaxIdleConnsPerHost:   100,  // default is 2!
+	MaxConnsPerHost:       0,    // 0 = unlimited
+	IdleConnTimeout:       90 * time.Second,
+	TLSHandshakeTimeout:   5 * time.Second,
+	ResponseHeaderTimeout: 10 * time.Second,
+	ExpectContinueTimeout: 1 * time.Second,
+}
+client := &http.Client{Transport: tr, Timeout: 15 * time.Second}
+```
+
+Pool mechanics: idle connections are kept per **connectMethodKey** (scheme, host, proxy). A request takes an idle connection or dials a new one (racing a dial against an idle connection becoming free). After the response body is **fully read and closed**, the connection returns to the idle pool, up to `MaxIdleConnsPerHost`; extras are closed.
+
+<Callout type="warning" title="MaxIdleConnsPerHost defaults to 2">
+A service making hundreds of concurrent requests to one backend with the default transport opens connections, uses them, and can keep only 2 idle, closing the rest. The result is a storm of new TCP and TLS handshakes and thousands of sockets in TIME_WAIT. Raise it for service-to-service clients.
+</Callout>
+
+### Always drain and close bodies
+
+```go
+resp, err := client.Do(req)
+if err != nil { return err }
+defer resp.Body.Close()
+if resp.StatusCode != http.StatusOK {
+	io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10)) // let conn be reused
+	return fmt.Errorf("status %d", resp.StatusCode)
+}
+```
+
+Not closing leaks the connection and its goroutines (`readLoop`, `writeLoop` per persistent connection). Not reading to EOF prevents reuse.
+
+### Client timeouts
+
+`Client.Timeout` covers the whole exchange including reading the body. Prefer per-request contexts for flexibility; use Transport timeouts to bound each phase.
+
+## HTTP/2
+
+Go enables HTTP/2 automatically over TLS (`h2` via ALPN) on both server and client (when using default TLS config). One TCP connection carries many concurrent **streams**, so the per-host pool collapses to few connections. Considerations:
+
+- `MaxConcurrentStreams` (server default 250 in x/net/http2) limits streams per connection; the client opens new connections when exceeded.
+- Head-of-line blocking at the TCP level remains (HTTP/3 solves it; Go's standard library HTTP/3 support is not in net/http as of this writing; quic-go is the common third-party choice).
+- Cleartext HTTP/2 (h2c), used for gRPC behind proxies, is supported via `Server.Protocols` and `Transport.Protocols` (Go 1.24) or `x/net/http2/h2c`.
+- `GODEBUG=http2debug=1` logs frames.
+
+## Debugging with httptrace
+
+```go
+trace := &httptrace.ClientTrace{
+	GetConn:      func(hostPort string) { log.Println("get conn", hostPort) },
+	GotConn:      func(i httptrace.GotConnInfo) { log.Println("reused:", i.Reused, "idle:", i.IdleTime) },
+	DNSDone:      func(i httptrace.DNSDoneInfo) { log.Println("dns", i.Addrs) },
+	TLSHandshakeDone: func(s tls.ConnectionState, err error) { log.Println("tls done") },
+	GotFirstResponseByte: func() { log.Println("ttfb") },
+}
+req = req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
+```
+
+`Reused: false` on most requests means pooling is broken: unclosed bodies, low idle limits, or a new Transport per request.
+
+## Testing
+
+`httptest.NewRecorder` for handler unit tests, `httptest.NewServer` (and `NewTLSServer`) for real client-server tests. A custom `RoundTripper` stubs outbound calls without a server.
+
+<KeyPoints>
+- The server runs one goroutine per connection; HTTP/1.1 requests on a connection are sequential.
+- The zero-value Server has no timeouts; always set ReadHeaderTimeout and friends, plus MaxBytesReader.
+- WriteTimeout is a connection deadline; use ResponseController to extend deadlines per request.
+- Go 1.22 ServeMux supports methods, path wildcards and precedence; conflicting patterns panic at registration.
+- Shutdown stops listeners and waits for active requests but does not cancel them or track hijacked conns.
+- Reuse one Client/Transport; raise MaxIdleConnsPerHost from its default of 2 for service clients.
+- Always close and drain response bodies so connections return to the pool.
+- HTTP/2 multiplexes streams over one connection; use httptrace to verify connection reuse.
+</KeyPoints>
+
+<Interview>
+<QA q="Why is the zero-value http.Server unsafe to expose to the internet?" level="medium">It has no read, write or idle timeouts, so slow or malicious clients can hold connections and goroutines indefinitely (slowloris) and exhaust file descriptors.</QA>
+<QA q="Your service shows thousands of TIME_WAIT sockets to one backend. Why?" level="hard">Connections are not being reused: likely a new Transport per request, response bodies not closed or drained, or MaxIdleConnsPerHost left at 2 under high concurrency so most connections are closed after use.</QA>
+<QA q="How does Go 1.22 ServeMux resolve overlapping patterns?" level="medium">The most specific pattern wins, where specific means matching a strict subset of requests. If two patterns overlap and neither is more specific, registration panics.</QA>
+<QA q="Does WriteTimeout cancel a running handler?" level="medium">No. It sets a deadline on the connection, so writes after it fail, but the handler keeps running. Use context timeouts or TimeoutHandler to bound handler work.</QA>
+<QA q="What does Server.Shutdown do and not do?" level="medium">It closes listeners and idle connections and waits for active connections to finish, bounded by the context. It does not cancel request contexts or wait for hijacked connections like WebSockets.</QA>
+<QA q="Why should you read the response body to EOF?" level="easy">The Transport can only return the connection to the idle pool after the body is fully consumed and closed; otherwise the connection is discarded.</QA>
+</Interview>

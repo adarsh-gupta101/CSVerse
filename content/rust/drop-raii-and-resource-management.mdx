@@ -1,0 +1,228 @@
+---
+title: "Drop, RAII and Resource Management"
+description: "How Rust manages resources deterministically: the Drop trait, drop order for locals, fields and temporaries, RAII guards for locks, files and transactions, mem::drop, mem::forget and ManuallyDrop, why leaking is safe, panics and unwinding during drop, scope guards, and async-drop limitations."
+difficulty: intermediate
+tags: [rust, drop, raii, destructors, resource management, guards]
+---
+
+Rust has no garbage collector and no `finally`. Instead, every value is destroyed at a statically known point, and types can run cleanup code when that happens. This idea, **Resource Acquisition Is Initialization (RAII)**, borrowed from C++, is how Rust closes files, releases locks, returns pooled connections and rolls back transactions, all automatically and on every exit path including `?` and panics.
+
+## The Drop trait
+
+```rust
+struct TempFile { path: std::path::PathBuf }
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        // Runs exactly once when the value goes out of scope
+        let _ = std::fs::remove_file(&self.path); // ignore errors: drop can't return them
+        eprintln!("removed {}", self.path.display());
+    }
+}
+
+fn process() -> std::io::Result<()> {
+    let tmp = TempFile { path: "scratch.bin".into() };
+    std::fs::write(&tmp.path, b"data")?; // early return via ? still drops tmp
+    Ok(())
+} // tmp dropped here on the success path too
+```
+
+Rules:
+
+- You cannot call `x.drop()` directly (error E0040). Use `drop(x)`, which is just `fn drop<T>(_: T) {}`: it takes ownership and lets the value fall out of scope.
+- A type cannot implement both `Drop` and `Copy`.
+- After your `drop` runs, the compiler drops each field automatically ("drop glue"). You never free fields manually.
+
+## Drop order
+
+Drop order is deterministic and worth memorizing:
+
+| What | Order |
+| --- | --- |
+| Local variables | Reverse order of declaration |
+| Struct fields | Declaration order (first field first) |
+| Tuple / array elements | First to last |
+| `Vec` elements | First to last |
+| Function arguments | Dropped at end of function body, reverse order |
+| Temporaries | End of the enclosing statement (with some extensions) |
+
+```rust
+struct Noisy(&'static str);
+impl Drop for Noisy { fn drop(&mut self) { println!("drop {}", self.0); } }
+
+struct Pair { a: Noisy, b: Noisy }
+
+fn main() {
+    let _x = Noisy("x");
+    let _y = Noisy("y");
+    let _p = Pair { a: Noisy("a"), b: Noisy("b") };
+}
+// drop a, drop b   (fields in declaration order, but _p is dropped first: declared last)
+// drop y
+// drop x
+```
+
+Reverse declaration order for locals is what makes borrowing work: something declared later may borrow from something declared earlier, so it must be destroyed first.
+
+### `_` vs `_name`
+
+```rust
+let _ = mutex.lock().unwrap();      // guard dropped IMMEDIATELY: `_` doesn't bind
+let _guard = mutex.lock().unwrap(); // guard lives until end of scope
+```
+
+This is a classic bug: `let _ = lock()` unlocks instantly. Clippy warns about `let_underscore_lock`.
+
+### Temporaries
+
+```rust
+let len = mutex.lock().unwrap().len(); // guard is a temporary, dropped at the `;`
+
+match mutex.lock().unwrap().pop() {    // before Rust 2024 the guard lived for the whole match
+    Some(x) => { /* ... */ }
+    None => {}
+}
+```
+
+Historically, temporaries in the scrutinee of `match`, `if let` and `while let` lived until the end of the whole expression, holding locks unexpectedly long and causing deadlocks. Rust 2024 shortened `if let` scrutinee temporaries and tail-expression temporaries; `match` scrutinee temporaries still live for the match. When in doubt, bind the value first: `let item = mutex.lock().unwrap().pop();`.
+
+## RAII guards everywhere
+
+| Guard | Acquired by | Released on drop |
+| --- | --- | --- |
+| `MutexGuard` | `mutex.lock()` | unlock |
+| `RwLockReadGuard` / `WriteGuard` | `read()` / `write()` | unlock |
+| `RefMut` | `refcell.borrow_mut()` | borrow flag reset |
+| `File` | `File::open` | close file descriptor |
+| `TcpStream` | `connect` | close socket |
+| `JoinHandle` (std) | `spawn` | detaches thread (does not join) |
+| `tokio::task::JoinHandle` | `spawn` | detaches; `AbortHandle` to cancel |
+| `sqlx::Transaction` | `pool.begin()` | **rollback** if not committed |
+| Pooled connection | `pool.acquire()` | return to pool |
+| `tracing::span::Entered` | `span.enter()` | exit span |
+| `tempfile::TempDir` | `tempdir()` | delete directory |
+
+The transaction case shows RAII's safety benefit:
+
+```rust
+async fn transfer(pool: &sqlx::PgPool, from: i64, to: i64, amt: i64) -> sqlx::Result<()> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("UPDATE accounts SET balance = balance - $1 WHERE id = $2")
+        .bind(amt).bind(from).execute(&mut *tx).await?;   // error -> tx dropped -> rollback
+    sqlx::query("UPDATE accounts SET balance = balance + $1 WHERE id = $2")
+        .bind(amt).bind(to).execute(&mut *tx).await?;
+    tx.commit().await                                     // explicit commit consumes tx
+}
+```
+
+Commit is an explicit, consuming method; anything else rolls back. Designing your own APIs this way ("explicit success, automatic cleanup") is a powerful idiom.
+
+## Writing your own guard
+
+```rust
+pub struct Timer { label: &'static str, start: std::time::Instant }
+
+impl Timer {
+    pub fn start(label: &'static str) -> Self { Timer { label, start: std::time::Instant::now() } }
+}
+
+impl Drop for Timer {
+    fn drop(&mut self) {
+        eprintln!("{} took {:?}", self.label, self.start.elapsed());
+    }
+}
+
+fn handler() {
+    let _t = Timer::start("handler");
+    // ... any return path, including panics, prints the timing
+}
+```
+
+For ad hoc cleanup, the `scopeguard` crate provides `defer!` and `guard(value, |v| cleanup(v))` with variants that run only on success or only on unwinding.
+
+## Fallible cleanup
+
+`drop` can't return errors. For resources whose close can fail meaningfully (flushing a buffered file, finishing an upload), offer an explicit method and keep `Drop` as a best-effort fallback:
+
+```rust
+use std::io::{BufWriter, Write};
+
+pub struct Report { out: BufWriter<std::fs::File> }
+
+impl Report {
+    /// Flushes and reports errors. Prefer this over relying on Drop.
+    pub fn finish(mut self) -> std::io::Result<()> {
+        self.out.flush()?;
+        self.out.get_ref().sync_all()
+    }
+}
+```
+
+`BufWriter` itself flushes on drop but **silently ignores errors**, which is why you should call `flush()` explicitly when data matters.
+
+## Leaking is safe: `mem::forget` and `ManuallyDrop`
+
+Rust does not guarantee destructors run. `std::mem::forget(x)` takes ownership and never drops it; `Rc` cycles and `Box::leak` also leak. This is *safe* because leaking cannot cause memory unsafety by itself. Consequence: **unsafe code must never rely on `Drop` running for soundness.** (The old `thread::scoped` API was removed in 2015 for exactly this reason; today's `thread::scope` joins via a closure instead of a guard.)
+
+```rust
+use std::mem::ManuallyDrop;
+
+let s = ManuallyDrop::new(String::from("kept"));
+// s is never dropped automatically; use ManuallyDrop::drop(&mut s) (unsafe) or into_inner
+
+let leaked: &'static str = Box::leak(String::from("config").into_boxed_str());
+// useful for process-lifetime data
+```
+
+`ManuallyDrop<T>` is used in unsafe code to control exactly when fields drop (unions, FFI handoff, custom drop order).
+
+## Panics during drop
+
+When a panic unwinds, values on the stack are dropped. If a `drop` implementation panics **while already unwinding**, the process aborts. Guidelines:
+
+- Don't panic in `drop`. Log errors instead.
+- Use `std::thread::panicking()` to skip work that only makes sense on normal exit.
+- With `panic = "abort"`, destructors do not run on panic at all; don't rely on them for external consistency (use transactions, fsync, idempotent recovery).
+
+## Drop and moves
+
+Partial moves and conditional moves are tracked by the compiler with **drop flags**:
+
+```rust
+let a = String::from("a");
+if condition() {
+    consume(a);   // moved on this path
+}
+// at scope end, `a` is dropped only if it wasn't moved: a hidden runtime flag tracks this
+```
+
+You cannot move a field out of a type that implements `Drop` (E0509), since `drop` would then see a half-moved value. Use `mem::take`, `Option::take`, or `ManuallyDrop` to extract fields.
+
+## Async and Drop
+
+`drop` is synchronous, so you cannot `.await` inside it. Problems this causes: gracefully closing a network connection or flushing an async buffer on drop. Patterns:
+
+- Provide `async fn close(self)` / `shutdown()` and document that callers should use it.
+- In `Drop`, spawn a cleanup task (`tokio::spawn`) as a fallback; it needs a runtime handle and owned data.
+- Remember that cancelling a future drops it at an `.await`, running destructors of live locals synchronously.
+
+Async drop is an active Rust language design topic; check current status before relying on it.
+
+<KeyPoints>
+- RAII ties resource release to scope exit; `Drop::drop` runs automatically on every path, including `?` and panics.
+- Locals drop in reverse declaration order; fields and elements drop in declaration order.
+- `let _ = guard()` drops immediately; bind to `_guard` to keep it alive.
+- Guards make APIs safe: transactions roll back unless explicitly committed.
+- `drop` can't return errors; provide explicit `finish`/`close` methods for fallible cleanup.
+- Leaking via `mem::forget` is safe, so unsafe code must not depend on destructors running.
+- Never panic in `drop`; double panics abort the process.
+</KeyPoints>
+
+<Interview>
+<QA q="In what order are local variables dropped and why?" level="easy">Reverse order of declaration, so values that borrow from earlier values are destroyed before the data they borrow.</QA>
+<QA q="What is the bug in let _ = mutex.lock().unwrap();?" level="medium">The underscore pattern does not bind, so the guard is dropped immediately and the lock released; the following code runs unprotected. Bind it to a named variable like _guard.</QA>
+<QA q="Why is mem::forget safe?" level="hard">Leaking memory or skipping cleanup can't by itself cause undefined behavior; leaks are possible anyway through Rc cycles. Therefore Rust doesn't guarantee destructors run, and unsafe code may not rely on them for soundness.</QA>
+<QA q="How do you handle errors that occur during cleanup?" level="medium">Expose an explicit consuming method such as finish or close returning Result, and treat Drop as a best-effort fallback that logs or ignores errors.</QA>
+<QA q="What happens if a destructor panics during unwinding?" level="medium">The runtime aborts the process, because it cannot handle two simultaneous panics.</QA>
+<QA q="Why can't you move a field out of a struct that implements Drop?" level="medium">Drop::drop receives &amp;mut self and expects all fields valid; a moved-out field would be use-after-move. Use mem::take, Option::take or ManuallyDrop instead.</QA>
+</Interview>

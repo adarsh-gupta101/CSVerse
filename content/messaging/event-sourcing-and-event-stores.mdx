@@ -1,0 +1,199 @@
+---
+title: "Event Sourcing and Event Stores"
+description: "Storing state as an append-only sequence of domain events: aggregates and streams, optimistic concurrency with expected versions, rebuilding state by folding events, snapshots, projections and read models, event store options (EventStoreDB/Kurrent, PostgreSQL tables, Kafka and why it is a poor primary store), schema evolution and upcasting, GDPR and crypto-shredding, and when event sourcing is the wrong choice."
+difficulty: advanced
+tags: [messaging, event sourcing, cqrs, event store, kafka, postgresql, ddd]
+---
+
+Most applications store **current state**: a row says the account balance is 120. **Event sourcing** stores the **facts that happened**: `AccountOpened`, `Deposited 200`, `Withdrew 80`. Current state is derived by replaying those facts. The event log is the source of truth; tables are caches. This lesson covers how to build it, where to store events, and when not to. It pairs with [CQRS and read models](/architecture/cqrs-and-read-models) and the [outbox pattern](/messaging/messaging-patterns-outbox-inbox-and-idempotency).
+
+## Events versus messages
+
+An **event-sourced event** is a persisted domain fact owned by one aggregate, e.g. `OrderLineAdded { orderId, sku, qty }`. It is different from an **integration event** published to other services. Inside a bounded context you store fine-grained events; at the boundary you usually publish a smaller, stable contract. Mixing the two couples other teams to your internal model.
+
+## Streams, aggregates and folding
+
+Each aggregate instance (one order, one account) has its own **stream**: `order-42`. To load it you read the stream and fold events into state:
+
+```typescript
+type Event =
+  | { type: "AccountOpened"; owner: string }
+  | { type: "Deposited"; amount: number }
+  | { type: "Withdrew"; amount: number };
+
+interface Account { owner: string; balance: number; version: number }
+
+function apply(s: Account, e: Event): Account {
+  switch (e.type) {
+    case "AccountOpened": return { owner: e.owner, balance: 0, version: s.version + 1 };
+    case "Deposited":     return { ...s, balance: s.balance + e.amount, version: s.version + 1 };
+    case "Withdrew":      return { ...s, balance: s.balance - e.amount, version: s.version + 1 };
+  }
+}
+
+const load = (events: Event[]) =>
+  events.reduce(apply, { owner: "", balance: 0, version: 0 });
+```
+
+Commands are validated against the folded state and produce new events:
+
+```typescript
+function withdraw(s: Account, amount: number): Event[] {
+  if (amount > s.balance) throw new Error("insufficient funds");
+  return [{ type: "Withdrew", amount }];
+}
+```
+
+`apply` must be pure and never fail: events are facts that already happened. Validation belongs in the command handler.
+
+## Optimistic concurrency
+
+Two requests load `order-42` at version 7 and both try to append. The store must reject one. Every append carries an **expected version**:
+
+```
+append(stream="order-42", expectedVersion=7, events=[...])
+  → ok, new version 8        (first writer)
+  → WrongExpectedVersion     (second writer: reload and retry)
+```
+
+This is the event-sourced equivalent of a row version check and it is the only lock you need, because consistency boundaries are per aggregate.
+
+## Implementing an event store on PostgreSQL
+
+You do not need a specialized database to start.
+
+```sql
+CREATE TABLE events (
+  global_position BIGSERIAL PRIMARY KEY,
+  stream_id       TEXT        NOT NULL,
+  version         INT         NOT NULL,
+  type            TEXT        NOT NULL,
+  data            JSONB       NOT NULL,
+  metadata        JSONB       NOT NULL DEFAULT '{}',
+  created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+  UNIQUE (stream_id, version)
+);
+```
+
+The `UNIQUE (stream_id, version)` constraint enforces optimistic concurrency: appending version 8 twice fails on the second insert.
+
+```sql
+-- append with expected version 7
+INSERT INTO events (stream_id, version, type, data)
+VALUES ('order-42', 8, 'OrderLineAdded', '{"sku":"A1","qty":2}');
+
+-- load a stream
+SELECT type, data FROM events WHERE stream_id = 'order-42' ORDER BY version;
+```
+
+<Callout type="warning" title="Global ordering and gaps">
+`BIGSERIAL` values are assigned before commit, so concurrent transactions can commit out of order. A projection reading "everything after position 1000" may skip a row that commits later with position 999. Fixes: use a transaction-id based watermark (`pg_snapshot_xmin`), serialize appends with an advisory lock, or let projections tolerate gaps for a short window. Dedicated stores solve this for you.
+</Callout>
+
+Libraries such as Marten (.NET), Axon (Java), Eventuous and Emmett (TypeScript) build on this pattern.
+
+## Dedicated event stores
+
+| Store | Notes |
+|---|---|
+| **EventStoreDB / KurrentDB** | Purpose-built: streams, expected version, `$all` ordered log, persistent and catch-up subscriptions, server-side projections |
+| **PostgreSQL (DIY or Marten)** | Transactions with your other data, familiar ops, needs care for ordered subscriptions |
+| **Axon Server** | Integrated with the Axon framework for Java |
+| **DynamoDB** | Partition key = stream, sort key = version, conditional writes for concurrency; Streams for projections |
+| **Kafka** | Great for distributing events, poor as the primary store for aggregates |
+
+### Why Kafka is usually not the event store
+
+Event sourcing needs two operations Kafka does not provide well:
+
+1. **Read one aggregate's stream efficiently.** A topic partition holds many aggregates; loading `order-42` means scanning or keeping a topic per aggregate (millions of topics is not feasible).
+2. **Conditional append on expected version.** Kafka has no compare-and-append per key. Two producers can both append conflicting events.
+
+The common architecture stores events in a database with concurrency control, then publishes them to Kafka (via outbox or CDC) for other consumers. Kafka with log compaction can still hold snapshots or the latest state per key.
+
+## Snapshots
+
+Replaying 50,000 events per load is slow. A **snapshot** stores folded state at some version:
+
+```
+load(order-42):
+  snap = latestSnapshot("order-42")          -- state at version 49,800
+  events = read("order-42", from=49,801)     -- 200 events
+  state = events.reduce(apply, snap.state)
+```
+
+Take snapshots every N events or asynchronously. Snapshots are a cache: they can be deleted and rebuilt. If loading is fast without them, skip them; long-lived streams often signal an aggregate that should be split (e.g. close the "accounting period" and start a new stream).
+
+## Projections and read models
+
+Queries like "all orders over $100 this week" cannot run against streams. **Projections** subscribe to the event log and build query-optimized tables, search indexes or caches.
+
+```python
+def project(event, db):
+    if event.type == "OrderPlaced":
+        db.execute("INSERT INTO order_summary(id, total, status) VALUES (%s,%s,'placed')",
+                   (event.stream_id, event.data["total"]))
+    elif event.type == "OrderShipped":
+        db.execute("UPDATE order_summary SET status='shipped' WHERE id=%s", (event.stream_id,))
+    db.execute("UPDATE checkpoints SET position=%s WHERE name='order_summary'", (event.position,))
+```
+
+Properties of good projections:
+
+- **Checkpointed** with the position stored in the same transaction as the update, so restarts resume correctly.
+- **Idempotent**, since redelivery happens.
+- **Rebuildable**: drop the table, reset the checkpoint to 0, replay. This is how you add new read models or fix bugs, one of event sourcing's main benefits.
+- **Eventually consistent** with the write side; UIs must handle lag (return the new version from the command and poll, or update optimistically).
+
+## Schema evolution
+
+Events are immutable and live forever, so their schemas evolve while old events remain.
+
+| Technique | Use when |
+|---|---|
+| **Additive change** | New optional field with default; old events still parse |
+| **Upcasting** | Transform old event versions to the new shape at read time (`OrderPlaced_v1 → v2`) |
+| **New event type** | Meaning changed; keep handling the old type |
+| **Copy-transform stream** | Rare migrations: write a new stream with converted events and switch |
+| **Weak schema** | Read JSON tolerantly, ignore unknown fields |
+
+Never edit stored events in place as routine practice; it breaks the audit guarantee and any downstream consumer that already processed them.
+
+## Personal data and deletion
+
+Immutable logs conflict with GDPR erasure. Options:
+
+- **Crypto-shredding:** encrypt personal fields with a per-subject key stored elsewhere; delete the key to make data unreadable.
+- **Store references:** events hold a pointer to a personal data store that can be deleted.
+- **Stream deletion/truncation:** many stores support deleting a whole stream when the aggregate itself is personal data.
+
+## When event sourcing helps and when it hurts
+
+| Good fit | Poor fit |
+|---|---|
+| Audit is a requirement (finance, healthcare, ledgers) | CRUD screens with little behavior |
+| Business cares about history and "why" | Team new to DDD and eventual consistency |
+| Need to build new read models from past data | Heavy cross-aggregate queries and transactions |
+| Temporal queries ("state as of last Tuesday") | Strong need to edit or delete data in place |
+| Complex domains with rich behavior | Simple reporting apps |
+
+Apply it per bounded context, not to a whole system.
+
+<KeyPoints>
+- Event sourcing stores domain facts in append-only streams per aggregate; current state is a fold over those events.
+- Optimistic concurrency via expected version on append is the core consistency mechanism.
+- PostgreSQL with a unique (stream, version) constraint is a solid starting event store; watch for out-of-order commit gaps in global positions.
+- Kafka distributes events well but lacks per-aggregate reads and conditional appends, so it is rarely the primary store.
+- Snapshots are rebuildable caches; very long streams often signal a modeling problem.
+- Projections build read models, must be checkpointed and idempotent, and can be rebuilt from the log at any time.
+- Evolve schemas with additive changes and upcasters; handle personal data with crypto-shredding or references.
+</KeyPoints>
+
+<Interview>
+<QA q="How do you prevent two concurrent commands from corrupting an event-sourced aggregate?" level="medium">Each append includes the expected stream version. The store accepts the append only if the stream is still at that version (a unique constraint or conditional write); the loser gets a concurrency error, reloads and retries or reports a conflict.</QA>
+<QA q="Why is Kafka generally not used as the event store for event sourcing?" level="hard">Loading a single aggregate requires reading just its events, but partitions mix many keys and topic-per-aggregate does not scale. Kafka also lacks compare-and-append by key, so it cannot enforce expected versions. Teams store events in a database and publish them to Kafka for distribution.</QA>
+<QA q="What is a projection and how do you make it reliable?" level="medium">A subscriber that turns events into a read model. Store its checkpoint in the same transaction as the read model update, make handlers idempotent, and keep it rebuildable from position zero.</QA>
+<QA q="How do you change the schema of events already stored?" level="hard">Prefer additive, backward-compatible changes. For breaking changes, version the event type and upcast old versions to the new shape when reading, or introduce a new event type. Rewriting stored events is a last resort done via copy-transform.</QA>
+<QA q="How do you reconcile event sourcing with GDPR's right to erasure?" level="hard">Crypto-shredding: encrypt personal data with a per-person key held outside the log and delete the key. Alternatively keep personal data out of events and reference it, or delete entire streams that belong to the person.</QA>
+<QA q="When would you not use event sourcing?" level="easy">For CRUD-heavy domains with little behavior, when the team lacks experience with eventual consistency, or when the main needs are ad hoc cross-entity queries and in-place edits. The added complexity would not pay off.</QA>
+</Interview>

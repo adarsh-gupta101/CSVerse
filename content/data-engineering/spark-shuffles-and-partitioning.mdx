@@ -1,0 +1,254 @@
+---
+title: "Spark Shuffles and Partitioning"
+description: "Everything about data movement in Spark: what a shuffle is and what it costs, sort-based shuffle internals (map-side write, spill, fetch), which operations shuffle, spark.sql.shuffle.partitions and AQE coalescing, repartition versus coalesce, input partitions and maxPartitionBytes, output partitioning with partitionBy and bucketing, avoiding shuffles, external shuffle service and remote shuffle, and diagnosing shuffle problems in the Spark UI."
+difficulty: advanced
+tags: [data engineering, spark, shuffle, partitioning, performance, bucketing]
+---
+
+If you remember one thing about Spark performance, remember this: **the shuffle is the expensive part.** Reading, filtering and projecting data is embarrassingly parallel. Grouping, joining, sorting and deduplicating require data with the same key to end up on the same machine, which means rewriting and moving a large fraction of the dataset across the network. Partitioning, how data is divided into chunks at each step, determines how much shuffling is needed and how well work is spread across the cluster.
+
+## What a shuffle is
+
+A **partition** is the unit of parallelism: one task processes one partition. A **shuffle** redistributes records across partitions so that a new partitioning requirement holds, for example "all rows with the same `customer_id` are in the same partition".
+
+```text
+Stage 1 (map side): 4 input partitions        Stage 2 (reduce side): 3 shuffle partitions
+  P0: a1 b1 c1   --+                          +--> R0: all 'a' rows
+  P1: b2 a2 c2   --+-- hash(key) mod 3 -------+--> R1: all 'b' rows
+  P2: c3 a3 b3   --+                          +--> R2: all 'c' rows
+  P3: a4 c4 b4   --+
+```
+
+Every map task writes output for every reduce partition, and every reduce task reads from every map task. With M map tasks and R reduce partitions, that is up to M x R blocks. This is the same mechanism described in [MapReduce explained](/data-engineering/mapreduce-explained), and shuffle boundaries are exactly where Spark splits a job into stages (see [Spark architecture and RDDs](/data-engineering/spark-architecture-and-rdds)).
+
+### What a shuffle costs
+
+1. **Serialization** of every record leaving a map task.
+2. **Sorting and spilling** on the map side; local disk writes.
+3. **Network transfer** of shuffle blocks between executors.
+4. **Disk and memory pressure** on the reduce side while merging and aggregating.
+5. **Fault tolerance cost:** if an executor holding shuffle output dies, the map tasks that produced it must rerun.
+
+A job that shuffles 2 TB moves 2 TB across the network and writes it to local disk at least once, regardless of how fast your CPUs are.
+
+## Sort-based shuffle internals
+
+Spark uses a **sort-based shuffle** (the hash-based shuffle that created M x R files was removed long ago).
+
+**Map side (shuffle write):**
+
+- Each task writes records into an in-memory buffer keyed by target partition ID (and, for aggregations, combines values with a map-side hash aggregation).
+- When memory runs out, it sorts the buffer by partition ID and **spills** to a local disk file.
+- At task end, spills are merged into **one data file** per map task, sorted by partition, plus an **index file** recording each partition's offset.
+- With few reduce partitions (below `spark.shuffle.sort.bypassMergeThreshold`, default 200) and no map-side aggregation, a bypass path writes per-partition files and concatenates them.
+- Tungsten's serialized shuffle sorts compact pointers instead of objects when possible.
+
+**Reduce side (shuffle read):**
+
+- Each reduce task asks the map output tracker on the driver where its blocks are, then fetches them from executors (or the external shuffle service), in parallel up to `spark.reducer.maxSizeInFlight` (48 MB default).
+- Fetched blocks are merged, aggregated or sorted, spilling to disk if needed.
+
+In the Spark UI, the **Stages** tab shows *Shuffle Write* for the producing stage and *Shuffle Read* for the consuming stage, plus **Spill (Memory)** and **Spill (Disk)**. Large spill numbers mean tasks did not have enough execution memory for their partition.
+
+## Which operations shuffle
+
+| Shuffles (wide) | Does not shuffle (narrow) |
+|---|---|
+| `groupBy().agg()`, `distinct`, `dropDuplicates` | `select`, `withColumn`, `filter`, `where` |
+| `join` (unless broadcast or co-partitioned) | `union` / `unionByName` |
+| `orderBy` / `sort` (range partitioning) | `sortWithinPartitions` |
+| `repartition(n)` and `repartition(col)` | `coalesce(n)` (decreasing) |
+| Window functions with `partitionBy` | `mapPartitions`, `explode` |
+| `intersect`, `except` | `limit` (mostly), `sample` |
+
+Broadcast joins avoid shuffling the large side by sending the small side to every executor. See [Spark joins and data skew](/data-engineering/spark-joins-and-data-skew).
+
+## Shuffle partitions
+
+The number of reduce partitions for DataFrame shuffles is `spark.sql.shuffle.partitions`, **default 200**. That default is rarely right:
+
+- On 5 TB of shuffle data, 200 partitions means 25 GB per task: massive spills, OOMs and long stragglers.
+- On 500 MB, 200 partitions means 2.5 MB tasks where scheduling overhead dominates, and 200 small output files.
+
+A good target is roughly **100 to 200 MB of shuffle data per partition**, and enough partitions to keep all cores busy for a few waves.
+
+```python
+# Rough sizing: shuffle write size from the UI / target partition size
+shuffle_bytes = 1.2 * 1024**4         # 1.2 TB observed shuffle write
+target = 150 * 1024**2                # 150 MB
+spark.conf.set("spark.sql.shuffle.partitions", str(int(shuffle_bytes / target)))   # ~8400
+```
+
+With **AQE** enabled (the default), set the initial number high and let AQE coalesce:
+
+```python
+spark.conf.set("spark.sql.adaptive.enabled", "true")
+spark.conf.set("spark.sql.adaptive.coalescePartitions.enabled", "true")
+spark.conf.set("spark.sql.adaptive.coalescePartitions.initialPartitionNum", "4000")
+spark.conf.set("spark.sql.adaptive.advisoryPartitionSizeInBytes", "128MB")
+```
+
+AQE can merge small partitions after a stage completes, but it cannot split an oversized partition except in skew joins. Starting too low is worse than starting too high. See [Catalyst optimizer and Tungsten](/data-engineering/catalyst-optimizer-and-tungsten).
+
+## repartition versus coalesce
+
+```python
+df.repartition(400)                     # full shuffle, round-robin, even sizes
+df.repartition(400, "customer_id")      # full shuffle, hash partitioned by key
+df.repartitionByRange(400, "event_ts")  # full shuffle, range partitioned (sorted ranges)
+df.coalesce(50)                         # no shuffle, merges existing partitions
+```
+
+| | `repartition` | `coalesce` |
+|---|---|---|
+| Shuffle | Yes | No (when reducing) |
+| Can increase partitions | Yes | No |
+| Resulting sizes | Even | Possibly uneven |
+| Side effect | Extra stage | Can reduce parallelism of upstream work in the same stage |
+
+<Callout type="warning" title="coalesce(1) can serialize your whole job">
+Because `coalesce` avoids a shuffle, it is pipelined into the previous stage, so `df.filter(...).coalesce(1).write...` runs the **filter** in a single task as well. If you need one output file from a large computation, `repartition(1)` keeps the upstream work parallel and only funnels the final write. Better still, avoid single-file outputs for big data.
+</Callout>
+
+## Input partitions
+
+How many partitions does a read produce? For file sources:
+
+- `spark.sql.files.maxPartitionBytes` (default 128 MB): maximum bytes packed into one read partition.
+- `spark.sql.files.openCostInBytes` (default 4 MB): estimated cost of opening a file, used to pack small files together.
+- Splittable formats (Parquet, ORC, uncompressed or bzip2 text) can be split within a file; gzip CSV cannot, so a 10 GB `.csv.gz` is read by one task.
+
+```python
+spark.conf.set("spark.sql.files.maxPartitionBytes", str(256 * 1024 * 1024))
+df = spark.read.parquet("s3a://lake/silver/events/event_date=2026-12-21/")
+print(df.rdd.getNumPartitions())
+```
+
+Parquet splits align to row groups; a 1 GB file with one giant row group cannot be split usefully. JDBC reads produce one partition unless you set `partitionColumn`, `lowerBound`, `upperBound` and `numPartitions` (see [Spark DataFrames and Spark SQL](/data-engineering/spark-dataframes-and-spark-sql)).
+
+## Output partitioning
+
+`partitionBy` on write controls the **directory layout**, not in-memory partitions:
+
+```python
+(df.write.mode("overwrite")
+   .partitionBy("event_date", "country")
+   .parquet("s3a://lake/silver/events/"))
+```
+
+Each task writes one file per partition value it contains. If 2,000 tasks each hold rows for 30 dates, you get up to 60,000 files. Control it by repartitioning on the partition columns first:
+
+```python
+(df.repartition("event_date")           # all rows for a date in one task: one file per date
+   .write.partitionBy("event_date").parquet(path))
+
+# For large dates, spread over N files per date with a salt
+(df.withColumn("salt", (F.rand() * 8).cast("int"))
+   .repartition("event_date", "salt")
+   .drop("salt")
+   .write.partitionBy("event_date").parquet(path))
+
+# Or cap rows per file
+df.write.option("maxRecordsPerFile", 5_000_000).partitionBy("event_date").parquet(path)
+```
+
+Avoid partitioning by high-cardinality columns. Partition directories should typically hold at least hundreds of MB each. Table formats add sort orders, clustering (Delta liquid clustering, Iceberg sort orders) and compaction to manage layout. See [batch processing fundamentals](/data-engineering/batch-processing-fundamentals).
+
+## Avoiding shuffles
+
+### Broadcast small tables
+
+```python
+from pyspark.sql.functions import broadcast
+enriched = events.join(broadcast(countries), "country_code")
+```
+
+Spark broadcasts automatically below `spark.sql.autoBroadcastJoinThreshold` (10 MB by default, based on estimates). Broadcasting a 1 GB table is usually a mistake: it must fit in driver and every executor's memory.
+
+### Pre-aggregate before joining
+
+Aggregating the large side down to the join key's grain before joining reduces both shuffle volume and join work.
+
+### Reuse partitioning
+
+If two consecutive operations need the same partitioning (group by `customer_id`, then a window by `customer_id`), Spark reuses the existing distribution and skips the second exchange. Check `explain()` to confirm.
+
+### Bucketing
+
+**Bucketing** pre-shuffles data at write time into a fixed number of buckets by key and records this in the catalog. Later joins or aggregations on that key between tables with compatible bucketing skip the shuffle.
+
+```python
+(orders.write.bucketBy(256, "customer_id").sortBy("customer_id")
+       .mode("overwrite").saveAsTable("silver.orders_bucketed"))
+(customers.write.bucketBy(256, "customer_id").sortBy("customer_id")
+       .mode("overwrite").saveAsTable("silver.customers_bucketed"))
+
+joined = spark.table("silver.orders_bucketed").join(spark.table("silver.customers_bucketed"), "customer_id")
+joined.explain()   # SortMergeJoin with no Exchange on either side
+```
+
+Hive-style bucketing works only through the catalog (`saveAsTable`), is fragile (rewrites must preserve bucket counts) and produces many files. Iceberg's `bucket(N, col)` partition transform and storage-partitioned joins (Spark 3.3+) offer a more robust equivalent for Iceberg tables. Bucketing pays off for large tables joined repeatedly on the same key.
+
+## Shuffle services and remote shuffle
+
+Shuffle files live on executor local disks. If dynamic allocation removes an idle executor, its shuffle files disappear and downstream stages must recompute them. Options:
+
+- **External shuffle service** (YARN and standalone): a long-running daemon on each node serves shuffle files independently of executors.
+- **Shuffle tracking** (`spark.dynamicAllocation.shuffleTracking.enabled`) keeps executors with live shuffle data, common on Kubernetes.
+- **Decommissioning** migrates shuffle and cached blocks off executors before removal (useful with spot instances).
+- **Remote shuffle services** such as Apache Celeborn and Apache Uniffle push shuffle data to dedicated servers, improving reliability and enabling elastic compute; used at large companies running Spark on Kubernetes.
+
+Local disk speed matters: use NVMe SSDs for shuffle-heavy workloads, and configure `spark.local.dir` (or Kubernetes volumes) accordingly.
+
+## Diagnosing shuffle problems
+
+| Symptom in UI | Likely cause | Fix |
+|---|---|---|
+| Huge Spill (Disk) per task | Partitions too large for execution memory | More shuffle partitions; more memory per core |
+| Thousands of tasks of a few ms | Too many partitions | Lower partitions or rely on AQE coalescing |
+| One task far slower than median | Skewed key | AQE skew join, salting, isolate hot keys |
+| `FetchFailedException` | Executor lost or shuffle server overloaded | Check executor OOM/preemption; external shuffle service; increase retries |
+| Shuffle write equals input size | Shuffling unnecessary columns | Select and filter before the wide operation |
+| Two Exchanges on the same key | Partitioning not reused | Align keys; check for intervening repartition |
+
+```python
+spark.conf.set("spark.shuffle.io.maxRetries", "10")
+spark.conf.set("spark.shuffle.io.retryWait", "30s")
+spark.conf.set("spark.shuffle.compress", "true")        # default
+spark.conf.set("spark.io.compression.codec", "zstd")    # lz4 default; zstd smaller
+```
+
+<Callout type="tip" title="A simple checklist before running a big job">
+Filter and project as early as possible; broadcast small dimensions; check the number of Exchanges in `explain()`; size shuffle partitions around 100 to 200 MB with AQE on; control output file counts before writing; and look at the task duration distribution of the slowest stage after the run.
+</Callout>
+
+<KeyPoints>
+- A shuffle redistributes data by key across partitions; it costs serialization, disk, network and recomputation risk, and creates stage boundaries.
+- Spark's sort-based shuffle writes one sorted data file plus index per map task; reducers fetch their blocks from every map output.
+- Size shuffle partitions around 100 to 200 MB; the default of 200 is rarely right; AQE coalesces but cannot split oversized partitions.
+- repartition shuffles to even partitions; coalesce merges without shuffling but can collapse upstream parallelism.
+- Input partitions depend on maxPartitionBytes, file splittability and row groups; gzip files are not splittable.
+- Control output files by repartitioning on partition columns before partitionBy, and avoid high-cardinality partition columns.
+- Avoid shuffles with broadcast joins, pre-aggregation, partitioning reuse and bucketing; use shuffle services for elastic clusters.
+</KeyPoints>
+
+<Interview>
+<QA q="What is a shuffle in Spark and why is it expensive?" level="easy">
+A shuffle redistributes data across partitions so records with the same key end up together, required by group by, joins, distinct and sorts. It is expensive because every record is serialized, written to local disk, transferred over the network and merged on the reduce side, and lost shuffle data forces recomputation.
+</QA>
+<QA q="What is the difference between repartition and coalesce?" level="easy">
+repartition performs a full shuffle and can increase or decrease partitions, producing evenly sized partitions, optionally hash or range partitioned by columns. coalesce only decreases partitions by merging existing ones without a shuffle, which is cheaper but can yield uneven partitions and reduce parallelism of the preceding narrow stage.
+</QA>
+<QA q="How do you choose spark.sql.shuffle.partitions?" level="medium">
+Measure the shuffle write size of the heaviest stage and divide by a target of roughly 100 to 200 MB per partition, ensuring at least a few times the total number of cores. With AQE enabled, set a generous initial number and let it coalesce small partitions at runtime.
+</QA>
+<QA q="Why might writing with partitionBy produce millions of small files, and how do you fix it?" level="medium">
+Each task writes a separate file for every partition value present in its data, so many tasks times many partition values multiplies file counts. Fix by repartitioning on the partition columns before writing, optionally with a salt to control files per partition, using maxRecordsPerFile, avoiding high-cardinality partition columns, and compacting with table format tools.
+</QA>
+<QA q="How does bucketing avoid shuffles?" level="hard">
+Bucketing hash-partitions data into a fixed number of buckets by a key at write time and records that in the catalog. When two tables bucketed the same way on the join key are joined, or a table is aggregated on its bucket key, Spark knows the data is already co-partitioned and skips the Exchange. It requires matching bucket counts, catalog tables and careful maintenance; Iceberg bucket transforms with storage-partitioned joins are a modern alternative.
+</QA>
+<QA q="A stage shows FetchFailedException and gets retried repeatedly. What do you investigate?" level="hard">
+FetchFailed means reducers could not get shuffle blocks, typically because the executor holding them died from OOM, was preempted or removed by dynamic allocation, or the node or shuffle service was overloaded. Check executor logs and loss reasons, enable the external shuffle service or shuffle tracking or a remote shuffle service, reduce per-task memory via more partitions, address skew, increase shuffle fetch retries and use decommissioning with spot nodes.
+</QA>
+</Interview>

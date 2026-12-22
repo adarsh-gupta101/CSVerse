@@ -1,0 +1,211 @@
+---
+title: "ZooKeeper Operations"
+description: "Running Apache ZooKeeper ensembles in production: what still depends on ZooKeeper, ensemble sizing and quorum, zoo.cfg and myid, observers, znodes, sessions and ephemeral nodes, zkCli and four-letter-word and AdminServer commands, snapshot and transaction log management with autopurge, JVM and disk tuning, dynamic reconfiguration, rolling restarts and upgrades, security with SASL and TLS, monitoring, and migrating Kafka from ZooKeeper to KRaft."
+difficulty: intermediate
+tags: [zookeeper, coordination, kafka, solr, hadoop, operations]
+---
+
+Apache ZooKeeper is the original open-source coordination service: a replicated, strongly consistent tree of small data nodes with watches and ephemeral entries. For over a decade it held the metadata of Kafka, HBase, Hadoop HDFS HA, Solr, Druid, Pinot, ClickHouse replication (now often ClickHouse Keeper), Storm and many in-house systems. Kafka has removed it (KRaft), but plenty of production systems still depend on it, and when ZooKeeper is unhealthy, those systems stop changing state. The ZAB protocol and data model are explained in [etcd and ZooKeeper internals](/infra-internals/etcd-and-zookeeper-internals).
+
+## Who still needs ZooKeeper
+
+| System | Status |
+|---|---|
+| Kafka | KRaft is the default; ZooKeeper mode removed in Kafka 4.0. Older clusters must migrate |
+| Solr (SolrCloud) | Requires an external ZooKeeper ensemble (see [Solr](/infra-tools/apache-solr-in-practice)) |
+| HBase | Uses ZooKeeper for master election and region server tracking |
+| Hadoop HDFS / YARN HA | ZKFC uses ZooKeeper for NameNode failover |
+| ClickHouse | ZooKeeper or the compatible ClickHouse Keeper for replicated tables |
+| Druid, Pinot, NiFi, Curator-based apps | Use ZooKeeper for coordination |
+
+## Ensemble sizing
+
+ZooKeeper servers form an **ensemble**. One is elected **leader** and handles all writes; **followers** serve reads and vote. A write commits when a majority acknowledges it.
+
+- **3 servers** tolerate 1 failure; **5** tolerate 2. Same majority math as etcd: avoid even numbers.
+- Writes get slower as voters increase. To scale reads without slowing writes, add **observers**: non-voting members that receive committed updates and serve client reads, useful for remote datacenters.
+- Reads are served locally by whichever server the client is connected to, so they can be slightly stale. Clients needing the latest value call `sync()` before reading.
+
+## Configuration
+
+```properties
+# /opt/zookeeper/conf/zoo.cfg
+tickTime=2000
+initLimit=10            # ticks a follower may take to connect and sync with leader
+syncLimit=5             # ticks a follower may lag before being dropped
+dataDir=/var/lib/zookeeper/data
+dataLogDir=/var/lib/zookeeper/txlog   # put on a separate, fast disk
+clientPort=2181
+maxClientCnxns=100
+autopurge.snapRetainCount=5
+autopurge.purgeInterval=24             # hours; 0 disables (the default!)
+4lw.commands.whitelist=ruok,mntr,srvr,stat,conf,isro
+admin.serverPort=8080
+reconfigEnabled=false
+standaloneEnabled=false
+
+server.1=zk1.internal:2888:3888
+server.2=zk2.internal:2888:3888
+server.3=zk3.internal:2888:3888
+# server.4=zk-dr.internal:2888:3888:observer
+```
+
+```bash
+# Each server needs its ID in dataDir/myid matching server.N
+echo 1 > /var/lib/zookeeper/data/myid    # on zk1
+```
+
+Ports: **2181** clients (2281 is commonly used for TLS), **2888** follower-to-leader, **3888** leader election, **8080** AdminServer (HTTP).
+
+<Callout type="warning" title="autopurge is off by default">
+ZooKeeper writes snapshots and transaction logs forever unless `autopurge.purgeInterval` is set. Disks filling up with old `log.*` and `snapshot.*` files is one of the most common ZooKeeper outages. Enable autopurge, or run `zkCleanup.sh -n 5` from cron.
+</Callout>
+
+## Data model refresher for operators
+
+- **Znodes** form a tree (`/kafka/brokers/ids/1`), each holding up to 1 MB by default (`jute.maxbuffer`), but practical values should be KBs.
+- **Persistent** znodes stay until deleted; **ephemeral** znodes disappear when the creating client's session ends (used for liveness and locks); **sequential** znodes get a monotonically increasing suffix (used for queues and leader election); **TTL** and **container** znodes clean themselves up.
+- **Sessions** are kept alive by heartbeats; if a client is silent past its session timeout (negotiated within 2x to 20x `tickTime`), the session expires and its ephemeral nodes vanish. Long client GC pauses cause session expirations, which for Kafka or HBase means a broker or region server is considered dead.
+- **Watches** are one-shot notifications on changes (persistent recursive watches exist since 3.6).
+
+## zkCli and admin commands
+
+```bash
+bin/zkCli.sh -server zk1:2181,zk2:2181,zk3:2181
+```
+
+```text
+ls /
+ls -R /solr/collections
+get -s /kafka/controller          # data plus stat: version, ephemeralOwner, mtime
+stat /kafka/brokers/ids/1
+create /app/config "v1"
+create -e /app/workers/w1 ""      # ephemeral
+create -s /app/queue/item- "x"    # sequential
+set /app/config "v2"
+delete /app/config
+deleteall /app/old-tree
+getAcl /app
+whoami
+```
+
+Four-letter-word commands (must be whitelisted) and the AdminServer give health quickly:
+
+```bash
+echo ruok | nc zk1 2181          # "imok" if running (not necessarily in quorum)
+echo srvr | nc zk1 2181          # Mode: leader/follower/observer, latency, zxid
+echo mntr | nc zk1 2181          # metrics in key/value form
+curl -s http://zk1:8080/commands/monitor | jq '{server_state, znode_count, outstanding_requests, avg_latency, num_alive_connections}'
+curl -s http://zk1:8080/commands/leader
+```
+
+`ruok` returning `imok` only means the process is alive. Check `srvr` for `Mode: leader` or `follower`; a server stuck in `LOOKING` or reporting "This ZooKeeper instance is not currently serving requests" is out of quorum.
+
+## Disk, JVM and OS tuning
+
+ZooKeeper's performance depends almost entirely on transaction log fsync latency, because every write is logged and fsynced before acknowledgment.
+
+- Put `dataLogDir` on a dedicated SSD, separate from snapshots and application logs. A noisy neighbor on the same disk causes latency spikes and follower timeouts.
+- Heap: typically 2-8 GB; the entire data tree lives in memory, so heap must exceed the data size with headroom. Set `-Xms` equal to `-Xmx`.
+- Avoid swap entirely. A swapping ZooKeeper causes session expirations across every dependent system.
+- Use G1GC and watch pause times; pauses longer than `syncLimit * tickTime` drop followers, and long pauses on the leader trigger re-elections.
+
+```bash
+# conf/java.env
+export SERVER_JVMFLAGS="-Xms4g -Xmx4g -XX:+UseG1GC -XX:MaxGCPauseMillis=50 \
+  -Xlog:gc*:file=/var/log/zookeeper/gc.log:time,uptime:filecount=10,filesize=20M"
+```
+
+Snapshots and logs can be inspected offline with `bin/zkSnapShotToolkit.sh` and `bin/zkTxnLogToolkit.sh`, useful in forensic debugging.
+
+## Rolling restarts and upgrades
+
+1. Identify the leader (`srvr` or the AdminServer `leader` command).
+2. Restart followers one at a time; after each, confirm it rejoins (`Mode: follower`) and the ensemble has quorum before continuing.
+3. Restart the leader last; a new leader is elected within seconds; clients reconnect automatically.
+
+Upgrades follow the same pattern and should move between supported release lines per the upgrade notes (for example 3.8 to 3.9). Keep the ZooKeeper client library versions of dependent systems compatible.
+
+Clients must list all servers in their connection string (`zk1:2181,zk2:2181,zk3:2181/solr`) so they can fail over. A **chroot** suffix (`/solr`, `/kafka`) isolates each application's tree when ensembles are shared, but separate ensembles per critical system limit blast radius.
+
+## Changing ensemble membership
+
+Since 3.5, **dynamic reconfiguration** can add or remove servers without full restarts (requires `reconfigEnabled=true` and appropriate ACLs):
+
+```text
+reconfig -add server.4=zk4.internal:2888:3888:participant;2181
+reconfig -remove 3
+config
+```
+
+Without dynamic reconfiguration, the procedure is a careful rolling restart with updated `server.N` lists, changing one server at a time so a majority of the old and new configurations always agrees. Replacing a dead server with the same ID and hostname is simplest: provision a new host with the same `myid` and empty data directory, start it, and it syncs from the leader.
+
+## Security
+
+- **Authentication**: SASL with Kerberos or DIGEST-MD5 for clients and for quorum peers (`quorum.auth.enableSasl=true`).
+- **Encryption**: TLS for client connections (`secureClientPort`, Netty connection factory) and for quorum traffic (`sslQuorum=true`).
+- **ACLs**: per-znode permissions (`create`, `read`, `write`, `delete`, `admin`) using schemes like `sasl`, `digest`, `x509`, `ip`. The default `world:anyone` lets anyone with network access modify data.
+- Restrict ports with firewalls; never expose 2181 publicly. Whitelist only the four-letter-word commands you need.
+
+```properties
+secureClientPort=2281
+serverCnxnFactory=org.apache.zookeeper.server.NettyServerCnxnFactory
+ssl.keyStore.location=/etc/zookeeper/tls/keystore.jks
+ssl.trustStore.location=/etc/zookeeper/tls/truststore.jks
+sslQuorum=true
+ssl.quorum.keyStore.location=/etc/zookeeper/tls/keystore.jks
+ssl.quorum.trustStore.location=/etc/zookeeper/tls/truststore.jks
+```
+
+## Monitoring
+
+ZooKeeper 3.6+ includes a Prometheus metrics provider:
+
+```properties
+metricsProvider.className=org.apache.zookeeper.metrics.prometheus.PrometheusMetricsProvider
+metricsProvider.httpPort=7000
+```
+
+| Signal | Why |
+|---|---|
+| Quorum size, leader present, server state | Basic availability |
+| `avg_latency`, `max_latency`, request latency percentiles | Disk or GC trouble |
+| `outstanding_requests` | Backlog; server overloaded |
+| `fsync` time / `fsynctime` | Transaction log disk health |
+| `znode_count`, `approximate_data_size` | Data growth; heap sizing |
+| `num_alive_connections` | Client leaks or connection storms |
+| `watch_count`, `ephemerals_count` | Unexpected growth from misbehaving clients |
+| Leader elections count | Instability |
+| Disk usage for data and log dirs | Autopurge working |
+
+## Migrating Kafka off ZooKeeper
+
+Kafka 4.0 removed ZooKeeper mode entirely, so any cluster still on ZooKeeper must migrate to **KRaft** using a 3.x bridge release (3.9 is the final line supporting migration). The high-level path:
+
+1. Upgrade brokers to a migration-capable 3.x version.
+2. Deploy a KRaft controller quorum (3 or 5 controllers) configured with `zookeeper.metadata.migration.enable=true`.
+3. Enable migration on brokers; controllers copy metadata from ZooKeeper and brokers run in dual-write mode.
+4. Roll brokers into KRaft mode, then finalize by removing ZooKeeper configs from controllers.
+5. Decommission the ZooKeeper ensemble after verification, then upgrade to 4.x.
+
+Follow the official migration guide for your exact versions; the process is one-way after finalization. See [Kafka in practice](/infra-internals/kafka-in-practice) for broader Kafka operations.
+
+<KeyPoints>
+- ZooKeeper still underpins SolrCloud, HBase, HDFS HA, ClickHouse replication and Curator-based apps; Kafka must migrate to KRaft before 4.x.
+- Run 3 or 5 voting servers; add observers to scale reads or reach remote sites without slowing writes.
+- Each server needs a matching myid and server.N entry; put the transaction log on its own fast disk.
+- Enable autopurge, which is off by default, or disks fill with old snapshots and logs.
+- Session expirations from GC pauses or swap drop ephemeral nodes and make dependent systems think nodes died.
+- Use srvr, mntr and the AdminServer rather than ruok alone to check quorum membership.
+- Restart followers first and the leader last; use dynamic reconfiguration or careful rolling changes for membership.
+- Secure with SASL, TLS and ACLs instead of the default world:anyone, and monitor latency, outstanding requests and fsync time.
+</KeyPoints>
+
+<Interview>
+<QA q="What is an ephemeral znode and what is it used for?" level="easy">A znode tied to the creating client's session; it is deleted automatically when the session ends. It is used for liveness registration (broker or worker membership), locks and leader election.</QA>
+<QA q="Why add observers instead of more voting members?" level="medium">Observers receive committed updates and serve reads but do not vote, so they scale read capacity or serve distant datacenters without increasing the quorum size that every write must wait for.</QA>
+<QA q="A ZooKeeper server answers imok but clients fail. What do you check?" level="medium">ruok only proves the process is alive. Check srvr or the AdminServer for Mode: a server in LOOKING state or not serving requests is out of quorum. Then check connectivity on ports 2888 and 3888, myid and server lists, and logs for election problems.</QA>
+<QA q="What causes session expirations and why are they dangerous?" level="medium">A client failing to heartbeat within its session timeout, often due to long GC pauses, swapping or network issues, or an overloaded ensemble. Expiration deletes the client's ephemeral nodes, so systems like Kafka or HBase treat that node as dead, triggering failovers and rebalances.</QA>
+<QA q="Why put the transaction log on a dedicated disk?" level="medium">Every write is fsynced to the transaction log before it is acknowledged. Contention from snapshots or other I/O on the same disk increases fsync latency, slowing all writes and causing followers to fall out of sync or leaders to lose quorum.</QA>
+<QA q="Outline migrating a ZooKeeper-based Kafka cluster to KRaft." level="hard">Upgrade to a migration-capable 3.x release, deploy a KRaft controller quorum with migration enabled, enable migration on brokers so controllers import metadata while dual-writing to ZooKeeper, roll brokers into KRaft mode, finalize by removing ZooKeeper settings from controllers, verify, then decommission ZooKeeper and upgrade to Kafka 4.</QA>
+</Interview>

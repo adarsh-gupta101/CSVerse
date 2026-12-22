@@ -1,0 +1,195 @@
+---
+title: "Prometheus TSDB Internals"
+description: "How Prometheus stores time series on disk: the head block in memory, the write-ahead log and memory-mapped chunks, Gorilla-style delta-of-delta timestamp and XOR value compression, two-hour blocks with index, chunks and tombstones, compaction, the inverted index and postings lists, how queries resolve label matchers, retention by time and size, out-of-order ingestion, memory sizing, and operational troubleshooting."
+difficulty: advanced
+tags: [prometheus, tsdb, storage, compression, internals]
+---
+
+Prometheus can ingest millions of samples per second on a single machine and store each sample in around 1–2 bytes. That efficiency comes from a storage engine purpose-built for time series: the Prometheus TSDB, rewritten by Fabian Reinartz for Prometheus 2.0. Understanding it explains memory usage, why cardinality matters so much, and how to operate Prometheus at scale. Thanos, Mimir and Cortex reuse the same block format.
+
+## Write pattern of time series
+
+Time series workloads are unusual:
+- **Writes** are vertical: every scrape appends one sample to each of many series at roughly the same time.
+- **Reads** are horizontal: queries read many consecutive samples of a few series.
+- Data is append-only, rarely updated, deleted in bulk by age.
+- Series churn: pods come and go, creating new series and abandoning old ones.
+
+A naive design (one file per series) would cause enormous random I/O. The TSDB batches recent data in memory and writes immutable, time-partitioned blocks.
+
+## Layout on disk
+
+```text
+data/
+├── 01JF3K2...ULID/            # a persisted block (2h initially, larger after compaction)
+│   ├── chunks/
+│   │   └── 000001             # compressed samples, up to 512 MiB segment files
+│   ├── index                  # symbols, series, label index, postings
+│   ├── meta.json              # time range, stats, compaction level
+│   └── tombstones             # deletion markers
+├── chunks_head/               # memory-mapped chunks of the head block
+│   └── 000001
+├── wal/                       # write-ahead log segments (128 MiB each)
+│   ├── 00000010
+│   ├── 00000011
+│   └── checkpoint.00000009
+└── lock
+```
+
+## The head block
+
+The **head** holds the most recent data (typically the last 2–3 hours) for all active series:
+
+1. Each incoming sample is appended to the series' in-memory chunk.
+2. The sample is also written to the **WAL** for crash recovery.
+3. When a chunk fills (120 samples, or the chunk's time span ends) it is completed and **memory-mapped** to `chunks_head/` on disk, freeing heap memory but keeping it readable.
+4. When the head spans 3 hours, the oldest 2 hours are written out as a persistent **block**, and the WAL is truncated with a **checkpoint** recording series still alive.
+
+On restart, Prometheus replays the WAL and mmapped chunks to rebuild the head; with many series this replay can take minutes. Snapshots on shutdown (`--enable-feature=memory-snapshot-on-shutdown`, check the current flag status) shorten it.
+
+Every active series costs memory in the head: labels, the in-memory chunk, index entries. A rough planning figure is a few kilobytes per active series; check current measurements for your version. This is why **active series count** is the main sizing driver.
+
+## Chunk compression
+
+Samples are compressed with techniques from Facebook's **Gorilla** paper:
+
+**Timestamps: delta-of-delta.** Scrapes are regular, so the difference between consecutive deltas is usually 0.
+
+```text
+timestamps:  1000  1015  1030  1045  1061
+deltas:            15    15    15    16
+delta-of-delta:          0     0     1
+```
+
+A delta-of-delta of 0 is stored in a single bit; small values use a few bits with variable-length prefixes.
+
+**Values: XOR encoding.** Consecutive float64 values of a series are often equal or similar. XOR of the two IEEE 754 representations has many leading and trailing zero bits; only the meaningful middle bits are stored, with a control prefix. An unchanged value costs one bit.
+
+Result: typically 1–2 bytes per sample, versus 16 bytes raw. Native histograms use a different chunk encoding with similar ideas for bucket counts.
+
+## Blocks
+
+A persisted block covers a fixed time range and is **immutable**. It contains:
+
+- `chunks/`: compressed sample data for all series in the range.
+- `index`: maps labels to series and series to chunk references.
+- `meta.json`: ULID, minTime, maxTime, number of series/samples/chunks, compaction level and parents.
+- `tombstones`: series and time ranges deleted via the admin API, removed physically at next compaction.
+
+Because blocks are immutable and time-partitioned, retention is trivial: delete whole directories older than the limit.
+
+## The index
+
+The index is an **inverted index** like a search engine's:
+
+- **Symbol table:** every unique label name and value stored once, referenced by number.
+- **Series section:** for each series ID, its label set and the list of chunk references with time ranges.
+- **Postings:** for each label pair, a sorted list of series IDs. `job="api"` maps to `[3, 17, 42, 108, ...]`.
+- **Postings offset table:** locates each postings list.
+
+A selector like `http_requests_total{job="api", code=~"5.."}` resolves by:
+
+1. Fetching the postings for `__name__="http_requests_total"` and `job="api"`.
+2. For the regex, finding all values of `code` matching `5..`, fetching their postings and taking the union.
+3. **Intersecting** all lists (sorted merge).
+4. Reading the resulting series' chunk references for the query time range.
+
+Negative and regex matchers are more expensive: `code!="200"` must compute all series of the metric minus the `200` postings. A matcher like `pod=~".*abc.*"` scans every value of `pod`. Always include at least one selective positive equality matcher.
+
+## Compaction
+
+Small blocks are merged into larger ones in the background: 2h blocks into 6h, then up to 10% of retention or 31 days, whichever is smaller. Compaction:
+
+- reduces the number of blocks a query must open,
+- deduplicates the index across time (series appear once per block),
+- applies tombstones,
+- merges overlapping blocks (for example from backfill or out-of-order ingestion).
+
+Thanos and Mimir disable local compaction and run their own compactor on object storage, adding **downsampling** (5m and 1h resolutions) for long-range queries.
+
+## Retention
+
+```bash
+prometheus --storage.tsdb.retention.time=30d --storage.tsdb.retention.size=400GB
+```
+
+Whichever limit hits first applies; size-based retention deletes oldest blocks to stay under the limit (WAL and head included in the calculation). Default time retention is 15 days. For longer retention, use remote storage rather than huge local disks: local TSDB is single-disk and not replicated.
+
+## Out-of-order ingestion
+
+Historically, samples older than the newest sample for a series were rejected (`out of order sample`). Since Prometheus 2.39, `out_of_order_time_window` allows ingesting older samples into a separate OOO head, merged at compaction. Useful for remote-write receivers and agents with buffering delays:
+
+```yaml
+storage:
+  tsdb:
+    out_of_order_time_window: 30m
+```
+
+## Backfilling
+
+```bash
+promtool tsdb create-blocks-from openmetrics data.om ./data
+promtool tsdb create-blocks-from rules --start=... --end=... --url=http://localhost:9090 rules.yml
+```
+
+The second form evaluates new recording rules over historical data so they have history from day one.
+
+## Sizing and monitoring Prometheus itself
+
+Key self-metrics:
+
+| Metric | Watch for |
+|---|---|
+| `prometheus_tsdb_head_series` | active series; main memory driver |
+| `rate(prometheus_tsdb_head_samples_appended_total[5m])` | ingestion rate |
+| `prometheus_tsdb_head_chunks` | chunk count |
+| `rate(prometheus_tsdb_head_series_created_total[5m])` | churn |
+| `prometheus_tsdb_compactions_failed_total` | compaction failures |
+| `prometheus_tsdb_wal_corruptions_total` | WAL damage |
+| `process_resident_memory_bytes` | memory |
+| `prometheus_engine_query_duration_seconds` | slow queries |
+| `prometheus_rule_group_last_duration_seconds` vs interval | rules falling behind |
+
+Disk estimate: `retention_seconds × samples_per_second × bytes_per_sample` (use 1–2 bytes), plus WAL and headroom.
+
+```text
+1,000,000 active series / 15s scrape ≈ 66,700 samples/s
+× 1.5 bytes × 15 days (1,296,000 s) ≈ 130 GB
+```
+
+## Troubleshooting
+
+```bash
+promtool tsdb analyze ./data             # cardinality per label and metric, churn
+promtool tsdb list ./data                # blocks and their ranges
+curl -XPOST 'http://localhost:9090/api/v1/admin/tsdb/delete_series?match[]={job="old"}'  # needs --web.enable-admin-api
+curl -XPOST http://localhost:9090/api/v1/admin/tsdb/clean_tombstones
+curl -XPOST http://localhost:9090/api/v1/admin/tsdb/snapshot   # consistent backup
+```
+
+Common problems:
+- **OOM on startup:** WAL replay of too many series. Reduce cardinality, add memory, or delete the WAL as a last resort (losing recent data).
+- **High churn:** labels like pod name on rapidly redeployed workloads create new series constantly; each old series lingers in the head until compaction.
+- **Slow queries on regex matchers:** add selective equality matchers or recording rules.
+- **NFS storage:** not supported; use local block storage.
+
+For the general design of time-series storage, see [designing a metrics monitoring system](/system-design/design-metrics-monitoring).
+
+<KeyPoints>
+- The head block keeps recent data in memory, backed by a WAL and memory-mapped completed chunks.
+- Gorilla-style delta-of-delta timestamps and XOR-encoded values compress samples to about 1–2 bytes.
+- Every two hours the head is cut into an immutable block with chunks, an inverted index, meta.json and tombstones.
+- Label matchers resolve via postings lists that are intersected; negative and regex matchers cost more.
+- Compaction merges blocks, applies deletions and reduces query overhead; retention deletes whole blocks.
+- Active series count drives memory; churn and cardinality are the main operational risks.
+- Use promtool tsdb analyze and Prometheus self-metrics to size and debug the TSDB.
+</KeyPoints>
+
+<Interview>
+<QA q="Why does Prometheus use a WAL?" level="easy">Recent samples live in memory in the head block; the write-ahead log records them durably so the head can be rebuilt after a crash or restart without losing data.</QA>
+<QA q="How does Prometheus compress timestamps and values?" level="medium">Timestamps use delta-of-delta encoding, since regular scrapes make the delta changes near zero and storable in one or a few bits. Values use XOR with the previous value, storing only the meaningful bits between leading and trailing zeros.</QA>
+<QA q="How is a query like metric{job='api'} resolved in the index?" level="medium">The engine looks up postings lists for __name__=metric and job=api, intersects the sorted series ID lists, then reads the matching series' chunk references for the query's time range from each relevant block.</QA>
+<QA q="Why is high series churn a problem even if total series at any moment is moderate?" level="hard">Every new series must be created in the head with memory and index entries, and old series remain until the head is compacted. Rapid churn inflates head memory, index size and WAL replay time, and creates many short series in blocks.</QA>
+<QA q="Why are blocks immutable and time-partitioned?" level="medium">It makes writes sequential, enables simple retention by deleting directories, allows safe concurrent reads, easy backups and upload to object storage, and lets compaction merge them predictably.</QA>
+<QA q="Prometheus OOMs on restart. Why and what can you do?" level="hard">WAL replay rebuilds all head series and can exceed memory when cardinality is high. Reduce cardinality via relabeling, increase memory, enable memory snapshots on shutdown, or as a last resort remove the WAL and accept data loss.</QA>
+</Interview>

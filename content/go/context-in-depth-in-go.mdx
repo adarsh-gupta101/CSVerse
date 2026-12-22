@@ -1,0 +1,189 @@
+---
+title: "context.Context in Depth"
+description: "How context works internally (the context tree, cancelCtx propagation, timers), cancellation and deadlines across goroutines, HTTP and gRPC propagation, WithoutCancel, AfterFunc and cancel causes, request-scoped values done right, common leaks and anti-patterns, and testing cancellation."
+difficulty: intermediate
+tags: [go, context, cancellation, deadlines, timeouts, goroutines, http, grpc]
+---
+
+`context.Context` carries **cancellation, deadlines and request-scoped values** across API boundaries and goroutines. It is the backbone of timeouts in every Go server. Introduced in [sync and context](/go/sync-and-context); this lesson explains the internals and production patterns.
+
+## The interface
+
+```go
+type Context interface {
+	Deadline() (deadline time.Time, ok bool)
+	Done() <-chan struct{}   // closed on cancellation
+	Err() error              // nil, Canceled or DeadlineExceeded
+	Value(key any) any
+}
+```
+
+Contexts are **immutable** and form a **tree**. Each `With*` function wraps a parent and returns a child. Cancellation flows **down** the tree, never up.
+
+```go
+ctx, cancel := context.WithTimeout(parent, 2*time.Second)
+defer cancel() // always: releases the timer and detaches from parent
+```
+
+## Internals
+
+| Type | Created by | Behaviour |
+| --- | --- | --- |
+| `emptyCtx` | `Background()`, `TODO()` | never cancelled, no values |
+| `cancelCtx` | `WithCancel`, `WithCancelCause` | lazily created `done` channel, map of children, `err` |
+| `timerCtx` | `WithDeadline`, `WithTimeout` | a cancelCtx plus a `time.Timer` that calls cancel |
+| `valueCtx` | `WithValue` | one key/value pair and the parent |
+| `withoutCancelCtx` | `WithoutCancel` | values of parent, no cancellation |
+| `afterFuncCtx` | `AfterFunc` | runs a function on cancellation |
+
+When you create a cancelCtx, `propagateCancel` walks up to the nearest ancestor cancelCtx and **registers the child in its children map**. Cancelling the parent locks it, closes its done channel, sets err, and recursively cancels children. If the parent is a foreign Context implementation, a goroutine is started to watch `parent.Done()`, which is one reason to avoid custom Context types.
+
+`Value` lookup walks up the chain linearly: O(depth). Deep chains with many values are slow; keep values few.
+
+**Why `defer cancel()` matters**: until cancel is called, a child stays registered in the parent's children map, and a timerCtx keeps its timer. A loop that creates `WithTimeout` children of a long-lived context without cancelling leaks memory until the parent ends. `go vet` (lostcancel) flags a discarded cancel function.
+
+## Deadlines compose
+
+A child's deadline is the **earlier** of its own and the parent's. If the incoming request has 800ms left and you call `WithTimeout(ctx, 5*time.Second)`, the effective deadline is still 800ms. This is how deadline propagation works across a call graph.
+
+```go
+func (s *Server) Handle(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context() // cancelled when client disconnects or ServeHTTP returns
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+
+	user, err := s.users.Get(ctx, id)          // db driver honours ctx
+	if err != nil { ... }
+	recs, err := s.recs.For(ctx, user)          // http client honours ctx
+	...
+}
+```
+
+Budget splitting: reserve time for later steps by giving early steps a shorter timeout derived from `ctx.Deadline()`.
+
+## Honouring cancellation in your code
+
+Blocking operations must select on `ctx.Done()`:
+
+```go
+func worker(ctx context.Context, jobs <-chan Job) error {
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case j, ok := <-jobs:
+			if !ok { return nil }
+			if err := process(ctx, j); err != nil { return err }
+		}
+	}
+}
+```
+
+CPU-bound loops should check periodically (`if ctx.Err() != nil` every N iterations); checking is cheap but not free.
+
+Standard library support: `http.NewRequestWithContext`, `db.QueryContext`, `net.Dialer.DialContext`, `exec.CommandContext` (kills the process), gRPC calls. Cancellation is **cooperative**: a function ignoring ctx keeps running.
+
+## Cancel causes (Go 1.20, 1.21)
+
+```go
+ctx, cancel := context.WithCancelCause(parent)
+cancel(fmt.Errorf("shutdown: %w", errDraining))
+ctx.Err()            // context.Canceled (unchanged for compatibility)
+context.Cause(ctx)   // shutdown: draining
+
+ctx, cancel := context.WithTimeoutCause(parent, time.Second, errors.New("upstream payments slow"))
+```
+
+Causes make logs say **why** something was cancelled instead of an opaque "context canceled".
+
+## WithoutCancel and AfterFunc (Go 1.21)
+
+```go
+// Continue work after the request ends (audit log, async cleanup) but keep trace IDs
+bg := context.WithoutCancel(r.Context())
+go audit(bg, event) // give it its own timeout!
+
+// Run a callback when ctx is cancelled, e.g. to unblock a non-context API
+stop := context.AfterFunc(ctx, func() { conn.SetDeadline(time.Now()) })
+defer stop()
+```
+
+`AfterFunc` is the clean way to make APIs that do not accept a context (like `net.Conn.Read`) respond to cancellation: setting a past deadline makes the blocked read return.
+
+## Values: what belongs in a context
+
+Context values are for **request-scoped data that crosses API boundaries** and that intermediate layers should not need to know about: trace and span IDs, request ID, authenticated principal, locale. Not for optional parameters, dependencies (DB handles, loggers as hidden globals), or config.
+
+```go
+type ctxKey struct{} // unexported type: no collisions across packages
+
+func WithUser(ctx context.Context, u *User) context.Context {
+	return context.WithValue(ctx, ctxKey{}, u)
+}
+
+func UserFrom(ctx context.Context) (*User, bool) {
+	u, ok := ctx.Value(ctxKey{}).(*User)
+	return u, ok
+}
+```
+
+Never use string keys (`"user"`): any package can collide. Wrap access in typed helpers.
+
+## Propagation across services
+
+- **HTTP**: deadlines do not cross the wire automatically. Use OpenTelemetry propagators for trace context (`traceparent` header) and optionally send a deadline header your servers translate into a timeout.
+- **gRPC**: the client deadline is sent as `grpc-timeout` and the server's ctx gets it automatically; cancellation propagates as RST_STREAM. Metadata (`metadata.NewOutgoingContext`) carries custom headers.
+- **Message queues**: inject trace context into message headers; consumer contexts start fresh with their own timeouts.
+
+## Anti-patterns
+
+| Anti-pattern | Why it is wrong | Instead |
+| --- | --- | --- |
+| Storing ctx in a struct field | contexts are per-call; stored ctx outlives its request | pass as first parameter `ctx context.Context` |
+| `context.Background()` deep in request code | loses cancellation and trace | thread ctx from the caller |
+| Passing nil ctx | panics on use | `context.TODO()` while refactoring |
+| Ignoring the cancel func | timer and child registration leak | `defer cancel()` |
+| Starting goroutines with r.Context() that outlive the handler | cancelled when the handler returns | `WithoutCancel` plus own timeout |
+| Treating Canceled as a server error | noisy alerts on client disconnects | classify separately |
+| Optional params via context values | hidden API | explicit parameters or options struct |
+
+Exception to "do not store context": short-lived objects representing one operation (for example an iterator) can hold it, as the standard library sometimes does.
+
+## Testing cancellation
+
+```go
+func TestWorkerStopsOnCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- worker(ctx, make(chan Job)) }()
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) { t.Fatalf("err = %v", err) }
+	case <-time.After(time.Second):
+		t.Fatal("worker did not stop")
+	}
+}
+```
+
+`t.Context()` (Go 1.24) returns a context cancelled just before the test's cleanup functions run. `testing/synctest` (Go 1.25) makes deadline-based tests run instantly with a fake clock.
+
+<KeyPoints>
+- Contexts form an immutable tree; cancellation propagates from parent to children only.
+- cancelCtx registers children with the nearest cancellable ancestor; always call cancel to deregister and stop timers.
+- Child deadlines are the earlier of their own and the parent's, which makes deadline propagation automatic.
+- Cancellation is cooperative: select on Done in blocking code and check Err in long loops.
+- Use WithCancelCause/WithTimeoutCause and context.Cause to record why work stopped.
+- WithoutCancel detaches lifetime but keeps values; AfterFunc bridges cancellation to non-context APIs.
+- Context values are for request-scoped metadata with unexported key types, not dependencies or options.
+- gRPC propagates deadlines on the wire; HTTP needs explicit headers and OpenTelemetry for trace context.
+</KeyPoints>
+
+<Interview>
+<QA q="What happens if you never call the cancel function from WithTimeout?" level="medium">The child stays registered in the parent's children map and its timer lives until the deadline fires, leaking memory and resources, significant in loops under a long-lived parent. go vet's lostcancel check warns about it.</QA>
+<QA q="If the parent has 1 second left and you call WithTimeout(ctx, 10s), what is the deadline?" level="easy">One second: a child can never outlive its parent's deadline.</QA>
+<QA q="Why should context keys be unexported types?" level="medium">Keys are compared by type and value; an unexported struct type guarantees no other package can construct the same key, preventing collisions.</QA>
+<QA q="How do you start background work from an HTTP handler that must outlive the request?" level="medium">Derive a context with context.WithoutCancel(r.Context()) to keep values like trace IDs, apply its own timeout, and run it in a goroutine with panic recovery, or hand it to a job queue.</QA>
+<QA q="How does gRPC propagate deadlines?" level="hard">The client's context deadline is encoded as the grpc-timeout header; the server creates its request context with that deadline, and cancellation is signalled by stream reset, so downstream calls using the server ctx inherit the remaining budget.</QA>
+<QA q="How can you make a blocking net.Conn.Read respect context cancellation?" level="hard">Use context.AfterFunc(ctx, func(){ conn.SetReadDeadline(time.Now()) }); when ctx is cancelled the deadline triggers and Read returns a timeout error.</QA>
+</Interview>

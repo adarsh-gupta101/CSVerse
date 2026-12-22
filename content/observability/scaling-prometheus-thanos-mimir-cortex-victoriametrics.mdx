@@ -1,0 +1,180 @@
+---
+title: "Scaling Prometheus: Thanos, Mimir, Cortex and VictoriaMetrics"
+description: "How large organizations run Prometheus at scale: the problems of HA, global view and long-term retention, Thanos architecture (sidecar, store gateway, querier, compactor, ruler, receive) and downsampling, Grafana Mimir's microservices (distributor, ingester, querier, store-gateway, compactor) with hash rings and object storage, Cortex's history, VictoriaMetrics single-node and cluster, managed Prometheus services, and how to choose."
+difficulty: advanced
+tags: [prometheus, thanos, mimir, cortex, victoriametrics, scaling]
+---
+
+Vanilla Prometheus leaves three problems for you to solve:
+
+1. **High availability:** a single server is a single point of failure; two replicas need deduplication.
+2. **Global view:** each cluster's Prometheus sees only itself; you want one query across all of them.
+3. **Long-term retention:** local disks are limited and unreplicated; capacity planning needs a year or more of data.
+
+Four open-source projects dominate this space. All speak PromQL and store data in object storage (S3, GCS, Azure Blob) or their own format.
+
+## Thanos
+
+Thanos (CNCF incubating, originally from Improbable) extends existing Prometheus servers with a set of components. Its key idea: **local Prometheus stays the source of truth for recent data, and its 2-hour blocks are uploaded to object storage**.
+
+```text
+  cluster A                         cluster B
+  Prometheus ── Sidecar ──┐         Prometheus ── Sidecar ──┐
+                          │ upload blocks                   │
+                          ▼                                 ▼
+                     ┌──────────── Object storage (S3) ────────────┐
+                     └───────▲───────────────▲──────────────▲──────┘
+                             │               │              │
+                       Store Gateway     Compactor        Ruler
+                             │          (downsample,     (global rules)
+                             │           retention)
+         Querier (fan-out, dedupe) ◀── Sidecars (recent data) + Store Gateways
+             ▲
+       Query Frontend (split, cache)  ◀── Grafana
+```
+
+| Component | Role |
+|---|---|
+| **Sidecar** | Runs next to Prometheus, uploads completed blocks, serves recent data via the Store API (gRPC) |
+| **Store Gateway** | Serves historical blocks from object storage, caching index headers |
+| **Querier** | Implements PromQL; fans out to Store API endpoints; deduplicates replicas by `--query.replica-label` |
+| **Query Frontend** | Splits long queries by day, caches results, retries |
+| **Compactor** | Compacts blocks in the bucket, applies retention, creates 5m and 1h **downsampled** blocks; must run as a singleton per bucket |
+| **Ruler** | Evaluates recording and alerting rules against the global view |
+| **Receive** | Accepts remote write (for environments where sidecars are impractical) |
+
+Deploying the sidecar requires disabling local compaction in Prometheus:
+
+```bash
+prometheus --storage.tsdb.min-block-duration=2h --storage.tsdb.max-block-duration=2h ...
+thanos sidecar --tsdb.path=/prometheus --prometheus.url=http://localhost:9090 \
+  --objstore.config-file=/etc/thanos/bucket.yml
+```
+
+```yaml
+# bucket.yml
+type: S3
+config:
+  bucket: metrics-longterm
+  endpoint: s3.eu-west-1.amazonaws.com
+  region: eu-west-1
+```
+
+```bash
+thanos query --http-address=0.0.0.0:10902 \
+  --endpoint=dnssrv+_grpc._tcp.thanos-sidecar.monitoring.svc \
+  --endpoint=dnssrv+_grpc._tcp.thanos-store.monitoring.svc \
+  --query.replica-label=prometheus_replica
+thanos compact --data-dir=/data --objstore.config-file=bucket.yml --wait \
+  --retention.resolution-raw=30d --retention.resolution-5m=180d --retention.resolution-1h=2y
+```
+
+**Downsampling** keeps aggregated (min, max, sum, count, counter) values at coarser resolution, so a one-year query reads 1h points rather than 15s points. It reduces query cost, not necessarily storage (raw data is kept unless retention removes it).
+
+Strengths: incremental adoption, keeps Prometheus autonomous, cheap object storage. Weaknesses: many components; queries fan out to every sidecar (cross-region latency); sidecar data is only as available as each Prometheus.
+
+## Cortex and Grafana Mimir
+
+**Cortex** (CNCF, started at Weaveworks) pioneered a horizontally scalable, multi-tenant Prometheus built from microservices, ingesting via remote write. **Grafana Mimir** (2022) forked Cortex, adopted Thanos-style block storage, and added major performance and scalability work; it is now the more active project and powers Grafana Cloud metrics. Cortex continues as a CNCF project with a smaller community.
+
+```text
+Prometheus / Alloy / OTel ──remote_write──▶ Distributor ──(hash ring, RF=3)──▶ Ingesters
+                                                                             │ write blocks
+                                                                             ▼
+                                                                      Object storage
+Grafana ─▶ Query-frontend ─▶ Query-scheduler ─▶ Querier ─┬─▶ Ingesters (recent data)
+                                                          └─▶ Store-gateways (blocks)
+                                        Compactor, Ruler, Alertmanager (multi-tenant)
+```
+
+| Component | Role |
+|---|---|
+| **Distributor** | Validates, applies limits per tenant, HA dedupe, hashes series to ingesters with replication factor 3 |
+| **Ingester** | Holds recent data in memory with a WAL, cuts 2h TSDB blocks and uploads them |
+| **Querier** | Executes PromQL over ingesters and store-gateways |
+| **Query-frontend / scheduler** | Splits, shards and caches queries; fair queuing between tenants |
+| **Store-gateway** | Serves blocks from object storage, sharded by hash ring |
+| **Compactor** | Merges and deduplicates blocks (replicas write the same series 3 times), splits large tenants |
+| **Ruler / Alertmanager** | Multi-tenant rule evaluation and alert routing |
+
+Key concepts:
+- **Hash rings** stored in memberlist (gossip) or Consul/etcd assign series to ingesters and blocks to store-gateways.
+- **Multi-tenancy** via the `X-Scope-OrgID` header; per-tenant limits on series, ingestion rate and query size.
+- **Deployment modes:** monolithic (single binary, `-target=all`), read-write (read, write, backend paths), or full microservices via the `mimir-distributed` Helm chart.
+- **Query sharding:** the frontend rewrites a PromQL query into parallel shards by series hash, then merges.
+- Mimir 3.x introduced an ingest-storage architecture using a Kafka-compatible log between distributors and ingesters, decoupling the read and write paths (check the docs for current status in your version).
+
+Quick start:
+
+```bash
+docker run -p 9009:9009 grafana/mimir:latest -target=all \
+  -server.http-listen-port=9009 -common.storage.backend=filesystem \
+  -auth.multitenancy-enabled=false
+# Prometheus remote_write url: http://mimir:9009/api/v1/push
+# Grafana datasource (Prometheus type): http://mimir:9009/prometheus
+```
+
+Strengths: true horizontal scale (Grafana reports single clusters at a billion-plus active series), strong multi-tenancy, central rule evaluation. Weaknesses: operational complexity at the microservices level, memory-heavy ingesters.
+
+## VictoriaMetrics
+
+VictoriaMetrics is a separate, Prometheus-compatible TSDB focused on efficiency and operational simplicity, with its own storage engine (inspired by ClickHouse's MergeTree).
+
+- **Single-node:** one binary, very high ingestion rates and strong compression; often enough for millions of active series.
+- **Cluster:** `vminsert` (stateless, shards by series), `vmstorage` (stateful, shared-nothing), `vmselect` (stateless query).
+- **vmagent:** a scraper/forwarder that understands Prometheus scrape configs, with on-disk buffering and stream aggregation.
+- **vmalert:** rule evaluation; **vmauth** for routing/auth.
+- **MetricsQL:** a PromQL superset with extras such as `rollup`, `range_median`, and different handling of `rate` edges. Most PromQL works unchanged, but results can differ slightly at edges.
+- Stores on block storage (not object storage) in the open-source version; replication is configured at the insert layer.
+- VictoriaLogs is a sibling log database.
+
+```bash
+docker run -p 8428:8428 -v vmdata:/victoria-metrics-data \
+  victoriametrics/victoria-metrics:latest -retentionPeriod=12
+# remote_write: http://vm:8428/api/v1/write ; query: http://vm:8428 (Prometheus API)
+```
+
+Strengths: low resource usage, simple to run, accepts many ingestion protocols (Prometheus remote write, InfluxDB line protocol, Graphite, OpenTSDB, OTLP, DataDog). Weaknesses: single-vendor stewardship, some enterprise features (downsampling, multi-retention) in the paid edition.
+
+## Managed Prometheus
+
+| Service | Notes |
+|---|---|
+| Amazon Managed Service for Prometheus (AMP) | Cortex-based; remote write with SigV4; pairs with Amazon Managed Grafana |
+| Google Cloud Managed Service for Prometheus | Monarch-backed; managed collectors or self-deployed; PromQL in Cloud Monitoring |
+| Azure Monitor managed service for Prometheus | Azure Monitor workspace; integrates with AKS and Azure Managed Grafana |
+| Grafana Cloud | Mimir-based, with Loki, Tempo, Pyroscope |
+| Chronosphere, Datadog, New Relic, Dynatrace | Accept remote write and PromQL to varying degrees |
+
+Managed services typically bill per sample ingested and per query sample processed; cardinality control is cost control. Check current pricing.
+
+## Choosing
+
+| Situation | Good fit |
+|---|---|
+| A few clusters, want long retention cheaply without changing Prometheus | Thanos sidecar |
+| Central platform team, many tenants, remote write from everywhere | Mimir |
+| Small team, maximum efficiency, minimal ops | VictoriaMetrics single-node or cluster |
+| No desire to operate storage | Managed Prometheus or Grafana Cloud |
+| Already on Cortex | Stay or migrate to Mimir (there is a migration guide) |
+
+Whatever you choose, keep the edge simple: Prometheus or an agent per cluster, recording rules for aggregates, remote write or block upload to the central store, and a query frontend with caching in front of Grafana.
+
+<KeyPoints>
+- Scaling Prometheus means solving HA, global view and long-term retention.
+- Thanos uploads Prometheus blocks to object storage via sidecars and federates queries through Store API components with deduplication.
+- The Thanos compactor downsamples to 5m and 1h resolutions and must run as a singleton per bucket.
+- Mimir, a Cortex fork, ingests via remote write into replicated ingesters using hash rings and stores blocks in object storage with strong multi-tenancy.
+- VictoriaMetrics offers a highly efficient single-node or cluster TSDB with vmagent, vmalert and MetricsQL.
+- Managed Prometheus services remove operations but bill per sample, making cardinality the cost driver.
+- Keep edge collection simple and put caching query frontends in front of the central store.
+</KeyPoints>
+
+<Interview>
+<QA q="What is the main architectural difference between Thanos and Mimir?" level="medium">Thanos keeps Prometheus as the source of recent data and uploads its blocks via sidecars, querying them in place. Mimir receives data by remote write into its own replicated ingesters and owns the full storage path, centralizing ingestion with multi-tenancy.</QA>
+<QA q="What does downsampling do and what does it not do?" level="medium">It creates lower-resolution aggregates (5m, 1h) of blocks so long-range queries read fewer points. It does not reduce cardinality, and it does not save storage unless raw-resolution retention is shortened.</QA>
+<QA q="Why does Mimir's compactor need to deduplicate?" level="hard">Each series is written to three ingesters for replication, each uploading its own blocks, so the same samples exist three times in object storage. The compactor merges and deduplicates them into single blocks.</QA>
+<QA q="Why must the Thanos compactor run as a singleton?" level="medium">Two compactors working on the same bucket could compact or delete the same blocks concurrently, corrupting data or causing overlaps.</QA>
+<QA q="When would you pick VictoriaMetrics?" level="medium">When you want Prometheus compatibility with low resource usage and minimal operational complexity, possibly ingesting multiple protocols, and do not need object storage or deep multi-tenancy features of Mimir.</QA>
+<QA q="How does a query frontend speed up dashboards?" level="hard">It splits long queries into day-aligned subqueries executed in parallel, shards them by series, caches results so repeated dashboard loads only compute new intervals, and queues fairly between tenants.</QA>
+</Interview>

@@ -1,0 +1,215 @@
+---
+title: "PromQL Deep Dive: Rates, Histograms and Joins"
+description: "Advanced PromQL: how rate extrapolation and counter resets really work, histogram_quantile on classic and native histograms, histogram_fraction and Apdex, vector matching with on, ignoring, group_left and group_right to join info metrics, subqueries, label_replace tricks, handling missing series with or vector(0), query performance and cost, and debugging confusing results."
+difficulty: advanced
+tags: [prometheus, promql, histograms, joins, performance]
+---
+
+The fundamentals of PromQL get you dashboards. The details get you correct dashboards: many graphs in production are subtly wrong because of extrapolation, mismatched labels or misused quantiles. This lesson goes into those details.
+
+## How rate really works
+
+Given a range `[5m]`, `rate()` takes all samples of each series in the window and:
+
+1. Sums the increases between consecutive samples, treating any decrease as a reset (adds the post-reset value).
+2. Extrapolates the increase toward the window boundaries, because the first and last samples are rarely exactly at the edges. Extrapolation is capped so it never goes below zero for a counter and does not extend beyond 1.1 times the average sample interval.
+3. Divides by the window length in seconds.
+
+Consequences:
+- A window with fewer than two samples yields nothing. Gaps of one or two scrapes in a short window can make graphs blink.
+- Slow-moving counters (a few events per hour) produce fractional, jumpy results. Use `increase()` over longer windows, or count events differently.
+- A series that begins in the middle of a window is not extrapolated back to the start, which is why a new pod does not appear to have a huge initial rate.
+
+Prometheus 3.x includes experimental modifiers and functions (for example `xrate`-style variants are discussed but not standard); stick with `rate` and check the docs for current experimental features.
+
+## Histograms in depth
+
+### Classic histograms
+
+```promql
+histogram_quantile(
+  0.99,
+  sum by (le, route) (rate(http_request_duration_seconds_bucket{job="api"}[5m]))
+)
+```
+
+Rules:
+- Keep `le` in the `by` clause; removing it destroys the histogram.
+- Include any other labels you want separate quantiles for (`route`).
+- Rate before summing, as always.
+
+Edge cases:
+- If the quantile falls in the `+Inf` bucket, the result is the upper bound of the highest finite bucket; the graph flatlines at, say, 10 seconds even if real latency is 60.
+- With no traffic, the result is `NaN`.
+- Interpolation assumes a uniform distribution inside the bucket.
+
+**Average latency** from a histogram's sum and count:
+
+```promql
+sum(rate(http_request_duration_seconds_sum[5m]))
+/ sum(rate(http_request_duration_seconds_count[5m]))
+```
+
+**Apdex** with target 0.3 s and tolerated 1.2 s (requires those bucket boundaries):
+
+```promql
+(
+  sum(rate(http_request_duration_seconds_bucket{le="0.3"}[5m]))
+  + sum(rate(http_request_duration_seconds_bucket{le="1.2"}[5m]))
+) / 2
+/ sum(rate(http_request_duration_seconds_count[5m]))
+```
+
+Since the `le="1.2"` bucket includes the satisfied requests, adding both and halving gives satisfied + tolerating/2.
+
+### Native histograms
+
+Native histograms are single series with composite samples. Functions:
+
+```promql
+histogram_quantile(0.99, sum(rate(http_request_duration_seconds[5m])))
+histogram_count(rate(http_request_duration_seconds[5m]))     # request rate
+histogram_sum(rate(http_request_duration_seconds[5m]))
+histogram_avg(rate(http_request_duration_seconds[5m]))
+histogram_fraction(0, 0.3, rate(http_request_duration_seconds[5m]))  # share under 300ms
+histogram_stddev(...), histogram_stdvar(...)
+```
+
+`histogram_fraction` makes SLO queries possible without pre-chosen bucket boundaries, with an estimation error bounded by the schema resolution.
+
+## Vector matching and joins
+
+Binary operations between two vectors match series whose label sets are equal. When they are not, you control matching.
+
+### on and ignoring
+
+```promql
+# errors by (job, instance, code) divided by total by (job, instance)
+sum by (job, instance) (rate(http_requests_total{code=~"5.."}[5m]))
+/ ignoring(code)
+sum by (job, instance) (rate(http_requests_total[5m]))
+```
+
+`on(a, b)` matches only on listed labels; `ignoring(c)` matches on all labels except `c`.
+
+### Many-to-one: group_left and group_right
+
+Each series on the "many" side matches one series on the "one" side. The classic use is joining **info metrics**: series with value 1 whose labels carry metadata.
+
+```promql
+# add the node's kernel version to per-node CPU usage
+sum by (instance) (rate(node_cpu_seconds_total{mode!="idle"}[5m]))
+* on(instance) group_left(release)
+node_uname_info
+```
+
+```promql
+# attach the owning team (from a pod label) to container memory
+sum by (namespace, pod) (container_memory_working_set_bytes{container!=""})
+* on(namespace, pod) group_left(label_team)
+kube_pod_labels
+```
+
+```promql
+# app version from a build_info metric
+rate(http_requests_total[5m]) * on(job, instance) group_left(version) app_build_info
+```
+
+`group_left(labels)` copies the listed labels from the right side onto the result. If the "one" side actually has duplicates (two matching series), the query errors with "many-to-many matching not allowed"; fix by aggregating the right side first, for example `max by (instance, release) (node_uname_info)`.
+
+The OpenTelemetry `target_info` metric is used the same way to attach resource attributes:
+
+```promql
+rate(http_server_request_duration_seconds_count[5m])
+* on(job, instance) group_left(k8s_cluster_name) target_info
+```
+
+Prometheus 3.x adds an experimental `info()` function that does this join automatically.
+
+## Handling missing series
+
+Ratios produce no output when the numerator has no series (no errors yet). That hides a healthy state as "no data":
+
+```promql
+(sum(rate(http_requests_total{code=~"5.."}[5m])) or vector(0))
+/ sum(rate(http_requests_total[5m]))
+```
+
+`vector(0)` has no labels, so this trick only works when the left side is fully aggregated. For grouped queries, pre-initialize counters in code instead.
+
+`or` also merges results from two metrics during a migration:
+
+```promql
+rate(http_server_request_duration_seconds_count[5m])
+or
+rate(http_request_duration_seconds_count[5m])
+```
+
+## Subqueries
+
+A subquery evaluates an instant expression over a range at a given resolution, producing a range vector:
+
+```promql
+max_over_time( rate(http_requests_total[5m])[1h:1m] )     # peak 5m rate in the last hour
+avg_over_time( (sum(up{job="api"}) / count(up{job="api"}))[1d:5m] )
+```
+
+Subqueries are powerful but expensive: `[30d:1m]` evaluates the inner expression 43,200 times. Prefer recording rules for anything used repeatedly.
+
+## label_replace tricks
+
+```promql
+# extract host from instance "10.0.1.7:9100"
+label_replace(up, "host", "$1", "instance", "([^:]+):.*")
+
+# normalize a label name between two exporters so they can be joined
+label_replace(mysql_up, "instance", "$1", "server", "(.*)")
+```
+
+## Query performance
+
+PromQL cost is roughly **series touched × samples per series**. Expensive patterns:
+
+| Pattern | Why it hurts | Fix |
+|---|---|---|
+| `{__name__=~".+"}` or very broad regex | Touches every series | Be specific |
+| `rate(x[30d])` on raw data | Millions of samples per series | Recording rules, downsampled stores |
+| High-cardinality histogram quantiles on long ranges | Buckets × labels × points | Pre-aggregate with recording rules |
+| Large subqueries | Inner query evaluated many times | Recording rules |
+| Grafana dashboards with 40 panels refreshing every 5s | Repeated heavy load | Longer refresh, query caching (Mimir/Thanos frontends) |
+
+Server-side guards: `--query.max-samples`, `--query.timeout`, `--query.max-concurrency`. In Mimir and Thanos, the query frontend splits long ranges by day and caches results.
+
+Use **Query stats** in the Prometheus UI (and `stats=all` in the API) to see samples touched.
+
+## Debugging confusing results
+
+<Steps>
+
+1. Run the innermost selector alone in the table view; check the actual labels and number of series.
+2. Look for mismatched labels between the two sides of an operator; use `count by (...)` on each side.
+3. Check for gaps with `count_over_time(metric[5m])`: fewer samples than expected means missed scrapes.
+4. Check for restarts with `changes(process_start_time_seconds[1h])` when rates look odd.
+5. For histograms, inspect raw bucket rates to see where the mass is and whether `+Inf` dominates.
+6. Compare `rate` against `increase` over a longer window to rule out extrapolation artifacts.
+
+</Steps>
+
+<KeyPoints>
+- rate sums increases, handles resets and extrapolates toward window edges, so short windows and slow counters give jumpy results.
+- Keep le in by clauses for classic histogram quantiles and beware quantiles landing in the +Inf bucket.
+- Native histograms support histogram_quantile, histogram_fraction, histogram_count and related functions on a single series.
+- Use on, ignoring, group_left and group_right to join info metrics like kube_pod_labels, node_uname_info and target_info.
+- Use or vector(0) for fully aggregated ratios that would otherwise show no data.
+- Subqueries are convenient but expensive; turn repeated heavy queries into recording rules.
+- Query cost scales with series touched times samples per series.
+</KeyPoints>
+
+<Interview>
+<QA q="Why does a histogram_quantile graph flatline at exactly 10 seconds?" level="medium">The quantile lies in the +Inf bucket, and histogram_quantile returns the upper bound of the largest finite bucket, here 10 seconds. Add higher buckets or use native histograms.</QA>
+<QA q="Explain group_left with an example." level="medium">It allows many-to-one matching and copies labels from the one side. For example, CPU usage per instance multiplied on(instance) group_left(release) node_uname_info adds the kernel release label to each usage series.</QA>
+<QA q="What causes many-to-many matching not allowed errors?" level="medium">The side expected to be unique has multiple series with the same matching labels, often because of duplicated info metrics or extra labels. Aggregate that side by the join labels first or match on more labels.</QA>
+<QA q="How do you compute Apdex in PromQL?" level="hard">With buckets at the target T and 4T, divide (bucket(le=T) + bucket(le=4T)) / 2 by the total count, all as rates. That equals satisfied plus half of tolerating over total.</QA>
+<QA q="When should you replace a subquery with a recording rule?" level="medium">When the subquery is used in dashboards or alerts regularly or spans long ranges, because each evaluation recomputes the inner expression many times. A recording rule computes it once per interval and stores the result.</QA>
+<QA q="A ratio panel shows no data when there are no errors. Fix it." level="easy">Wrap the aggregated numerator in (... or vector(0)) so it returns zero when no error series exist, or pre-initialize the error counter series in the application.</QA>
+</Interview>

@@ -1,0 +1,243 @@
+---
+title: "NGINX Internals"
+description: "How NGINX serves hundreds of thousands of connections: the master and worker process model, the event loop on epoll with non-blocking I/O, connection and request lifecycle, the eleven request processing phases, upstreams and keepalive pools, proxy buffering, caching on disk with a shared-memory key zone, zero-downtime reloads and binary upgrades, thread pools for blocking I/O, configuration inheritance, tuning worker_connections and file limits, and how it compares with Envoy, HAProxy and Caddy."
+difficulty: advanced
+tags: [nginx, web server, reverse proxy, event loop, epoll, load balancing, performance]
+---
+
+NGINX started in 2004 as Igor Sysoev's answer to the **C10K problem**: serving ten thousand concurrent connections on one machine. Apache's process-per-connection model used a process or thread for every client, so memory and context switches grew with connections. NGINX used a small number of single-threaded, event-driven workers instead. That architecture still explains its performance characteristics and its pitfalls. For load balancer concepts in general see [load balancers and reverse proxies](/networks/load-balancers-and-reverse-proxies-in-depth).
+
+## Process model
+
+```
+            master (root)
+   reads config, binds ports, manages workers
+     ├── worker 1  (unprivileged, event loop, handles many connections)
+     ├── worker 2
+     ├── ...       (usually one per CPU core: worker_processes auto)
+     ├── cache manager   (evicts cache entries)
+     └── cache loader    (loads cache metadata at startup)
+```
+
+- The **master** never serves traffic. It parses configuration, opens listening sockets, starts and monitors workers, and handles signals.
+- **Workers** are single-threaded. Each runs an event loop and handles thousands of connections concurrently.
+- Workers share listening sockets. With `reuseport`, each worker gets its own socket (`SO_REUSEPORT`) and the kernel load balances new connections across them, avoiding thundering-herd wakeups and lock contention on `accept`.
+
+```nginx
+worker_processes auto;          # one per core
+worker_rlimit_nofile 200000;
+events {
+    worker_connections 65535;   # per worker; includes upstream connections
+    use epoll;
+    multi_accept on;
+}
+http {
+    server { listen 443 ssl reuseport; ... }
+}
+```
+
+Maximum client connections is roughly `worker_processes × worker_connections`, halved when proxying because each client connection usually has an upstream connection too.
+
+## The event loop
+
+Each worker loops:
+
+```
+for (;;) {
+    timeout = time until nearest timer (keepalive, read/send timeouts)
+    events  = epoll_wait(epfd, ..., timeout)
+    for each ready event: call its handler (accept, read request, write response, upstream ready)
+    run expired timers
+    run posted events
+}
+```
+
+All socket I/O is **non-blocking**. When a read would block, the handler returns and the connection waits for the next readiness event. A worker never waits on one client, so one worker can multiplex thousands. See [I/O multiplexing with epoll](/os/io-multiplexing-select-epoll-and-io-uring) and [sockets and server architectures](/networks/sockets-programming-and-server-architectures).
+
+**The catch:** anything that blocks the worker blocks every connection on it. Blocking sources include disk reads not in the page cache, slow DNS resolution with system resolver, heavy Lua or JavaScript (njs) code, and synchronous logging to a slow disk. NGINX's answers:
+
+- **`aio threads`**: offload blocking file reads to a thread pool.
+- **`sendfile on`**: the kernel copies file data to the socket without user space ([zero-copy](/os/mmap-page-cache-and-file-io)).
+- **`resolver`** directive: NGINX's own non-blocking DNS resolver.
+- Buffered access logs (`access_log ... buffer=64k flush=5s`).
+
+```nginx
+thread_pool default threads=32 max_queue=65536;
+location /videos/ {
+    sendfile on;
+    aio threads;
+    directio 8m;   # large files bypass page cache via O_DIRECT
+}
+```
+
+## Memory: pools
+
+NGINX allocates per-connection and per-request **memory pools**. Allocations during a request come from the pool and are freed all at once when the request ends. No per-object `free`, little fragmentation, and no leaks across requests. Buffers (`ngx_buf_t`) and chains of buffers (`ngx_chain_t`) describe data in memory or file regions, letting responses pass through filters without copying.
+
+## Request processing phases
+
+An HTTP request goes through a fixed sequence of phases; modules register handlers in phases:
+
+| Phase | Typical modules |
+|---|---|
+| POST_READ | realip (set client IP from X-Forwarded-For) |
+| SERVER_REWRITE | `rewrite` in server block |
+| FIND_CONFIG | location matching (internal) |
+| REWRITE | `rewrite`, `set`, `return` in location |
+| POST_REWRITE | re-run location search if URI changed (internal) |
+| PREACCESS | `limit_req`, `limit_conn` |
+| ACCESS | `allow`/`deny`, `auth_basic`, `auth_request` |
+| POST_ACCESS | handle `satisfy any` (internal) |
+| PRECONTENT | `try_files`, mirror |
+| CONTENT | `proxy_pass`, `fastcgi_pass`, static files, `return` |
+| LOG | access log |
+
+After content generation, the response passes through a chain of **output filters**: headers, gzip, SSI, chunked encoding, range, then the write filter that sends to the socket.
+
+This explains classic surprises: `return` in REWRITE runs before `allow`/`deny` in ACCESS, so a `return 200` bypasses access control; and `if` inside a location is a notorious trap because it creates a nested pseudo-location ("if is evil" for anything except `return` and `rewrite`).
+
+### Location matching order
+
+1. Exact match `location = /path`.
+2. Longest prefix match is remembered; if it has `^~`, stop.
+3. Regex locations `~` and `~*` in config order; the first match wins.
+4. Otherwise, the remembered longest prefix.
+
+## Reverse proxying and upstreams
+
+```nginx
+upstream api {
+    least_conn;
+    server 10.0.1.10:8080 max_fails=3 fail_timeout=10s;
+    server 10.0.1.11:8080 max_fails=3 fail_timeout=10s;
+    server 10.0.1.12:8080 backup;
+    keepalive 64;                 # idle connections cached per worker
+}
+server {
+    location /api/ {
+        proxy_pass http://api;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";        # required for upstream keepalive
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_connect_timeout 2s;
+        proxy_read_timeout 30s;
+        proxy_next_upstream error timeout http_502 http_503;
+        proxy_next_upstream_tries 2;
+    }
+}
+```
+
+- **Load balancing methods:** round robin (default, weighted), `least_conn`, `ip_hash`, `hash $key consistent` (ketama consistent hashing), `random two least_conn` (power of two choices).
+- **Upstream keepalive** avoids a TCP (and TLS) handshake per request to backends. Without it, high-RPS proxies exhaust ephemeral ports with sockets in TIME_WAIT.
+- **Passive health checks:** `max_fails`/`fail_timeout` mark a server down after errors. Active health checks require NGINX Plus or third-party modules.
+- **Retries** with `proxy_next_upstream` are dangerous for non-idempotent requests; by default NGINX does not retry POST after the request was sent.
+- **Per-worker state:** each worker has its own view of upstream health and keepalive pool unless `zone` puts upstream state in shared memory.
+
+### Proxy buffering
+
+By default NGINX **buffers** the upstream response: it reads as fast as the backend sends into memory buffers (`proxy_buffers`), spilling to temp files if large, then sends to the client at the client's speed. The backend connection is freed quickly, which protects thread-per-request backends from slow clients. For streaming (server-sent events, long polling, gRPC streams) disable it: `proxy_buffering off;` or send `X-Accel-Buffering: no` from the upstream.
+
+Request bodies are also buffered fully before proxying by default (`proxy_request_buffering on`), which shields backends from slow uploads.
+
+## Caching
+
+```nginx
+proxy_cache_path /var/cache/nginx levels=1:2 keys_zone=api_cache:100m
+                 max_size=50g inactive=7d use_temp_path=off;
+server {
+    location /catalog/ {
+        proxy_cache api_cache;
+        proxy_cache_key $scheme$host$request_uri;
+        proxy_cache_valid 200 10m;
+        proxy_cache_use_stale error timeout updating http_500 http_502 http_503;
+        proxy_cache_background_update on;
+        proxy_cache_lock on;                  # collapse concurrent misses
+        add_header X-Cache-Status $upstream_cache_status;
+        proxy_pass http://api;
+    }
+}
+```
+
+- Keys and metadata live in a **shared memory zone** (`keys_zone`, about 8,000 keys per MB) visible to all workers; bodies live in files on disk (and thus in the page cache).
+- The **cache manager** process enforces `max_size` and `inactive`; the **cache loader** rebuilds the in-memory index from disk after restart.
+- `proxy_cache_lock` prevents a stampede where 1,000 concurrent misses hit the backend; `use_stale updating` plus `background_update` gives stale-while-revalidate. See [caching patterns](/infra-internals/redis-patterns-and-use-cases) for the general ideas.
+
+## Shared memory and rate limiting
+
+Cross-worker state uses shared memory zones with slab allocators and red-black trees: rate limiting, connection limiting, upstream state, cache keys, TLS session cache.
+
+```nginx
+limit_req_zone $binary_remote_addr zone=perip:10m rate=10r/s;
+location /login { limit_req zone=perip burst=20 nodelay; }
+```
+
+`limit_req` is a leaky bucket per key; `burst` allows a queue and `nodelay` serves the burst immediately while still counting it.
+
+## Reloads and upgrades without downtime
+
+`nginx -s reload` (SIGHUP to master):
+
+1. Master parses and validates the new config. If invalid, it keeps the old one and logs an error.
+2. Master starts new workers with the new config.
+3. Old workers stop accepting, finish in-flight requests (bounded by `worker_shutdown_timeout`), then exit.
+
+Listening sockets stay open throughout, so no connection is refused. Long-lived connections (WebSockets) keep old workers alive, which is why many reloads can pile up memory; set `worker_shutdown_timeout`.
+
+**Binary upgrade** (SIGUSR2): the old master starts a new master with the new binary, inheriting listening sockets through environment variables; both run until you send SIGWINCH/SIGQUIT to the old one. This allows upgrading NGINX itself without dropping connections.
+
+```bash
+nginx -t && nginx -s reload
+nginx -T | less        # dump full effective configuration
+```
+
+## Configuration inheritance
+
+Directives inherit from `http` to `server` to `location`, but **array directives** like `proxy_set_header` and `add_header` are replaced, not merged, at a lower level if the lower level defines any. Adding one `add_header` in a location silently drops all `add_header` lines from the server block, including security headers. Newer versions add `add_header_inherit` controls; check yours.
+
+## Tuning checklist
+
+| Setting | Why |
+|---|---|
+| `worker_processes auto`, `worker_cpu_affinity auto` | One worker per core |
+| `worker_connections` + `worker_rlimit_nofile` + systemd `LimitNOFILE` | File descriptor headroom |
+| `reuseport` on listen | Kernel-level accept balancing |
+| `keepalive_timeout`, `keepalive_requests` | Client connection reuse |
+| upstream `keepalive` + HTTP/1.1 | Backend connection reuse |
+| `sendfile`, `tcp_nopush`, `tcp_nodelay` | Efficient static serving |
+| `ssl_session_cache shared:SSL:50m`, session tickets, OCSP stapling | TLS handshake cost |
+| `open_file_cache` | Cache file descriptors and stat results |
+| `http2` / `http3` (QUIC, `listen 443 quic`) | Modern protocols; check build flags |
+| Kernel: `net.core.somaxconn`, `net.ipv4.ip_local_port_range`, `tcp_tw_reuse` | Backlog and ephemeral ports for proxies |
+
+Observe with `stub_status` (active, reading, writing, waiting connections), access logs with `$request_time` and `$upstream_response_time` (difference = client or NGINX time), and the Prometheus nginx exporter.
+
+## NGINX versus alternatives
+
+| | NGINX | Envoy | HAProxy | Caddy |
+|---|---|---|---|---|
+| Model | Multi-process event loop | Multi-threaded event loops | Multi-threaded event loop | Go goroutines |
+| Config | Static files, reload | Dynamic xDS APIs | Static + runtime API | Caddyfile/JSON API, automatic HTTPS |
+| Strength | Static files, caching, general web | Service mesh, dynamic config, observability | L4/L7 LB performance, health checks | Simplicity, automatic certificates |
+| Extensibility | C modules, njs, Lua (OpenResty) | C++ filters, Wasm, Lua | Lua | Go plugins |
+
+The upstream community project ingress-nginx for Kubernetes was retired in 2026; teams are migrating to Gateway API implementations or the F5 NGINX Ingress Controller. Check current status before choosing an ingress. See [Envoy internals](/infra-internals/envoy-proxy-internals) for the dynamic-config approach.
+
+<KeyPoints>
+- A root master manages config and sockets; unprivileged single-threaded workers each run an epoll event loop handling thousands of connections.
+- Anything blocking a worker stalls all its connections; use thread pools, sendfile, the built-in resolver and buffered logs.
+- Requests pass through fixed phases (rewrite, access, content, log) and then output filters, which explains ordering surprises.
+- Upstream keepalive, sensible timeouts and careful retries are essential for reverse proxying.
+- Proxy buffering protects backends from slow clients but must be disabled for streaming responses.
+- Cache keys live in shared memory, bodies on disk; proxy_cache_lock and stale-while-revalidate prevent stampedes.
+- Reloads start new workers and drain old ones without dropping connections; array directives like add_header do not merge across levels.
+</KeyPoints>
+
+<Interview>
+<QA q="How does NGINX handle many concurrent connections with few processes?" level="medium">Each worker is single-threaded and uses non-blocking sockets with epoll. It only does work when a socket is ready, so one worker interleaves thousands of connections without a thread per client, minimizing memory and context switches.</QA>
+<QA q="What happens during nginx -s reload?" level="medium">The master validates the new configuration, starts new workers with it, and signals old workers to stop accepting new connections and exit after finishing current requests. Listening sockets remain open, so there is no downtime.</QA>
+<QA q="Why can a slow disk hurt NGINX latency for unrelated requests?" level="hard">A blocking file read in a worker stalls its entire event loop, delaying every connection handled by that worker. Using aio threads, sendfile, directio for large files, or keeping hot files in page cache prevents this.</QA>
+<QA q="Why configure keepalive in an upstream block?" level="medium">Without it NGINX opens a new TCP, and possibly TLS, connection to the backend for each request, adding latency and causing TIME_WAIT buildup and ephemeral port exhaustion. Keepalive reuses idle connections; it requires HTTP/1.1 and clearing the Connection header.</QA>
+<QA q="You added one add_header in a location and security headers disappeared. Why?" level="medium">add_header is inherited from the enclosing level only if the current level defines none. Defining any add_header in the location replaces the whole inherited set, so the server-level headers must be repeated or included.</QA>
+<QA q="How does NGINX prevent a cache stampede?" level="hard">proxy_cache_lock lets only one request per key go to the upstream while others wait for the cache to fill; proxy_cache_use_stale updating with background_update serves stale content while one request refreshes it.</QA>
+</Interview>

@@ -1,0 +1,188 @@
+---
+title: "Hypervisor Internals: VT-x, EPT and virtio"
+description: "How hardware-assisted virtualization works underneath: the Popek-Goldberg requirements and why x86 broke them, trap-and-emulate versus binary translation and paravirtualization, Intel VT-x and AMD-V root and non-root modes, VMCS and VM exits, nested page tables (EPT/NPT) and TLB tagging, interrupt virtualization, device emulation versus virtio and vhost, SR-IOV passthrough, KVM's architecture, microVMs like Firecracker, and confidential computing."
+difficulty: advanced
+tags: [operating systems, virtualization, kvm, hypervisor, vt-x, ept, virtio, firecracker]
+---
+
+The [virtualization and containers lesson](/os/virtualization-and-containers) explains what a VM is and how it differs from a container. This lesson goes underneath: what the CPU actually does when a guest kernel runs, how memory addresses are translated twice, and why virtual devices can be nearly as fast as real ones. For hands-on KVM commands see [KVM and QEMU on Linux](/linux/virtualization-with-kvm-and-qemu).
+
+## The core problem
+
+A guest OS believes it owns the hardware: it writes page table base registers, disables interrupts, talks to devices. A hypervisor must let it run at near-native speed while keeping control.
+
+**Popek and Goldberg (1974)** showed an architecture is efficiently virtualizable if every **sensitive** instruction (one that reads or changes privileged state) is also **privileged** (traps when run in user mode). Then the hypervisor runs the guest kernel deprivileged, and every sensitive operation traps to the hypervisor for emulation: **trap-and-emulate**.
+
+Classic x86 violated this. About 17 instructions were sensitive but did not trap. `POPF` run in ring 3 silently ignores changes to the interrupt flag instead of faulting; `SGDT` reveals the real descriptor table. A deprivileged guest kernel would misbehave without the hypervisor noticing.
+
+## Three historical answers
+
+| Technique | How | Example |
+|---|---|---|
+| **Binary translation** | Scan guest kernel code before execution, rewrite problematic instructions into safe sequences, cache translations | VMware Workstation (1999) |
+| **Paravirtualization** | Modify the guest kernel to call the hypervisor explicitly (hypercalls) instead of using sensitive instructions | Xen (2003) |
+| **Hardware assist** | CPU adds a new mode where sensitive instructions trap by design | Intel VT-x (2005), AMD-V (2006) |
+
+Hardware assist won for CPU virtualization. Paravirtualization survives in I/O (virtio) and in timers and spinlocks.
+
+## VT-x: root and non-root mode
+
+VT-x adds two modes orthogonal to rings:
+
+- **VMX root mode:** the hypervisor (host). Normal rings 0-3.
+- **VMX non-root mode:** the guest. It also has rings 0-3, so the guest kernel really runs in ring 0, but certain operations cause a **VM exit** to root mode.
+
+```
+host (root)                 guest (non-root)
+  VMLAUNCH/VMRESUME ───────► guest runs natively
+                     ◄─────── VM exit (CPUID, I/O port, EPT violation, HLT, ...)
+  handle exit, emulate
+  VMRESUME ────────────────► guest continues
+```
+
+The **VMCS** (Virtual Machine Control Structure), one per virtual CPU, holds:
+
+- guest state (registers, control registers, segment state) saved on exit and loaded on entry
+- host state to load on exit
+- **execution controls**: which events cause exits (e.g. exit on `HLT`, on access to certain MSRs, on external interrupts)
+- exit information: reason and qualification
+
+AMD-V has the same idea with the VMCB and `VMRUN`.
+
+### VM exits are the cost
+
+A VM exit plus re-entry costs on the order of a thousand cycles or more on modern CPUs, plus whatever the hypervisor does to handle it. Performance work in virtualization is mostly about **avoiding exits**: posted interrupts, virtualized APIC, EPT so page table writes do not exit, paravirtual devices that batch work.
+
+Common exit reasons:
+
+| Exit | Cause |
+|---|---|
+| `CPUID` | Always exits; hypervisor chooses which features the guest sees |
+| I/O instruction / MMIO (EPT violation) | Guest touched an emulated device |
+| `HLT` | Guest idle; host can schedule something else |
+| External interrupt | Host device interrupt arrived while guest running |
+| EPT violation | Guest accessed memory not mapped in EPT (first touch, MMIO, dirty tracking) |
+| MSR access | Access to model-specific registers not passed through |
+
+## Memory: two levels of translation
+
+The guest maintains page tables mapping **guest virtual** to **guest physical** addresses. But guest physical memory is just host memory allocated to the VM, at arbitrary **host physical** addresses.
+
+**Shadow page tables (before EPT).** The hypervisor kept a hidden page table mapping guest virtual directly to host physical and write-protected guest page tables to catch changes. Every guest page table update caused an exit. Expensive for fork-heavy workloads.
+
+**Nested paging: Intel EPT / AMD NPT.** The MMU walks two tables in hardware:
+
+```
+guest virtual ──(guest page tables, CR3)──► guest physical ──(EPT)──► host physical
+```
+
+No exits for guest page table changes. The downside is the page walk: with 4-level tables on both sides, a TLB miss can need up to 24 memory references, since each guest page table pointer itself must be translated by EPT. Mitigations:
+
+- **Huge pages** in the host (2 MiB / 1 GiB) for guest memory shrink EPT walks; VM hosts almost always back guests with hugepages.
+- **Paging-structure caches** inside the CPU.
+- **VPID / ASID** tags TLB entries with a VM ID, so switching between VMs or between guest and host does not flush the TLB.
+
+See [paging and virtual memory](/os/paging-and-virtual-memory) for single-level translation basics.
+
+### Memory overcommit tricks
+
+- **Ballooning:** a guest driver allocates memory on request and hands it back to the host.
+- **KSM** (kernel samepage merging): host scans for identical pages across VMs and merges them CoW. Saves memory but enables side-channel attacks, so often disabled in multi-tenant clouds.
+- **Dirty page tracking** via EPT write protection or Intel PML (page modification logging) for **live migration**: copy memory while the VM runs, re-copy dirty pages, pause briefly to copy the rest.
+
+## Interrupts and timers
+
+Delivering a virtual interrupt originally needed an exit and an injection on the next entry. Modern hardware has **APICv / AVIC**: a virtual APIC page in memory and **posted interrupts**, so a device interrupt targeting a running vCPU is delivered without exiting. Paravirtual clocks (`kvm-clock`) give the guest a stable time source without trapping on timer reads.
+
+## I/O: emulation, virtio, vhost, passthrough
+
+<Steps>
+
+### Full emulation
+
+QEMU emulates a real device such as an Intel e1000 NIC. Every register access by the guest driver is an MMIO or port I/O exit, handled by QEMU in user space. Works with unmodified guests; slow (many exits per packet).
+
+### virtio (paravirtual)
+
+The guest runs a virtio driver that knows it is virtualized. Guest and host share **virtqueues**, ring buffers in guest memory holding descriptors. The guest adds buffers and **kicks** the host (one exit) per batch; the host processes many buffers and signals with one interrupt. Devices: virtio-net, virtio-blk, virtio-scsi, virtio-fs, virtio-gpu, virtio-vsock.
+
+### vhost
+
+Moves the virtio backend from QEMU into the host kernel (`vhost-net`) or into a separate user-space process (`vhost-user`, used with DPDK and SPDK). Packets skip a trip through QEMU.
+
+### Device passthrough and SR-IOV
+
+Assign a physical device directly to the guest using VFIO and the **IOMMU** (Intel VT-d, AMD-Vi), which translates device DMA addresses so the device can only write into that guest's memory. **SR-IOV** lets one NIC or NVMe device expose many **virtual functions**, each passed to a different VM. Near-native performance, but live migration becomes hard. GPUs for ML in the cloud are typically passed through this way.
+
+</Steps>
+
+| I/O method | Exits per operation | Performance | Live migration |
+|---|---|---|---|
+| Emulated device | Many | Low | Easy |
+| virtio + QEMU | Few (batched) | Good | Easy |
+| vhost-net / vhost-user | Few | Very good | Easy |
+| SR-IOV / VFIO passthrough | Almost none | Near native | Hard |
+
+Cloud providers go further: AWS **Nitro** offloads networking, storage and management to dedicated cards, leaving a thin KVM-based hypervisor on the host CPU.
+
+## KVM's architecture
+
+KVM turned Linux itself into a type-1 hypervisor:
+
+- `kvm.ko` and `kvm-intel.ko`/`kvm-amd.ko` handle VMX/SVM, EPT, interrupt virtualization.
+- Each vCPU is a normal Linux **thread**, scheduled by the regular scheduler, with cgroups and NUMA policies applying.
+- A user-space VMM (QEMU, Firecracker, Cloud Hypervisor, crosvm) opens `/dev/kvm`, creates a VM, maps guest memory with `mmap`, and runs a loop:
+
+```c
+int kvm = open("/dev/kvm", O_RDWR);
+int vm  = ioctl(kvm, KVM_CREATE_VM, 0);
+void *mem = mmap(NULL, 0x1000, PROT_READ|PROT_WRITE, MAP_SHARED|MAP_ANONYMOUS, -1, 0);
+struct kvm_userspace_memory_region region = {
+    .slot = 0, .guest_phys_addr = 0x1000, .memory_size = 0x1000,
+    .userspace_addr = (unsigned long)mem };
+ioctl(vm, KVM_SET_USER_MEMORY_REGION, &region);
+int vcpu = ioctl(vm, KVM_CREATE_VCPU, 0);
+/* load code into mem, set registers with KVM_SET_SREGS / KVM_SET_REGS */
+for (;;) {
+    ioctl(vcpu, KVM_RUN, 0);
+    switch (run->exit_reason) {        /* run = mmap of the vcpu's kvm_run struct */
+    case KVM_EXIT_IO:  /* emulate port I/O, e.g. print a char */ break;
+    case KVM_EXIT_HLT: return 0;
+    }
+}
+```
+
+That loop is the essence of every KVM-based VMM: the kernel runs the guest until an exit it cannot handle itself, then returns to user space.
+
+## microVMs
+
+**Firecracker** (AWS Lambda and Fargate) is a minimal Rust VMM: virtio-net, virtio-blk, vsock, a serial console and little else. Small device model means a small attack surface, about 125 ms boot and a few MiB overhead per VM. **Cloud Hypervisor** and **crosvm** follow a similar philosophy. **Kata Containers** runs each container or pod inside a lightweight VM for stronger isolation while keeping the OCI interface. **gVisor** takes a different route: a user-space kernel intercepting syscalls.
+
+## Nested virtualization and confidential computing
+
+**Nested virtualization** runs a hypervisor inside a VM (needed for CI that builds VMs, or for WSL2 inside a cloud VM). The L0 hypervisor emulates VMX for L1 using shadow VMCS; performance cost is significant for exit-heavy workloads.
+
+**Confidential VMs** protect guests from the host itself: AMD **SEV-SNP**, Intel **TDX**, and Arm **CCA** encrypt guest memory with keys the hypervisor cannot read and provide remote attestation. The hypervisor still schedules vCPUs but can no longer inspect or tamper with guest memory, which changes how device I/O works (bounce buffers through shared memory).
+
+<Callout type="info" title="Type 1 versus type 2 is blurry">
+Textbooks call bare-metal hypervisors (Xen, ESXi, Hyper-V) type 1 and hosted ones (VirtualBox) type 2. KVM is a kernel module in a general-purpose OS yet runs guests directly on hardware via VT-x, so it is usually called type 1. What matters in practice is where exits are handled and how much code sits in the trusted path.
+</Callout>
+
+<KeyPoints>
+- Popek-Goldberg requires sensitive instructions to trap; classic x86 did not, which led to binary translation and paravirtualization.
+- VT-x and AMD-V add a non-root mode where the guest kernel runs in ring 0 and configured events cause VM exits recorded in the VMCS/VMCB.
+- Virtualization performance is mostly about avoiding VM exits.
+- EPT/NPT translate guest physical to host physical in hardware; TLB misses get costlier, so hosts use huge pages and VPID-tagged TLBs.
+- virtio uses shared ring buffers to batch I/O; vhost moves the backend into the kernel or a dedicated process; SR-IOV with an IOMMU gives near-native passthrough.
+- KVM makes each vCPU a Linux thread; a user-space VMM loops on KVM_RUN and handles exits.
+- microVMs like Firecracker minimize the device model for fast boot and small attack surface; SEV-SNP and TDX protect guests from the host.
+</KeyPoints>
+
+<Interview>
+<QA q="Why was x86 not virtualizable under Popek-Goldberg and how was this solved?" level="medium">Some sensitive instructions such as POPF and SGDT did not trap in user mode, so a deprivileged guest kernel could change or read privileged state without the hypervisor noticing. VMware used binary translation, Xen used paravirtualized guests, and Intel and AMD added VT-x and AMD-V so the guest runs in a mode where those operations cause VM exits.</QA>
+<QA q="What is a VM exit and why does it matter for performance?" level="medium">A transition from guest to hypervisor triggered by a configured event such as CPUID, I/O access or an EPT violation. The CPU saves guest state to the VMCS and loads host state; the round trip costs many cycles plus handling time. Fewer exits means faster VMs.</QA>
+<QA q="How does EPT work and what is its cost?" level="hard">The guest's page tables translate guest virtual to guest physical, and EPT tables maintained by the hypervisor translate guest physical to host physical; the MMU walks both in hardware. Guest page table changes no longer exit, but a TLB miss can take up to about 24 memory accesses with 4-level tables, mitigated by huge pages and paging-structure caches.</QA>
+<QA q="Why is virtio faster than emulating a real NIC?" level="medium">Emulating real hardware causes an exit on every register access. virtio drivers place many buffers in shared virtqueues and notify the host once per batch, and the host interrupts once per batch, drastically cutting exits.</QA>
+<QA q="What does the IOMMU do in device passthrough?" level="hard">It translates and restricts DMA addresses issued by the device so a passed-through device can only access the memory of its assigned VM, and remaps its interrupts. Without it, a guest-controlled device could DMA into host or other VM memory.</QA>
+<QA q="How does Firecracker achieve fast startup?" level="medium">It is a minimal VMM on KVM with only a few virtio devices and no BIOS or PCI emulation, boots a stripped kernel directly, and has low memory overhead, giving roughly sub-second boot and dense packing suitable for serverless.</QA>
+</Interview>

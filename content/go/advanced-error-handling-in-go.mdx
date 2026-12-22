@@ -1,0 +1,242 @@
+---
+title: "Advanced Error Handling in Go"
+description: "Production error design in Go: sentinel errors versus error types versus opaque errors, wrapping with %w, errors.Is/As/Join and multi-errors, custom Unwrap and Is methods, adding context without losing type, stack traces, mapping domain errors to HTTP and gRPC codes, logging once, panics at boundaries, and errors in goroutines."
+difficulty: intermediate
+tags: [go, errors, error wrapping, errors.Is, errors.As, errors.Join, api design, error handling]
+---
+
+[Errors, defer and panic](/go/errors-defer-and-panic) covers the basics. Real services need an **error strategy**: what callers can inspect, what gets logged, what clients see, and how errors cross goroutines and service boundaries.
+
+## Three kinds of errors
+
+| Kind | Example | Caller checks with | Coupling |
+| --- | --- | --- | --- |
+| **Sentinel** | `io.EOF`, `sql.ErrNoRows`, `var ErrNotFound = errors.New("not found")` | `errors.Is(err, ErrNotFound)` | caller imports the variable |
+| **Error type** | `*os.PathError`, `*json.SyntaxError` | `errors.As(err, &pe)` | caller imports the type, can read fields |
+| **Opaque** | `fmt.Errorf("load config: %w", err)` with no exported identity | just `err != nil` | none |
+
+Prefer opaque errors by default and export sentinels or types only for conditions callers must handle differently (not found, conflict, retryable). Every exported error becomes API.
+
+### Behaviour interfaces
+
+Instead of exporting a type, expose a behaviour that callers assert:
+
+```go
+type temporary interface{ Temporary() bool }
+
+func IsRetryable(err error) bool {
+	var t interface{ Retryable() bool }
+	return errors.As(err, &t) && t.Retryable()
+}
+```
+
+`errors.As` accepts a pointer to an interface type, matching any error in the chain implementing it.
+
+## Wrapping
+
+```go
+func (s *Store) User(ctx context.Context, id string) (*User, error) {
+	u, err := s.q.GetUser(ctx, id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound // translate: don't leak sql package to callers
+	}
+	if err != nil {
+		return nil, fmt.Errorf("store: get user %s: %w", id, err)
+	}
+	return u, nil
+}
+```
+
+- `%w` wraps (inspectable via Is/As); `%v` formats only, **severing** the chain. Use `%v` deliberately when you do not want callers depending on an implementation detail.
+- Add context describing **what this function was doing**, not "failed to" or "error:" prefixes. Messages compose: `handle order 42: charge card: stripe: card declined`.
+- Do not wrap at every level mechanically; wrap where it adds information.
+
+## Multi-errors
+
+```go
+// Go 1.20: multiple %w and errors.Join
+err := errors.Join(validateName(u), validateEmail(u), validateAge(u)) // nil if all nil
+if errors.Is(err, ErrInvalidEmail) { ... } // searches all branches
+
+err = fmt.Errorf("close: %w (after write: %w)", closeErr, writeErr)
+```
+
+The error tree is traversed depth-first by Is and As. A type implementing `Unwrap() []error` participates.
+
+Common use: closing resources while preserving the primary error.
+
+```go
+func writeFile(path string, data []byte) (err error) {
+	f, err := os.Create(path)
+	if err != nil { return err }
+	defer func() { err = errors.Join(err, f.Close()) }()
+	_, err = f.Write(data)
+	return err
+}
+```
+
+## Custom error types
+
+```go
+type ValidationError struct {
+	Field string
+	Msg   string
+}
+func (e *ValidationError) Error() string { return e.Field + ": " + e.Msg }
+
+type OpError struct {
+	Op   string
+	Kind Kind   // domain classification
+	Err  error  // underlying cause
+}
+func (e *OpError) Error() string { return e.Op + ": " + e.Err.Error() }
+func (e *OpError) Unwrap() error { return e.Err }
+
+// Custom Is: match by kind regardless of wrapped cause
+func (e *OpError) Is(target error) bool {
+	t, ok := target.(*OpError)
+	return ok && t.Kind == e.Kind && t.Op == ""
+}
+```
+
+Use pointer receivers for error types and return them as `error` only when non-nil (see the typed-nil trap in [interface internals](/go/interfaces-internals-in-go)).
+
+## A domain error model for services
+
+A common production design: a small set of **kinds** mapped to transport codes at the edge.
+
+```go
+package apperr
+
+type Kind int
+const (
+	Internal Kind = iota
+	NotFound
+	Invalid
+	Conflict
+	Unauthorized
+	Forbidden
+	Unavailable
+)
+
+type Error struct {
+	Kind    Kind
+	Message string // safe for clients
+	Err     error  // internal cause, never sent to clients
+}
+func (e *Error) Error() string { if e.Err != nil { return e.Message + ": " + e.Err.Error() }; return e.Message }
+func (e *Error) Unwrap() error { return e.Err }
+
+func KindOf(err error) Kind {
+	var e *Error
+	if errors.As(err, &e) { return e.Kind }
+	if errors.Is(err, context.DeadlineExceeded) { return Unavailable }
+	return Internal
+}
+```
+
+HTTP edge:
+
+```go
+var httpStatus = map[apperr.Kind]int{
+	apperr.NotFound: 404, apperr.Invalid: 400, apperr.Conflict: 409,
+	apperr.Unauthorized: 401, apperr.Forbidden: 403, apperr.Unavailable: 503,
+}
+
+func writeError(w http.ResponseWriter, r *http.Request, err error) {
+	kind := apperr.KindOf(err)
+	status, ok := httpStatus[kind]
+	if !ok { status = 500 }
+	msg := "internal error"
+	var ae *apperr.Error
+	if errors.As(err, &ae) && kind != apperr.Internal { msg = ae.Message }
+	if status >= 500 {
+		slog.ErrorContext(r.Context(), "request failed", "err", err) // full chain logged once
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(map[string]any{"title": msg, "status": status})
+}
+```
+
+gRPC edge: map kinds to `codes.NotFound`, `codes.InvalidArgument`, `codes.AlreadyExists`, `codes.Unavailable` with `status.Error`, and attach details with `errdetails` (see [gRPC in depth](/go/grpc-in-depth-in-go)).
+
+**Never** send internal error strings to clients: they leak SQL, hostnames and stack details.
+
+## Log once
+
+Logging at every level produces five copies of the same failure. Rule: **either handle the error (log, retry, degrade) or return it with context, not both**. Log at the boundary (request handler, job runner, main) where you also decide the response.
+
+## Stack traces
+
+Go errors carry no stack by default; good wrap messages usually make one unnecessary. If you want stacks for internal errors, capture once at the origin (e.g., `runtime.Callers` in your error constructor) and print them in the log at the boundary. Libraries like `github.com/pkg/errors` are in maintenance mode; prefer the standard library plus your own small helper.
+
+## Panics
+
+Panics are for programmer errors and impossible states: nil map write, index out of range, violated invariants. Rules:
+
+- Libraries must not panic across their API for expected failures.
+- `Must` helpers (`regexp.MustCompile`, `template.Must`) are fine for package-level initialisation with constant inputs.
+- Recover at **goroutine boundaries** you own: HTTP servers recover per request (net/http does this for handler panics, logging and closing the connection); background workers should recover, log with stack (`debug.Stack()`), and report.
+
+```go
+func safeGo(ctx context.Context, f func(context.Context) error) {
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				slog.Error("panic in worker", "panic", r, "stack", string(debug.Stack()))
+			}
+		}()
+		if err := f(ctx); err != nil {
+			slog.Error("worker failed", "err", err)
+		}
+	}()
+}
+```
+
+A panic in any goroutine without recovery crashes the **whole process**; an HTTP server's per-request recover does not cover goroutines the handler starts.
+
+## Errors from goroutines
+
+Goroutines cannot return errors; send them somewhere:
+
+- `errgroup` for fan-out with first-error cancellation.
+- A result struct channel `chan result{val T; err error}`.
+- `errors.Join` of collected errors when you want all failures.
+
+## Context errors
+
+`context.Canceled` and `context.DeadlineExceeded` should usually not be logged as server errors when the client went away. Check `errors.Is(err, context.Canceled)` and record it as a client cancellation (HTTP 499 convention in logs). `context.Cause(ctx)` (Go 1.20) returns a richer cause set with `WithCancelCause`/`WithTimeoutCause`.
+
+## Testing errors
+
+```go
+_, err := svc.User(ctx, "missing")
+if !errors.Is(err, store.ErrNotFound) {
+	t.Fatalf("got %v, want ErrNotFound", err)
+}
+var ve *ValidationError
+if !errors.As(err, &ve) || ve.Field != "email" { t.Fatal(...) }
+```
+
+Never compare `err.Error()` strings in tests except for message formatting tests.
+
+<KeyPoints>
+- Choose deliberately between sentinels, error types and opaque errors; every exported error is API.
+- Wrap with %w to keep the chain inspectable; use %v to hide implementation details intentionally.
+- errors.Join and multiple %w create error trees that Is and As search depth-first.
+- A small set of domain error kinds mapped to HTTP and gRPC codes at the edge keeps services consistent.
+- Never return internal error text to clients; log the full chain once at the boundary.
+- Handle or return an error, not both; avoid log-and-rethrow duplication.
+- Recover panics at goroutine boundaries you own; unrecovered panics in any goroutine kill the process.
+- Treat context.Canceled separately from server failures and use context.Cause for richer reasons.
+</KeyPoints>
+
+<Interview>
+<QA q="What is the difference between %w and %v in fmt.Errorf?" level="easy">%w wraps the error so errors.Is and errors.As can find it; %v only includes its text, breaking the chain.</QA>
+<QA q="When would you export a sentinel error?" level="medium">When callers need to branch on that specific condition, like not found or end of stream, and you commit to it as part of the API. Otherwise keep errors opaque.</QA>
+<QA q="How does errors.As work with interfaces?" level="medium">You pass a pointer to a variable of interface type; As walks the chain and assigns the first error implementing that interface, enabling behaviour checks like Retryable() without exporting concrete types.</QA>
+<QA q="How should a service translate errors to HTTP responses?" level="medium">Classify errors into domain kinds with errors.As, map kinds to status codes at the handler boundary, return safe messages for client errors and a generic message for internal ones, and log the full error once for 5xx.</QA>
+<QA q="Does net/http recover panics in goroutines started by a handler?" level="hard">No. It recovers panics in the handler goroutine itself. A panic in a goroutine the handler spawns crashes the process unless that goroutine recovers.</QA>
+<QA q="How do you preserve a Close error without losing the primary error?" level="medium">Use a named return and a deferred function that does err = errors.Join(err, f.Close()), so both errors are reported.</QA>
+</Interview>

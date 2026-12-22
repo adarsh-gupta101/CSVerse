@@ -1,0 +1,184 @@
+---
+title: "Case Study: Distributed Counters — Likes, Views and Reactions"
+description: "Design like, view and reaction counts for a social platform at millions of writes per second: requirements and estimates, why a single counter row melts, the separate 'who liked' set versus the count, sharded counters, write buffering and batching through Kafka, CRDT PN-counters across regions, approximate counting with HyperLogLog for unique views, read caching, hot-key handling for viral posts, idempotency, reconciliation and trade-offs."
+difficulty: intermediate
+tags: [system design interview, counter, likes, sharding, hot key, crdt, hyperloglog, kafka, case study]
+---
+
+"Show the number of likes on a post" sounds like `UPDATE posts SET likes = likes + 1`. At YouTube, Instagram or X scale, a single viral post can receive hundreds of thousands of likes per second, and every one of them wants the same database row. This case study tests whether you can recognize **write contention on a hot key** and pick the right consistency level for something users glance at but rarely audit.
+
+## 1. Requirements
+
+**Functional**
+
+- Like / unlike a post (idempotent per user).
+- Show a like count on every post render.
+- Show whether the current user liked the post.
+- View counts (every play/impression) and unique viewer counts for creators.
+- Reactions (several types) per post.
+
+**Non-functional**
+
+- Writes: very high and extremely skewed (viral posts).
+- Reads: much higher than writes — every feed render reads counts for 10–50 posts.
+- Like state per user must be exact (unliking must work; no double likes).
+- Displayed counts may lag by seconds and be approximate at large values ("1.2M").
+- Highly available; a counter outage must not break feeds.
+
+## 2. Estimates
+
+Assume 500M daily users, 5 likes each per day → 2.5B likes/day ≈ 30K/s average, peaking at 150K/s. Views are 10–100× likes: millions per second. A single post going viral might get 50K likes/s.
+
+Reads: 500M users × 100 feed items/day ≈ 50B count reads/day ≈ 600K/s average.
+
+Storage for like edges: 2.5B/day × ~24 bytes (user id, post id, timestamp) ≈ 60 GB/day before replication — big, but ordinary for a wide-column store.
+
+## 3. API
+
+```http
+PUT    /v1/posts/{postId}/like          # idempotent: liking twice is a no-op
+DELETE /v1/posts/{postId}/like
+GET    /v1/posts/{postId}/stats         # { likes, views, reactions: {...}, viewerLiked }
+POST   /v1/posts/{postId}/views         # batched from clients, fire-and-forget
+```
+
+Feed services call a batch endpoint: `POST /v1/stats:batchGet { postIds: [...] }`.
+
+## 4. Separate the two problems
+
+1. **Membership**: did user U like post P? Must be exact, supports unlike. Store as an edge `(post_id, user_id)` — the source of truth.
+2. **Aggregate**: how many likes does P have? Can be derived, cached and approximate.
+
+Treating the count as derived data is the key insight: it can always be rebuilt from the edges, so it may lag and be updated asynchronously.
+
+| Data | Store | Key |
+|---|---|---|
+| like edges | Cassandra / DynamoDB / sharded MySQL | partition by `post_id`, clustering by `user_id` |
+| user's liked posts (for "viewerLiked" and profile) | same, second table | partition by `user_id` |
+| counts | Redis + durable counter table | `post_id` |
+
+## 5. Why a single counter row fails
+
+A relational `UPDATE ... SET likes = likes + 1` takes a row lock. Each increment waits for the previous transaction to commit: a hot row tops out at a few thousand updates per second, and lock queues raise latency for everything else on that shard. In Cassandra, counter columns avoid locks but are not idempotent on retry and still concentrate load on one partition's replicas. In DynamoDB, a single partition key has a per-partition throughput ceiling (check current limits).
+
+## 6. Sharded counters
+
+Split one logical counter into N physical sub-counters: `likes:{postId}:{0..N-1}`. Each increment picks a random shard; reads sum all shards.
+
+```python
+import random, redis
+r = redis.Redis()
+N = 32
+
+def incr(post_id, delta=1):
+    r.incrby(f"likes:{post_id}:{random.randrange(N)}", delta)
+
+def get(post_id):
+    keys = [f"likes:{post_id}:{i}" for i in range(N)]
+    return sum(int(v or 0) for v in r.mget(keys))
+```
+
+Write throughput scales with N; reads cost N lookups, so cache the sum. Choose N adaptively: 1 for ordinary posts, more once a post's write rate crosses a threshold. Google's App Engine docs popularized this pattern for Datastore.
+
+## 7. Buffer and batch writes
+
+Most systems do not write each like to the counter store at all:
+
+```
+client → Like API → write edge (idempotent upsert) → emit LikeEvent → Kafka (partitioned by post_id)
+                                                                   ↓
+                                    Counter aggregator: sums events per post in a 1–5 s window
+                                                                   ↓
+                                    one INCRBY per post per window → Redis + durable counter table
+```
+
+A viral post with 50K likes/s becomes one write every second carrying `+50000`. Kafka partitioning by `post_id` keeps a post's events on one consumer so the window aggregation is local. Flink or Kafka Streams can do this with exactly-once state; a simpler consumer can commit offsets only after flushing.
+
+<Callout type="tip" title="Hot partitions in Kafka">
+Partitioning by post_id puts a viral post on one partition. If that partition saturates, add a salt (post_id + random 0..k) for posts flagged as hot and have a second-stage aggregator merge the partial sums.
+</Callout>
+
+## 8. Idempotency and unlike
+
+- The edge write is the dedup: `INSERT ... IF NOT EXISTS` (Cassandra LWT), conditional put (DynamoDB), or `INSERT ... ON CONFLICT DO NOTHING`. Emit `+1` only if the insert actually created the edge; emit `−1` only if a delete removed one.
+- Retries of the event stream must not double count: the aggregator keys events by `(post_id, user_id, op, version)` or relies on exactly-once processing.
+- Rapid like/unlike toggling: sequence per user-post or last-writer-wins on the edge with a timestamp. See [Idempotency and Exactly-Once Delivery](/system-design/idempotency-and-exactly-once-delivery).
+
+## 9. Reads and caching
+
+- Counts live in Redis (or Memcached) keyed by post; feed rendering batch-reads them with `MGET`.
+- Viral posts are read by millions; cache the count in the application process for 1–5 seconds, and at the CDN for public pages.
+- "viewerLiked" needs a per-user lookup: check the `(user_id, post_id)` table, or keep a per-user Bloom filter of recently liked posts to skip most negative lookups.
+- Display rounding ("1.2M") lets the backend skip updates that do not change the displayed value.
+
+## 10. Multi-region counting with CRDTs
+
+With active-active regions, each region accepts likes locally. Concurrent increments must merge without coordination. A **G-counter** keeps one count per region and takes the element-wise maximum on merge; the value is the sum. A **PN-counter** pairs two G-counters (increments and decrements). Merges are commutative, associative and idempotent, so replication order does not matter. Redis Enterprise active-active and Riak implement counters this way.
+
+## 11. Views and unique viewers
+
+Views are higher volume and tolerate approximation:
+
+- **Total views**: clients batch view events; edge collectors aggregate; same windowed pipeline. Validate (minimum watch time, bot filtering) before counting — YouTube famously freezes counts briefly while verifying.
+- **Unique viewers**: an exact set per video is too large. **HyperLogLog** estimates cardinality with ~0.8% error in 12 KB per counter (`PFADD`/`PFCOUNT` in Redis), and HLLs merge across shards and time windows. See [Bloom Filters and Probabilistic Data Structures](/system-design/bloom-filters-and-probabilistic-data-structures).
+- **Analytics** (views by day, country): write events to a columnar store (ClickHouse, BigQuery, Druid) for creator dashboards. See [Design an Ad Click Aggregator](/system-design/design-ad-click-aggregator).
+
+## 12. Durability and reconciliation
+
+Redis is the fast path, not the source of truth. Periodically persist aggregated counts to a durable table, and run a nightly or on-demand job that recounts edges per post (`SELECT count(*)` per partition, or a Spark job over the edge table) and corrects drift. If Redis loses data, counts are rebuilt from the durable table plus the Kafka backlog.
+
+## 13. Architecture
+
+```
+            ┌────────────┐      ┌──────────────┐
+client ───► │  Like API  │────► │ Edge store   │  (source of truth)
+            └─────┬──────┘      └──────────────┘
+                  │ LikeEvent (only on real change)
+                  ▼
+             ┌─────────┐   windowed sums   ┌──────────────┐
+             │  Kafka  │ ────────────────► │ Aggregators  │
+             └─────────┘                   └──────┬───────┘
+                                                  ▼
+                               ┌────────────┐  ┌──────────────────┐
+feed service ── batch get ───► │ Redis      │  │ Durable counters │
+                               └────────────┘  └──────────────────┘
+                                   ▲ nightly reconcile from edge store
+```
+
+## 14. Trade-offs
+
+| Decision | Option A | Option B |
+|---|---|---|
+| Count freshness | synchronous increment (exact, contention) | async windowed (seconds of lag, scales) |
+| Hot key | sharded counter (N reads) | write buffering (lag) |
+| Multi-region | single-writer region (simple, latency) | CRDT counters (available, eventually consistent) |
+| Unique viewers | exact sets (memory) | HyperLogLog (approximate, tiny) |
+| Display | exact number | rounded, cheaper to update |
+
+<KeyPoints>
+- Store like edges as the exact source of truth; treat counts as derived, cacheable data.
+- A single counter row or key cannot absorb viral write rates because of lock or partition contention.
+- Sharded counters spread writes across N keys; windowed aggregation via Kafka collapses thousands of increments into one.
+- Emit count deltas only when the edge write actually changes state, making likes idempotent.
+- CRDT G/PN-counters merge increments across active-active regions without coordination.
+- HyperLogLog gives unique viewer counts in kilobytes with about 1% error.
+- Reconcile counts periodically from the edge store to correct drift.
+</KeyPoints>
+
+<Interview>
+<QA q="Why not just UPDATE likes = likes + 1 in the posts table?" level="easy">
+Every increment locks the same row, so throughput on a viral post is limited to the commit rate of one row, and waiting transactions raise latency for other queries on that shard. It also couples the feed's read path to a heavily written row.
+</QA>
+<QA q="How do you prevent double-counting when a client retries a like?" level="medium">
+Make the like edge the deduplication point with a conditional insert keyed by (post, user). Only emit a +1 event when the insert created a new edge; retries find the edge already present and emit nothing.
+</QA>
+<QA q="How would you handle a post receiving 100,000 likes per second?" level="hard">
+Write edges to a store partitioned to spread load, emit events to Kafka, and aggregate per post in short windows so the counter receives one batched increment per second. If one Kafka partition is too hot, salt the key and merge partial sums in a second stage. Serve the count from cache with a short TTL.
+</QA>
+<QA q="How do you count unique viewers of a video cheaply?" level="medium">
+Use a HyperLogLog per video (and per time bucket). It estimates cardinality with around 1% error in about 12 KB and supports merging across shards and days.
+</QA>
+<QA q="How do counts stay consistent across regions?" level="hard">
+Use a PN-counter CRDT: each region tracks its own increment and decrement totals, replication merges by taking per-region maxima, and the value is the sum of increments minus decrements. Alternatively route all writes for a post to a home region and accept higher write latency.
+</QA>
+</Interview>

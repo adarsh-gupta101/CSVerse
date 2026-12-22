@@ -1,0 +1,192 @@
+---
+title: "Query Parsing, Binding and Planning"
+description: "The front half of a query engine: lexing and parsing SQL into an AST, parser generators versus hand-written parsers, binding names and types against the catalog, semantic checks, query rewriting with view expansion, subquery decorrelation and predicate pushdown, relational algebra and logical plans, physical plans and operators, prepared statements and plan caching with generic versus custom plans, and reading EXPLAIN output as a plan tree."
+difficulty: advanced
+tags: [database internals, query processing, parser, query planner, relational algebra]
+---
+
+Between the SQL text you send and the operators that touch data sits a pipeline that looks a lot like a compiler: lexing, parsing, semantic analysis, optimization, code generation. This lesson covers everything up to the physical plan; later lessons cover execution, joins and the cost-based optimizer. The [databases track](/databases/query-processing) gives a lighter overview.
+
+## The pipeline
+
+```
+SQL text
+  -> Lexer        tokens
+  -> Parser       abstract syntax tree (AST)
+  -> Binder       resolved, typed tree (names -> catalog objects)
+  -> Rewriter     normalized logical plan (views expanded, subqueries flattened)
+  -> Optimizer    physical plan (algorithms, access paths, join order)
+  -> Executor     results
+```
+
+## Lexing and parsing
+
+The **lexer** turns characters into tokens: keywords (`SELECT`), identifiers (`orders`), literals (`'IN'`, `19.99`), operators (`>=`), punctuation. Quoted identifiers, string escapes, dollar-quoting (PostgreSQL) and comments make SQL lexing fiddly.
+
+The **parser** checks the token stream against the grammar and builds an AST. Approaches:
+
+- **Parser generators:** PostgreSQL uses Bison (`gram.y`, thousands of lines), MySQL uses Bison, SQLite uses its own Lemon generator.
+- **Hand-written recursive descent:** DuckDB (started with PostgreSQL's parser via libpg_query, later evolving), CockroachDB uses goyacc, many newer engines (Apache DataFusion's `sqlparser-rs`, ClickHouse) hand-write parsers for better error messages and extensibility.
+
+```python
+# pip install sqlglot
+import sqlglot
+ast = sqlglot.parse_one("SELECT c.name, sum(o.total) FROM customers c "
+                        "JOIN orders o ON o.customer_id = c.id "
+                        "WHERE c.country = 'IN' GROUP BY c.name")
+print(repr(ast))      # nested Select(expressions=[...], from=..., joins=[...], where=..., group=...)
+print(ast.sql(dialect="duckdb"))
+```
+
+Tools such as `sqlglot` (Python), `sqlparser-rs` (Rust) and `libpg_query` (PostgreSQL's real parser as a library) are useful for linting, lineage and query rewriting outside the database.
+
+The AST is purely syntactic: `orders` is just a string, and the parser cannot know whether the table exists.
+
+## Binding (semantic analysis)
+
+The **binder** (PostgreSQL's "analyzer", producing a `Query` tree) resolves every name against the catalog and the query's scopes:
+
+- `customers c` becomes table OID 16390 with alias c; `c.name` becomes column 2 of that table, type `text`.
+- Unqualified `id` is ambiguous if two tables have it: error.
+- `*` expands to the column list.
+- Function and operator overloads are resolved by argument types (`=` between `int4` and `numeric` picks a cast and an operator).
+- Aggregates and GROUP BY validity: every non-aggregated select-list column must be grouped (or functionally dependent on the grouping key).
+- Permissions are checked (or recorded for checking at execution).
+
+Output: a tree where every expression has a type and every reference points to a concrete catalog object or a column of a child.
+
+## Rewriting
+
+Before cost-based optimization, rule-based transformations normalize the query. Some always help, so they are applied unconditionally:
+
+- **View expansion:** a view reference is replaced with its definition (PostgreSQL's rule system does this).
+- **Constant folding and simplification:** `WHERE 1 = 1 AND x > 2 + 3` becomes `WHERE x > 5`.
+- **Predicate pushdown:** move filters as close to the scans as possible, including into views and derived tables.
+- **Projection pushdown / column pruning:** read only needed columns (huge for column stores).
+- **Subquery flattening / decorrelation:** turn `IN (SELECT ...)` and `EXISTS` into semi-joins, `NOT EXISTS` into anti-joins, and correlated subqueries into joins with aggregation where possible.
+- **Outer join simplification:** a LEFT JOIN followed by a WHERE that rejects NULLs on the right side becomes an inner join.
+- **Redundant join elimination:** joins to a table whose columns are unused and whose join key is unique can be dropped.
+
+### Decorrelation example
+
+```sql
+-- correlated: naive execution runs the subquery once per customer
+SELECT c.name FROM customers c
+WHERE (SELECT count(*) FROM orders o WHERE o.customer_id = c.id) > 5;
+
+-- decorrelated: one aggregation, one join
+SELECT c.name
+FROM customers c
+JOIN (SELECT customer_id, count(*) AS n FROM orders GROUP BY customer_id) x
+  ON x.customer_id = c.id
+WHERE x.n > 5;
+```
+
+Neumann and Kemper's "Unnesting Arbitrary Queries" (2015) gives a general algorithm that DuckDB and Umbra implement; many older engines handle only simple patterns, so correlated subqueries can be pathological there.
+
+## Relational algebra and logical plans
+
+The rewritten query is a **logical plan**: a tree of relational algebra operators describing *what* to compute, not *how*.
+
+| Operator | Symbol | SQL |
+|---|---|---|
+| Selection | σ | WHERE |
+| Projection | π | SELECT list |
+| Join | ⋈ | JOIN ... ON |
+| Semi/anti-join | ⋉ / ▷ | EXISTS / NOT EXISTS |
+| Aggregation | γ | GROUP BY |
+| Union / difference | ∪ / − | UNION / EXCEPT |
+| Sort, limit | τ | ORDER BY, LIMIT |
+
+```
+π name, sum(total)
+  γ name; sum(total)
+    ⋈ o.customer_id = c.id
+      σ country='IN' (customers)
+      orders
+```
+
+Algebraic equivalences power optimization: joins are commutative and associative (inner joins), selections can be split and pushed through joins, projections pushed down. These identities define the **search space** the optimizer explores.
+
+## Physical plans
+
+A **physical plan** chooses an algorithm for each logical operator:
+
+| Logical | Physical options |
+|---|---|
+| Scan | Sequential scan, index scan, index-only scan, bitmap scan, columnar scan with zone-map pruning |
+| Join | Nested loop, index nested loop, hash join, sort-merge join |
+| Aggregation | Hash aggregate, sort (group) aggregate, streaming aggregate on sorted input |
+| Sort | In-memory quicksort, external merge sort, top-N heap sort |
+| Exchange | Gather, repartition, broadcast (parallel/distributed) |
+
+Physical properties matter: an index scan or merge join produces **sorted output**, which can make a later sort or GROUP BY free. Optimizers track such "interesting orders" (a System R idea).
+
+## EXPLAIN as a window onto the plan
+
+```sql
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT c.name, sum(o.total)
+FROM customers c JOIN orders o ON o.customer_id = c.id
+WHERE c.country = 'IN' GROUP BY c.name;
+```
+
+```
+HashAggregate  (cost=2841.10..2843.60 rows=200) (actual time=31.2..31.4 rows=187 loops=1)
+  Group Key: c.name
+  ->  Hash Join  (cost=212.50..2716.10 rows=25000) (actual time=2.1..25.9 rows=24311 loops=1)
+        Hash Cond: (o.customer_id = c.id)
+        ->  Seq Scan on orders o  (cost=0..1985.00 rows=100000) (actual rows=100000 loops=1)
+        ->  Hash  (cost=200.00..200.00 rows=1000) (actual rows=982 loops=1)
+              ->  Index Scan using customers_country_idx on customers c
+                    Index Cond: (country = 'IN')
+  Buffers: shared hit=1204 read=88
+```
+
+Read it bottom-up: leaves are scans; each node's `rows` estimate versus `actual rows` reveals cardinality estimation errors, the root cause of most bad plans. `cost` is in arbitrary units (seq page = 1.0 by default). Details are in [query optimization and EXPLAIN](/databases/query-optimization-and-explain).
+
+## Prepared statements and plan caching
+
+Planning costs CPU (milliseconds for complex joins). For repeated queries, engines cache plans:
+
+- **PostgreSQL:** a prepared statement is planned with **custom plans** (using actual parameter values) for the first five executions; then, if a **generic plan** (parameter-independent) is not much costlier on average, it switches to the generic plan. `plan_cache_mode` (`auto`, `force_custom_plan`, `force_generic_plan`) overrides this.
+- **SQL Server:** caches plans keyed by query text; the first execution's parameter values "sniff" the plan, which can be terrible for skewed values (**parameter sniffing**). Mitigations: `OPTION (RECOMPILE)`, `OPTIMIZE FOR`, Query Store plan forcing, and parameter-sensitive plan optimization in SQL Server 2022.
+- **MySQL:** prepared statements cache parse trees; optimization mostly happens per execution.
+- **Oracle:** shared pool cursor cache with adaptive cursor sharing for bind-sensitive queries.
+
+```sql
+PREPARE by_status(text) AS SELECT * FROM orders WHERE status = $1;
+EXECUTE by_status('paid');       -- custom plans first
+EXPLAIN EXECUTE by_status('refunded');
+SET plan_cache_mode = force_custom_plan;   -- for skewed distributions
+```
+
+<Callout type="warning" title="Generic plans and skew">
+If `status = 'refunded'` matches 0.1% of rows and `'paid'` matches 90%, an index scan is right for one and a sequential scan for the other. A generic plan must pick one for both. When a prepared query is suddenly slow after the fifth execution, suspect a generic plan.
+</Callout>
+
+## Where planning breaks down
+
+- **Many joins:** the number of join orders grows factorially; PostgreSQL switches from exhaustive dynamic programming to the genetic optimizer (GEQO) at `geqo_threshold` (12 FROM items by default), and `join_collapse_limit` limits reordering of explicit JOINs.
+- **Opaque functions:** the planner cannot see inside user-defined functions and assumes default selectivities.
+- **Correlated predicates:** `city = 'Paris' AND country = 'France'` is estimated as if independent (the cardinality lesson covers extended statistics).
+- **Stale statistics** after bulk loads: run `ANALYZE`.
+
+<KeyPoints>
+- A query engine is a compiler: lexer, parser, binder, rewriter, optimizer, executor.
+- The parser produces a syntactic AST; the binder resolves names, types, overloads and permissions against the catalog.
+- Rule-based rewrites (view expansion, predicate and projection pushdown, decorrelation, outer join simplification) always help.
+- Logical plans are relational algebra trees; algebraic equivalences define the optimizer's search space.
+- Physical plans choose algorithms and access paths and track physical properties like sort order.
+- EXPLAIN ANALYZE reveals estimated versus actual rows, the key to diagnosing bad plans.
+- Plan caches trade planning time for plan quality; generic plans and parameter sniffing fail on skewed data.
+</KeyPoints>
+
+<Interview>
+<QA q="What does the binder do that the parser cannot?" level="easy">The parser only checks syntax. The binder resolves table and column names against the catalog and query scopes, detects ambiguity, assigns types, resolves function and operator overloads, inserts implicit casts, validates GROUP BY and aggregates, and checks permissions.</QA>
+<QA q="What is the difference between a logical and a physical plan?" level="medium">A logical plan describes what to compute as relational algebra operators such as select, project, join and aggregate. A physical plan specifies how: which algorithm for each operator (hash join versus merge join), which access path (index versus sequential scan), and properties such as sort order and parallelism.</QA>
+<QA q="Why is subquery decorrelation important?" level="medium">A correlated subquery naively executes once per outer row, giving quadratic behaviour. Decorrelation rewrites it into joins, semi-joins or grouped aggregations that execute once with set-based algorithms, often turning hours into seconds.</QA>
+<QA q="What is parameter sniffing?" level="medium">When a database compiles a cached plan using the parameter values of the first execution, and reuses that plan for later executions with very different selectivity. A plan optimal for a rare value can be terrible for a common one, and vice versa.</QA>
+<QA q="How does PostgreSQL decide between custom and generic plans for prepared statements?" level="hard">It builds custom plans with actual parameter values for the first five executions, then compares the generic plan's estimated cost with the average custom plan cost; if the generic plan is not significantly more expensive it switches to it. plan_cache_mode can force either behaviour.</QA>
+<QA q="What is predicate pushdown and why does it help?" level="easy">Moving filter conditions as close as possible to where data is read, such as into scans, below joins, or into storage layers like Parquet readers. Fewer rows flow through joins and aggregations, and storage can skip blocks entirely.</QA>
+</Interview>

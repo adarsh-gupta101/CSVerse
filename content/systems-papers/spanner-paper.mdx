@@ -1,0 +1,167 @@
+---
+title: "Spanner: Google's Globally Distributed Database"
+description: "The OSDI 2012 Spanner paper explained: universes, zones and spanservers, Paxos groups per tablet with leader leases, directories as the unit of placement, TrueTime's interval API backed by GPS and atomic clocks, commit wait and external consistency, read-write transactions with two-phase commit over Paxos, lock-free snapshot reads and safe time, schema changes at future timestamps, and the follow-on SQL paper."
+difficulty: advanced
+tags: [spanner, truetime, external consistency, paxos, google, papers]
+---
+
+"Spanner: Google's Globally-Distributed Database" by James Corbett, Jeffrey Dean and many others (OSDI 2012, Best Paper) describes the first system to provide **externally consistent distributed transactions at global scale**. Its key innovation is exposing clock uncertainty as an API, **TrueTime**, and using it to assign timestamps that respect real time.
+
+Spanner's family (CockroachDB, YugabyteDB, TiDB) and NewSQL in general are covered in [Spanner, CockroachDB and NewSQL](/distributed-systems/spanner-cockroachdb-and-newsql). This lesson goes through the paper itself.
+
+## The problem
+
+Google's advertising backend (F1, see [F1](/systems-papers/f1-paper)) ran on manually sharded MySQL. Resharding was painful and risky. [Bigtable](/systems-papers/bigtable-paper) scaled but lacked cross-row transactions, and [Megastore](/systems-papers/megastore-paper) offered transactions with poor write throughput. Google wanted:
+
+- Automatic sharding and resharding across data centers.
+- Synchronous replication with automatic failover.
+- General ACID transactions with SQL-like queries.
+- Consistent reads and backups across the whole database at a timestamp.
+
+## Architecture
+
+```text
+Universe (e.g. test, dev, prod)
+ └── Zones (unit of administrative deployment, roughly a data center)
+      ├── zonemaster   (assigns data to spanservers)
+      ├── location proxies (help clients find spanservers)
+      └── spanservers (100s to 1000s per zone)
+           └── tablets: bags of (key, timestamp) -> value, stored on Colossus
+universemaster (console), placement driver (moves data across zones)
+```
+
+Each spanserver manages 100 to 1,000 **tablets**. Each tablet's state is replicated by a **Paxos state machine** whose replicas live in different zones. The set of replicas is a **Paxos group**.
+
+- Paxos leaders hold **leases** (10 seconds by default), enabling them to serve reads and act as lock holders without consensus rounds for every action.
+- Every Paxos leader runs a **lock table** for two-phase locking and, when a transaction spans groups, a **transaction manager** for two-phase commit.
+
+## Directories
+
+A **directory** is a set of contiguous keys sharing a prefix (later called a split). It's the unit of data placement: all data in a directory has the same replication configuration. The placement driver moves directories between Paxos groups (for load balancing or to move data closer to users) using a background task called **Movedir**.
+
+Applications control replication by tagging directories with placement options: how many replicas, in which regions. A user's data can live near that user.
+
+## Data model
+
+Spanner offers a semi-relational model: schematized tables, SQL-like query language, and general transactions. Tables are organized in **hierarchies** using `INTERLEAVE IN PARENT`, inherited from Megastore, so child rows are stored with their parent row in the same directory.
+
+```sql
+CREATE TABLE Users (
+  uid INT64 NOT NULL,
+  email STRING(MAX)
+) PRIMARY KEY (uid);
+
+CREATE TABLE Albums (
+  uid INT64 NOT NULL,
+  aid INT64 NOT NULL,
+  name STRING(MAX)
+) PRIMARY KEY (uid, aid),
+  INTERLEAVE IN PARENT Users ON DELETE CASCADE;
+```
+
+## TrueTime
+
+TrueTime's API:
+
+| Method | Returns |
+|---|---|
+| `TT.now()` | An interval `[earliest, latest]` guaranteed to contain the absolute time |
+| `TT.after(t)` | True if t has definitely passed |
+| `TT.before(t)` | True if t has definitely not arrived |
+
+It's implemented with **time masters** in each data center, some with GPS receivers and some with atomic clocks (different failure modes). Every machine runs a daemon that polls several masters, rejects liars (Marzullo's algorithm), and computes an uncertainty bound epsilon. Epsilon grows between polls (they assumed 200 microseconds per second of drift) and resets after each poll, so it varies in a sawtooth from about 1 to 7 ms in the paper's measurements (averaging around 4 ms).
+
+The point is not that clocks are perfect; it's that **uncertainty is known and bounded**.
+
+## External consistency and commit wait
+
+**External consistency** (strict serializability): if transaction T1 commits before T2 starts in real time, T1's commit timestamp is less than T2's.
+
+Spanner achieves it with two rules for a read-write transaction's commit timestamp s:
+
+1. **Start**: the coordinator leader picks s no less than `TT.now().latest` at the time it receives the commit request.
+2. **Commit wait**: the leader doesn't let clients see the commit until `TT.after(s)` is true, meaning s is definitely in the past everywhere.
+
+```go
+func commit(txn *Txn) Timestamp {
+    s := TT.Now().Latest           // rule 1
+    replicateViaPaxos(txn, s)      // overlaps with the wait
+    for !TT.After(s) {             // rule 2: commit wait, about 2*epsilon
+        sleep(tiny)
+    }
+    releaseLocksAndReply(txn, s)
+    return s
+}
+```
+
+Proof sketch: T2 starts after T1's commit is visible. T1's commit wait ensured s1 is less than absolute time when T1 became visible, which is less than or equal to T2's start, which is less than or equal to s2 (rule 1). So s1 is less than s2.
+
+The expected commit wait is about 2 times epsilon, and it overlaps with Paxos replication, so in practice the cost is small. This is the payoff of investing in tight clock bounds: lower epsilon means lower latency. It's the same insight Lamport described in 1978 (see [Lamport clocks](/systems-papers/lamport-time-clocks-and-ordering)).
+
+## Transactions
+
+**Read-write transactions** use pessimistic two-phase locking (wound-wait to avoid deadlock):
+
+1. Reads acquire read locks at the leader of the relevant group and read the latest data.
+2. Writes are buffered at the client.
+3. At commit, if one Paxos group is involved, its leader acts alone. If several, the client picks a **coordinator group**; the others are participants.
+4. **Two-phase commit over Paxos**: each participant leader acquires write locks, picks a prepare timestamp greater than any it has assigned, logs a prepare record via Paxos, and notifies the coordinator.
+5. The coordinator picks a commit timestamp no less than all prepare timestamps and `TT.now().latest`, logs the commit through Paxos, waits out commit wait, then tells participants.
+
+Because each participant is a Paxos group, the classic 2PC problem of a crashed coordinator blocking participants is much less serious: the coordinator is itself replicated. See [Distributed Transactions](/distributed-systems/distributed-transactions).
+
+**Read-only transactions** are lock-free. Spanner picks a timestamp (typically `TT.now().latest`, or a smarter choice for single-group reads) and reads at it from any sufficiently up-to-date replica.
+
+**Snapshot reads** at a client-chosen timestamp or bound also lock nothing.
+
+## Safe time
+
+A replica can serve a read at timestamp t if `t <= t_safe`, where:
+
+```text
+t_safe = min(t_safe_paxos, t_safe_TM)
+t_safe_paxos = timestamp of highest applied Paxos write
+t_safe_TM    = (min prepare timestamp of pending prepared txns) - 1, or infinity if none
+```
+
+So followers in any zone can serve consistent reads without contacting the leader, as long as they're caught up. Leaders also advance a minimum future write timestamp so idle groups don't stall reads.
+
+## Schema changes
+
+Spanner performs non-blocking schema changes by assigning them a timestamp in the future. All servers prepare the change; operations at timestamps after the change use the new schema. Thousands of servers can switch atomically without stopping.
+
+## Evaluation and F1
+
+The paper reports that a two-phase commit across many participants scaled reasonably, that leader failover after killing a zone caused a short dip followed by recovery within lease time (10 seconds), and that TrueTime epsilon stayed in single-digit milliseconds at the 99.9th percentile, with spikes caused by network issues.
+
+F1, the advertising backend, migrated from sharded MySQL to Spanner, replicated across five data centers, and gained automatic resharding and consistent backups.
+
+## What came after
+
+- **"Spanner: Becoming a SQL System" (SIGMOD 2017)** describes the full SQL query engine, distributed query execution, restartable queries and the move from Bigtable-style storage to Ressi, a columnar format.
+- **Cloud Spanner** (2017) made it a public service; later additions include PostgreSQL interface, graph and vector search.
+- **CockroachDB and YugabyteDB** replicate the architecture without atomic clocks, using hybrid logical clocks and a configurable maximum offset; they handle uncertainty with read restarts rather than commit wait.
+- **AWS** announced its own globally distributed SQL offering (Aurora DSQL) using precise time sync; check current documentation for its guarantees.
+
+<Callout type="tip" title="The one-sentence version">
+Spanner shards data into Paxos-replicated groups, runs two-phase commit across them for transactions, and uses TrueTime plus commit wait to assign timestamps that match real-time order, enabling lock-free consistent reads anywhere.
+</Callout>
+
+<KeyPoints>
+- Spanner provides externally consistent distributed transactions and SQL at global scale.
+- Data is split into directories assigned to Paxos groups replicated across zones; leaders hold leases and lock tables.
+- TrueTime returns an interval with bounded uncertainty, backed by GPS and atomic clocks.
+- Commit wait delays visibility until the commit timestamp has certainly passed, guaranteeing real-time order.
+- Read-write transactions use two-phase locking and two-phase commit over Paxos groups.
+- Read-only and snapshot reads are lock-free and can be served by any replica past its safe time.
+- CockroachDB and YugabyteDB copy the design with hybrid logical clocks instead of atomic clocks.
+</KeyPoints>
+
+<Interview>
+<QA q="What is TrueTime and why does Spanner need it?" level="medium">An API that returns the current time as an interval guaranteed to contain absolute time, with a small bounded uncertainty. Spanner uses it to assign commit timestamps that respect real-time order, enabling external consistency and lock-free snapshot reads.</QA>
+<QA q="Explain commit wait." level="medium">After choosing commit timestamp s at least TT.now().latest, the leader waits until TT.after(s) is true before making the commit visible. This guarantees any transaction that starts afterward gets a larger timestamp. The wait is about twice the uncertainty and overlaps with Paxos replication.</QA>
+<QA q="How does Spanner do transactions across multiple Paxos groups?" level="hard">Two-phase commit where each participant and the coordinator is a Paxos group leader. Participants acquire locks, log prepare records through Paxos with prepare timestamps, the coordinator chooses a commit timestamp above all of them and TT.now().latest, logs it via Paxos, waits out commit wait, and notifies participants.</QA>
+<QA q="How can a Spanner follower serve a consistent read without contacting the leader?" level="hard">It tracks a safe time: the minimum of the latest applied Paxos timestamp and just below the earliest pending prepare timestamp. Any read at a timestamp at or below safe time is consistent.</QA>
+<QA q="How do CockroachDB and YugabyteDB work without TrueTime?" level="hard">They use hybrid logical clocks and assume a maximum clock offset. Instead of commit wait, a read that encounters a value with a timestamp inside its uncertainty window restarts at a higher timestamp. They give serializability and avoid stale reads in common cases but not Spanner's full external consistency guarantee under all clock conditions.</QA>
+<QA q="What is a directory in Spanner?" level="medium">A set of contiguous keys with a common prefix that share a replication configuration, the unit of data movement between Paxos groups. Interleaved child tables keep related rows in the same directory.</QA>
+</Interview>

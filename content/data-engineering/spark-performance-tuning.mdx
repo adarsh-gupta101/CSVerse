@@ -1,0 +1,229 @@
+---
+title: "Spark Performance Tuning"
+description: "A systematic approach to tuning Apache Spark: reading the Spark UI, executor sizing (cores, memory, overhead), the unified memory model, shuffle partition counts, AQE, file sizing and the small-files problem, partition pruning and predicate pushdown, caching and persistence levels, avoiding Python UDFs, serialization, dynamic allocation, spill and GC diagnosis, and a checklist for slow jobs."
+difficulty: advanced
+tags: [spark, performance, tuning, executors, memory, aqe, spark ui, optimization]
+---
+
+Most slow Spark jobs are not slow because Spark is slow. They read too much data, shuffle more than necessary, run with badly sized executors, or hit skew. Tuning is a diagnostic process: measure, find the bottleneck stage, fix it, measure again. Random config changes copied from a blog rarely help. This lesson gives a methodical approach, starting with the Spark UI and moving through resources, data layout, and code. It assumes familiarity with [Spark architecture](/data-engineering/spark-architecture-and-rdds), [shuffles](/data-engineering/spark-shuffles-and-partitioning) and [joins and skew](/data-engineering/spark-joins-and-data-skew).
+
+## Step zero: read the Spark UI
+
+The Spark UI (port 4040 on the driver while the app runs, or the History Server afterwards) tells you where time goes.
+
+| Tab | What to look for |
+|---|---|
+| Jobs | Which job took longest; one action can be multiple jobs |
+| Stages | Duration, input size, shuffle read/write, spill per stage |
+| Stage detail | Task summary metrics (min, median, max), GC time, skew |
+| SQL / DataFrame | The physical plan with per-operator metrics (rows, time, size) |
+| Storage | Cached datasets and how much fits in memory |
+| Executors | Per-executor GC time, failed tasks, memory used, shuffle |
+
+Questions to answer for the slowest stage:
+
+1. **Is it reading too much?** Compare input bytes to what the query logically needs. If you read 2 TB to aggregate one day of data, pruning is broken.
+2. **Is it shuffling too much?** Large shuffle write means wide transformations on wide rows. Can columns be dropped earlier? Can a join be broadcast?
+3. **Is it skewed?** Max task time far above median.
+4. **Is it spilling?** "Spill (memory)" and "Spill (disk)" columns indicate partitions too large for execution memory.
+5. **Is GC high?** GC time above about 10% of task time means memory pressure or too many objects.
+6. **Is it underutilizing the cluster?** Fewer tasks than total cores means idle cores.
+
+## Sizing executors
+
+An executor is a JVM with some cores (task slots) and a heap. Key settings:
+
+```bash
+spark-submit \
+  --master yarn \
+  --deploy-mode cluster \
+  --num-executors 50 \
+  --executor-cores 5 \
+  --executor-memory 18g \
+  --conf spark.executor.memoryOverhead=2g \
+  --driver-memory 8g \
+  job.py
+```
+
+Guidelines that hold up in practice:
+
+- **4 to 5 cores per executor.** More cores share one heap and contend on GC and HDFS/S3 client throughput; one core per executor wastes memory on per-JVM overhead and loses broadcast sharing.
+- **Leave room for the OS and node daemons.** On a 16-core, 128 GB node, reserve about 1 core and a few GB, then pack 3 executors of 5 cores each.
+- **Memory overhead** (`spark.executor.memoryOverhead`) covers off-heap use: JVM internals, network buffers, and, importantly, Python worker processes in PySpark. The default is 10% of executor memory with a 384 MB minimum. PySpark jobs with pandas UDFs often need more. Containers killed by YARN or Kubernetes for "exceeding memory limits" are an overhead problem, not a heap problem.
+- **Total tasks in parallel** = executors times cores. You want each stage to have at least 2 to 3 times that many tasks so stragglers do not leave cores idle.
+
+### Dynamic allocation
+
+Rather than a fixed executor count, let Spark scale with the backlog:
+
+```properties
+spark.dynamicAllocation.enabled=true
+spark.dynamicAllocation.minExecutors=2
+spark.dynamicAllocation.maxExecutors=200
+spark.dynamicAllocation.executorIdleTimeout=60s
+spark.dynamicAllocation.shuffleTracking.enabled=true
+```
+
+Dynamic allocation needs either an external shuffle service (YARN) or shuffle tracking (Kubernetes) so that removing an executor does not lose shuffle files still needed downstream.
+
+## The unified memory model
+
+Inside the executor heap, Spark reserves 300 MB, then splits the rest:
+
+- `spark.memory.fraction` (default 0.6) is **unified memory**, shared between **execution** (shuffles, joins, sorts, aggregations) and **storage** (cached data, broadcast variables).
+- The remaining 40% is **user memory** for your data structures, UDF objects and Spark internal metadata.
+- `spark.memory.storageFraction` (default 0.5) is the portion of unified memory where cached blocks are immune to eviction. Execution can borrow free storage memory and evict cached blocks above that line; storage cannot evict execution memory.
+
+With an 18 GB heap: (18 GB minus 300 MB) times 0.6 is about 10.6 GB unified, split by tasks running concurrently. With 5 cores, each task gets roughly 2 GB of execution memory at most. If a shuffle partition needs 6 GB to sort, it spills. The fix is usually more, smaller partitions, not more memory.
+
+## Shuffle partition count
+
+`spark.sql.shuffle.partitions` defaults to 200 regardless of data size. For a 2 TB shuffle that is 10 GB per partition, which spills heavily. For a 50 MB shuffle it is 200 tiny tasks dominated by scheduling overhead.
+
+Target 100 to 200 MB of shuffle data per partition. With AQE, set the initial count high and let AQE coalesce:
+
+```python
+spark.conf.set("spark.sql.adaptive.enabled", "true")
+spark.conf.set("spark.sql.adaptive.coalescePartitions.enabled", "true")
+spark.conf.set("spark.sql.adaptive.coalescePartitions.initialPartitionNum", "2000")
+spark.conf.set("spark.sql.adaptive.advisoryPartitionSizeInBytes", "128MB")
+```
+
+`repartition(n)` triggers a full shuffle to exactly n partitions (optionally by columns). `coalesce(n)` merges partitions without a shuffle but can only reduce the count, and it reduces upstream parallelism too because it collapses the stage. Use `repartition` before an expensive wide stage that needs more parallelism; use `coalesce` to reduce output file count when the upstream is already done.
+
+## Read less data
+
+The cheapest byte is the one you never read.
+
+**Columnar projection.** With Parquet or ORC, selecting 5 columns out of 200 reads only those column chunks. `select("*")` early in a pipeline throws this away. See [Parquet, ORC and Avro](/data-engineering/parquet-orc-and-avro).
+
+**Partition pruning.** If a table is partitioned by `event_date`, a filter `event_date = '2026-12-01'` skips all other directories. Filters on expressions of the partition column (`to_date(event_ts) = ...` when partitioned by `event_date`) may not prune. Check the plan for `PartitionFilters`.
+
+**Predicate pushdown.** Filters on regular columns are pushed into the Parquet reader, which uses row-group min/max statistics to skip row groups. It works best when data is sorted or clustered on the filtered column. The plan shows `PushedFilters`.
+
+**Dynamic partition pruning (DPP).** When a fact table partitioned by `date_key` is joined to a filtered date dimension, Spark 3 uses the dimension's filtered keys to prune the fact table partitions at runtime.
+
+```python
+df = spark.read.parquet("s3://lake/events/")
+df.filter("event_date = '2026-12-01' AND country = 'DE'") \
+  .select("user_id", "amount") \
+  .explain("formatted")
+# Look for: PartitionFilters: [event_date = 2026-12-01]
+#           PushedFilters: [IsNotNull(country), EqualTo(country,DE)]
+```
+
+## The small-files problem
+
+Thousands of 1 MB files are far slower than a few hundred 128 MB files. Each file costs an object-store request, a task or task slice, and footer parsing; metadata listing on S3 becomes slow. Small files arise from streaming writes, over-partitioning (partitioning by a high-cardinality column like `user_id`), and writing with many shuffle partitions.
+
+Fixes:
+
+- Repartition by the partition column before writing so each directory gets few files: `df.repartition("event_date").write.partitionBy("event_date")`.
+- Use `spark.sql.files.maxRecordsPerFile` to cap file size.
+- Compact periodically: Delta `OPTIMIZE`, Iceberg `rewrite_data_files`.
+- On read, `spark.sql.files.maxPartitionBytes` (128 MB default) controls how input is packed into tasks, so many small files are combined into one task, but listing and open costs remain.
+
+## Caching wisely
+
+`cache()` and `persist()` keep a DataFrame materialized after the first action. Caching helps only when the same DataFrame is used by multiple actions and is expensive to recompute.
+
+```python
+from pyspark import StorageLevel
+
+enriched = raw.join(dim, "id").filter("valid")
+enriched.persist(StorageLevel.MEMORY_AND_DISK)
+
+enriched.groupBy("country").count().write.parquet("s3://out/by_country")
+enriched.groupBy("device").count().write.parquet("s3://out/by_device")
+
+enriched.unpersist()
+```
+
+| Level | Behavior |
+|---|---|
+| `MEMORY_ONLY` | Deserialized in memory; partitions that do not fit are recomputed |
+| `MEMORY_AND_DISK` | Spill partitions that do not fit to local disk (DataFrame `cache()` default) |
+| `DISK_ONLY` | Local disk only |
+| `*_2` variants | Replicated on two executors |
+
+<Callout type="warning" title="Caching is not free">
+Caching takes storage memory away from execution, can cause more spill, and the first action pays to materialize it. Caching a DataFrame used once is pure overhead. Always `unpersist()` when done. For long lineages in iterative jobs, `checkpoint()` (to reliable storage) or `localCheckpoint()` truncates the lineage graph.
+</Callout>
+
+## Code-level optimizations
+
+**Prefer built-in functions to UDFs.** Built-in expressions in `pyspark.sql.functions` run inside the JVM, participate in Catalyst optimization and Tungsten code generation. A Python UDF serializes each row to a Python worker and back, is opaque to the optimizer, and blocks predicate pushdown.
+
+```python
+from pyspark.sql import functions as F
+
+# Slow: row-at-a-time Python UDF
+@F.udf("string")
+def domain(email):
+    return email.split("@")[1] if email else None
+
+# Fast: built-in expression
+df.withColumn("domain", F.split("email", "@").getItem(1))
+```
+
+If you must use Python logic, use a pandas UDF (vectorized via Arrow), covered in [PySpark in practice](/data-engineering/pyspark-in-practice).
+
+**Avoid `collect()` and `toPandas()` on large data.** They pull everything to the driver.
+
+**Avoid `count()` just to check emptiness.** Use `df.isEmpty()` (Spark 3.3+) or `df.limit(1).count()`.
+
+**Do not loop over columns with `withColumn`.** Each call adds a projection to the plan; hundreds of calls create huge plans that take minutes to analyze. Build a list of expressions and call `select` once, or use `withColumns` (Spark 3.3+).
+
+**Use `reduceByKey` over `groupByKey` in RDD code.** `reduceByKey` combines map-side before the shuffle.
+
+**Serialization.** For RDD workloads, Kryo (`spark.serializer=org.apache.spark.serializer.KryoSerializer`) is faster and more compact than Java serialization. DataFrames already use Tungsten's binary format, so this matters less for SQL workloads.
+
+## Diagnosing spill and GC
+
+Spill means a task's data did not fit in execution memory and was written to local disk mid-operation. Small spill is fine; large spill (tens of GB per task) means partitions are too big. Increase partition count, fix skew, or reduce row width before the shuffle.
+
+High GC time means the JVM is churning objects. Remedies: fewer cores per executor sharing a heap, more memory per core, G1GC (default on modern JDKs), avoiding RDDs of many small objects, and avoiding very large broadcast variables.
+
+```properties
+spark.executor.extraJavaOptions=-XX:+UseG1GC -XX:+PrintGCDetails
+```
+
+## Speculation and stragglers
+
+`spark.speculation=true` launches duplicate copies of tasks running much slower than the median, taking whichever finishes first. It helps with bad nodes, not with skew: a skewed task is slow because of its data, so its copy is equally slow. Speculation also must not be combined with non-idempotent side effects.
+
+## A tuning checklist
+
+<Steps>
+
+1. Find the slowest stage in the Spark UI and note input, shuffle, spill, GC, and task-time distribution.
+2. Check the physical plan for missing partition filters, missing pushdown, unexpected `Exchange` nodes, cartesian products and Python UDFs.
+3. Reduce data early: filter, project columns, prune partitions.
+4. Fix join strategy: broadcast small sides, check for skew, enable AQE.
+5. Right-size shuffle partitions to about 128 MB each, or let AQE coalesce from a high initial number.
+6. Size executors at 4 to 5 cores, with enough overhead for Python.
+7. Fix the output layout: avoid small files, compact, cluster on common filter columns.
+8. Re-measure. Change one thing at a time.
+
+</Steps>
+
+<KeyPoints>
+- Tuning starts with the Spark UI: find the slowest stage and check input, shuffle, spill, GC and skew.
+- Executors of 4 to 5 cores with adequate memoryOverhead are a solid default; container kills usually mean overhead, not heap, is too small.
+- Unified memory splits about 60% of the heap between execution and storage; spill means partitions are too large for per-task execution memory.
+- Aim for roughly 128 MB per shuffle partition; let AQE coalesce from a high initial count.
+- Read less data with column projection, partition pruning, predicate pushdown and dynamic partition pruning.
+- Small files kill performance; repartition before writes and compact regularly.
+- Cache only reused, expensive DataFrames and unpersist them; prefer built-in functions or pandas UDFs over Python UDFs.
+- Speculation fixes bad nodes, not skew.
+</KeyPoints>
+
+<Interview>
+<QA q="A Spark job spends most of its time in one stage with heavy disk spill. What do you do?" level="medium">Spill means partitions exceed per-task execution memory. Check whether it is skew (one task) or uniform (all tasks). For skew, use AQE skew join, salting or hot-key isolation. For uniform spill, increase shuffle partitions, drop unneeded columns before the shuffle, or give each task more memory by using fewer cores per executor.</QA>
+<QA q="How do you size executors on a 16-core, 64 GB node?" level="medium">Reserve about 1 core and a few GB for the OS and daemons. Use 3 executors of 5 cores. Divide the remaining roughly 60 GB by 3 for about 20 GB each, then subtract memoryOverhead (around 10%, more for PySpark), giving roughly 18 GB executor memory and 2 GB overhead.</QA>
+<QA q="What is the difference between repartition and coalesce?" level="easy">repartition does a full shuffle and can increase or decrease partitions, optionally hashing by columns, producing even partitions. coalesce merges existing partitions without a shuffle, can only decrease the count, can produce uneven partitions, and can reduce parallelism of the upstream stage.</QA>
+<QA q="Why are Python UDFs slow and what are the alternatives?" level="medium">Each row is serialized from the JVM to a Python worker and back, and the UDF is a black box to Catalyst so pushdown and code generation stop at it. Alternatives are built-in functions, SQL expressions, pandas UDFs using Arrow for vectorized batches, or writing the UDF in Scala.</QA>
+<QA q="When should you cache a DataFrame?" level="easy">When it is expensive to compute and reused by more than one action, such as a cleaned dataset feeding several aggregations or an iterative algorithm. Not when it is used once. Choose MEMORY_AND_DISK for safety and unpersist afterwards.</QA>
+<QA q="Your job reads 3 TB but the query only needs one day of data. What could be wrong?" level="medium">Partition pruning is failing: the filter may be on an expression of the partition column, a cast mismatch, or the table is not partitioned by that column. Check PartitionFilters and PushedFilters in explain(). Fix the filter to use the partition column directly, or re-layout the table.</QA>
+<QA q="Why might enabling speculation not help a slow stage?" level="hard">Speculation re-runs slow tasks on other executors. If the task is slow because it has more data (skew), the copy processes the same data and is just as slow. Speculation only helps when slowness comes from the node, such as a bad disk or noisy neighbor.</QA>
+</Interview>

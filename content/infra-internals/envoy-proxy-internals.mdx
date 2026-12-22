@@ -1,0 +1,229 @@
+---
+title: "Envoy Proxy Internals"
+description: "How Envoy works inside: the main thread and worker threads with per-thread event loops, thread-local storage and lock-free configuration updates, listeners, filter chains and network versus HTTP filters, clusters, endpoints and load balancing, connection pools, health checking and outlier detection, retries, timeouts and circuit breakers, the xDS APIs (LDS, RDS, CDS, EDS, SDS) and ADS, hot restart, observability via stats, tracing and access logs, and Wasm and Lua extensibility in Istio and gateways."
+difficulty: advanced
+tags: [envoy, proxy, service mesh, xds, istio, load balancing, observability]
+---
+
+Envoy was built at Lyft (open-sourced 2016, CNCF graduated 2018) as a proxy for a microservices architecture where configuration changes constantly and every hop needs metrics and tracing. It is the data plane of Istio, the basis of many API gateways (Envoy Gateway, Contour, Emissary, Gloo) and used in front of large parts of the internet. Compare with the static-config model in [NGINX internals](/infra-internals/nginx-internals).
+
+## Threading model
+
+```
+main thread: xDS, admin API, stats flushing, runtime, config management
+   │ posts config snapshots to workers
+   ├── worker 1: libevent loop, owns its connections end to end
+   ├── worker 2
+   └── worker N (default: one per hardware thread, --concurrency)
+```
+
+- Each **worker** runs a non-blocking event loop. A downstream connection is accepted by one worker and lives on that worker for its lifetime, including all its upstream connections. No locking in the request path.
+- The kernel distributes new connections across workers (`SO_REUSEPORT` per worker listener by default on Linux).
+- The **main thread** handles control plane communication and coordination but does not process data traffic.
+
+### Thread-local storage (TLS) and config updates
+
+Envoy changes configuration at runtime without locks on the hot path. When a new cluster or route table arrives:
+
+1. The main thread builds an immutable config object.
+2. It posts it to every worker through the dispatcher; each worker swaps a thread-local pointer to the new object.
+3. The old object is freed when the last reference (a shared pointer) drops, after in-flight requests using it finish.
+
+This read-copy-update style design (see [RCU](/os/kernel-synchronization-rcu-and-lock-free)) makes thousands of config updates per minute cheap.
+
+## Core building blocks
+
+```
+downstream client
+   │
+LISTENER (0.0.0.0:443)
+   └─ listener filters (tls_inspector, http_inspector, proxy_protocol, original_dst)
+   └─ FILTER CHAIN (selected by SNI, ALPN, destination IP...)
+        └─ network filters: ... → HTTP connection manager (HCM)
+                                     └─ HTTP filters: jwt_authn → rbac → ratelimit → ext_authz → router
+                                                                                            │
+                                                                                 ROUTE → CLUSTER
+                                                                                            │
+                                                                         load balancer → ENDPOINT (upstream host)
+```
+
+| Concept | Meaning |
+|---|---|
+| **Listener** | Bound address; accepts connections |
+| **Filter chain** | Ordered list of network filters, chosen per connection by match criteria |
+| **Network (L4) filter** | Operates on bytes: `tcp_proxy`, `redis_proxy`, `mongo_proxy`, `http_connection_manager` |
+| **HCM** | Network filter that parses HTTP/1.1, HTTP/2, HTTP/3 into streams and runs HTTP filters |
+| **HTTP filter** | Operates on headers, body, trailers per request: auth, rate limit, CORS, fault injection, compression, router |
+| **Route** | Maps virtual host + path/headers to a cluster, with retries, timeouts, rewrites, weighted splits |
+| **Cluster** | Logical upstream service: LB policy, connection pool, health checks, circuit breakers, TLS |
+| **Endpoint** | A concrete upstream host: IP and port, with weight, locality, health status |
+
+The **router** filter is the terminal HTTP filter: it picks the cluster, gets a connection from the pool and forwards.
+
+### A minimal static configuration
+
+```yaml
+static_resources:
+  listeners:
+  - name: ingress
+    address: { socket_address: { address: 0.0.0.0, port_value: 8080 } }
+    filter_chains:
+    - filters:
+      - name: envoy.filters.network.http_connection_manager
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+          stat_prefix: ingress_http
+          route_config:
+            virtual_hosts:
+            - name: api
+              domains: ["*"]
+              routes:
+              - match: { prefix: "/orders" }
+                route:
+                  cluster: orders
+                  timeout: 3s
+                  retry_policy: { retry_on: "5xx,reset,connect-failure", num_retries: 2,
+                                  per_try_timeout: 1s }
+          http_filters:
+          - name: envoy.filters.http.router
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+  clusters:
+  - name: orders
+    type: STRICT_DNS
+    lb_policy: LEAST_REQUEST
+    load_assignment:
+      cluster_name: orders
+      endpoints:
+      - lb_endpoints:
+        - endpoint: { address: { socket_address: { address: orders, port_value: 8080 } } }
+    circuit_breakers:
+      thresholds: [{ max_connections: 1000, max_pending_requests: 500, max_requests: 2000, max_retries: 50 }]
+    outlier_detection: { consecutive_5xx: 5, interval: 10s, base_ejection_time: 30s, max_ejection_percent: 50 }
+admin:
+  address: { socket_address: { address: 127.0.0.1, port_value: 9901 } }
+```
+
+```bash
+docker run --rm -p 8080:8080 -p 9901:9901 -v $PWD/envoy.yaml:/etc/envoy/envoy.yaml envoyproxy/envoy:v1.32-latest
+curl -s localhost:9901/clusters | grep orders
+curl -s localhost:9901/stats | grep 'cluster.orders.upstream_rq'
+```
+
+(Use a current Envoy release tag; check the releases page.)
+
+## Load balancing
+
+| Policy | Notes |
+|---|---|
+| `ROUND_ROBIN` | Weighted round robin |
+| `LEAST_REQUEST` | Power of two choices: pick two random hosts, send to the one with fewer active requests; good default |
+| `RING_HASH` | Consistent hashing (ketama) on a header, cookie or source IP for affinity |
+| `MAGLEV` | Google's Maglev consistent hashing; faster lookup, better balance, less stable on changes than ring hash |
+| `RANDOM` | Simple, surprisingly good with many clients |
+
+Plus **locality-aware** and **zone-aware routing** (prefer endpoints in the same zone, spill over by priority when unhealthy), **priority levels** for failover, and **panic threshold**: if too many hosts are unhealthy (default 50%), Envoy ignores health and spreads load across all hosts, because sending everything to the few healthy ones would overload them. See [consistent hashing](/distributed-systems/consistent-hashing-and-data-placement).
+
+## Resilience features
+
+**Connection pools.** Per worker, per cluster, per priority. HTTP/1.1 pools keep one request per connection; HTTP/2 multiplexes streams on fewer connections. Because pools are per worker, a 16-worker Envoy opens at least 16 connections per upstream host, which matters with large meshes.
+
+**Active health checking** (HTTP, TCP, gRPC) and **outlier detection** (passive: eject hosts after consecutive 5xx, gateway errors or high latency relative to peers) work together.
+
+**Circuit breakers** in Envoy are limits rather than a classic open/closed state machine: max connections, pending requests, active requests, active retries per cluster. When exceeded, requests fail fast with 503 and the `upstream_rq_pending_overflow` stat increments.
+
+**Retries** with per-try timeouts, retry budgets (`retry_budget` caps retries as a percentage of active requests, preventing retry storms, see [cascading failures](/distributed-systems/cascading-failures-and-metastability)), host selection that avoids previously tried hosts, and **hedged requests**.
+
+**Timeouts** at many levels: connect, route (total), per-try, idle, stream idle, max connection duration. Defaults are generous (route timeout 15 s); set them deliberately.
+
+**Rate limiting:** local token bucket filter per Envoy, or global via an external rate limit service (gRPC) with descriptors.
+
+## xDS: dynamic configuration
+
+Envoy's defining feature is that nearly everything can be delivered by a **control plane** over gRPC streams (or REST polling), using versioned protobuf resources.
+
+| API | Delivers |
+|---|---|
+| **LDS** | Listeners |
+| **RDS** | Route configurations |
+| **CDS** | Clusters |
+| **EDS** | Endpoints (members of clusters) |
+| **SDS** | Secrets: TLS certificates and keys |
+| **VHDS, SRDS, ECDS, RTDS** | Virtual hosts, scoped routes, extension configs, runtime |
+
+**ADS** (aggregated discovery service) sends all types on a single stream so the control plane can order updates and avoid traffic drops (for example, send a new cluster via CDS before the route that references it via RDS: "make before break").
+
+Protocol details:
+
+- Variants: **State of the World** (each response carries the full set of that type) and **Delta/incremental xDS** (only changes), the latter essential at scale with tens of thousands of endpoints.
+- Each response has a `version_info` and `nonce`; Envoy ACKs by echoing them, or NACKs with an error detail if config is invalid and keeps the last good config.
+- Control planes: **Istiod** (Istio), Envoy Gateway, Contour, Consul, Gloo, and libraries like `go-control-plane` and `java-control-plane` to build your own.
+
+```go
+// go-control-plane: publish a snapshot for nodes with ID "orders-sidecar"
+snap, _ := cache.NewSnapshot("v42", map[resource.Type][]types.Resource{
+    resource.ClusterType:  {makeCluster("payments")},
+    resource.EndpointType: {makeEndpoints("payments", []string{"10.0.3.4", "10.0.3.5"})},
+    resource.RouteType:    {makeRoute("local_route", "payments")},
+    resource.ListenerType: {makeHTTPListener("listener_0", "local_route")},
+})
+_ = snapCache.SetSnapshot(ctx, "orders-sidecar", snap)
+```
+
+gRPC clients can speak xDS directly too ("proxyless gRPC service mesh"), getting the same routing and load balancing without a sidecar.
+
+## Hot restart
+
+Envoy can replace its own process without dropping connections. The new process contacts the old via a Unix domain socket, receives listening sockets (file descriptor passing), shares stats through shared memory, and the old process drains (`--drain-time-s`) then exits. In Kubernetes, pods are typically replaced instead, so hot restart is more relevant on VMs and edge deployments.
+
+## Observability
+
+Observability is built in, which is a large part of why meshes adopted Envoy:
+
+- **Stats:** counters, gauges, histograms for every listener, cluster, and filter (`cluster.<name>.upstream_rq_5xx`, `upstream_rq_time`, `upstream_cx_active`). Exposed at `/stats/prometheus`. Stat cardinality can be huge in big meshes; use stats inclusion lists.
+- **Access logs** with a format string or structured JSON, including `%RESPONSE_FLAGS%`: codes like `UF` (upstream connection failure), `UO` (overflow, circuit breaker), `URX` (retry limit), `UT` (upstream timeout), `NR` (no route), `UH` (no healthy upstream). These flags are the first thing to check when debugging 503s.
+- **Tracing:** generates or propagates trace context (W3C, B3) and reports spans via OpenTelemetry, Zipkin or Datadog. Applications still must forward trace headers between inbound and outbound calls.
+- **Admin API** (`/config_dump`, `/clusters`, `/stats`, `/logging`, `/ready`): `config_dump` shows exactly what the control plane sent.
+
+```bash
+curl -s localhost:9901/config_dump | jq '.configs[] | ."@type"'
+curl -s 'localhost:9901/stats?filter=outlier'
+istioctl proxy-config clusters deploy/orders     # Istio wrapper around config_dump
+```
+
+## Extensibility
+
+| Mechanism | Trade-off |
+|---|---|
+| **C++ filters** compiled into Envoy | Fastest; requires custom build |
+| **Lua filter** | Simple header/body manipulation inline |
+| **Wasm filters** (proxy-wasm ABI; Rust, Go via TinyGo, C++) | Sandboxed, loadable at runtime, some overhead |
+| **ext_authz / ext_proc** | Call an external gRPC service for auth decisions or full request/response processing; language agnostic, adds a network hop |
+| **Dynamic modules** | Newer native extension loading mechanism; check current maturity |
+
+## Envoy in a service mesh
+
+In the sidecar model, every pod gets an Envoy; iptables (or eBPF) redirects inbound and outbound traffic through it. Istio's control plane translates Kubernetes Services, VirtualServices and policies into xDS, and SDS delivers mTLS certificates for workload identity (SPIFFE IDs). Istio's **ambient mode** replaces per-pod sidecars with a per-node L4 proxy (ztunnel, written in Rust) plus optional Envoy-based **waypoint proxies** for L7, reducing resource cost. **Envoy Gateway** implements the Kubernetes Gateway API for north-south traffic.
+
+<Callout type="warning" title="Debugging 503s in a mesh">
+Check the access log response flags first. `UH` means no healthy endpoints (EDS empty or all ejected), `UO` means a circuit breaker limit, `UF` means connect failure (often mTLS mismatch or app not listening), `NR` means no matching route. Then compare `config_dump` with what you expected the control plane to send.
+</Callout>
+
+<KeyPoints>
+- Envoy runs a main thread for control and N worker threads, each owning its connections end to end with no hot-path locks.
+- Config updates are immutable snapshots swapped into thread-local storage, an RCU-like design.
+- Requests flow through listeners, filter chains, the HTTP connection manager, HTTP filters and the router to clusters and endpoints.
+- Load balancing includes least-request with two choices, ring hash and Maglev, plus locality awareness and panic thresholds.
+- Circuit breakers are resource limits; outlier detection ejects bad hosts; retry budgets prevent retry storms.
+- xDS (LDS, RDS, CDS, EDS, SDS), usually via ADS with ACK/NACK and delta updates, makes everything dynamic.
+- Rich stats, access log response flags, tracing and the admin config_dump make Envoy highly debuggable; Wasm, Lua and ext_proc extend it.
+</KeyPoints>
+
+<Interview>
+<QA q="How does Envoy avoid locks in the request path?" level="hard">Each connection is owned by one worker thread for its lifetime, including upstream connections and pools. Configuration is published as immutable objects that the main thread posts to workers, which swap thread-local pointers; old objects are freed when references drop.</QA>
+<QA q="What is the difference between outlier detection and active health checking?" level="medium">Active health checks probe endpoints periodically with HTTP, TCP or gRPC requests. Outlier detection observes real traffic and ejects hosts that return consecutive errors or behave worse than peers. They complement each other.</QA>
+<QA q="Why does ADS exist when each xDS type has its own API?" level="hard">Separate streams can deliver updates in any order, so a route might reference a cluster Envoy does not know yet, dropping traffic. ADS multiplexes all types on one stream so the control plane can sequence updates, for example clusters and endpoints before routes, and remove old resources last.</QA>
+<QA q="What does Envoy's panic threshold do?" level="medium">When the percentage of healthy hosts in a cluster falls below a threshold, 50% by default, Envoy ignores health status and balances across all hosts, assuming health checks may be wrong and that concentrating traffic on few hosts would overload them.</QA>
+<QA q="How would you debug intermittent 503s through an Envoy sidecar?" level="medium">Inspect access logs for response flags such as UH, UO, UF, URX or UT, check cluster stats for overflow and ejections, look at config_dump to verify endpoints and routes, and check mTLS and timeouts between services.</QA>
+<QA q="Why can an Envoy-based mesh create many upstream connections?" level="medium">Connection pools are per worker thread and per cluster, so each Envoy opens at least as many connections to each upstream host as it has workers, multiplied by the number of sidecars. Tuning concurrency, using HTTP/2 and limiting cluster scope reduces this.</QA>
+</Interview>

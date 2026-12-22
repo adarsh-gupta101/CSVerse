@@ -1,0 +1,156 @@
+---
+title: "Calvin: Fast Distributed Transactions via Deterministic Ordering"
+description: "The SIGMOD 2012 Calvin paper explained: why two-phase commit limits distributed transaction throughput, deterministic databases, the sequencer, scheduler and storage layers, epochs and replicated input logs, deterministic locking, handling dependent transactions with reconnaissance reads, Paxos versus async replication of inputs, and its influence on FaunaDB and the debate with Spanner-style designs."
+difficulty: advanced
+tags: [calvin, deterministic databases, distributed transactions, faunadb, papers]
+---
+
+"Calvin: Fast Distributed Transactions for Partitioned Database Systems" by Alexander Thomson, Thaddeus Diamond, Shu-Chun Weng, Kun Ren, Philip Shao and Daniel Abadi (SIGMOD 2012) proposes a different way to run distributed ACID transactions: **agree on the order of transactions first, then execute them deterministically everywhere**, eliminating two-phase commit.
+
+## The problem
+
+In a partitioned database, a transaction touching several partitions traditionally uses two-phase locking plus two-phase commit (2PC):
+
+- Locks are held across the 2PC round trips, which may include replicating the commit decision.
+- Contention means other transactions wait for the whole commit protocol.
+- If a participant is slow or fails, others hold locks longer.
+
+The cost is especially high with synchronous replication across regions: locks are held during a wide-area round trip. Throughput on contended workloads collapses. See [Distributed Transactions](/distributed-systems/distributed-transactions).
+
+## Deterministic databases
+
+The insight from Thomson and Abadi's earlier work: why do we need 2PC? Because a participant might **abort** for nondeterministic reasons: deadlock, a node crash, a resource limit. If execution were deterministic, every participant given the same input would make the same decision, and there would be nothing to agree on at commit time.
+
+A deterministic database:
+
+1. Takes a batch of transaction **requests** as input.
+2. Agrees (via replication) on a **global order** of those requests.
+3. Executes them so the outcome is equivalent to serial execution **in that order**, with no nondeterministic aborts.
+
+Replicas that process the same ordered input reach identical states, which is [state machine replication](/systems-papers/lamport-time-clocks-and-ordering) applied to whole transactions instead of low-level writes.
+
+## Architecture
+
+Every node runs three layers. Each partition is replicated, and each replica runs the same layers.
+
+```text
+clients
+   │ transaction requests
+   ▼
+┌───────────────┐   epoch batches replicated (Paxos or async)
+│  Sequencer    │ ─────────────────────────────────────────►  other replicas
+└──────┬────────┘
+       │ ordered batches sent to schedulers of partitions involved
+       ▼
+┌───────────────┐
+│  Scheduler    │  deterministic lock manager; grants locks in global order
+└──────┬────────┘
+       ▼
+┌───────────────┐
+│  Storage      │  any CRUD storage engine (Calvin is storage-agnostic)
+└───────────────┘
+```
+
+### Sequencer
+
+- Time is divided into **10 ms epochs**.
+- Each sequencer collects requests arriving during the epoch into a batch.
+- The batch is **replicated** to the sequencer's replicas, either asynchronously (one master replica orders, others follow) or with **Paxos** (synchronous, higher latency, no data loss on failover).
+- At the end of the epoch, each sequencer sends to every partition's scheduler the transactions that touch that partition. The global order is: by epoch, then by sequencer ID, then position within the batch.
+
+The only synchronous replication cost is on the **input log**, and it happens **before** any locks are acquired. So lock hold times don't include replication latency.
+
+### Scheduler: deterministic locking
+
+Each scheduler acquires locks in the **global transaction order**. If transaction A precedes B and both want the same record, A always gets the lock first. Consequences:
+
+- **No deadlocks**: lock requests are ordered, so there are no cycles.
+- **Same outcome everywhere**: every replica grants locks in the same order.
+
+Transactions must declare their **read and write sets** in advance so the scheduler can request all locks at once.
+
+Execution of a multi-partition transaction:
+
+1. Each participant reads its local records in the read set.
+2. Participants send local reads to the participants that have writes (the "active" participants).
+3. Each active participant executes the transaction logic with the full read set and applies **local** writes only.
+4. No commit protocol: every participant reaches the same decision because logic is deterministic. If the transaction logic itself decides to abort (for example, insufficient funds), every participant sees the same reads and aborts the same way.
+
+```python
+def execute_at_partition(txn, local_store, peers):
+    local_reads = {k: local_store.get(k) for k in txn.read_set if local_store.owns(k)}
+    for p in txn.active_participants:
+        if p != local_store.partition_id:
+            peers[p].send(txn.id, local_reads)           # share reads
+    if local_store.partition_id in txn.active_participants:
+        all_reads = merge(local_reads, collect_remote_reads(txn))
+        writes = txn.logic(all_reads)                     # deterministic
+        for k, v in writes.items():
+            if local_store.owns(k):
+                local_store.put(k, v)
+```
+
+## Dependent transactions
+
+What if a transaction's read/write set depends on data, such as "update all orders where status = pending" or "follow a secondary index"? Calvin uses **Optimistic Lock Location Prediction (OLLP)**:
+
+1. Run a cheap **reconnaissance** query (no locks, possibly stale) to determine the read/write sets.
+2. Submit the transaction with those sets.
+3. During execution, if the actual sets differ (data changed), the transaction is deterministically restarted with updated sets.
+
+This works well when the index data used for prediction changes rarely.
+
+## Disk-based storage
+
+Deterministic locking has a weakness: if transaction A needs a record that's on disk, it holds locks while waiting for I/O, and all later conflicting transactions wait too (no reordering allowed). Calvin's fix: the sequencer **delays** forwarding a transaction that will likely access cold data, while sending a **prefetch** request to storage. By the time the transaction reaches the scheduler, its data is in memory.
+
+## Checkpointing and recovery
+
+Because replicas are deterministic, recovery is: load a checkpoint, then replay the input log from that point. Calvin supports a variant of Zig-Zag checkpointing that takes consistent snapshots without stopping transactions. No redo logging of physical writes is needed, only the input log.
+
+## Evaluation
+
+On TPC-C with high contention and many multi-partition transactions, Calvin scaled to over 500,000 transactions per second on 100 commodity machines, near-linear, and its throughput degraded much less than 2PC-based systems as the fraction of multi-partition transactions grew.
+
+## Trade-offs
+
+| Benefit | Cost |
+|---|---|
+| No 2PC, no distributed deadlocks | Read/write sets must be known in advance or predicted |
+| Replication latency outside lock hold times | Epoch batching adds latency (around 10 ms plus replication) |
+| Simple recovery from input log | No interactive transactions (session-style BEGIN ... COMMIT with client logic in between) |
+| High throughput under contention | Slow transactions can't be reordered around |
+
+The lack of interactive transactions is the biggest practical limitation: most application frameworks expect to read, compute in the client, and then write within one transaction.
+
+## Calvin versus Spanner
+
+Abadi has written extensively comparing the two:
+
+- **Spanner**: replicates each partition independently with Paxos, runs 2PC across partitions, uses TrueTime for external consistency. Supports interactive transactions. Locks are held during replication and 2PC.
+- **Calvin**: replicates a global input log once, executes deterministically, no 2PC, no special clocks. Lower lock contention, higher throughput for conflicting workloads, but stored-procedure-style transactions.
+
+## What came after
+
+- **FaunaDB** (Fauna, 2016 to 2025) implemented a Calvin-inspired protocol as a global serverless database with strict serializability.
+- **SLOG** (VLDB 2019, Ren, Li, Abadi) extended Calvin for geo-distributed data with "home regions" to cut latency for single-region transactions.
+- **Detock** (SIGMOD 2023) improved deterministic multi-region transactions.
+- Determinism research influenced VoltDB (deterministic stored procedures per partition) and the broader interest in replicated input logs.
+
+<KeyPoints>
+- Calvin replaces two-phase commit with agreement on a global transaction order followed by deterministic execution.
+- Sequencers batch requests into 10 ms epochs and replicate the input log before acquiring locks.
+- Schedulers grant locks in global order, preventing deadlocks and ensuring identical outcomes across replicas.
+- Multi-partition transactions exchange reads; each participant applies local writes without a commit protocol.
+- Read/write sets must be declared; reconnaissance queries handle dependent transactions.
+- Recovery replays the input log from a checkpoint.
+- The main costs are batching latency and lack of interactive transactions; FaunaDB and SLOG built on the idea.
+</KeyPoints>
+
+<Interview>
+<QA q="Why does Calvin not need two-phase commit?" level="medium">Because execution is deterministic: every participant processes the same ordered input and makes the same commit or abort decision, so there is nothing to agree on at commit time. Nondeterministic aborts like deadlocks are eliminated by ordered locking.</QA>
+<QA q="How does Calvin avoid deadlocks?" level="medium">Schedulers acquire locks strictly in the global transaction order, and transactions request all locks up front, so wait-for cycles can't form.</QA>
+<QA q="What is the main limitation of deterministic databases?" level="medium">Transactions must declare read and write sets in advance and run as one unit, so interactive transactions with client-side logic between statements aren't supported. Dependent read sets require reconnaissance and possible restarts.</QA>
+<QA q="Why is replicating the input log better for contention than replicating each commit?" level="hard">Calvin replicates the input before acquiring locks, so replication latency isn't part of lock hold time. In 2PC with replicated participants, locks are held through replication and commit rounds, which throttles throughput on hot records.</QA>
+<QA q="How does Calvin handle transactions whose data is on disk?" level="hard">The sequencer delays such transactions and issues prefetches so data is in memory by the time locks are acquired, because deterministic ordering prevents letting other transactions run ahead while one waits for I/O.</QA>
+</Interview>

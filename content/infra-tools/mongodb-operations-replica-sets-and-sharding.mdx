@@ -1,0 +1,249 @@
+---
+title: "MongoDB Operations: Replica Sets and Sharding"
+description: "Operating MongoDB in production: replica set topology, elections and priorities, write concern and read concern, read preferences, the oplog and its window, initiating and reconfiguring replica sets, sharded cluster components, choosing shard keys, hashed versus ranged sharding, the balancer and resharding, index builds, backups, rolling upgrades, monitoring with mongostat and serverStatus, and Atlas versus self-hosted."
+difficulty: advanced
+tags: [mongodb, replica sets, sharding, operations, nosql, databases]
+---
+
+MongoDB is easy to start with and easy to run badly. The defaults are reasonable for development; in production, the decisions that matter are replica set layout, write and read concerns, shard key choice and index management. This lesson is operational. Data modeling is covered in [MongoDB and document databases](/databases/mongodb-and-document-databases), and WiredTiger, oplog and election internals in [MongoDB internals](/infra-internals/mongodb-internals).
+
+## Replica sets
+
+A replica set is a group of `mongod` processes holding the same data: one **primary** accepts writes, **secondaries** replicate the primary's oplog asynchronously. If the primary fails, the remaining members elect a new one (Raft-like protocol, typically within ~10-12 seconds with default settings).
+
+Production rules:
+
+- **At least three data-bearing members**, in at least two (preferably three) failure domains. A majority of voting members must be reachable to elect a primary.
+- Avoid arbiters where possible. An arbiter votes but holds no data; with a primary-secondary-arbiter layout and `w: "majority"`, losing the secondary stalls majority writes.
+- Maximum 7 voting members, 50 members total.
+
+```javascript
+// mongosh, on the first member
+rs.initiate({
+  _id: "rs0",
+  members: [
+    { _id: 0, host: "mongo-a.internal:27017", priority: 2 },
+    { _id: 1, host: "mongo-b.internal:27017", priority: 1 },
+    { _id: 2, host: "mongo-c.internal:27017", priority: 1 },
+    // analytics node: never primary, hidden from app drivers, replicates for reporting
+    { _id: 3, host: "mongo-analytics.internal:27017", priority: 0, hidden: true, votes: 0 }
+  ]
+})
+rs.status()          // member states, optime, health
+rs.conf()            // current config
+db.hello()           // who is primary, as drivers see it
+```
+
+`mongod.conf` essentials:
+
+```yaml
+storage:
+  dbPath: /var/lib/mongodb
+  wiredTiger:
+    engineConfig:
+      cacheSizeGB: 24          # default: 50% of (RAM - 1 GB)
+replication:
+  replSetName: rs0
+  oplogSizeMB: 51200
+net:
+  bindIp: 0.0.0.0
+  port: 27017
+  tls:
+    mode: requireTLS
+    certificateKeyFile: /etc/mongo/tls/server.pem
+    CAFile: /etc/mongo/tls/ca.pem
+security:
+  authorization: enabled
+  keyFile: /etc/mongo/keyfile   # or x509 member auth
+```
+
+### Write concern
+
+Write concern controls when a write is acknowledged:
+
+| Write concern | Meaning | Risk |
+|---|---|---|
+| `w: 1` | Primary applied it | Lost if primary dies before replicating (rolled back) |
+| `w: "majority"` | Majority of voting members have it (default since 5.0) | Survives failover |
+| `j: true` | Written to the on-disk journal | Protects against crash of acknowledging nodes |
+| `wtimeout` | Give up waiting after N ms | Write may still apply later |
+
+A `w: 1` write acknowledged by a primary that then crashes may be **rolled back** when it rejoins: the data is written to a `rollback/` directory and removed from the live set. With majority writes this does not happen.
+
+### Read concern and read preference
+
+- **Read concern** `local` (default) can return data that later rolls back; `majority` returns only majority-committed data; `linearizable` guarantees the latest majority write on the primary at higher latency; `snapshot` for multi-document transactions.
+- **Read preference** decides which member serves reads: `primary` (default), `primaryPreferred`, `secondary`, `secondaryPreferred`, `nearest`. Secondary reads are eventually consistent; use **causally consistent sessions** if a user must read their own writes from secondaries. Use `maxStalenessSeconds` to avoid very lagged members.
+
+```javascript
+// Node.js driver
+const client = new MongoClient(
+  "mongodb://app:pw@mongo-a,mongo-b,mongo-c/shop?replicaSet=rs0&tls=true" +
+  "&w=majority&readPreference=secondaryPreferred&maxStalenessSeconds=90&retryWrites=true"
+);
+```
+
+<Callout type="tip" title="Always list multiple seeds and the replicaSet name">
+Drivers discover topology from any reachable seed, then follow the primary across failovers. `retryWrites=true` (default) retries a write once on a new primary; make application writes idempotent anyway.
+</Callout>
+
+### The oplog window
+
+The oplog is a capped collection of operations. A secondary that falls behind by more than the oplog window (time span between oldest and newest entry) cannot catch up and needs a full **initial sync**.
+
+```javascript
+rs.printReplicationInfo()            // oplog size and time window
+rs.printSecondaryReplicationInfo()   // lag per secondary
+db.adminCommand({ replSetResizeOplog: 1, size: 102400 })  // MB, online
+```
+
+Size the oplog for at least 24-72 hours at peak write rate so maintenance and outages do not force initial syncs. Since 4.4 you can also set a minimum retention period (`storage.oplogMinRetentionHours`).
+
+### Maintenance on a replica set
+
+```javascript
+// Planned failover before maintaining the primary
+rs.stepDown(60)            // primary steps down; ineligible for 60s
+// Temporarily prevent a secondary from being elected
+rs.freeze(300)
+```
+
+Rolling pattern: maintain secondaries one at a time (wait for `SECONDARY` state and low lag), then `rs.stepDown()` the primary and maintain it last.
+
+## Sharded clusters
+
+Sharding partitions collections across replica sets when one set cannot hold the data or write rate. Components:
+
+- **Shards**: each is a replica set.
+- **Config servers**: a replica set (CSRS) holding metadata: which chunk ranges live on which shard.
+- **mongos**: stateless routers. Applications connect to mongos, never directly to shards.
+
+```javascript
+sh.enableSharding("shop")    // optional in newer versions
+db.orders.createIndex({ customerId: 1, orderDate: 1 })
+sh.shardCollection("shop.orders", { customerId: 1, orderDate: 1 })
+
+// Hashed alternative for uniform write distribution
+sh.shardCollection("shop.events", { deviceId: "hashed" })
+
+sh.status()
+db.orders.getShardDistribution()
+```
+
+### Choosing a shard key
+
+The shard key is the most consequential and hardest-to-reverse decision. Good keys have:
+
+1. **High cardinality**: many distinct values, so data can split into many chunks.
+2. **Even frequency**: no single value (a celebrity user, a default tenant) dominates.
+3. **Non-monotonic writes**: a key like `createdAt` or an ObjectId sends every insert to the last chunk on one shard ("hot shard").
+4. **Query isolation**: most queries include the key (or its prefix) so mongos can target one shard instead of broadcasting.
+
+| Key | Assessment |
+|---|---|
+| `{ _id: 1 }` with ObjectId | Monotonic: all inserts hit one shard |
+| `{ _id: "hashed" }` | Even writes, but every range query scatters |
+| `{ tenantId: 1 }` | Targeted queries, but a giant tenant creates jumbo chunks |
+| `{ tenantId: 1, _id: 1 }` | Compound: targeted per tenant, splittable within a tenant |
+| `{ country: 1 }` | Low cardinality: can never use more shards than countries |
+
+Queries without the shard key are **scatter-gather**: sent to all shards, latency set by the slowest. Check with `explain()` whether a query shows `SINGLE_SHARD` or `SHARD_MERGE` stages.
+
+### Chunks, the balancer and resharding
+
+Data is divided into ranges (chunks). The **balancer** migrates ranges between shards to even out data size. Migrations consume I/O; schedule a balancing window for busy clusters:
+
+```javascript
+use config
+db.settings.updateOne(
+  { _id: "balancer" },
+  { $set: { activeWindow: { start: "01:00", stop: "05:00" } } },
+  { upsert: true }
+)
+sh.getBalancerState()
+sh.stopBalancer()   // before backups that require it, or during incidents
+```
+
+Since 5.0, `reshardCollection` changes a shard key online by building a new copy of the collection; it needs spare disk and capacity, and blocks writes only for a short final cutover. Since 4.4 you can refine a key by adding suffix fields with `refineCollectionShardKey`. Zone sharding (`sh.addShardToZone`, `sh.updateZoneKeyRange`) pins ranges to shards, for example keeping EU tenants on EU shards for data residency.
+
+## Indexes in production
+
+- Every query in a hot path should be covered by an index; check with `explain("executionStats")` and look for `COLLSCAN` and a high `totalDocsExamined / nReturned` ratio.
+- Follow the ESR rule for compound indexes: **Equality** fields first, then **Sort**, then **Range**.
+- Since 4.2, index builds use an optimized process that holds exclusive locks only briefly at start and end; on replica sets, builds run simultaneously on all data-bearing members. For very large collections on busy clusters, a rolling build (remove a member, build standalone, rejoin) is still sometimes used.
+- Find unused indexes with `$indexStats` and drop them; each index slows writes and takes cache.
+
+```javascript
+db.orders.find({ status: "paid", customerId: 42 }).sort({ orderDate: -1 }).explain("executionStats")
+db.orders.aggregate([{ $indexStats: {} }])
+db.setProfilingLevel(1, { slowms: 100 })   // log slow ops to system.profile
+db.system.profile.find().sort({ ts: -1 }).limit(5)
+```
+
+## Backups
+
+| Method | Notes |
+|---|---|
+| `mongodump` / `mongorestore` | Logical; fine for small data sets; slow, and needs `--oplog` for a consistent point on a replica set |
+| Filesystem/EBS snapshots | Fast; take from a secondary with journaling on the same volume, or `db.fsyncLock()` |
+| Percona Backup for MongoDB | Open source, consistent backups of sharded clusters with point-in-time recovery |
+| Atlas / Ops Manager backups | Managed continuous backup with PITR |
+
+For sharded clusters, a consistent backup must coordinate across all shards and config servers; use a tool that handles it rather than scripting snapshots by hand.
+
+```bash
+mongodump --uri "mongodb://backup:pw@mongo-b:27017/?replicaSet=rs0&readPreference=secondary" \
+  --oplog --gzip --archive=/backups/rs0-$(date +%F).gz
+mongorestore --gzip --archive=/backups/rs0-2026-12-21.gz --oplogReplay --drop
+```
+
+## Upgrades
+
+MongoDB upgrades go one major version at a time (for example 6.0 to 7.0 to 8.0). The sequence for a replica set: upgrade secondaries, step down and upgrade the primary, then after verifying, set the feature compatibility version:
+
+```javascript
+db.adminCommand({ getParameter: 1, featureCompatibilityVersion: 1 })
+db.adminCommand({ setFeatureCompatibilityVersion: "8.0", confirm: true })
+```
+
+Keeping FCV at the old version until you are confident allows a downgrade. For sharded clusters: stop the balancer, upgrade config servers, then shards, then mongos, then raise FCV.
+
+## Monitoring
+
+```bash
+mongostat --uri "$URI" 5        # ops/sec, dirty/used cache, queues, connections
+mongotop --uri "$URI" 10        # time spent per collection
+```
+
+```javascript
+db.serverStatus().wiredTiger.cache["bytes currently in the cache"]
+db.serverStatus().connections
+db.currentOp({ secs_running: { $gt: 5 } })
+db.killOp(12345)
+```
+
+Alert on: replication lag, oplog window below threshold, member state changes and elections, WiredTiger cache dirty percentage (above ~20% suggests eviction pressure), tickets/queues, connection counts (each connection costs ~1 MB; use driver pools), disk and slow-query rate. Exporters for Prometheus (Percona `mongodb_exporter`) feed Grafana dashboards.
+
+## Atlas versus self-hosted
+
+MongoDB Atlas handles provisioning, backups, upgrades, auto-scaling and multi-region clusters, at a premium. Self-hosting gives cost control and data locality but makes you responsible for everything above. On Kubernetes, the MongoDB Community/Enterprise operators and the Percona Operator for MongoDB manage replica sets and sharding via CRDs. Note MongoDB's SSPL license affects offering it as a service; FerretDB and cloud "MongoDB-compatible" services (DocumentDB, Cosmos DB API) differ in feature coverage, so test before migrating.
+
+<KeyPoints>
+- Run replica sets with at least three data-bearing members across failure domains; avoid arbiters with majority write concern.
+- Use `w: "majority"` (the default since 5.0) so acknowledged writes survive failover; w:1 writes can be rolled back.
+- Read preference picks which member serves reads; secondary reads are eventually consistent unless you use causal sessions.
+- Size the oplog for a multi-day window so lagging or maintained members avoid full initial syncs.
+- The shard key should have high cardinality, even frequency, non-monotonic inserts and support targeted queries; avoid scatter-gather in hot paths.
+- Schedule the balancer window; use reshardCollection or refineCollectionShardKey to fix keys online.
+- Use explain, the profiler and $indexStats to keep indexes aligned with queries (ESR rule).
+- Back up with tools that produce consistent snapshots across shards and test restores; upgrade one major version at a time and raise FCV last.
+</KeyPoints>
+
+<Interview>
+<QA q="Why does a replica set need an odd number of voting members?" level="easy">Elections require a majority of voting members. With an even number, a network split can leave neither side with a majority, so no primary is elected; an odd number ensures at most one side can form a majority.</QA>
+<QA q="What is a rollback in MongoDB and how do you prevent it?" level="medium">If a primary acknowledges w:1 writes that did not replicate before it failed, a new primary is elected without them. When the old primary rejoins, it rolls back those writes into rollback files. Using w:"majority" prevents acknowledged writes from being rolled back.</QA>
+<QA q="What makes a bad shard key?" level="medium">Low cardinality (cannot split), skewed frequency (hot values create jumbo chunks), monotonically increasing values like timestamps or ObjectIds (all inserts hit one shard), or keys absent from most queries (scatter-gather).</QA>
+<QA q="What happens when a secondary falls outside the oplog window?" level="medium">It can no longer find its last applied operation in the primary's oplog, so it enters a stale state and requires a full initial sync, copying all data again. Size the oplog for a long enough window to avoid this.</QA>
+<QA q="How would you read your own writes while reading from secondaries?" level="hard">Use a causally consistent client session with majority read and write concerns; the driver passes operation time so a secondary waits until it has applied the write before answering. Otherwise, read from the primary for those requests.</QA>
+<QA q="Describe a safe MongoDB major version upgrade on a sharded cluster." level="hard">Confirm FCV equals the current version, stop the balancer, upgrade config server members (secondaries first, then step down the primary), upgrade each shard replica set the same way, upgrade mongos routers, restart the balancer, and only after validation set FCV to the new version.</QA>
+</Interview>

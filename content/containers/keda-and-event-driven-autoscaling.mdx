@@ -1,0 +1,211 @@
+---
+title: "KEDA and Event-Driven Autoscaling"
+description: "Scaling Kubernetes workloads on real demand signals: limits of CPU-based HPA, KEDA architecture (operator, metrics adapter, admission webhook), ScaledObject and ScaledJob, scalers for Kafka, SQS, RabbitMQ, Prometheus and cron, scale-to-zero, authentication with TriggerAuthentication and workload identity, tuning polling and cooldown, and the HTTP add-on."
+difficulty: advanced
+tags: [kubernetes, keda, autoscaling, hpa, kafka, sqs, scale to zero, event driven]
+---
+
+The **Horizontal Pod Autoscaler** scales on resource metrics by default: average CPU or memory utilisation across pods. That works for request-serving services where CPU tracks load. It works badly for:
+
+- **Queue consumers**, where the right signal is backlog, not CPU. A consumer blocked on a slow downstream uses little CPU while the queue grows.
+- **Bursty or idle workloads**, which should go to **zero** replicas when there is nothing to do. HPA's minimum is 1.
+- **Batch work**, where each message should become one Job rather than more replicas.
+
+**KEDA** (Kubernetes Event-Driven Autoscaling, a CNCF graduated project) fills this gap. It does not replace HPA; it feeds HPA external metrics and handles the zero-to-one transition that HPA cannot.
+
+## Architecture
+
+| Component | Role |
+| --- | --- |
+| **keda-operator** | Watches ScaledObjects/ScaledJobs, polls scalers, scales 0 to 1 and 1 to 0 directly, creates and manages an HPA for 1 to N |
+| **keda-operator-metrics-apiserver** | Implements the `external.metrics.k8s.io` API so the HPA can read event-source metrics |
+| **admission webhooks** | Validate resources, e.g. reject two ScaledObjects targeting the same Deployment |
+
+When a ScaledObject is applied, KEDA creates an HPA named `keda-hpa-<name>`. Above one replica the normal HPA algorithm runs on KEDA's metrics. At zero, the HPA is idle and KEDA itself watches the trigger; when activity appears it sets replicas to one, and the HPA takes over.
+
+## ScaledObject: scaling a Deployment
+
+```yaml
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: orders-consumer
+spec:
+  scaleTargetRef:
+    name: orders-consumer          # a Deployment (or StatefulSet, or any /scale resource)
+  minReplicaCount: 0
+  maxReplicaCount: 50
+  pollingInterval: 15              # seconds between scaler checks
+  cooldownPeriod: 300              # seconds of inactivity before scaling to zero
+  triggers:
+    - type: kafka
+      metadata:
+        bootstrapServers: kafka.prod:9092
+        consumerGroup: orders
+        topic: orders
+        lagThreshold: "100"        # target lag per replica
+        activationLagThreshold: "5" # do not wake from zero for less than this
+```
+
+The math is the HPA's: desired replicas = ceil(total metric / target per replica). With 4,000 messages of lag and a target of 100, KEDA asks for 40 replicas. For Kafka there is a hard cap worth remembering: consumers beyond the **partition count** sit idle, so `maxReplicaCount` above partitions wastes pods (the scaler limits this by default).
+
+<Callout type="tip" title="Activation versus scaling thresholds">
+Each trigger has two thresholds. The **activation** threshold decides 0 to 1 (and back). The normal threshold is the per-replica target for 1 to N. Setting activation slightly above zero avoids waking a workload for a single stray message.
+</Callout>
+
+## Common scalers
+
+KEDA ships 70+ scalers. The ones used most:
+
+| Scaler | Metric | Typical use |
+| --- | --- | --- |
+| `kafka` | Consumer group lag | Stream consumers |
+| `aws-sqs-queue` | Approximate visible (and optionally in-flight) messages | Workers on SQS |
+| `rabbitmq` | Queue length or message rate | Task workers |
+| `azure-servicebus`, `gcp-pubsub` | Backlog | Cloud queue workers |
+| `prometheus` | Any PromQL query result | Requests per second, custom business metrics |
+| `cron` | Schedule windows | Pre-scale before known peaks, scale down at night |
+| `redis` / `redis-streams` | List length or pending entries | Lightweight queues |
+| `postgresql` / `mysql` | Result of a SQL query | Job tables |
+| `cpu` / `memory` | Resource utilisation | Combine with event triggers |
+
+Multiple triggers in one ScaledObject are combined by taking the **maximum** desired replica count, so you can say "at least 10 replicas during business hours (cron), and more if the queue grows (sqs)".
+
+```yaml
+  triggers:
+    - type: cron
+      metadata:
+        timezone: Europe/London
+        start: 0 8 * * 1-5
+        end: 0 19 * * 1-5
+        desiredReplicas: "10"
+    - type: prometheus
+      metadata:
+        serverAddress: http://prometheus.monitoring:9090
+        query: sum(rate(http_requests_total{service="checkout"}[1m]))
+        threshold: "200"           # 200 rps per replica
+```
+
+## Authentication
+
+Scalers need credentials to read queues. Do not put them in the ScaledObject. Use a **TriggerAuthentication** (namespaced) or **ClusterTriggerAuthentication**, which can reference Secrets, environment variables, HashiCorp Vault, cloud secret stores, or **pod identity**.
+
+```yaml
+apiVersion: keda.sh/v1alpha1
+kind: TriggerAuthentication
+metadata:
+  name: sqs-auth
+spec:
+  podIdentity:
+    provider: aws                  # uses IRSA / EKS Pod Identity of the KEDA operator or the workload
+    identityOwner: workload
+---
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: thumbnailer
+spec:
+  scaleTargetRef: { name: thumbnailer }
+  minReplicaCount: 0
+  maxReplicaCount: 30
+  triggers:
+    - type: aws-sqs-queue
+      authenticationRef: { name: sqs-auth }
+      metadata:
+        queueURL: https://sqs.eu-west-1.amazonaws.com/123456789012/thumbnails
+        queueLength: "20"
+        awsRegion: eu-west-1
+```
+
+Workload identity (IRSA, EKS Pod Identity, Azure Workload Identity, GKE Workload Identity) is preferred over static keys; the IAM policy needs only read access to queue attributes.
+
+## ScaledJob: one Job per unit of work
+
+Long-running or non-idempotent tasks (video encoding, ML inference batches, data exports) suit Jobs better than a scaled Deployment. Scaling a Deployment down can kill a pod mid-task; a Job runs to completion.
+
+```yaml
+apiVersion: keda.sh/v1alpha1
+kind: ScaledJob
+metadata:
+  name: video-encode
+spec:
+  jobTargetRef:
+    backoffLimit: 2
+    template:
+      spec:
+        restartPolicy: Never
+        containers:
+          - name: encoder
+            image: registry.example.com/encoder:1.8.2
+  pollingInterval: 10
+  maxReplicaCount: 20
+  successfulJobsHistoryLimit: 5
+  failedJobsHistoryLimit: 5
+  scalingStrategy:
+    strategy: accurate           # accounts for jobs already running
+  triggers:
+    - type: rabbitmq
+      metadata:
+        queueName: encode
+        mode: QueueLength
+        value: "1"
+      authenticationRef: { name: rabbit-auth }
+```
+
+Each worker should consume exactly one message (or a fixed batch) and exit.
+
+## Scaling HTTP to zero
+
+Queue scalers can see pending work while there are no pods. HTTP cannot: if nothing is running, nobody receives the request. The **KEDA HTTP add-on** inserts an interceptor proxy that holds incoming requests, reports pending request counts to KEDA, and forwards once a pod is ready. Alternatives are Knative Serving, which was designed around this, or keeping `minReplicaCount: 1` for latency-sensitive services. Cold starts (image pull plus app boot) are the cost of zero.
+
+## Tuning and behaviour
+
+- **pollingInterval** trades freshness against API calls to your queue provider (some charge per request).
+- **cooldownPeriod** only applies to going to zero. Scale-down between N and 1 follows HPA behaviour, configurable via `advanced.horizontalPodAutoscalerConfig.behavior`:
+
+```yaml
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:
+        scaleDown:
+          stabilizationWindowSeconds: 300
+          policies:
+            - type: Percent
+              value: 20
+              periodSeconds: 60
+```
+
+- **fallback** sets a fixed replica count if the scaler errors repeatedly (queue API down), so you do not silently drop to zero.
+- **Pausing**: the annotation `autoscaling.keda.sh/paused-replicas: "5"` freezes a workload during incidents or migrations.
+- Pair KEDA with a node autoscaler; fifty new replicas still need nodes. See [Karpenter and Node Autoscaling](/containers/karpenter-and-node-autoscaling).
+
+## Troubleshooting
+
+```bash
+kubectl get scaledobjects,scaledjobs -A
+kubectl describe scaledobject orders-consumer       # Ready/Active conditions, scaler errors
+kubectl get hpa keda-hpa-orders-consumer -o yaml
+kubectl get --raw "/apis/external.metrics.k8s.io/v1beta1/namespaces/default/s0-kafka-orders?labelSelector=scaledobject.keda.sh%2Fname%3Dorders-consumer"
+kubectl -n keda logs deploy/keda-operator | grep -i error
+```
+
+Typical failures: authentication errors (check the TriggerAuthentication and IAM), a manually created HPA conflicting with KEDA's, wrong consumer group name (lag reads as zero), and Kafka lag that never drops because replicas exceed partitions.
+
+<KeyPoints>
+- HPA scales on resource metrics and cannot go to zero; KEDA adds external event metrics and scale-to-zero.
+- KEDA manages an HPA for 1 to N and handles 0 to 1 itself through activation thresholds.
+- ScaledObject scales long-running workloads; ScaledJob launches a Job per unit of work.
+- Multiple triggers combine by taking the maximum, which allows cron baselines plus reactive scaling.
+- Use TriggerAuthentication with workload identity, not credentials in manifests.
+- HTTP scale-to-zero needs an interceptor (KEDA HTTP add-on or Knative) and accepts cold starts.
+- Configure fallback, HPA behaviour and maxReplicaCount, and pair with a node autoscaler.
+</KeyPoints>
+
+<Interview>
+<QA q="Why is CPU a poor scaling signal for a queue consumer?" level="easy">Consumers are often I/O-bound, waiting on databases or downstream APIs, so CPU stays low while the backlog grows. Queue length or consumer lag measures the actual pending work and the time to drain it.</QA>
+<QA q="How does KEDA relate to the HPA?" level="medium">KEDA creates and owns an HPA for the target and exposes event-source metrics through the external metrics API, so the HPA does the 1 to N scaling. KEDA itself handles activation from 0 to 1 and deactivation back to 0, which the HPA cannot do.</QA>
+<QA q="When would you use a ScaledJob instead of a ScaledObject?" level="medium">For long-running or non-interruptible tasks where each message is a discrete unit of work, such as encoding or exports. Jobs run to completion, while scaling down a Deployment may terminate a pod mid-task.</QA>
+<QA q="A Kafka consumer ScaledObject is at 64 replicas but lag is not falling. Why?" level="medium">Likely the topic has fewer partitions than replicas, so extra consumers are idle. Other causes: a slow downstream, rebalancing storms from frequent scaling, or processing errors. Match maxReplicaCount to partitions and tune scale-down stabilisation.</QA>
+<QA q="What happens if the queue provider's API goes down?" level="hard">The scaler returns errors. Without configuration the workload may stay at its current count or, depending on state, fail to scale. Set `fallback` with a failureThreshold and a safe replica count so errors do not lead to zero replicas, and alert on ScaledObject readiness.</QA>
+<QA q="How do you scale an HTTP service to zero and what is the trade-off?" level="hard">Put a proxy in front that can accept and buffer requests while no pods run: the KEDA HTTP add-on interceptor or Knative's activator. The trade-off is cold-start latency for the first request, so latency-sensitive services usually keep a minimum of one replica.</QA>
+</Interview>

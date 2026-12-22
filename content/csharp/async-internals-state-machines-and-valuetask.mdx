@@ -1,0 +1,247 @@
+---
+title: "Async Internals: State Machines, SynchronizationContext and ValueTask"
+description: "How C# async/await works underneath: the compiler-generated IAsyncStateMachine, AsyncTaskMethodBuilder and awaiters, the awaitable pattern, what happens on the hot and cold paths, SynchronizationContext and TaskScheduler, ConfigureAwait(false), deadlocks from .Result, ExecutionContext and AsyncLocal flow, ValueTask and IValueTaskSource pooling, custom awaitables, and the cost of async."
+difficulty: advanced
+tags: [csharp, dotnet, async, await, state machine, valuetask, synchronizationcontext, configureawait]
+---
+
+[Async/await and Tasks](/csharp/async-await-and-tasks) showed how to write asynchronous code. This lesson shows what the compiler and runtime actually do with it. The details explain classic bugs (UI deadlocks from `.Result`), performance advice (when `ValueTask` helps), and library guidance (`ConfigureAwait(false)`).
+
+## The compiler rewrite
+
+An `async` method is compiled into two things: a small **stub** with the original signature, and a **state machine** struct implementing `IAsyncStateMachine`.
+
+```csharp
+public async Task<int> GetLengthAsync(string url)
+{
+    var html = await _http.GetStringAsync(url);
+    return html.Length;
+}
+```
+
+Roughly becomes:
+
+```csharp
+public Task<int> GetLengthAsync(string url)
+{
+    var sm = new <GetLengthAsync>d__0
+    {
+        <>4__this = this,
+        url = url,
+        <>t__builder = AsyncTaskMethodBuilder<int>.Create(),
+        <>1__state = -1
+    };
+    sm.<>t__builder.Start(ref sm);          // runs MoveNext synchronously on the caller's thread
+    return sm.<>t__builder.Task;
+}
+
+private struct <GetLengthAsync>d__0 : IAsyncStateMachine
+{
+    public int <>1__state;
+    public AsyncTaskMethodBuilder<int> <>t__builder;
+    public Client <>4__this;
+    public string url;
+    private TaskAwaiter<string> <>u__1;
+
+    void IAsyncStateMachine.MoveNext()
+    {
+        int result;
+        try
+        {
+            TaskAwaiter<string> awaiter;
+            if (<>1__state != 0)
+            {
+                awaiter = <>4__this._http.GetStringAsync(url).GetAwaiter();
+                if (!awaiter.IsCompleted)                       // cold path: must suspend
+                {
+                    <>1__state = 0;
+                    <>u__1 = awaiter;
+                    <>t__builder.AwaitUnsafeOnCompleted(ref awaiter, ref this);
+                    return;                                      // thread is released here
+                }
+            }
+            else
+            {
+                awaiter = <>u__1;                               // resumed
+                <>u__1 = default;
+                <>1__state = -1;
+            }
+            string html = awaiter.GetResult();                  // throws if the task faulted
+            result = html.Length;
+        }
+        catch (Exception ex)
+        {
+            <>1__state = -2;
+            <>t__builder.SetException(ex);
+            return;
+        }
+        <>1__state = -2;
+        <>t__builder.SetResult(result);
+    }
+}
+```
+
+Key observations:
+
+- The method body runs **synchronously** on the caller's thread until the first `await` on an incomplete task. `async` does not mean "runs on another thread".
+- In Release builds the state machine is a **struct**. If every awaited operation completes synchronously (the hot path), nothing is heap-allocated except possibly the result task.
+- On the first real suspension, the builder **boxes** the state machine onto the heap so it survives after the method returns, and registers `MoveNext` as the continuation.
+- Locals that live across an `await` become fields. Exceptions are captured into the returned task, which is why they surface at `await`, not at the call.
+
+Since .NET Core, the boxed state machine and the `Task` are the same object (`AsyncStateMachineBox<T>`), reducing allocations to one per suspended call.
+
+## The awaitable pattern
+
+`await` is pattern-based, not tied to `Task`. Any expression `e` is awaitable if `e.GetAwaiter()` returns a type with:
+
+```csharp
+bool IsCompleted { get; }
+void OnCompleted(Action continuation);     // from INotifyCompletion
+T GetResult();                             // or void
+```
+
+`ICriticalNotifyCompletion.UnsafeOnCompleted` is the variant that skips ExecutionContext capture because the builder handles it. This pattern is why you can `await` a `Task`, `ValueTask`, `Task.Yield()`, `ConfiguredTaskAwaitable`, or a custom type.
+
+A toy custom awaiter:
+
+```csharp
+public static class TimeSpanAwaiterExtensions
+{
+    public static TaskAwaiter GetAwaiter(this TimeSpan delay) => Task.Delay(delay).GetAwaiter();
+}
+
+await TimeSpan.FromMilliseconds(250);   // compiles thanks to the extension GetAwaiter
+```
+
+## Where does the continuation run?
+
+When an awaited task completes, the continuation (`MoveNext`) must run somewhere. By default `await` captures:
+
+1. The current **`SynchronizationContext`**, if there is one and it is not the base type, otherwise
+2. The current **`TaskScheduler`**, if it is not the default.
+
+| Environment | SynchronizationContext | Continuation runs on |
+| --- | --- | --- |
+| WPF, WinForms, MAUI, Blazor WebAssembly-like UI | UI context | The UI thread (via the message loop) |
+| ASP.NET Core | None | Any thread-pool thread |
+| Console apps, worker services | None | Thread pool |
+| Legacy ASP.NET (System.Web) | `AspNetSynchronizationContext` | One request at a time |
+| xUnit tests | Its own context, limits concurrency | Varies |
+
+This is why UI code can update controls after `await`: the continuation is posted back to the UI thread.
+
+## ConfigureAwait(false)
+
+`await task.ConfigureAwait(false)` tells the awaiter not to capture the context; the continuation runs wherever the task completed, usually a pool thread.
+
+- **Library code** (NuGet packages, shared infrastructure): use `ConfigureAwait(false)` on every await. Libraries do not know if they will be called from a UI app, and capturing the context costs a post to the message loop and risks deadlocks.
+- **Application code in ASP.NET Core**: there is no context, so it makes no functional difference; many teams omit it.
+- **UI code** that touches controls after the await: do not use it.
+
+.NET 8 added `ConfigureAwaitOptions` (`SuppressThrowing`, `ForceYielding`) for `Task`.
+
+## The classic deadlock
+
+```csharp
+// WinForms button handler or legacy ASP.NET
+private void Button_Click(object sender, EventArgs e)
+{
+    var data = LoadAsync().Result;    // blocks the UI thread
+    label.Text = data;
+}
+
+private async Task<string> LoadAsync()
+{
+    var s = await _http.GetStringAsync(url);   // continuation wants the UI thread
+    return s.ToUpper();
+}
+```
+
+<Steps>
+1. The UI thread calls `LoadAsync`, which starts the HTTP request and returns an incomplete task.
+2. `.Result` blocks the UI thread waiting for that task.
+3. The HTTP response arrives; the continuation is posted to the UI context.
+4. The UI thread is blocked in `.Result`, so it never runs the continuation. Deadlock.
+</Steps>
+
+Fixes: make the handler `async void` and `await` (async all the way), or use `ConfigureAwait(false)` inside `LoadAsync`. In ASP.NET Core this specific deadlock cannot happen (no context), but `.Result` and `.Wait()` still block pool threads and cause **thread-pool starvation** under load. Avoid sync-over-async everywhere.
+
+## ExecutionContext and AsyncLocal
+
+Separately from where code runs, .NET flows **ambient data** across awaits through `ExecutionContext`: security principal, culture, and `AsyncLocal<T>` values. Logging scopes, `Activity.Current` for distributed tracing and `IHttpContextAccessor` are built on it.
+
+```csharp
+private static readonly AsyncLocal<string?> _correlationId = new();
+
+async Task HandleAsync()
+{
+    _correlationId.Value = Guid.NewGuid().ToString();
+    await Task.Delay(10);
+    Console.WriteLine(_correlationId.Value);   // same value after await, on a different thread
+}
+```
+
+Changes made inside a child async method do not flow back to the caller: the child gets a copy-on-write context. `ExecutionContext.SuppressFlow()` stops flow (used for background work that should not inherit request context).
+
+## Task versus ValueTask
+
+Every `async Task<T>` method that suspends allocates. Methods that **usually complete synchronously** (cache hits, buffered reads) can avoid it with **`ValueTask<T>`**, a struct that wraps either a result, a `Task<T>`, or an `IValueTaskSource<T>`:
+
+```csharp
+public ValueTask<Product> GetAsync(int id)
+{
+    if (_cache.TryGetValue(id, out var p))
+        return new ValueTask<Product>(p);              // no allocation
+    return new ValueTask<Product>(LoadAndCacheAsync(id));
+}
+```
+
+`IValueTaskSource<T>` lets a type reuse one completion object for many operations. `Socket.ReceiveAsync`, `PipeReader.ReadAsync` and `Channel<T>` readers use pooled sources, so steady-state networking allocates nothing per operation. You can opt an async method into pooling its state-machine box:
+
+```csharp
+[AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+public async ValueTask<int> ReadChunkAsync() { ... }
+```
+
+<Callout type="warning" title="ValueTask rules">
+A `ValueTask` must be awaited **exactly once**. Do not await it twice, do not call `.Result` before it completes, and do not await it concurrently from two places, because the underlying pooled source may already be reused. If you need those things, call `.AsTask()` once. Default to `Task` for public APIs unless profiling shows allocation pressure on a hot path.
+</Callout>
+
+## async void and fire-and-forget
+
+`async void` methods have no task to observe: exceptions are raised directly on the captured `SynchronizationContext` or the thread pool, typically crashing the process. Use them only for event handlers. For background work, return a `Task` and either await it, hand it to a `BackgroundService` ([background services](/csharp/background-services-and-worker-processes)), or queue it through a channel.
+
+## What async costs
+
+| Path | Approximate cost |
+| --- | --- |
+| Awaiting an already-completed `Task`/`ValueTask` | A few nanoseconds; struct state machine, no allocation |
+| First real suspension | One heap allocation (box + task), continuation registration |
+| Resume with context capture | A post to the context's queue (UI message loop) |
+| Resume without context | Queue to thread pool or inline on completing thread |
+
+Guidelines that follow:
+
+- Do not wrap CPU-bound synchronous code in `Task.Run` inside libraries ("async over sync"); let callers decide.
+- Elide `async`/`await` in trivial pass-through methods only when no `using`/`try` block depends on it; otherwise exceptions and disposal timing change.
+- Use `Task.WhenAll` for concurrency, not sequential awaits.
+
+<KeyPoints>
+- The compiler turns an async method into an `IAsyncStateMachine` struct driven by `AsyncTaskMethodBuilder`; locals across awaits become fields.
+- The body runs synchronously until the first incomplete await; only then is the state machine boxed to the heap.
+- `await` is pattern-based: any type with a suitable `GetAwaiter()` is awaitable.
+- By default continuations resume on the captured `SynchronizationContext` or `TaskScheduler`; ASP.NET Core has none.
+- Use `ConfigureAwait(false)` in library code; never block on async code with `.Result` or `.Wait()`.
+- `ExecutionContext` flows `AsyncLocal<T>`, culture and tracing across awaits.
+- `ValueTask<T>` avoids allocations when results are usually synchronous, but must be awaited exactly once.
+- Avoid `async void` except for event handlers.
+</KeyPoints>
+
+<Interview>
+<QA q="Does an async method always run on a background thread?" level="easy">No. It runs synchronously on the calling thread until it awaits something that has not completed. Only then does it return to the caller, and the continuation later runs wherever the awaiter schedules it.</QA>
+<QA q="Explain the deadlock caused by calling .Result on an async method in a UI app." level="medium">The UI thread blocks waiting on the task. The async method's continuation was captured to run on the UI SynchronizationContext, so when the awaited operation completes it is queued to the blocked UI thread and can never run, so the task never completes.</QA>
+<QA q="When should you use ConfigureAwait(false)?" level="medium">In library code that does not need to resume on the caller's context, to avoid the cost of posting to a context and prevent deadlocks when callers block. In UI code that updates controls after the await, do not use it.</QA>
+<QA q="What is ValueTask and when should you use it?" level="hard">A struct that can hold a synchronous result, a Task or an IValueTaskSource, avoiding allocations when operations frequently complete synchronously or when completion objects are pooled. Use it on hot paths after profiling; it must be awaited exactly once and not consumed concurrently.</QA>
+<QA q="How does AsyncLocal keep values across awaits?" level="hard">Its values are stored in the ExecutionContext, which async infrastructure captures at await points and restores when continuations run, even on different threads. Changes in a child flow do not propagate back to the parent.</QA>
+<QA q="Why is async void dangerous?" level="easy">There is no task to observe completion or exceptions. Unhandled exceptions are raised on the synchronization context or thread pool and usually crash the process, and callers cannot await it.</QA>
+</Interview>

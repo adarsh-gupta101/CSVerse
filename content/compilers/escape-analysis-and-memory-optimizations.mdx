@@ -1,0 +1,206 @@
+---
+title: "Escape Analysis and Memory Optimizations"
+description: "How compilers remove heap allocations and memory traffic: escape analysis and its lattice, stack allocation in Go, scalar replacement in the JVM's C2 and Graal, SROA and mem2reg in LLVM, alias analysis and its precision levels, store-to-load forwarding, dead store elimination, lock elision, and how to read Go and JVM diagnostics to write allocation-friendly code."
+difficulty: advanced
+tags: [compilers, escape analysis, alias analysis, sroa, go, jvm, optimization, memory]
+---
+
+Allocation and memory access are often the most expensive things a program does. A heap allocation costs allocator time and later GC or `free` work; every load and store competes for cache and blocks other optimizations. A family of compiler analyses asks: **does this object or memory location need to exist at all?** Escape analysis, scalar replacement, SROA and alias analysis together turn many objects into plain registers.
+
+## Escape analysis
+
+An object **escapes** a function if a reference to it may outlive the function or be seen by code the compiler cannot analyze. The usual lattice, from least to most escaping:
+
+| State | Meaning | Optimization enabled |
+|---|---|---|
+| **NoEscape** | Reference never leaves the function (or inlined region) | Stack allocation or scalar replacement |
+| **ArgEscape** | Passed to callees that do not let it escape further | Stack allocation; lock elision |
+| **GlobalEscape** | Stored in a global, heap object, returned, sent to another thread, or passed to unknown code | None: must heap-allocate |
+
+The analysis builds a **connection graph** (or points-to graph) of which variables and fields may reference which allocation sites, then propagates escape states along edges. Interprocedural summaries record, for each function parameter, whether it escapes, so callers benefit without inlining.
+
+Reasons an object escapes:
+
+- Returned from the function or stored into a field of an escaping object.
+- Stored in a global or static.
+- Passed to a function whose code is unknown (virtual call not devirtualized, native call, interface method).
+- Captured by a closure that escapes.
+- Converted to an interface (in Go) when the compiler cannot prove the use is local.
+- Its address taken and the pointer escapes.
+
+## Go: stack allocation decided at compile time
+
+Go has no `new`-means-heap rule: the compiler decides placement.
+
+```go
+package main
+
+type Point struct{ X, Y int }
+
+func sum(n int) int {
+	p := &Point{1, 2}      // does not escape: stack allocated
+	return p.X + p.Y + n
+}
+
+func leak() *Point {
+	return &Point{3, 4}    // escapes via return: heap allocated
+}
+
+var sink any
+
+func viaInterface(x int) {
+	sink = x               // escapes: stored in global interface
+}
+```
+
+```bash
+go build -gcflags='-m -m' .
+# ./main.go:6:7: &Point{...} does not escape
+# ./main.go:11:9: &Point{...} escapes to heap
+# ./main.go:17:9: x escapes to heap
+```
+
+Go performance work often begins here: reading `-m` output for hot functions, avoiding interface conversions and closures in tight loops, passing small structs by value, and preallocating slices. Slices with sizes not known at compile time, or too large, also go to the heap. Go's analysis is static and flow-insensitive, so it is conservative.
+
+## JVM: scalar replacement in the JIT
+
+Java objects are always semantically heap objects, but HotSpot's C2 and the Graal compiler perform escape analysis after inlining, at JIT time, with profile information:
+
+```java
+record Vec(double x, double y) {
+    Vec plus(Vec o) { return new Vec(x + o.x, y + o.y); }
+}
+
+static double length(double[] xs, double[] ys) {
+    Vec acc = new Vec(0, 0);
+    for (int i = 0; i < xs.length; i++)
+        acc = acc.plus(new Vec(xs[i], ys[i]));   // two allocations per iteration?
+    return Math.hypot(acc.x(), acc.y());
+}
+```
+
+After inlining `plus`, neither `Vec` escapes. **Scalar replacement** replaces each object with its fields as local variables (`acc_x`, `acc_y`), so the loop allocates nothing. HotSpot does not stack-allocate objects; it either scalar-replaces them or heap-allocates.
+
+**Partial escape analysis** (Graal) handles objects that escape only on some paths: it keeps the object virtual on the hot path and materializes (allocates) it only on the branch where it escapes. This matters for code like:
+
+```java
+Vec v = new Vec(a, b);
+if (rare) cache.put(key, v);    // escapes only here
+return v.x() * v.y();
+```
+
+Lock elision builds on escape analysis too: `synchronized` on an object that never escapes the thread can be removed.
+
+```bash
+java -XX:+UnlockDiagnosticVMOptions -XX:+PrintEscapeAnalysis ...   # debug builds
+java -XX:-DoEscapeAnalysis ...   # compare allocation rates with it off
+```
+
+In practice, use a profiler's allocation view (JFR, async-profiler `-e alloc`) to see which allocations survive optimization.
+
+## LLVM: SROA and mem2reg
+
+C and C++ front ends emit every local variable as an `alloca` (a stack slot) with loads and stores, because that is simple to generate. LLVM then promotes them:
+
+```llvm
+; before
+%p = alloca { i32, i32 }
+%px = getelementptr { i32, i32 }, ptr %p, i32 0, i32 0
+store i32 1, ptr %px
+%py = getelementptr { i32, i32 }, ptr %p, i32 0, i32 1
+store i32 2, ptr %py
+%a = load i32, ptr %px
+%b = load i32, ptr %py
+%s = add i32 %a, %b
+
+; after SROA + mem2reg
+%s = add i32 1, 2        ; then constant folded to 3
+```
+
+- **mem2reg** promotes allocas of scalars whose address never escapes into SSA values, inserting phi nodes at dominance frontiers (the classic SSA construction).
+- **SROA** (Scalar Replacement of Aggregates) splits struct and array allocas into independent scalar allocas, then promotes them. It is one of the most important passes in the pipeline; much of the C++ "zero-cost abstraction" story (iterators, `std::optional`, small wrappers) depends on SROA after inlining.
+
+An alloca whose address is passed to an opaque function cannot be promoted, which is LLVM's version of escaping. Heap allocations are harder: LLVM can delete unused `malloc`/`new` pairs and, in limited cases, convert heap allocations to stack ones, but C/C++ semantics make heap-to-stack conversion rare compared to managed languages.
+
+## Alias analysis
+
+Almost every memory optimization needs to know whether two pointers may refer to the same memory.
+
+| Answer | Meaning |
+|---|---|
+| NoAlias | Never overlap |
+| MayAlias | Unknown |
+| MustAlias | Always the same location |
+| PartialAlias | Overlap partially |
+
+Sources of precision:
+
+- **Basic facts**: distinct allocas and globals do not alias; different constant offsets from the same base do not alias.
+- **Type-based (TBAA)**: in C/C++, strict aliasing says an `int*` and a `float*` do not alias. LLVM encodes this as `!tbaa` metadata.
+- **`restrict` / `noalias`**: programmer or language guarantees; Rust emits `noalias` for `&mut` references, giving rustc's backend information C compilers usually lack.
+- **Points-to analysis**: Andersen's (inclusion-based, more precise, roughly cubic) and Steensgaard's (unification-based, near-linear, less precise) compute which allocation sites each pointer may target.
+- **Escape information**: a non-escaping allocation cannot be accessed by unknown callees.
+
+## Optimizations alias analysis enables
+
+```c
+void f(int *a, int *b) {
+    *a = 1;
+    *b = 2;
+    use(*a);     /* can we forward 1? only if a and b do not alias */
+}
+```
+
+- **Store-to-load forwarding / redundant load elimination** (GVN): reuse a known value instead of reloading.
+- **Dead store elimination**: remove stores overwritten before being read.
+- **LICM**: hoist loads out of loops if no store in the loop may alias them.
+- **Vectorization**: reorder loads and stores across iterations.
+- **Memory SSA** gives LLVM an SSA form over memory states, making these queries efficient.
+
+## Writing allocation-friendly code
+
+| Language | Advice |
+|---|---|
+| Go | Read `-gcflags=-m`; return values not pointers for small structs; avoid `any` and closures in hot paths; reuse buffers with `sync.Pool` where escape is unavoidable |
+| Java/Kotlin | Keep hot methods small enough to inline (escape analysis needs inlining); avoid letting temporaries flow into fields or collections; measure allocation rate |
+| C++ | Prefer values and stack objects; mark functions `inline`-able or use LTO so SROA sees through wrappers; avoid passing addresses of locals to opaque functions in hot loops |
+| Rust | Values are stack by default; `Box`/`Vec` heap-allocate explicitly; `&mut` gives `noalias` for free |
+| C# | `struct`, `Span<T>`, `stackalloc`; .NET 9+ JIT also performs object stack allocation in some cases |
+
+<Callout type="tip" title="Inlining is the enabler">
+Escape analysis, SROA and alias analysis all become far more effective after inlining, because the compiler then sees the callee's use of the object. Many "why is this allocating?" investigations end with a call that was too large or too polymorphic to inline.
+</Callout>
+
+<KeyPoints>
+- Escape analysis classifies allocations as NoEscape, ArgEscape or GlobalEscape using a connection graph and interprocedural summaries.
+- Go uses it statically to decide stack versus heap placement; `-gcflags=-m` reports decisions.
+- JVM JITs scalar-replace non-escaping objects after inlining; Graal's partial escape analysis handles path-dependent escapes.
+- LLVM's mem2reg and SROA turn non-escaping stack slots and aggregates into SSA registers, underpinning zero-cost abstractions.
+- Alias analysis (basic, TBAA, noalias, points-to) answers whether two accesses may overlap.
+- Alias facts enable load forwarding, dead store elimination, LICM and vectorization.
+- Inlining enables all of these; write hot code that inlines and keeps temporaries local.
+</KeyPoints>
+
+<Interview>
+<QA q="What does it mean for an object to escape?" level="easy">
+A reference to it may be visible outside the analyzed scope: returned, stored in a global or heap object, passed to unknown code, captured by an escaping closure or shared with another thread.
+</QA>
+<QA q="How does Go decide whether a variable lives on the stack or heap?" level="medium">
+The compiler runs escape analysis; values that may outlive the function or whose size is not statically known (or too large) go on the heap, everything else on the stack. `go build -gcflags=-m` shows the decisions.
+</QA>
+<QA q="What is scalar replacement?" level="medium">
+Replacing a non-escaping object with separate local variables for each of its fields, eliminating the allocation and turning field accesses into register operations.
+</QA>
+<QA q="What is partial escape analysis?" level="hard">
+A flow-sensitive analysis that keeps an object virtual (unallocated) on paths where it does not escape and materializes it only at the points where it does, so rare escaping branches do not force allocation on hot paths.
+</QA>
+<QA q="What does SROA do in LLVM?" level="medium">
+It splits aggregate stack allocations into independent scalars and promotes them to SSA values when their addresses do not escape, removing loads and stores generated for structs, arrays and wrapper types.
+</QA>
+<QA q="Why can Rust code sometimes optimize better than equivalent C?" level="hard">
+The borrow checker guarantees that a `&mut` reference is unique, so rustc marks such pointers `noalias`, giving LLVM aliasing facts that C code only has with careful `restrict` annotations.
+</QA>
+<QA q="Compare Andersen's and Steensgaard's points-to analyses." level="hard">
+Andersen's uses inclusion constraints and is more precise but has roughly cubic worst-case cost. Steensgaard's unifies pointer targets into equivalence classes, running in near-linear time with less precision.
+</QA>
+</Interview>

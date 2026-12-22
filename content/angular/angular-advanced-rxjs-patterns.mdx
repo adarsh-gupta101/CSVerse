@@ -1,0 +1,401 @@
+---
+title: "Advanced RxJS Patterns in Angular"
+description: "RxJS beyond the basics for Angular apps: hot vs cold streams and multicasting with share and shareReplay configs, custom pipeable operators, retry with exponential backoff, polling with pause and resume, caching with invalidation, optimistic updates with rollback, request deduplication, scan-based state reducers, schedulers and marble testing, plus interop between Observables and signals with toSignal, toObservable and rxResource."
+difficulty: advanced
+tags: [angular, rxjs, observables, operators, marble testing, signals, patterns]
+---
+
+The [RxJS for Angular developers](/angular/rxjs-for-angular-developers) lesson covers the operators every Angular developer needs: flattening operators, combining streams, subjects and unsubscribing. This lesson goes further into the patterns that appear in real production code: controlling when work is shared, writing your own operators, resilient retries, polling, caching, optimistic updates and testing time-based logic deterministically.
+
+Signals now own most synchronous UI state in Angular. RxJS remains the right tool for **events over time**: websockets, debounced input, retries, polling, cancellation and coordinating concurrent async work. Knowing where one ends and the other begins is a large part of writing clean modern Angular.
+
+## Hot, cold and multicasting
+
+A **cold** Observable creates its producer on every subscription. `HttpClient.get()` is cold: two subscribers mean two HTTP requests. A **hot** Observable shares a single producer that exists independently of subscribers, like a DOM event source or a websocket that is already open.
+
+```ts
+const user$ = this.http.get<User>('/api/me');
+
+user$.subscribe();   // request 1
+user$.subscribe();   // request 2 - often a bug
+```
+
+`share()` and `shareReplay()` turn a cold source into a multicast one. Their configuration objects matter more than most developers realise.
+
+```ts
+import { share, shareReplay, timer } from 'rxjs';
+
+// Shares while there are subscribers; resets when the count drops to zero.
+const live$ = source$.pipe(share());
+
+// Replays the last value to late subscribers. refCount: true tears down
+// the source when nobody is listening; false keeps it alive forever.
+const cached$ = this.http.get<Config>('/api/config').pipe(
+  shareReplay({ bufferSize: 1, refCount: true }),
+);
+
+// Keep the connection alive for 5s after the last unsubscribe, so quick
+// route changes do not reconnect.
+const ticker$ = websocket$.pipe(
+  share({
+    resetOnRefCountZero: () => timer(5000),
+    resetOnError: true,
+    resetOnComplete: false,
+  }),
+);
+```
+
+| Operator | Replays to late subscribers | Tears down when unused | Typical use |
+|---|---|---|---|
+| `share()` | No | Yes | Live event streams |
+| `shareReplay(1)` | Yes | No (refCount false) | App-lifetime caches like config |
+| `shareReplay({ bufferSize: 1, refCount: true })` | Yes | Yes | Cached data tied to active views |
+| `share({ resetOnRefCountZero: () => timer(n) })` | Optional via connector | After delay | Websockets, expensive connections |
+
+<Callout type="warning" title="shareReplay(1) and infinite sources">
+`shareReplay(1)` without `refCount: true` keeps its inner subscription forever. On a finite HTTP request that is harmless, because the source completes. On an interval or websocket it is a memory and connection leak that survives component destruction.
+</Callout>
+
+## Writing custom operators
+
+A pipeable operator is just a function from Observable to Observable. Composing existing operators is the simplest and safest way to write one.
+
+```ts
+import { MonoTypeOperatorFunction, Observable, OperatorFunction, filter, map, debounceTime, distinctUntilChanged } from 'rxjs';
+
+export function searchTerm(ms = 300): MonoTypeOperatorFunction<string> {
+  return (source) =>
+    source.pipe(
+      map((s) => s.trim()),
+      filter((s) => s.length === 0 || s.length >= 2),
+      debounceTime(ms),
+      distinctUntilChanged(),
+    );
+}
+
+export function filterNullish<T>(): OperatorFunction<T | null | undefined, T> {
+  return filter((v): v is T => v != null);
+}
+```
+
+When composition is not enough, build an operator from scratch with `new Observable`, always returning teardown logic.
+
+```ts
+export function tapOnFirst<T>(fn: (value: T) => void): MonoTypeOperatorFunction<T> {
+  return (source) =>
+    new Observable<T>((subscriber) => {
+      let first = true;
+      const sub = source.subscribe({
+        next: (v) => {
+          if (first) { first = false; fn(v); }
+          subscriber.next(v);
+        },
+        error: (e) => subscriber.error(e),
+        complete: () => subscriber.complete(),
+      });
+      return () => sub.unsubscribe();
+    });
+}
+```
+
+`defer` lets you create per-subscription state cleanly, which is often what a hand-written operator really needs.
+
+```ts
+export function indexed<T>(): OperatorFunction<T, [number, T]> {
+  return (source) => defer(() => {
+    let i = 0;
+    return source.pipe(map((v) => [i++, v] as [number, T]));
+  });
+}
+```
+
+## Retry with exponential backoff
+
+Modern `retry` accepts a configuration with a `delay` function, which replaces the old `retryWhen` patterns.
+
+```ts
+import { retry, timer, throwError } from 'rxjs';
+import { HttpErrorResponse } from '@angular/common/http';
+
+export function retryBackoff<T>(maxRetries = 3, baseMs = 500) {
+  return retry<T>({
+    count: maxRetries,
+    delay: (error, attempt) => {
+      const retriable =
+        error instanceof HttpErrorResponse &&
+        (error.status === 0 || error.status === 429 || error.status >= 500);
+      if (!retriable) return throwError(() => error);
+      const jitter = Math.random() * baseMs;
+      return timer(baseMs * 2 ** (attempt - 1) + jitter);
+    },
+    resetOnSuccess: true,
+  });
+}
+
+this.http.get<Order[]>('/api/orders').pipe(retryBackoff());
+```
+
+Three rules keep retries safe:
+
+1. Only retry **idempotent** requests (GET, PUT with full payloads, DELETE) unless the server supports idempotency keys.
+2. Never retry 4xx errors other than 408 and 429; they will fail again.
+3. Add jitter so thousands of clients do not retry in lockstep after an outage.
+
+## Polling with pause and resume
+
+Polling should stop when the tab is hidden, skip ticks while a request is in flight and restart immediately on demand.
+
+```ts
+import { fromEvent, merge, Subject, timer, startWith, map, switchMap, exhaustMap, EMPTY, distinctUntilChanged } from 'rxjs';
+
+@Injectable({ providedIn: 'root' })
+export class JobStatusPoller {
+  private http = inject(HttpClient);
+  private refresh$ = new Subject<void>();
+
+  private visible$ = fromEvent(document, 'visibilitychange').pipe(
+    startWith(null),
+    map(() => document.visibilityState === 'visible'),
+    distinctUntilChanged(),
+  );
+
+  status$(jobId: string) {
+    return this.visible$.pipe(
+      switchMap((visible) =>
+        visible ? merge(timer(0, 5000), this.refresh$) : EMPTY,
+      ),
+      exhaustMap(() => this.http.get<JobStatus>(`/api/jobs/${jobId}`)),
+      takeWhileInclusive((s) => s.state === 'running'),
+    );
+  }
+
+  refreshNow() { this.refresh$.next(); }
+}
+
+function takeWhileInclusive<T>(pred: (v: T) => boolean) {
+  return takeWhile(pred, true);
+}
+```
+
+`switchMap` on visibility cancels the timer when hidden; `exhaustMap` drops ticks while a request is pending; `takeWhile(pred, true)` emits the terminal status and then completes. In SSR builds, guard `document` access with `isPlatformBrowser` or `afterNextRender`.
+
+## Caching with invalidation
+
+A cache keyed by parameters, with explicit invalidation, covers most data-service needs.
+
+```ts
+@Injectable({ providedIn: 'root' })
+export class ProductCache {
+  private http = inject(HttpClient);
+  private cache = new Map<string, Observable<Product>>();
+
+  get(id: string): Observable<Product> {
+    let hit = this.cache.get(id);
+    if (!hit) {
+      hit = this.http.get<Product>(`/api/products/${id}`).pipe(
+        shareReplay({ bufferSize: 1, refCount: false }),
+        catchError((err) => {
+          this.cache.delete(id);   // don't cache failures
+          return throwError(() => err);
+        }),
+      );
+      this.cache.set(id, hit);
+    }
+    return hit;
+  }
+
+  invalidate(id?: string) {
+    id ? this.cache.delete(id) : this.cache.clear();
+  }
+}
+```
+
+Storing the Observable rather than the value also provides **request deduplication**: three components asking for the same product at once share one in-flight request. For time-based expiry, store a timestamp alongside each entry and delete stale entries in `get`.
+
+## State with scan
+
+`scan` is `reduce` that emits every intermediate state. It turns a stream of actions into a stream of states, a tiny Redux.
+
+```ts
+type Action =
+  | { type: 'add'; item: Todo }
+  | { type: 'toggle'; id: string }
+  | { type: 'loaded'; items: Todo[] };
+
+const actions$ = new Subject<Action>();
+
+const state$ = actions$.pipe(
+  scan((state: Todo[], a: Action) => {
+    switch (a.type) {
+      case 'loaded': return a.items;
+      case 'add': return [...state, a.item];
+      case 'toggle': return state.map((t) => (t.id === a.id ? { ...t, done: !t.done } : t));
+    }
+  }, []),
+  shareReplay({ bufferSize: 1, refCount: true }),
+);
+```
+
+In modern Angular, prefer a signal store for state that the template reads. `scan` still shines when state is naturally derived from an event stream, such as accumulating websocket deltas before exposing the result with `toSignal`.
+
+## Optimistic updates with rollback
+
+```ts
+toggleDone(todo: Todo) {
+  const previous = this.todos();
+  this.todos.update((list) =>
+    list.map((t) => (t.id === todo.id ? { ...t, done: !t.done } : t)),
+  );
+
+  this.http.patch(`/api/todos/${todo.id}`, { done: !todo.done }).pipe(
+    retryBackoff(2),
+    catchError((err) => {
+      this.todos.set(previous);           // roll back
+      this.toast.error('Could not save change');
+      return EMPTY;
+    }),
+  ).subscribe();
+}
+```
+
+Snapshotting the full list is simple but can clobber concurrent edits. For high-concurrency screens, roll back only the specific item, or queue writes per entity with `concatMap` so they reach the server in order.
+
+```ts
+private writes$ = new Subject<{ id: string; patch: Partial<Todo> }>();
+
+constructor() {
+  this.writes$.pipe(
+    groupBy((w) => w.id),
+    mergeMap((group$) => group$.pipe(concatMap((w) => this.save(w)))),
+    takeUntilDestroyed(),
+  ).subscribe();
+}
+```
+
+`groupBy` plus `concatMap` gives ordering **per entity** while still allowing parallelism **across** entities.
+
+## Schedulers and timing
+
+Schedulers decide when work runs. You rarely need them directly, but they explain behaviour.
+
+| Scheduler | Runs work | Use |
+|---|---|---|
+| `asyncScheduler` | `setTimeout`-like macrotask | Default for `timer`, `debounceTime` |
+| `asapScheduler` | Microtask | Run just after current sync code |
+| `animationFrameScheduler` | Before next repaint | Smooth animations |
+| `queueScheduler` | Synchronously, trampolined | Avoid recursion stack overflows |
+
+```ts
+import { animationFrameScheduler, interval, map, takeWhile } from 'rxjs';
+
+const progress$ = interval(0, animationFrameScheduler).pipe(
+  map((frame) => Math.min(frame / 60, 1)),
+  takeWhile((p) => p < 1, true),
+);
+```
+
+## Marble testing
+
+`TestScheduler` runs time virtually, so a 300ms debounce test takes microseconds and is fully deterministic.
+
+```ts
+import { TestScheduler } from 'rxjs/testing';
+
+describe('searchTerm', () => {
+  let scheduler: TestScheduler;
+  beforeEach(() => {
+    scheduler = new TestScheduler((actual, expected) => expect(actual).toEqual(expected));
+  });
+
+  it('debounces and dedupes', () => {
+    scheduler.run(({ cold, expectObservable }) => {
+      const input  = cold('a 100ms b 400ms b 400ms c|', { a: 'an', b: 'ang', c: 'angu' });
+      // 'an' is replaced by 'ang' within 300ms; the second 'ang' is deduped;
+      // 'angu' is flushed when the source completes at frame 904.
+      const expected = '401ms b 502ms (c|)';
+      expectObservable(input.pipe(searchTerm(300))).toBe(expected, { b: 'ang', c: 'angu' });
+    });
+  });
+});
+```
+
+Marble syntax: `-` is one frame, letters are values, `|` completes, `#` errors, `()` groups same-frame emissions, and `100ms` advances time. Inside `run`, all time-based operators use virtual time automatically. Marble strings take practice; when a test fails, print the actual frames and compare.
+
+## Observables and signals together
+
+Angular provides interop functions in `@angular/core/rxjs-interop`.
+
+```ts
+import { toSignal, toObservable, rxResource, takeUntilDestroyed } from '@angular/core/rxjs-interop';
+
+export class SearchComponent {
+  private api = inject(SearchApi);
+  query = signal('');
+
+  // signal -> observable -> debounced request -> signal
+  results = toSignal(
+    toObservable(this.query).pipe(
+      searchTerm(300),
+      switchMap((q) => (q ? this.api.search(q) : of([]))),
+    ),
+    { initialValue: [] as Hit[] },
+  );
+}
+```
+
+| Need | Tool |
+|---|---|
+| Read an Observable in a template or computed | `toSignal` |
+| React to a signal with time-based operators | `toObservable` |
+| Load data whose request depends on signals | `rxResource` or `httpResource` |
+| Tie a manual subscription to component lifetime | `takeUntilDestroyed` |
+
+`toSignal` subscribes immediately and must be called in an injection context. If the source can error, the signal rethrows when read; catch errors in the pipe or use a resource, which exposes `error()` as state. See [resource, httpResource and async signals](/angular/angular-resource-httpresource-and-async-signals) for the resource APIs.
+
+<Callout type="tip" title="A rule of thumb">
+If you need the current value, use a signal. If you need to describe what happens over time (debounce, retry, cancel, poll, merge streams), use RxJS and convert at the edge.
+</Callout>
+
+## Common mistakes
+
+- **Nested subscribes** to sequence requests. Use a flattening operator.
+- **`shareReplay(1)` on infinite streams** without `refCount`.
+- **Catching errors at the outer level** of a long-lived stream, which kills it after the first error.
+- **Subjects as public API.** Expose `asObservable()` or a signal; keep `next` private.
+- **Using `mergeMap` for writes** that must be ordered.
+- **Testing debounce with real timers** instead of `TestScheduler` or `fakeAsync`.
+
+<KeyPoints>
+- Cold Observables create a producer per subscriber; share and shareReplay make them multicast, and their config controls teardown and replay.
+- Custom operators are functions from Observable to Observable; compose existing operators first and use defer for per-subscription state.
+- retry with a delay function gives exponential backoff with jitter; retry only idempotent requests and retriable status codes.
+- Polling combines visibility, timer, exhaustMap and takeWhile so it pauses when hidden and never overlaps requests.
+- Caching Observables in a Map deduplicates in-flight requests; delete entries on error and expose invalidation.
+- groupBy with concatMap orders writes per entity while keeping parallelism across entities.
+- TestScheduler and marble diagrams test time-based logic deterministically in virtual time.
+- Use signals for current state and RxJS for events over time, converting with toSignal, toObservable and rxResource.
+</KeyPoints>
+
+<Interview>
+<QA q="What is the difference between share() and shareReplay()?" level="medium">
+Both multicast a source to multiple subscribers through a single subscription. share does not replay past values, so late subscribers only see future emissions, and it resets when the subscriber count drops to zero. shareReplay buffers the last N values for late subscribers; with refCount false (the default) it keeps the source subscription alive even after everyone unsubscribes, which is fine for completing HTTP calls but leaks for infinite streams.
+</QA>
+<QA q="How would you implement retry with exponential backoff in RxJS 7+?" level="medium">
+Use retry with a config object: count for the maximum attempts and a delay function receiving the error and attempt number. The function returns timer(base * 2 ** (attempt - 1) + jitter) for retriable errors and throwError for others such as 4xx responses. resetOnSuccess resets the counter after a success.
+</QA>
+<QA q="How do you prevent duplicate concurrent requests for the same resource?" level="medium">
+Cache the Observable, not the value, in a Map keyed by request parameters, piped through shareReplay. Concurrent callers get the same in-flight Observable and share one HTTP request. Remove the entry on error so failures are not cached, and provide invalidation for writes.
+</QA>
+<QA q="How do you guarantee ordered saves per item but parallel saves across items?" level="hard">
+Push write commands into a Subject, groupBy the entity id, and inside mergeMap apply concatMap to each group. concatMap serialises writes within a group, while mergeMap lets different groups run concurrently.
+</QA>
+<QA q="What is marble testing and why use TestScheduler?" level="medium">
+Marble testing describes streams as ASCII diagrams of frames, values, completion and errors. TestScheduler.run executes the code in virtual time, so operators such as debounceTime, delay and timer run instantly and deterministically, making time-based tests fast and non-flaky.
+</QA>
+<QA q="When should you use RxJS instead of signals in modern Angular?" level="easy">
+Use signals for synchronous state the template reads and for derived values. Use RxJS for asynchronous event streams that need time-based or concurrency operators: debouncing input, retries, polling, websockets, cancellation and merging several event sources. Convert between them with toSignal and toObservable.
+</QA>
+<QA q="What happens if an Observable passed to toSignal errors?" level="hard">
+The error is stored and rethrown when the signal is read, typically during template rendering, which surfaces through the ErrorHandler. To avoid that, handle errors inside the pipe with catchError, or use rxResource or httpResource, which expose error as a separate signal.
+</QA>
+</Interview>

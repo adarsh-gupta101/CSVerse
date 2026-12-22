@@ -1,0 +1,229 @@
+---
+title: "pprof and Execution Tracing in Depth"
+description: "A field guide to Go profiling in production: profile types and how sampling works, exposing net/http/pprof safely, reading top, list, peek, flame graphs and diff profiles, heap inuse versus alloc, goroutine leak hunting, block and mutex profiles, the execution tracer and flight recorder, continuous profiling with Pyroscope or Parca, and profile labels."
+difficulty: advanced
+tags: [go, pprof, profiling, tracing, flame graph, flight recorder, continuous profiling, performance, debugging]
+---
+
+Profiling turns "the service is slow" into "40% of CPU is in this JSON encoder". Go ships the best built-in profiling of any mainstream language. [Performance profiling and optimisation](/go/go-performance-profiling-and-optimization) introduces it; this lesson is the field guide.
+
+## Profile types
+
+| Profile | What it samples | Endpoint |
+| --- | --- | --- |
+| **CPU** | stacks via SIGPROF at 100 Hz while running | `/debug/pprof/profile?seconds=30` |
+| **heap** | sampled allocations (1 per 512 KB on average) with their stacks; in-use and cumulative | `/debug/pprof/heap` |
+| **allocs** | same data, defaulting to alloc_space view | `/debug/pprof/allocs` |
+| **goroutine** | stacks of all goroutines (snapshot) | `/debug/pprof/goroutine` |
+| **block** | time goroutines spent blocked on channels, select, cond (needs rate set) | `/debug/pprof/block` |
+| **mutex** | contention, attributed to the unlocker (needs fraction set) | `/debug/pprof/mutex` |
+| **threadcreate** | stacks that created OS threads | `/debug/pprof/threadcreate` |
+| **trace** | execution trace events, not a profile | `/debug/pprof/trace?seconds=5` |
+
+Heap profiling is always on (sampling is cheap); CPU profiling costs a few percent while active; block and mutex need opt-in:
+
+```go
+runtime.SetBlockProfileRate(int((10 * time.Millisecond).Nanoseconds())) // events >= 10ms
+runtime.SetMutexProfileFraction(10)                                       // 1 in 10
+```
+
+## Exposing pprof safely
+
+```go
+import _ "net/http/pprof" // registers on http.DefaultServeMux
+
+go func() {
+	// separate, internal-only listener; never on the public mux
+	log.Println(http.ListenAndServe("localhost:6060", nil))
+}()
+```
+
+If your app uses DefaultServeMux for public traffic, the import exposes profiles publicly: a data leak and a DoS vector. Prefer an explicit admin mux:
+
+```go
+admin := http.NewServeMux()
+admin.HandleFunc("/debug/pprof/", pprof.Index)
+admin.HandleFunc("/debug/pprof/profile", pprof.Profile)
+admin.HandleFunc("/debug/pprof/trace", pprof.Trace)
+admin.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
+admin.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
+go http.ListenAndServe("127.0.0.1:6060", admin)
+```
+
+In Kubernetes: `kubectl port-forward pod/api-7d9 6060` then fetch locally.
+
+## Reading a CPU profile
+
+```bash
+go tool pprof -http=:8081 'http://localhost:6060/debug/pprof/profile?seconds=30'
+# or CLI:
+go tool pprof cpu.out
+(pprof) top 15
+      flat  flat%   sum%        cum   cum%
+     2.10s 21.0%  21.0%      2.10s 21.0%  runtime.memmove
+     1.50s 15.0%  36.0%      4.80s 48.0%  encoding/json.(*encodeState).marshal
+     0.90s  9.0%  45.0%      0.90s  9.0%  runtime.mallocgc
+(pprof) list marshal       # annotated source with per-line cost
+(pprof) peek mallocgc      # callers and callees
+(pprof) web                # graph in browser
+```
+
+- **flat**: time in the function itself. **cum**: including callees.
+- High `runtime.mallocgc`, `runtime.gcBgMarkWorker`, `gcAssistAlloc`: allocation and GC pressure; look at the heap alloc profile.
+- High `runtime.memmove`: copying (slice growth, large value copies, string conversions).
+- High `syscall.Syscall`, `runtime.futex`: syscalls or lock wakeups.
+- `runtime.mapaccess*`: map-heavy code, consider struct fields or slices.
+
+The **flame graph** view (`-http` UI, View > Flame Graph) shows stacks as nested bars; width is proportion of samples. Look for wide plateaus near the top.
+
+Filtering: `-focus=regex`, `-ignore=regex`, `-tagfocus`, and the UI's search box narrow to one code path.
+
+## Heap: inuse versus alloc
+
+```bash
+go tool pprof -sample_index=inuse_space http://localhost:6060/debug/pprof/heap   # what is live now (leaks)
+go tool pprof -sample_index=alloc_space http://localhost:6060/debug/pprof/heap   # what allocated most since start (GC pressure)
+```
+
+| Question | Sample index |
+| --- | --- |
+| Why is RSS high / is there a leak? | `inuse_space` |
+| Why is GC CPU high? | `alloc_space` or `alloc_objects` |
+| Many tiny allocations? | `alloc_objects` |
+
+The heap profile reflects state as of the **last completed GC**; it shows where memory was **allocated**, not who retains it. For retention, reason about the references (caches, maps, goroutines holding buffers). Heap profiles do not include goroutine stacks or cgo memory.
+
+### Diffing to find leaks
+
+```bash
+curl -o h1.pb.gz http://localhost:6060/debug/pprof/heap
+sleep 600
+curl -o h2.pb.gz http://localhost:6060/debug/pprof/heap
+go tool pprof -base h1.pb.gz h2.pb.gz   # growth between snapshots
+```
+
+`-base` diffs work for any profile type and for comparing two builds (`-diff_base` shows both positive and negative).
+
+## Goroutine leaks
+
+```bash
+curl 'http://localhost:6060/debug/pprof/goroutine?debug=1' | head -50
+# 12345 @ 0x43a... 
+#   net/http.(*persistConn).readLoop
+# 9876 @ ...
+#   main.(*Worker).run+0x8f  /app/worker.go:44   <- blocked on chan send
+curl 'http://localhost:6060/debug/pprof/goroutine?debug=2'  # full stacks with wait durations
+```
+
+`debug=1` groups identical stacks with counts: a stack with tens of thousands of goroutines is your leak. `debug=2` shows `[chan send, 37 minutes]`. Track `go_goroutines` in metrics and alert on unbounded growth. Go 1.26 adds an experimental goroutine leak profile that detects goroutines blocked on unreachable channels; check current release notes.
+
+## Block and mutex profiles
+
+- **Mutex**: "who held locks that others waited on". Fix by shortening critical sections or sharding.
+- **Block**: "where goroutines waited", including channel ops and `select`. Expect large values from intentional waits (idle workers in `select`); focus on request paths.
+
+## The execution tracer
+
+Profiles aggregate; the tracer records **events over time**: goroutine creation, scheduling, blocking on network, syscalls, GC phases, heap size, per-P timelines.
+
+```bash
+curl -o trace.out 'http://localhost:6060/debug/pprof/trace?seconds=5'
+go tool trace trace.out
+```
+
+The UI shows: per-P timeline, goroutine analysis (time split into execution, scheduler wait, sync block, syscall, network), and derived profiles (network blocking, sync blocking, syscall, scheduler latency). Since Go 1.21 the tracer's overhead dropped to around 1-2% thanks to frame-pointer unwinding, making it usable in production.
+
+Use it for questions profiles cannot answer:
+
+- Requests are slow but CPU is low: is time in scheduler wait (not enough Ps or CFS throttling), network wait, or lock contention?
+- Do GC mark assists stall request goroutines?
+- Is parallelism actually achieved, or are Ps idle?
+
+### Annotating traces
+
+```go
+ctx, task := trace.NewTask(ctx, "checkout")
+defer task.End()
+trace.WithRegion(ctx, "charge-card", func() { charge(ctx) })
+trace.Log(ctx, "order", orderID)
+```
+
+Tasks and regions appear in the "User-defined tasks" view with latency distributions.
+
+### Flight recorder (Go 1.25)
+
+`runtime/trace.FlightRecorder` continuously keeps the last few seconds of trace in a ring buffer; on an anomaly (a slow request, a timeout) you snapshot it:
+
+```go
+fr := trace.NewFlightRecorder(trace.FlightRecorderConfig{MinAge: 5 * time.Second})
+fr.Start()
+// in a handler that detected a 2s latency:
+if elapsed > 2*time.Second {
+	f, _ := os.Create(fmt.Sprintf("/tmp/slow-%d.trace", time.Now().Unix()))
+	fr.WriteTo(f)
+	f.Close()
+}
+```
+
+This captures the rare tail-latency event that is impossible to reproduce on demand.
+
+## Profile labels
+
+```go
+pprof.Do(ctx, pprof.Labels("endpoint", "/checkout", "tenant", tenantID), func(ctx context.Context) {
+	handle(ctx)
+})
+```
+
+Labels attach to CPU samples (and goroutine profiles), so you can slice CPU by endpoint or tenant: `go tool pprof -tagfocus=endpoint=/checkout cpu.out`. Keep cardinality bounded.
+
+## Continuous profiling
+
+Ad hoc profiles miss intermittent problems. Continuous profilers collect low-rate profiles from every instance and store them for querying and diffing across deploys:
+
+| Tool | Notes |
+| --- | --- |
+| Grafana Pyroscope | push from SDK or pull pprof endpoints, Grafana integration |
+| Parca | open source, eBPF agent plus pprof scraping |
+| Google Cloud Profiler, Datadog, others | managed |
+
+They also provide the production CPU profile for [PGO](/go/escape-analysis-and-allocation-in-go) builds.
+
+## Other tools
+
+- `GODEBUG=gctrace=1`, `schedtrace=1000`: quick runtime insight.
+- `runtime/metrics`: export scheduler latency, GC CPU, heap classes.
+- `perf` and eBPF tools work on Go binaries (frame pointers are enabled by default on amd64 and arm64).
+- `go build -gcflags=-m`: allocation causes.
+- `dlv` (Delve) debugger, including attaching to running processes and core dumps (`GOTRACEBACK=crash`).
+
+## A debugging playbook
+
+| Symptom | First tool |
+| --- | --- |
+| High CPU | CPU profile, flame graph |
+| High GC CPU | alloc_space heap profile, gctrace |
+| Memory growth / OOM | inuse_space diff, goroutine count |
+| Latency high, CPU low | execution trace, block/mutex profiles |
+| Requests hang | goroutine profile debug=2 |
+| Thread count high | threadcreate profile, goroutines in syscall |
+| Tail-latency spikes, rare | flight recorder, continuous profiling |
+
+<KeyPoints>
+- Go offers CPU, heap, allocs, goroutine, block, mutex and threadcreate profiles plus the execution tracer.
+- Serve net/http/pprof on an internal-only listener; never expose it on a public mux.
+- flat is self time, cum includes callees; mallocgc and GC workers near the top mean allocation pressure.
+- Use inuse_space for leaks and alloc_space for GC pressure; diff snapshots with -base.
+- Goroutine profiles with debug=1 group leaks by stack; debug=2 shows wait durations.
+- The execution tracer explains latency with low CPU; Go 1.21+ made it cheap and Go 1.25 added the flight recorder.
+- Profile labels slice CPU by endpoint or tenant; continuous profiling catches intermittent issues and feeds PGO.
+</KeyPoints>
+
+<Interview>
+<QA q="What is the difference between flat and cum in pprof?" level="easy">Flat is time spent in the function's own code; cum includes time in everything it calls.</QA>
+<QA q="Memory grows steadily. Which profile do you use and how?" level="medium">Take heap profiles with inuse_space at two points in time and diff them with -base to see which allocation sites grew; also check goroutine count for leaks holding memory.</QA>
+<QA q="When is the execution tracer better than a CPU profile?" level="medium">When latency is high but CPU is not: the tracer shows scheduling delays, blocking on network, syscalls, locks and GC assists over time, which a sampling CPU profile cannot.</QA>
+<QA q="Why is importing net/http/pprof potentially dangerous?" level="medium">It registers handlers on DefaultServeMux; if that mux serves public traffic, anyone can download profiles revealing internals or trigger expensive CPU profiles and traces.</QA>
+<QA q="What does the mutex profile attribute contention to?" level="hard">To the stack of the goroutine that released the lock, i.e. the holder whose critical section made others wait, which points at the code to shorten.</QA>
+<QA q="How would you capture a trace of a rare 3-second latency spike?" level="hard">Run a flight recorder that keeps a rolling window of trace data and snapshot it to a file when a request exceeds a latency threshold, then analyse it with go tool trace.</QA>
+</Interview>

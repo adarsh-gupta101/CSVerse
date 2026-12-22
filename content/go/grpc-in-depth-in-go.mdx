@@ -1,0 +1,302 @@
+---
+title: "gRPC in Depth with Go"
+description: "Building gRPC services in Go end to end: protobuf schema design and evolution rules, buf for linting and breaking-change detection, generated code, unary and streaming RPCs, deadlines and cancellation, status codes and rich error details, interceptors for auth, logging and metrics, metadata, client load balancing, retries and keepalives, health checks, reflection, grpc-gateway and Connect, and testing with bufconn."
+difficulty: advanced
+tags: [go, grpc, protobuf, buf, streaming, interceptors, microservices, connect, rpc]
+---
+
+gRPC is the default for internal service-to-service APIs at many large companies: a typed contract in Protocol Buffers, HTTP/2 transport, streaming, deadlines and generated clients in every language. [Databases, gRPC and service architecture](/go/go-databases-grpc-and-service-architecture) shows the basics; this lesson goes deep.
+
+## Schema first
+
+```protobuf
+// proto/orders/v1/orders.proto
+syntax = "proto3";
+package orders.v1;
+option go_package = "example.com/shop/gen/orders/v1;ordersv1";
+
+import "google/protobuf/timestamp.proto";
+import "google/protobuf/field_mask.proto";
+
+service OrderService {
+  rpc GetOrder(GetOrderRequest) returns (Order);
+  rpc ListOrders(ListOrdersRequest) returns (ListOrdersResponse);
+  rpc UpdateOrder(UpdateOrderRequest) returns (Order);
+  rpc WatchOrders(WatchOrdersRequest) returns (stream OrderEvent);   // server streaming
+  rpc UploadItems(stream Item) returns (UploadSummary);              // client streaming
+  rpc Chat(stream ChatMessage) returns (stream ChatMessage);         // bidirectional
+}
+
+message Order {
+  string id = 1;
+  string customer_id = 2;
+  repeated LineItem items = 3;
+  OrderStatus status = 4;
+  google.protobuf.Timestamp created_at = 5;
+  reserved 6;               // removed field: never reuse the number
+  reserved "coupon_code";
+}
+
+enum OrderStatus {
+  ORDER_STATUS_UNSPECIFIED = 0; // zero value must mean "unset"
+  ORDER_STATUS_PENDING = 1;
+  ORDER_STATUS_PAID = 2;
+}
+
+message ListOrdersRequest {
+  string customer_id = 1;
+  int32 page_size = 2;
+  string page_token = 3;     // opaque cursor pagination
+}
+message ListOrdersResponse {
+  repeated Order orders = 1;
+  string next_page_token = 2;
+}
+message UpdateOrderRequest {
+  Order order = 1;
+  google.protobuf.FieldMask update_mask = 2; // partial updates
+}
+```
+
+### Evolution rules
+
+| Safe | Breaking |
+| --- | --- |
+| Add a field with a new number | Change a field's number or type |
+| Add an RPC or enum value | Rename/move a package (changes wire names for Any, JSON) |
+| Remove a field and `reserved` its number and name | Reuse a removed field number |
+| Rename a field (binary-safe, breaks JSON) | Change singular to repeated in most cases |
+
+Use one request and response message per RPC (never reuse `Order` as a request) so each can evolve. Version packages (`orders.v1`). Proto3 scalars have no presence; use `optional` when you must distinguish unset from zero.
+
+## buf
+
+```yaml
+# buf.yaml
+version: v2
+modules:
+  - path: proto
+lint:
+  use: [STANDARD]
+breaking:
+  use: [FILE]
+```
+
+```yaml
+# buf.gen.yaml
+version: v2
+plugins:
+  - remote: buf.build/protocolbuffers/go
+    out: gen
+    opt: paths=source_relative
+  - remote: buf.build/grpc/go
+    out: gen
+    opt: paths=source_relative
+```
+
+```bash
+buf lint
+buf breaking --against '.git#branch=main'   # CI gate
+buf generate
+```
+
+`buf breaking` in CI is the single most valuable practice for gRPC APIs.
+
+## The server
+
+```go
+type orderServer struct {
+	ordersv1.UnimplementedOrderServiceServer // forward compatibility
+	store Store
+}
+
+func (s *orderServer) GetOrder(ctx context.Context, req *ordersv1.GetOrderRequest) (*ordersv1.Order, error) {
+	if req.GetId() == "" {
+		return nil, status.Error(codes.InvalidArgument, "id is required")
+	}
+	o, err := s.store.Order(ctx, req.GetId())
+	switch {
+	case errors.Is(err, ErrNotFound):
+		return nil, status.Errorf(codes.NotFound, "order %q not found", req.GetId())
+	case err != nil:
+		return nil, status.Error(codes.Internal, "internal error") // log err, do not leak it
+	}
+	return toProto(o), nil
+}
+
+func main() {
+	lis, _ := net.Listen("tcp", ":9090")
+	srv := grpc.NewServer(
+		grpc.ChainUnaryInterceptor(recoveryUnary, loggingUnary, authUnary),
+		grpc.ChainStreamInterceptor(recoveryStream, authStream),
+		grpc.StatsHandler(otelgrpc.NewServerHandler()), // OpenTelemetry traces+metrics
+		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{MinTime: 10 * time.Second, PermitWithoutStream: true}),
+	)
+	ordersv1.RegisterOrderServiceServer(srv, &orderServer{store: newStore()})
+	healthpb.RegisterHealthServer(srv, health.NewServer())
+	reflection.Register(srv) // enables grpcurl / grpcui
+	go srv.Serve(lis)
+	// on SIGTERM: srv.GracefulStop() (with a timeout fallback to srv.Stop())
+}
+```
+
+Embedding `Unimplemented...Server` makes adding RPCs to the proto non-breaking for implementers. Use the generated getters (`req.GetId()`), which are nil-safe. Messages must not be copied by value (they contain internal state); pass pointers. Since protobuf-go's Opaque API (2024), generated messages can hide fields behind accessors; check which API your codegen uses.
+
+## Streaming
+
+```go
+func (s *orderServer) WatchOrders(req *ordersv1.WatchOrdersRequest, stream ordersv1.OrderService_WatchOrdersServer) error {
+	ctx := stream.Context()
+	events := s.store.Subscribe(ctx, req.GetCustomerId())
+	for {
+		select {
+		case <-ctx.Done():
+			return status.FromContextError(ctx.Err()).Err()
+		case ev, ok := <-events:
+			if !ok { return nil }
+			if err := stream.Send(ev); err != nil { return err } // blocks on flow control
+		}
+	}
+}
+```
+
+Client side of server streaming:
+
+```go
+stream, err := client.WatchOrders(ctx, &ordersv1.WatchOrdersRequest{CustomerId: "c1"})
+for {
+	ev, err := stream.Recv()
+	if errors.Is(err, io.EOF) { break }
+	if err != nil { return err }
+	handle(ev)
+}
+```
+
+Rules: `Send` is not safe to call from multiple goroutines concurrently on the same stream (nor `Recv`); one sender goroutine and one receiver goroutine is fine. Long-lived streams need keepalives and reconnection logic with backoff; load balancers see one long connection, so rebalance by having servers end streams periodically.
+
+## Deadlines and cancellation
+
+```go
+ctx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
+defer cancel()
+o, err := client.GetOrder(ctx, &ordersv1.GetOrderRequest{Id: id})
+if status.Code(err) == codes.DeadlineExceeded { ... }
+```
+
+The deadline travels as `grpc-timeout`; the server's `ctx` carries the remaining budget and every downstream call made with it inherits it. **Always set deadlines on clients**; a call without one can wait forever.
+
+## Status codes and error details
+
+| Code | Use |
+| --- | --- |
+| `InvalidArgument` | bad input regardless of state |
+| `FailedPrecondition` | system not in required state (do not retry blindly) |
+| `NotFound`, `AlreadyExists` | resource lookups and creates |
+| `PermissionDenied` / `Unauthenticated` | authz / authn |
+| `ResourceExhausted` | quota, rate limit |
+| `Unavailable` | transient; safe to retry with backoff |
+| `DeadlineExceeded` | timed out |
+| `Aborted` | concurrency conflict; retry at higher level |
+| `Internal`, `Unknown` | bugs |
+
+Rich errors with `errdetails`:
+
+```go
+st := status.New(codes.InvalidArgument, "invalid order")
+st, _ = st.WithDetails(&errdetails.BadRequest{
+	FieldViolations: []*errdetails.BadRequest_FieldViolation{{Field: "items", Description: "must not be empty"}},
+})
+return nil, st.Err()
+```
+
+## Interceptors and metadata
+
+```go
+func authUnary(ctx context.Context, req any, info *grpc.UnaryServerInfo, h grpc.UnaryHandler) (any, error) {
+	if info.FullMethod == "/grpc.health.v1.Health/Check" { return h(ctx, req) }
+	md, _ := metadata.FromIncomingContext(ctx)
+	tokens := md.Get("authorization")
+	if len(tokens) == 0 { return nil, status.Error(codes.Unauthenticated, "missing token") }
+	p, err := verify(strings.TrimPrefix(tokens[0], "Bearer "))
+	if err != nil { return nil, status.Error(codes.Unauthenticated, "bad token") }
+	return h(withPrincipal(ctx, p), req)
+}
+
+// client: outgoing metadata
+ctx = metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer "+tok)
+```
+
+The `go-grpc-middleware` v2 project provides logging, recovery, validation, auth, rate limiting and retry interceptors. Use `protovalidate` for declarative field validation in the proto.
+
+## Client: connections, load balancing, retries
+
+```go
+conn, err := grpc.NewClient("dns:///orders.internal:9090",
+	grpc.WithTransportCredentials(credentials.NewTLS(tlsCfg)),
+	grpc.WithDefaultServiceConfig(`{
+	  "loadBalancingConfig": [{"round_robin":{}}],
+	  "methodConfig": [{
+	    "name": [{"service": "orders.v1.OrderService"}],
+	    "timeout": "1s",
+	    "retryPolicy": {"maxAttempts": 3, "initialBackoff": "0.1s", "maxBackoff": "1s",
+	      "backoffMultiplier": 2, "retryableStatusCodes": ["UNAVAILABLE"]}
+	  }]}`),
+	grpc.WithStatsHandler(otelgrpc.NewClientHandler()),
+)
+client := ordersv1.NewOrderServiceClient(conn)
+```
+
+- `grpc.NewClient` (replacing `Dial`) is lazy; a `ClientConn` manages a pool of subconnections and should be **shared** and long-lived.
+- HTTP/2 multiplexing means an L4 load balancer pins all requests from a client to one backend. Use client-side balancing (`dns:///` with `round_robin`, xDS) or an L7 proxy (Envoy, service mesh).
+- Retries only for idempotent operations or codes guaranteeing no processing (`Unavailable`).
+
+## Exposing gRPC to browsers and REST clients
+
+| Option | What it does |
+| --- | --- |
+| **grpc-gateway** | generates a reverse proxy translating REST/JSON to gRPC using `google.api.http` annotations |
+| **Connect (connectrpc.com/connect)** | Go library serving gRPC, gRPC-Web and a simple HTTP/JSON protocol from `net/http` handlers |
+| gRPC-Web + Envoy | browser clients through a proxy |
+
+Connect is attractive in Go because handlers are plain `http.Handler`s that work with standard middleware and `curl`.
+
+## Testing with bufconn
+
+```go
+func newTestClient(t *testing.T) ordersv1.OrderServiceClient {
+	lis := bufconn.Listen(1 << 20)
+	srv := grpc.NewServer()
+	ordersv1.RegisterOrderServiceServer(srv, &orderServer{store: newFakeStore()})
+	go srv.Serve(lis)
+	t.Cleanup(srv.Stop)
+	conn, err := grpc.NewClient("passthrough:///bufnet",
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }),
+		grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil { t.Fatal(err) }
+	t.Cleanup(func() { conn.Close() })
+	return ordersv1.NewOrderServiceClient(conn)
+}
+```
+
+This exercises real serialisation, interceptors and status codes in memory. Use `grpcurl -plaintext localhost:9090 list` with reflection for manual testing.
+
+<KeyPoints>
+- Design protos with one request/response per RPC, UNSPECIFIED enum zero values, reserved removed fields and versioned packages.
+- Gate changes with buf lint and buf breaking in CI; generate code with buf generate.
+- Embed Unimplemented servers, use nil-safe getters, and never copy messages by value.
+- Always set client deadlines; they propagate on the wire through grpc-timeout.
+- Return precise status codes and errdetails; never leak internal errors.
+- Interceptors handle auth, logging, recovery and metrics; OpenTelemetry stats handlers give traces.
+- Share one ClientConn; use client-side round_robin or an L7 proxy because HTTP/2 pins connections.
+- grpc-gateway or Connect expose the same service over HTTP/JSON; bufconn enables fast in-memory tests.
+</KeyPoints>
+
+<Interview>
+<QA q="Why can't you reuse a protobuf field number?" level="easy">Old clients and stored data still encode the old field with that number; reusing it makes them decode garbage or wrong types. Mark removed numbers and names reserved.</QA>
+<QA q="Why does gRPC load balance poorly behind a plain L4 load balancer?" level="medium">gRPC uses long-lived HTTP/2 connections that multiplex all requests; an L4 balancer distributes connections, not requests, so a client sticks to one backend. Use client-side balancing or an L7 proxy.</QA>
+<QA q="How are deadlines propagated in gRPC?" level="medium">The client context deadline is sent as grpc-timeout; the server context gets the remaining time, and downstream calls made with that context inherit it, so the whole call tree shares one budget.</QA>
+<QA q="When is it safe to retry a failed gRPC call?" level="medium">For Unavailable and similar codes indicating the request was not processed, or for idempotent methods, with exponential backoff and jitter, and within the overall deadline.</QA>
+<QA q="Why embed UnimplementedXServer in your implementation?" level="easy">So adding a new RPC to the service does not break compilation of existing implementations; unimplemented methods return codes.Unimplemented.</QA>
+<QA q="How would you test a gRPC service without network ports?" level="medium">Use bufconn, an in-memory listener, to run a real grpc.Server and connect a real client through a custom dialer, exercising serialisation and interceptors.</QA>
+<QA q="Compare grpc-gateway and Connect." level="hard">grpc-gateway generates a separate REST proxy from HTTP annotations in protos and keeps standard gRPC servers. Connect is a library where one net/http handler speaks gRPC, gRPC-Web and a JSON-over-HTTP protocol, simplifying browser and curl access without a proxy.</QA>
+</Interview>

@@ -1,0 +1,175 @@
+---
+title: "EXPLAIN ANALYZE Deep Dive"
+description: "Reading PostgreSQL query plans like an expert: EXPLAIN vs EXPLAIN ANALYZE, costs, rows and loops, BUFFERS and I/O timing, scan nodes (seq, index, index-only, bitmap), join nodes (nested loop, hash, merge), sorts and work_mem spills, estimate vs actual mismatches, common pathological plans and how to fix them, auto_explain, and plan visualizers."
+difficulty: advanced
+tags: [postgresql, explain, query plans, performance, optimization]
+---
+
+`EXPLAIN` is how you see what PostgreSQL decided to do with a query. `EXPLAIN ANALYZE` runs the query and shows what actually happened. Reading these plans is the core skill of PostgreSQL performance work. Conceptual background is in [query optimization and EXPLAIN](/databases/query-optimization-and-explain).
+
+## The command
+
+```sql
+EXPLAIN (ANALYZE, BUFFERS, SETTINGS, WAL, FORMAT TEXT)
+SELECT c.name, sum(o.total_cents)
+FROM customers c JOIN orders o ON o.customer_id = c.id
+WHERE o.created_at >= now() - interval '7 days'
+GROUP BY c.name;
+```
+
+| Option | Shows |
+|---|---|
+| `ANALYZE` | Executes; adds actual time, rows, loops |
+| `BUFFERS` | Shared/local/temp blocks hit, read, dirtied, written (default with ANALYZE in PG 18) |
+| `SETTINGS` | Non-default planner settings |
+| `WAL` | WAL records and bytes generated |
+| `VERBOSE` | Output columns, schema-qualified names |
+| `FORMAT JSON` | Machine-readable, for visualizers |
+| `GENERIC_PLAN` | Plan a parameterized query with `$1` without values (PG 16+) |
+
+<Callout type="warning" title="ANALYZE executes the statement">
+`EXPLAIN ANALYZE DELETE ...` really deletes. Wrap writes in `BEGIN; EXPLAIN ANALYZE ...; ROLLBACK;`.
+</Callout>
+
+## Reading a node
+
+```
+Hash Join  (cost=35.50..1412.75 rows=1200 width=40) (actual time=0.512..9.871 rows=1185 loops=1)
+  Hash Cond: (o.customer_id = c.id)
+  Buffers: shared hit=812 read=40
+```
+
+- **cost=startup..total**: planner's estimate in arbitrary units (based on `seq_page_cost = 1`). Startup is the cost before the first row.
+- **rows**: estimated rows output; **width**: average bytes per row.
+- **actual time=first..last** in milliseconds, **per loop**.
+- **rows** (actual) per loop; **loops**: how many times the node ran.
+- **Buffers**: `hit` from shared buffers, `read` from OS/disk, `dirtied`, `written`; `temp` means spills.
+
+Total time of a node is `actual last time × loops`. Real rows are `rows × loops`. Forgetting the loops multiplier is the most common misreading.
+
+Plans are trees; read from the **innermost** (most indented) nodes up. Each node's time **includes its children**.
+
+## Scan nodes
+
+| Node | Meaning | Good when |
+|---|---|---|
+| Seq Scan | Read every page | Large fraction of rows needed, small tables |
+| Index Scan | Walk index, fetch each heap tuple | Few rows, or ordered output needed |
+| Index Only Scan | Answer from index; check visibility map | Covering index, well-vacuumed table |
+| Bitmap Index Scan + Bitmap Heap Scan | Collect matching TIDs into a bitmap, read heap pages in order | Medium selectivity; combining indexes with BitmapAnd/Or |
+
+```
+Bitmap Heap Scan on orders (actual rows=48210 loops=1)
+  Recheck Cond: (created_at >= ...)
+  Rows Removed by Index Recheck: 10234
+  Heap Blocks: exact=2100 lossy=3800
+```
+
+`lossy` means the bitmap exceeded `work_mem` and degraded to page granularity, forcing rechecks. Raise `work_mem` for that query.
+
+`Rows Removed by Filter` shows rows read then discarded: a large number next to a small output suggests a missing or wrong index.
+
+## Join nodes
+
+| Join | How | Best for |
+|---|---|---|
+| Nested Loop | For each outer row, probe inner (ideally via index) | Small outer side, indexed inner |
+| Hash Join | Build hash table on smaller input, probe with larger | Large unsorted inputs, equality joins |
+| Merge Join | Walk two sorted inputs in step | Inputs already sorted (indexes), large joins |
+
+A nested loop with an outer estimate of 1 row but an actual of 100,000 is the classic disaster: the inner index scan runs 100,000 times.
+
+```
+Hash  (actual rows=500000 loops=1)
+  Buckets: 65536  Batches: 16  Memory Usage: 4097kB
+```
+
+`Batches > 1` means the hash table spilled to disk. Increase `work_mem` (or `hash_mem_multiplier`).
+
+## Sorts and aggregates
+
+```
+Sort  (actual time=812.1..905.3 rows=1000000 loops=1)
+  Sort Key: created_at
+  Sort Method: external merge  Disk: 58240kB
+```
+
+`external merge` spilled; `quicksort  Memory:` stayed in RAM; `top-N heapsort` means `ORDER BY ... LIMIT` was optimized. **Incremental Sort** reuses partial ordering from an index.
+
+`HashAggregate` vs `GroupAggregate`: hash aggregation is unordered and can spill (PG 13+); group aggregation needs sorted input.
+
+## Other nodes
+
+- **Limit**: stops children early; a plan can look expensive but finish fast.
+- **Gather / Gather Merge**: parallel query; `Workers Planned` vs `Workers Launched`.
+- **Memoize** (PG 14+): caches inner results of a nested loop for repeated keys.
+- **CTE Scan**: a materialized CTE; since PG 12 CTEs are inlined unless `MATERIALIZED` or referenced twice.
+- **SubPlan**: a correlated subquery executed per row; often rewriteable as a join.
+- **InitPlan**: an uncorrelated subquery run once.
+
+## Diagnosing: estimates vs actuals
+
+The planner's choices are only as good as its row estimates. Compare `rows=` estimate with actual at each node. A 10x or worse mismatch near the bottom of the plan cascades into bad join choices above.
+
+| Symptom | Likely cause | Fix |
+|---|---|---|
+| Estimate far too low after bulk load | Stale stats | `ANALYZE table` |
+| Bad estimate on correlated columns (`city`, `zip`) | Independence assumption | `CREATE STATISTICS ... (dependencies, ndistinct, mcv)` |
+| Bad estimate on skewed column | Too few histogram buckets | `ALTER TABLE ... ALTER COLUMN ... SET STATISTICS 1000` |
+| Expression in WHERE estimated at 0.5% | No stats on expressions | Expression index or extended stats on expression |
+| Seq scan despite index | Low selectivity, or function wraps column, or type mismatch | Rewrite predicate, fix types |
+| Nested loop with huge loops | Underestimated outer rows | Fix stats; as last resort `SET enable_nestloop = off` in session to confirm |
+
+These are explained in [query planner and statistics](/sql/query-planner-and-statistics).
+
+## Worked example
+
+```
+Nested Loop (actual time=0.05..4211.8 rows=98000 loops=1)
+  -> Index Scan using orders_created_idx on orders o
+        (rows=12 estimated) (actual rows=98000 loops=1)
+        Index Cond: (created_at > '2026-12-01')
+  -> Index Scan using customers_pkey on customers c
+        (actual time=0.04..0.04 rows=1 loops=98000)
+```
+
+The planner expected 12 orders, chose a nested loop, and ran 98,000 index probes. `ANALYZE orders` fixed the estimate; the new plan used a hash join and finished in 120 ms.
+
+## BUFFERS tells you about I/O
+
+`shared read` blocks came from the OS (maybe disk). A query that is fast the second time is benefiting from cache: compare `hit` vs `read`. Enable `track_io_timing = on` to see `I/O Timings: shared read=812.4` and know whether time went to disk.
+
+## Capturing plans in production
+
+```conf
+shared_preload_libraries = 'auto_explain,pg_stat_statements'
+auto_explain.log_min_duration = '500ms'
+auto_explain.log_analyze = on
+auto_explain.log_buffers = on
+auto_explain.sample_rate = 0.1
+```
+
+`log_analyze` adds timing overhead to all sampled queries; sample if load is high. Pair with `pg_stat_statements` (see [monitoring Postgres](/sql/monitoring-postgres)).
+
+## Visualizers
+
+Paste text or JSON plans into explain.depesz.com, explain.dalibo.com (PEV2) or pgMustard to highlight slow nodes and estimate errors. Be careful pasting plans that contain sensitive literals.
+
+<KeyPoints>
+- EXPLAIN shows the estimated plan; EXPLAIN ANALYZE executes and shows actual time, rows and loops.
+- Multiply per-loop time and rows by loops; read plans from the innermost nodes outward.
+- BUFFERS reveals cache hits vs reads and temp spills; enable track_io_timing.
+- Seq, index, index-only and bitmap scans each fit different selectivities.
+- Nested loop, hash and merge joins fit different input sizes and orderings.
+- Disk sorts, lossy bitmaps and multi-batch hashes signal insufficient work_mem.
+- Most bad plans come from bad row estimates: fix statistics before forcing plans.
+</KeyPoints>
+
+<Interview>
+<QA q="What does cost=0.43..8.45 mean?" level="easy">Planner estimates in abstract units: 0.43 is the startup cost before the first row, 8.45 the total cost to return all rows. Units are relative to a sequential page read costing 1.0.</QA>
+<QA q="A node shows actual time=0.02..0.03 rows=1 loops=50000. How long did it take?" level="medium">About 0.03 ms times 50,000 loops, roughly 1.5 seconds total, returning 50,000 rows overall. The per-loop numbers hide the cost.</QA>
+<QA q="When does the planner choose a bitmap heap scan?" level="medium">For medium selectivity, where too many rows exist for random index-scan heap access but too few for a seq scan. It gathers TIDs, sorts by page, and reads each heap page once; it can combine multiple indexes.</QA>
+<QA q="What does Sort Method: external merge indicate and how do you fix it?" level="medium">The sort exceeded work_mem and spilled to temp files. Raise work_mem for the session or query, reduce rows or width being sorted, or provide an index that delivers the order.</QA>
+<QA q="The estimate says 1 row, actual is 100k, and the plan uses a nested loop. What do you do?" level="hard">Find why the estimate is wrong: run ANALYZE, check for correlated predicates (extended statistics), skew (raise statistics target), functions on columns (expression index), or parameter types. Re-run EXPLAIN to confirm a hash join is chosen. Disabling nested loops is only a diagnostic.</QA>
+<QA q="How do you safely EXPLAIN ANALYZE an UPDATE?" level="easy">Run it inside BEGIN ... ROLLBACK so it executes for real timing but the changes are discarded. Note it still takes locks and generates WAL.</QA>
+</Interview>

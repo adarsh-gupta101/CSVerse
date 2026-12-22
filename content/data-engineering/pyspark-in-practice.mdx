@@ -1,0 +1,349 @@
+---
+title: "PySpark in Practice"
+description: "Writing production PySpark: SparkSession setup, explicit schemas, reading and writing common formats, the DataFrame API idioms (select, withColumn, when, window functions, structs, arrays and explode), how PySpark talks to the JVM via Py4J, pandas UDFs and Arrow, applyInPandas and mapInPandas, the pandas API on Spark, Spark Connect, testing with pytest, project structure and packaging dependencies."
+difficulty: intermediate
+tags: [pyspark, spark, python, pandas udf, arrow, testing, dataframes]
+---
+
+PySpark is how most teams use Spark. The Python API is a thin layer over the JVM engine: your DataFrame code builds a logical plan that Catalyst optimizes and Tungsten executes in Scala, so well-written PySpark runs at nearly the same speed as Scala Spark. Poorly written PySpark, with row-level Python UDFs and `collect()` calls, can be ten times slower. This lesson focuses on writing PySpark that is fast, testable and maintainable. For the engine underneath, see [Spark DataFrames and Spark SQL](/data-engineering/spark-dataframes-and-spark-sql).
+
+## How PySpark works
+
+When you call `df.filter(...)`, Python does not filter anything. The Python `DataFrame` object holds a reference to a JVM `Dataset` through **Py4J**, a bridge that lets Python call JVM methods over a local socket. Each transformation adds a node to the JVM-side logical plan. Only when an action runs does the JVM execute the plan across executors.
+
+Python code actually executes on executors only when you use Python functions: UDFs, `mapInPandas`, RDD lambdas, `foreach`. In those cases each executor spawns Python worker processes, and data is serialized between the JVM and Python. Since Spark 3, Apache Arrow makes that transfer columnar and efficient for pandas UDFs.
+
+**Spark Connect** (Spark 3.4+, mature in Spark 4) changes the model: the client sends unresolved plans over gRPC to a remote Spark server, so the Python client no longer needs a local JVM. Databricks and many managed services use it. Your DataFrame code is the same; RDD APIs and `sparkContext` are not available over Connect.
+
+```python
+from pyspark.sql import SparkSession
+
+# Classic local or cluster session
+spark = (SparkSession.builder
+         .appName("orders-etl")
+         .config("spark.sql.adaptive.enabled", "true")
+         .config("spark.sql.session.timeZone", "UTC")
+         .getOrCreate())
+
+# Spark Connect session
+# spark = SparkSession.builder.remote("sc://spark-server:15002").getOrCreate()
+```
+
+<Callout type="tip" title="Set the session time zone">
+Timestamps are converted using `spark.sql.session.timeZone`, which defaults to the JVM time zone. Set it to UTC explicitly so jobs behave the same on a laptop and on the cluster.
+</Callout>
+
+## Always declare schemas
+
+Schema inference on CSV and JSON reads the data twice (or samples it) and guesses types. A column that is all digits in the sample becomes an integer and then fails on `"N/A"` in production. Declare schemas:
+
+```python
+from pyspark.sql.types import (StructType, StructField, StringType,
+                               LongType, DecimalType, TimestampType, ArrayType)
+
+order_schema = StructType([
+    StructField("order_id", StringType(), nullable=False),
+    StructField("customer_id", LongType(), nullable=True),
+    StructField("amount", DecimalType(12, 2), nullable=True),
+    StructField("created_at", TimestampType(), nullable=True),
+    StructField("tags", ArrayType(StringType()), nullable=True),
+])
+
+orders = (spark.read
+          .schema(order_schema)
+          .option("mode", "PERMISSIVE")
+          .option("columnNameOfCorruptRecord", "_corrupt")
+          .json("s3://raw/orders/2026/12/"))
+```
+
+A DDL string also works: `.schema("order_id STRING, customer_id BIGINT, amount DECIMAL(12,2)")`.
+
+Read modes: `PERMISSIVE` (default; bad records become nulls, optionally captured in a corrupt column), `DROPMALFORMED`, and `FAILFAST`. For pipelines, capturing bad rows and routing them to a quarantine table is usually better than failing or silently dropping.
+
+Use `DecimalType` for money. `DoubleType` gives floating-point rounding errors in sums.
+
+## Reading and writing
+
+```python
+# Parquet: schema stored in files
+events = spark.read.parquet("s3://lake/events/")
+
+# CSV with options
+users = (spark.read.option("header", True)
+         .option("delimiter", ",")
+         .schema("id BIGINT, email STRING, signup DATE")
+         .csv("s3://raw/users/"))
+
+# JDBC with parallel reads split on a numeric column
+pg = (spark.read.format("jdbc")
+      .option("url", "jdbc:postgresql://db:5432/shop")
+      .option("dbtable", "public.orders")
+      .option("user", "reader").option("password", secret)
+      .option("partitionColumn", "id")
+      .option("lowerBound", 1).option("upperBound", 50_000_000)
+      .option("numPartitions", 16)
+      .load())
+
+# Write partitioned Parquet
+(orders.repartition("order_date")
+       .write.mode("overwrite")
+       .partitionBy("order_date")
+       .parquet("s3://lake/orders/"))
+
+# Write to a table (Delta or Iceberg, depending on catalog)
+orders.writeTo("lake.sales.orders").using("delta").createOrReplace()
+```
+
+Write modes are `append`, `overwrite`, `ignore` and `error` (default). Plain `overwrite` on a partitioned Parquet path deletes all partitions; set `spark.sql.sources.partitionOverwriteMode=dynamic` to overwrite only the partitions present in the DataFrame. Table formats offer safer options such as Delta `replaceWhere` and `MERGE`.
+
+## DataFrame idioms
+
+```python
+from pyspark.sql import functions as F, Window
+
+clean = (orders
+    .filter(F.col("amount") > 0)
+    .withColumn("order_date", F.to_date("created_at"))
+    .withColumn("size",
+        F.when(F.col("amount") >= 500, "large")
+         .when(F.col("amount") >= 50, "medium")
+         .otherwise("small"))
+    .withColumn("email_domain", F.lower(F.split("email", "@")[1]))
+    .select("order_id", "customer_id", "order_date", "amount", "size"))
+```
+
+Prefer `F.col("x")` over `df.x` or `df["x"]` in reusable code; it does not tie the expression to a particular DataFrame variable and avoids ambiguity after joins.
+
+### Aggregations
+
+```python
+daily = (clean.groupBy("order_date")
+    .agg(F.count("*").alias("orders"),
+         F.sum("amount").alias("revenue"),
+         F.countDistinct("customer_id").alias("buyers"),
+         F.approx_count_distinct("customer_id", rsd=0.02).alias("buyers_approx"),
+         F.percentile_approx("amount", 0.5).alias("median_amount")))
+```
+
+`approx_count_distinct` uses HyperLogLog++ and is far cheaper than exact distinct counts at scale.
+
+### Window functions
+
+```python
+w = Window.partitionBy("customer_id").orderBy("created_at")
+
+with_seq = (orders
+    .withColumn("order_seq", F.row_number().over(w))
+    .withColumn("prev_amount", F.lag("amount").over(w))
+    .withColumn("running_total",
+        F.sum("amount").over(w.rowsBetween(Window.unboundedPreceding, 0))))
+
+# Deduplicate: keep the latest record per key
+latest = (raw
+    .withColumn("rn", F.row_number().over(
+        Window.partitionBy("order_id").orderBy(F.desc("updated_at"))))
+    .filter("rn = 1").drop("rn"))
+```
+
+A window without `partitionBy` moves all data into one partition. Spark warns about it; heed the warning.
+
+### Nested data: structs, arrays, maps
+
+```python
+# Explode an array into rows
+tags = orders.select("order_id", F.explode_outer("tags").alias("tag"))
+
+# Access struct fields
+events.select("payload.user.id", "payload.device.os")
+
+# Higher-order functions operate inside arrays without exploding
+orders.withColumn("upper_tags", F.transform("tags", lambda t: F.upper(t)))
+orders.withColumn("has_promo", F.exists("tags", lambda t: t == "promo"))
+
+# Parse a JSON string column
+parsed = raw.withColumn("data", F.from_json("json_str", "id BIGINT, items ARRAY<STRING>"))
+```
+
+`explode` drops rows whose array is null or empty; `explode_outer` keeps them with a null.
+
+## pandas UDFs and Arrow
+
+When logic cannot be expressed with built-ins, use a pandas UDF. Spark sends batches of rows as Arrow record batches; your function receives pandas Series and returns a Series.
+
+```python
+import pandas as pd
+from pyspark.sql.functions import pandas_udf
+
+@pandas_udf("double")
+def zscore(v: pd.Series) -> pd.Series:
+    return (v - v.mean()) / v.std()   # mean per batch, not global
+
+@pandas_udf("string")
+def normalize_phone(s: pd.Series) -> pd.Series:
+    return s.str.replace(r"\D", "", regex=True).str[-10:]
+
+df.withColumn("phone_norm", normalize_phone("phone"))
+```
+
+Note the subtlety in `zscore`: a scalar pandas UDF sees one Arrow batch at a time (`spark.sql.execution.arrow.maxRecordsPerBatch`, default 10,000), so the mean is per batch. For per-group logic, use grouped APIs:
+
+```python
+def fit_group(pdf: pd.DataFrame) -> pd.DataFrame:
+    pdf = pdf.sort_values("ts")
+    pdf["ema"] = pdf["value"].ewm(span=7).mean()
+    return pdf
+
+result = (metrics.groupBy("sensor_id")
+          .applyInPandas(fit_group, schema="sensor_id STRING, ts TIMESTAMP, value DOUBLE, ema DOUBLE"))
+```
+
+`applyInPandas` loads each group fully into one Python worker's memory, so a skewed group can OOM. `mapInPandas` processes an iterator of pandas DataFrames per partition, useful for batch model inference:
+
+```python
+def predict(batches):
+    import joblib
+    model = joblib.load("/dbfs/models/churn.pkl")   # load once per partition
+    for pdf in batches:
+        pdf["score"] = model.predict_proba(pdf[FEATURES])[:, 1]
+        yield pdf[["customer_id", "score"]]
+
+scores = features.mapInPandas(predict, schema="customer_id BIGINT, score DOUBLE")
+```
+
+Enable Arrow for `toPandas()` and `createDataFrame(pandas_df)` too:
+
+```python
+spark.conf.set("spark.sql.execution.arrow.pyspark.enabled", "true")
+```
+
+Spark 4 also adds Arrow-optimized regular Python UDFs (`useArrow=True`) and Python user-defined table functions (UDTFs) that return multiple rows per input.
+
+## pandas API on Spark
+
+`pyspark.pandas` (formerly Koalas) offers the pandas API on a distributed DataFrame:
+
+```python
+import pyspark.pandas as ps
+
+psdf = ps.read_parquet("s3://lake/orders/")
+psdf.groupby("country")["amount"].sum().sort_values(ascending=False).head(10)
+```
+
+It is handy for porting pandas code, but some operations, such as those that depend on a global row order, force expensive shuffles or collect to one partition. For new pipelines the native DataFrame API is clearer about cost. For single-machine data, [DuckDB and Polars](/data-engineering/duckdb-and-polars) are often simpler than Spark entirely.
+
+## Structuring a PySpark project
+
+Keep transformations as pure functions from DataFrame to DataFrame. Keep I/O at the edges.
+
+```text
+orders_pipeline/
+  pyproject.toml
+  src/orders_pipeline/
+    __init__.py
+    transforms.py     # pure DataFrame -> DataFrame functions
+    io.py             # readers and writers
+    jobs/daily.py     # entry point: read, transform, write
+  tests/
+    conftest.py
+    test_transforms.py
+```
+
+```python
+# transforms.py
+from pyspark.sql import DataFrame, functions as F
+
+def add_order_size(df: DataFrame) -> DataFrame:
+    return df.withColumn("size",
+        F.when(F.col("amount") >= 500, "large").otherwise("small"))
+
+def dedupe_latest(df: DataFrame, key: str, ts: str) -> DataFrame:
+    from pyspark.sql import Window
+    w = Window.partitionBy(key).orderBy(F.desc(ts))
+    return df.withColumn("_rn", F.row_number().over(w)).filter("_rn = 1").drop("_rn")
+```
+
+Chain them with `DataFrame.transform`:
+
+```python
+result = (raw.transform(lambda d: dedupe_latest(d, "order_id", "updated_at"))
+             .transform(add_order_size))
+```
+
+## Testing with pytest
+
+```python
+# conftest.py
+import pytest
+from pyspark.sql import SparkSession
+
+@pytest.fixture(scope="session")
+def spark():
+    s = (SparkSession.builder.master("local[2]")
+         .config("spark.sql.shuffle.partitions", "2")
+         .config("spark.ui.enabled", "false")
+         .getOrCreate())
+    yield s
+    s.stop()
+```
+
+```python
+# test_transforms.py
+from pyspark.testing import assertDataFrameEqual
+from orders_pipeline.transforms import add_order_size, dedupe_latest
+
+def test_add_order_size(spark):
+    df = spark.createDataFrame([("a", 600.0), ("b", 10.0)], "id STRING, amount DOUBLE")
+    expected = spark.createDataFrame(
+        [("a", 600.0, "large"), ("b", 10.0, "small")],
+        "id STRING, amount DOUBLE, size STRING")
+    assertDataFrameEqual(add_order_size(df), expected)
+
+def test_dedupe_keeps_latest(spark):
+    df = spark.createDataFrame([("o1", 1), ("o1", 2)], "order_id STRING, updated_at INT")
+    assert dedupe_latest(df, "order_id", "updated_at").collect()[0].updated_at == 2
+```
+
+`pyspark.testing.assertDataFrameEqual` (Spark 3.5+) compares schemas and rows and prints readable diffs. Setting shuffle partitions to 2 makes local tests much faster.
+
+## Packaging dependencies
+
+Executors need the same Python packages as the driver. Options:
+
+- **Managed platforms** (Databricks, EMR Serverless, Dataproc) offer cluster libraries or environment specs.
+- **Conda or venv archives**: pack the environment and ship it with `--archives`.
+
+```bash
+python -m venv env && source env/bin/activate
+pip install pandas pyarrow venv-pack
+venv-pack -o env.tar.gz
+
+spark-submit \
+  --archives env.tar.gz#env \
+  --conf spark.pyspark.python=./env/bin/python \
+  --py-files dist/orders_pipeline-0.1.0-py3-none-any.whl \
+  src/orders_pipeline/jobs/daily.py
+```
+
+- **Container images** on Kubernetes: bake dependencies into the Spark image.
+
+Pin `pyarrow` and `pandas` to versions supported by your Spark version, or pandas UDFs will fail with obscure errors.
+
+<KeyPoints>
+- PySpark DataFrame code builds a JVM plan through Py4J; Python only runs on executors for UDFs and pandas functions.
+- Spark Connect separates the Python client from the Spark server over gRPC.
+- Declare schemas explicitly, use DecimalType for money, and capture corrupt records rather than dropping them.
+- Use dynamic partition overwrite or table-format operations to avoid wiping whole tables.
+- Window functions, higher-order array functions and `explode_outer` cover most nested and sequential logic without UDFs.
+- pandas UDFs use Arrow batches; scalar pandas UDFs see one batch, not the whole column; grouped APIs can OOM on skewed groups.
+- Structure code as pure DataFrame-to-DataFrame functions and test them with a local session and `assertDataFrameEqual`.
+- Ship dependencies with packed environments, wheels or container images, and pin pyarrow and pandas versions.
+</KeyPoints>
+
+<Interview>
+<QA q="Why can PySpark DataFrame code be nearly as fast as Scala?" level="easy">DataFrame operations are only plan-building calls through Py4J. The actual execution is Catalyst-optimized, Tungsten-generated JVM code. Python is not on the data path unless you introduce Python UDFs or RDD lambdas.</QA>
+<QA q="What is the difference between a regular Python UDF and a pandas UDF?" level="medium">A regular UDF pickles rows one at a time between the JVM and a Python worker and calls the function per row. A pandas UDF transfers columnar Arrow batches and calls the function on whole pandas Series, which is vectorized and much faster. Both remain opaque to Catalyst.</QA>
+<QA q="Why should you avoid schema inference in production?" level="easy">It costs an extra pass over the data and guesses types from a sample, so types can change between runs or break on unexpected values. An explicit schema is stable, fast and documents the contract.</QA>
+<QA q="What happens if you overwrite a partitioned Parquet path with only one day's data?" level="medium">With the default static partition overwrite mode, Spark deletes all existing partitions and writes only the new day. Setting spark.sql.sources.partitionOverwriteMode to dynamic overwrites only partitions present in the DataFrame. Table formats like Delta offer replaceWhere for the same purpose with atomicity.</QA>
+<QA q="When would you use applyInPandas versus mapInPandas?" level="medium">applyInPandas runs a function on each group after a groupBy, receiving the whole group as one pandas DataFrame, suited to per-entity models or time-series logic. mapInPandas runs on an iterator of batches per partition with no grouping, suited to stateless batch inference where you load a model once per partition.</QA>
+<QA q="How do you unit test PySpark transformations?" level="medium">Write transformations as pure functions taking and returning DataFrames, create a session-scoped local SparkSession fixture with few shuffle partitions, build small input DataFrames with explicit schemas, and compare to expected DataFrames with assertDataFrameEqual or collected rows.</QA>
+</Interview>

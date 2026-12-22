@@ -1,0 +1,240 @@
+---
+title: "etcd Operations"
+description: "Operating etcd clusters in production: cluster sizing and quorum, static and discovery bootstrap, TLS everywhere, etcdctl essentials, keys, leases and watches, health and status checks, disk latency and fsync requirements, the space quota, compaction and defragmentation, snapshot backup and restore, membership changes and learners, upgrades, monitoring key metrics, and etcd as the Kubernetes control-plane store."
+difficulty: advanced
+tags: [etcd, raft, kubernetes, coordination, operations, sre]
+---
+
+etcd is a small, strongly consistent key-value store built on Raft. It is the brain of every Kubernetes cluster and the coordination store behind Patroni, CoreDNS plugins, Vitess, M3 and many internal platforms. When etcd is slow, everything above it is slow; when etcd loses quorum, Kubernetes cannot schedule a pod. The algorithm and data structures (Raft log, MVCC revisions, bbolt) are covered in [etcd and ZooKeeper internals](/infra-internals/etcd-and-zookeeper-internals). This lesson is about keeping it healthy.
+
+## Sizing and quorum
+
+etcd needs a majority of members to commit writes and to serve linearizable reads.
+
+| Members | Quorum | Failures tolerated |
+|---|---|---|
+| 1 | 1 | 0 |
+| 3 | 2 | 1 |
+| 5 | 3 | 2 |
+| 7 | 4 | 3 |
+
+- Use **3** for most clusters, **5** for critical ones spread across three zones. Even numbers add cost without extra fault tolerance.
+- More members make writes **slower** (more acknowledgments), not faster. etcd does not scale horizontally for throughput.
+- Place members in different failure domains with low latency between them (same region). Cross-region clusters need tuned heartbeat and election timeouts and suffer on every write.
+
+Hardware matters more than for most services: etcd calls `fsync` on its WAL for every commit. Use local SSD/NVMe, dedicated if possible. Recommended guidance is a 99th percentile WAL fsync below ~10 ms. Slow disks cause leader elections and Kubernetes API timeouts.
+
+## Bootstrapping a cluster
+
+```bash
+# On each node (example for etcd-1); same flags with different names/IPs on the others
+etcd --name etcd-1 \
+  --data-dir /var/lib/etcd \
+  --listen-peer-urls https://10.0.1.31:2380 \
+  --initial-advertise-peer-urls https://10.0.1.31:2380 \
+  --listen-client-urls https://10.0.1.31:2379,https://127.0.0.1:2379 \
+  --advertise-client-urls https://10.0.1.31:2379 \
+  --initial-cluster etcd-1=https://10.0.1.31:2380,etcd-2=https://10.0.2.31:2380,etcd-3=https://10.0.3.31:2380 \
+  --initial-cluster-state new \
+  --initial-cluster-token prod-etcd-1 \
+  --client-cert-auth --trusted-ca-file /etc/etcd/pki/ca.crt \
+  --cert-file /etc/etcd/pki/server.crt --key-file /etc/etcd/pki/server.key \
+  --peer-client-cert-auth --peer-trusted-ca-file /etc/etcd/pki/ca.crt \
+  --peer-cert-file /etc/etcd/pki/peer.crt --peer-key-file /etc/etcd/pki/peer.key \
+  --quota-backend-bytes 8589934592 \
+  --auto-compaction-mode periodic --auto-compaction-retention 1h \
+  --snapshot-count 10000 \
+  --heartbeat-interval 100 --election-timeout 1000
+```
+
+- Port **2379** serves clients, **2380** serves peers.
+- `--initial-cluster-state new` only on first creation; `existing` when adding members.
+- `--initial-cluster-token` must be unique per cluster to prevent accidental cross-talk.
+- Turn on TLS for both client and peer traffic with client-certificate auth. An open etcd endpoint is full control of a Kubernetes cluster, including every Secret.
+- Election timeout should be roughly 10x the heartbeat and above the round-trip time between members.
+
+## etcdctl essentials
+
+Set environment variables once:
+
+```bash
+export ETCDCTL_API=3      # default in v3.4+
+export ETCDCTL_ENDPOINTS=https://10.0.1.31:2379,https://10.0.2.31:2379,https://10.0.3.31:2379
+export ETCDCTL_CACERT=/etc/etcd/pki/ca.crt
+export ETCDCTL_CERT=/etc/etcd/pki/client.crt
+export ETCDCTL_KEY=/etc/etcd/pki/client.key
+```
+
+```bash
+etcdctl endpoint health --cluster
+etcdctl endpoint status --cluster -w table   # leader, raft term, DB size, revision
+etcdctl member list -w table
+etcdctl alarm list
+```
+
+`endpoint status` output to read: one member shows `IS LEADER true`; `DB SIZE` versus `DB SIZE IN USE` reveals fragmentation; `RAFT TERM` increasing frequently means repeated elections.
+
+### Keys, leases and watches
+
+```bash
+etcdctl put /config/feature-x enabled
+etcdctl get /config/ --prefix
+etcdctl get /config/feature-x -w json          # includes revision, mod_revision, version
+etcdctl del /config/feature-x
+
+# Leases: keys that expire unless kept alive (service registration, locks)
+LEASE=$(etcdctl lease grant 30 | awk '{print $2}')
+etcdctl put /services/api/10.0.5.7 '{"port":8080}' --lease=$LEASE
+etcdctl lease keep-alive $LEASE &
+
+# Watch for changes (Kubernetes controllers are built on this)
+etcdctl watch /config/ --prefix
+
+# Transactions: compare-and-swap
+etcdctl txn <<'EOF'
+mod("/config/leader") = "0"
+
+put /config/leader "node-a"
+
+EOF
+
+# Distributed lock and election helpers
+etcdctl lock /locks/migration -- ./run-migration.sh
+etcdctl elect /election/scheduler node-a
+```
+
+Client libraries (Go `clientv3`, `etcd3` for Python, jetcd) expose the same primitives. etcd is designed for small values (default request limit 1.5 MiB) and a total data set of a few GB; it is not a general database.
+
+## Space quota, compaction and defragmentation
+
+etcd keeps every revision of every key (MVCC) until **compacted**. Without compaction, the database grows until it hits the **space quota** (`--quota-backend-bytes`, default 2 GB, recommended maximum 8 GB). Then etcd raises a `NOSPACE` alarm and **rejects all writes**; Kubernetes stops working.
+
+- **Compaction** discards revisions older than a point. Use auto-compaction (`periodic` with a retention window). The Kubernetes API server also compacts etcd every 5 minutes by default.
+- Compaction frees space inside the bbolt file but does not shrink it. **Defragmentation** rewrites the file to reclaim disk. It blocks the member while running, so defragment one member at a time, followers first, leader last.
+
+Recovering from a NOSPACE alarm:
+
+```bash
+# 1. Find current revision
+REV=$(etcdctl endpoint status -w json | jq -r '.[0].Status.header.revision')
+# 2. Compact old revisions
+etcdctl compaction $REV
+# 3. Defragment each member, one at a time
+etcdctl defrag --endpoints=https://10.0.2.31:2379
+etcdctl defrag --endpoints=https://10.0.3.31:2379
+etcdctl defrag --endpoints=https://10.0.1.31:2379
+# 4. Clear the alarm
+etcdctl alarm disarm
+etcdctl endpoint status --cluster -w table
+```
+
+Then find what filled it: a controller writing large objects in a loop, too many Events, huge ConfigMaps or CRDs. Tools like `etcdctl get / --prefix --keys-only | cut -d/ -f3 | sort | uniq -c | sort -rn | head` (for Kubernetes `/registry/...` keys) help find the biggest resource types.
+
+<Callout type="warning" title="Defrag the leader last, and never all at once">
+Defragmenting a member pauses it. Running defrag against all endpoints simultaneously can drop the cluster below quorum. Script it sequentially with health checks between members.
+</Callout>
+
+## Backup and restore
+
+Snapshots are the backup mechanism. Take them from one healthy member:
+
+```bash
+etcdctl snapshot save /backups/etcd-$(date +%F-%H%M).db
+etcdutl snapshot status /backups/etcd-2026-12-22-0100.db -w table   # hash, revision, keys, size
+```
+
+Ship snapshots off-host (encrypted: they contain all Kubernetes Secrets unless you use KMS encryption at rest) and automate them hourly or more often for busy clusters.
+
+Restoring creates a **new cluster** from the snapshot. Every member restores from the same file with a new data directory:
+
+```bash
+# On each member, with that member's name and peer URL
+etcdutl snapshot restore /backups/etcd-2026-12-22-0100.db \
+  --name etcd-1 \
+  --data-dir /var/lib/etcd-restored \
+  --initial-cluster etcd-1=https://10.0.1.31:2380,etcd-2=https://10.0.2.31:2380,etcd-3=https://10.0.3.31:2380 \
+  --initial-cluster-token prod-etcd-restore-20261222 \
+  --initial-advertise-peer-urls https://10.0.1.31:2380
+# Then start etcd on all members pointing at the restored data dir
+```
+
+For Kubernetes, stop the API servers (and ideally controllers) before restoring, then restart them; objects created after the snapshot are lost and controllers will reconcile toward the restored state. On managed Kubernetes (EKS, GKE, AKS) the provider runs etcd and you back up at the Kubernetes object level instead (Velero).
+
+## Membership changes
+
+Change membership one member at a time and only when the cluster is healthy.
+
+**Replacing a failed member:**
+
+```bash
+etcdctl member list -w table
+etcdctl member remove 8e9e05c52164694d        # the dead member's ID
+etcdctl member add etcd-3 --peer-urls=https://10.0.3.32:2380
+# On the new node: clean data dir, start with --initial-cluster-state existing
+# and an --initial-cluster list that includes the new peer URL
+```
+
+Remove first, then add, when replacing in a 3-node cluster: adding first creates a 4-member cluster with quorum 3 while one member is dead, so any further failure halts it.
+
+**Learners** (since 3.4) join as non-voting members that catch up on data without affecting quorum, then get promoted:
+
+```bash
+etcdctl member add etcd-4 --peer-urls=https://10.0.4.31:2380 --learner
+# start etcd-4 with --initial-cluster-state existing, wait until caught up
+etcdctl member promote <member-id>
+```
+
+**Losing quorum** (2 of 3 members gone permanently) requires disaster recovery: restore from snapshot, or force a new cluster from a surviving member's data with `--force-new-cluster` (single-member cluster that you then grow). Both lose any writes the survivor had not received.
+
+## Upgrades
+
+- Upgrade one minor version at a time (3.4 to 3.5 to 3.6) and read the upgrade notes; check current guidance, as 3.6 changed some defaults and tools.
+- Rolling: take a snapshot, then for each member stop, replace the binary, start, confirm `endpoint health` and same cluster version before the next.
+- `etcdctl` handles client operations; `etcdutl` (3.5+) handles offline file operations like snapshot restore and status.
+- etcd 3.5.0-3.5.2 had a data inconsistency bug under specific crash conditions; stay on current patch releases and enable `--experimental-initial-corrupt-check` / corruption checks as recommended for your version.
+
+## Monitoring
+
+etcd exposes Prometheus metrics on `/metrics`. The essential set:
+
+| Metric | Watch for |
+|---|---|
+| `etcd_server_has_leader` | 0 on any member: no leader |
+| `etcd_server_leader_changes_seen_total` | Frequent increases: unstable network or slow disks |
+| `etcd_disk_wal_fsync_duration_seconds` | p99 above ~10 ms |
+| `etcd_disk_backend_commit_duration_seconds` | p99 above ~25 ms |
+| `etcd_network_peer_round_trip_time_seconds` | Rising peer latency |
+| `etcd_mvcc_db_total_size_in_bytes` vs quota | Approaching quota |
+| `etcd_server_proposals_failed_total` | Failed proposals, usually elections |
+| `etcd_server_proposals_pending` | Backlog: overloaded |
+| `grpc_server_handled_total` by code | Error rates for clients |
+
+`etcdctl check perf` runs a quick benchmark to validate whether hardware can sustain expected load.
+
+## etcd under Kubernetes
+
+The kube-apiserver is etcd's only client in a Kubernetes cluster; everything else goes through the API. Practical consequences:
+
+- Large numbers of objects (Events, Leases, CRDs from operators) and frequent updates drive etcd load. Large clusters sometimes put Events in a separate etcd cluster (`--etcd-servers-overrides`).
+- Encrypt Secrets at rest with a KMS provider so snapshots do not contain plaintext secrets.
+- kubeadm runs etcd as static pods (stacked) on control-plane nodes; production at scale often uses an external etcd cluster.
+- Slow etcd shows up as slow `kubectl`, API server `etcd request latency` metrics, and controller backlogs. Check etcd disk latency first.
+
+<KeyPoints>
+- Run 3 or 5 members across failure domains; more members add fault tolerance but slow writes.
+- etcd fsyncs every commit, so dedicated low-latency SSDs matter; target WAL fsync p99 under about 10 ms.
+- Secure client and peer traffic with mutual TLS; etcd access equals full Kubernetes cluster access.
+- Enable auto-compaction and defragment members one at a time (leader last) to stay under the space quota and avoid NOSPACE write outages.
+- Back up with `etcdctl snapshot save`, store snapshots encrypted off-host, and practice restores, which create a new cluster.
+- Change membership one member at a time; remove a dead member before adding its replacement, and use learners for safer joins.
+- Alert on has_leader, leader changes, fsync and backend commit latency, DB size versus quota and failed proposals.
+</KeyPoints>
+
+<Interview>
+<QA q="Why does etcd recommend an odd number of members?" level="easy">Quorum is a strict majority. Going from 3 to 4 members raises quorum from 2 to 3 without tolerating any extra failure, so even sizes add cost and write latency without improving fault tolerance.</QA>
+<QA q="What happens when etcd hits its space quota?" level="medium">It raises a NOSPACE alarm and rejects writes, allowing only reads and deletes, so Kubernetes cannot create or update objects. Fix by compacting old revisions, defragmenting each member, disarming the alarm, then finding what caused growth.</QA>
+<QA q="What is the difference between compaction and defragmentation?" level="medium">Compaction removes old MVCC revisions logically, freeing pages inside the database file. Defragmentation rewrites the file to return that free space to the filesystem; it blocks the member while running.</QA>
+<QA q="Why are slow disks so harmful to etcd?" level="medium">Every Raft commit requires an fsync of the WAL. Slow fsyncs delay commits and heartbeats, causing leader election timeouts, frequent leader changes, failed proposals and high API latency for Kubernetes.</QA>
+<QA q="How do you replace a failed member in a three-node cluster?" level="hard">With the remaining two healthy, remove the dead member first, then add the new member, then start it with initial-cluster-state existing and a clean data dir. Adding first would create a four-member cluster needing three for quorum while one is dead, risking an outage.</QA>
+<QA q="Two of three etcd members are permanently lost. What do you do?" level="hard">The cluster has no quorum and cannot recover by itself. Either restore all members from the latest snapshot as a new cluster, or start the survivor with force-new-cluster to make a single-member cluster from its data and add new members. Both may lose recent writes, and Kubernetes API servers should be stopped during recovery.</QA>
+</Interview>

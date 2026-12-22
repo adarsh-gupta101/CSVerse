@@ -1,0 +1,287 @@
+---
+title: "Elasticsearch Indexing, Mappings and Analyzers"
+description: "How to design Elasticsearch indices for production: explicit mappings versus dynamic mapping, text versus keyword and multi-fields, analyzers, tokenizers and token filters, custom analyzers for autocomplete and synonyms, the _analyze API, index templates and component templates, aliases and zero-downtime reindexing, bulk indexing tuning, refresh intervals and ingest pipelines."
+difficulty: intermediate
+tags: [elasticsearch, opensearch, search, mappings, analyzers, indexing]
+---
+
+Most Elasticsearch problems in production trace back to decisions made on day one: a field mapped as `text` when it should have been `keyword`, dynamic mapping that exploded to 5,000 fields, or an analyzer that silently strips the characters users search for. Mappings are mostly immutable once data is written, so fixing them means reindexing. This lesson covers how to get indexing right. For how Lucene segments, inverted indexes and shards work underneath, see [Elasticsearch internals](/infra-internals/elasticsearch-internals). OpenSearch (the AWS-led fork) shares nearly all of these APIs; differences are noted where they matter.
+
+## Documents, indices and mappings
+
+An index is a logical collection of JSON documents, split into primary shards and replicas. A **mapping** is the index's schema: for each field, its type and how it is indexed.
+
+```json
+PUT /products
+{
+  "settings": { "number_of_shards": 3, "number_of_replicas": 1 },
+  "mappings": {
+    "dynamic": "strict",
+    "properties": {
+      "sku":        { "type": "keyword" },
+      "name":       { "type": "text", "analyzer": "english",
+                      "fields": { "raw": { "type": "keyword", "ignore_above": 256 } } },
+      "description":{ "type": "text" },
+      "price":      { "type": "scaled_float", "scaling_factor": 100 },
+      "in_stock":   { "type": "boolean" },
+      "tags":       { "type": "keyword" },
+      "created_at": { "type": "date" },
+      "location":   { "type": "geo_point" },
+      "attrs":      { "type": "flattened" }
+    }
+  }
+}
+```
+
+### Dynamic mapping and why to restrict it
+
+By default Elasticsearch guesses types for unknown fields. A string becomes `text` plus a `.keyword` sub-field; a number that first arrives as `5` becomes `long`, and later `5.5` values are truncated in the index. Worse, user-controlled keys (for example logging arbitrary HTTP headers) create a "mapping explosion": cluster state grows with every new field and master nodes slow down.
+
+| `dynamic` value | Behavior on unknown field |
+|---|---|
+| `true` (default) | Add field to mapping |
+| `runtime` | Add as a runtime field (not indexed, computed at query time) |
+| `false` | Store in `_source` but do not index |
+| `strict` | Reject the document |
+
+Use `strict` for application data and `false` or the `flattened` type for bags of arbitrary keys. The setting `index.mapping.total_fields.limit` (default 1000) is a guard rail, not a design target.
+
+## text versus keyword
+
+This is the single most important mapping decision.
+
+- **`text`** is run through an analyzer and broken into terms. Good for full-text search ("running shoes" matches "shoe for runners"). Not usable for exact match, sorting or aggregations (without enabling expensive `fielddata`).
+- **`keyword`** is indexed as a single exact term and stored in doc values (columnar). Use for IDs, statuses, tags, emails, enum values, anything you filter, sort or aggregate on.
+
+**Multi-fields** give you both: index `name` as `text` and `name.raw` as `keyword`. Query `name` for search, aggregate on `name.raw`.
+
+Other types worth knowing: `wildcard` (optimized for leading-wildcard and regex on high-cardinality strings like log lines), `match_only_text` (space-saving text without positions or scoring, good for logs), `search_as_you_type`, `dense_vector` for kNN, `nested` for arrays of objects that must be queried as units, and `date_nanos`.
+
+<Callout type="warning" title="Arrays of objects flatten">
+By default `[{"color":"red","size":"S"},{"color":"blue","size":"L"}]` is indexed as `color: [red, blue], size: [S, L]`, so a query for red AND L matches. Use the `nested` type when object boundaries matter, and accept the cost: each nested object is a hidden Lucene document.
+</Callout>
+
+## How analysis works
+
+An analyzer is a pipeline applied at index time (and, by default, to the query string at search time):
+
+1. **Character filters** transform the raw string (strip HTML, map characters).
+2. A **tokenizer** splits into tokens (`standard`, `whitespace`, `keyword`, `pattern`, `ngram`, `edge_ngram`, `icu_tokenizer`).
+3. **Token filters** modify tokens (`lowercase`, `asciifolding`, `stop`, `stemmer`, `synonym_graph`, `word_delimiter_graph`, `shingle`).
+
+The `_analyze` API is your debugger. Always test before shipping a mapping:
+
+```json
+POST /_analyze
+{
+  "analyzer": "english",
+  "text": "The Runners' shoes were RUNNING fast"
+}
+```
+
+Returns tokens like `runner`, `shoe`, `run`, `fast`. Stop words are gone and stemming merged forms. Run it against an index's field to use the actual mapping:
+
+```json
+GET /products/_analyze
+{ "field": "name", "text": "Wi-Fi 6E router" }
+```
+
+The `standard` tokenizer splits `Wi-Fi` into `wi` and `fi`, so searching `wifi` misses. That is the kind of thing `_analyze` catches.
+
+## Custom analyzers
+
+```json
+PUT /products_v2
+{
+  "settings": {
+    "analysis": {
+      "char_filter": {
+        "dash_strip": { "type": "pattern_replace", "pattern": "(\\w)-(\\w)", "replacement": "$1$2" }
+      },
+      "filter": {
+        "en_stem": { "type": "stemmer", "language": "light_english" },
+        "product_synonyms": {
+          "type": "synonym_graph",
+          "synonyms_path": "analysis/synonyms.txt",
+          "updateable": true
+        },
+        "autocomplete_ngram": { "type": "edge_ngram", "min_gram": 2, "max_gram": 15 }
+      },
+      "analyzer": {
+        "product_index": {
+          "tokenizer": "standard",
+          "char_filter": ["dash_strip"],
+          "filter": ["lowercase", "asciifolding", "en_stem"]
+        },
+        "product_search": {
+          "tokenizer": "standard",
+          "char_filter": ["dash_strip"],
+          "filter": ["lowercase", "asciifolding", "product_synonyms", "en_stem"]
+        },
+        "autocomplete_index": {
+          "tokenizer": "standard",
+          "filter": ["lowercase", "asciifolding", "autocomplete_ngram"]
+        }
+      }
+    }
+  },
+  "mappings": {
+    "properties": {
+      "name": {
+        "type": "text",
+        "analyzer": "product_index",
+        "search_analyzer": "product_search",
+        "fields": {
+          "suggest": { "type": "text", "analyzer": "autocomplete_index", "search_analyzer": "standard" },
+          "raw": { "type": "keyword" }
+        }
+      }
+    }
+  }
+}
+```
+
+Patterns to note:
+
+- **Search-time synonyms** (`synonym_graph` only in `search_analyzer`) can be updated with `POST /products_v2/_reload_search_analyzers` without reindexing. Index-time synonyms bloat the index and require a reindex to change.
+- **Edge n-grams at index time, standard at search time** for autocomplete: "lap" matches the indexed prefix of "laptop". Using n-grams on both sides produces garbage matches.
+- `asciifolding` makes "café" match "cafe". For many languages use the ICU plugin (`analysis-icu`) and language-specific analyzers (`kuromoji` for Japanese, `smartcn`, `nori`).
+
+## Index templates
+
+You rarely create indices by hand in production: time-based log indices and data streams are created automatically. **Composable index templates** apply settings and mappings to any new index matching a pattern, assembled from reusable **component templates**.
+
+```json
+PUT _component_template/logs-settings
+{ "template": { "settings": { "number_of_shards": 1, "index.refresh_interval": "30s",
+                              "index.lifecycle.name": "logs-policy" } } }
+
+PUT _component_template/logs-mappings
+{ "template": { "mappings": { "dynamic": "false", "properties": {
+    "@timestamp": { "type": "date" },
+    "service":    { "type": "keyword" },
+    "level":      { "type": "keyword" },
+    "message":    { "type": "match_only_text" },
+    "trace_id":   { "type": "keyword" } } } } }
+
+PUT _index_template/logs
+{
+  "index_patterns": ["logs-app-*"],
+  "data_stream": {},
+  "composed_of": ["logs-settings", "logs-mappings"],
+  "priority": 200
+}
+```
+
+A **data stream** is an append-only abstraction over a series of hidden backing indices that roll over automatically under ILM (or ISM in OpenSearch). You write to `logs-app-prod`; Elasticsearch handles `.ds-logs-app-prod-2026.12.22-000041` underneath.
+
+## Aliases and zero-downtime reindexing
+
+Because you cannot change a field's type in place, every production index should be accessed through an **alias**. Applications query `products`; the alias points to `products_v1`.
+
+```bash
+# 1. Create new index with the corrected mapping
+curl -X PUT localhost:9200/products_v2 -H 'Content-Type: application/json' -d @products_v2.json
+
+# 2. Copy data (async for big indices)
+curl -X POST 'localhost:9200/_reindex?wait_for_completion=false&slices=auto' \
+  -H 'Content-Type: application/json' -d '{
+  "source": { "index": "products_v1" },
+  "dest":   { "index": "products_v2" }
+}'
+# returns a task id; monitor:
+curl localhost:9200/_tasks/<task_id>
+
+# 3. Atomically swap the alias
+curl -X POST localhost:9200/_aliases -H 'Content-Type: application/json' -d '{
+  "actions": [
+    { "remove": { "index": "products_v1", "alias": "products" } },
+    { "add":    { "index": "products_v2", "alias": "products", "is_write_index": true } }
+  ]
+}'
+```
+
+Writes arriving during the reindex are the tricky part. Common answers: dual-write from the application to both indices during migration, replay from the source of truth (database, Kafka topic) after the swap using an updated-at watermark, or briefly pause writes. Reindexing from the source of truth instead of from the old index is often simpler and also fixes data drift.
+
+<Callout type="tip" title="The source of truth is not Elasticsearch">
+Treat Elasticsearch as a derived index. Keep the canonical data in a database or log (Kafka, CDC via Debezium) so you can rebuild any index from scratch. Teams that store data only in Elasticsearch eventually lose it to a mapping mistake or a split-brain-era bug.
+</Callout>
+
+## Bulk indexing for throughput
+
+Index with the `_bulk` API, never one document per request:
+
+```bash
+cat > batch.ndjson <<'EOF'
+{ "index": { "_index": "products", "_id": "SKU-1" } }
+{ "sku": "SKU-1", "name": "Trail running shoe", "price": 89.99 }
+{ "update": { "_index": "products", "_id": "SKU-2" } }
+{ "doc": { "in_stock": false } }
+{ "delete": { "_index": "products", "_id": "SKU-3" } }
+EOF
+curl -s -X POST localhost:9200/_bulk -H 'Content-Type: application/x-ndjson' --data-binary @batch.ndjson | jq '.errors'
+```
+
+Always check the `errors` flag: a bulk request returns 200 even when individual items fail (mapping conflicts, version conflicts, 429 rejections).
+
+Tuning checklist for initial loads:
+
+| Setting | During bulk load | After |
+|---|---|---|
+| `index.refresh_interval` | `-1` (disable) | `1s` or `30s` |
+| `index.number_of_replicas` | `0` | `1`+ (replicas build by copying segments) |
+| Bulk size | 5-15 MB per request; measure | n/a |
+| Client concurrency | Increase until 429 `es_rejected_execution_exception` | n/a |
+| Document IDs | Let ES auto-generate if you can (skips a lookup) | n/a |
+
+The `translog.durability: async` setting trades durability for speed; avoid it for data you cannot replay. After a big load, a `_forcemerge?max_num_segments=1` is appropriate only for indices that will no longer be written (old time-based indices).
+
+## Refresh, near real-time and `refresh=wait_for`
+
+New documents become searchable after a **refresh** (default every 1 second, and only on indices that received a search in the last 30 seconds). If a user action must be visible immediately, use `?refresh=wait_for` on that write rather than `?refresh=true`, which forces a costly refresh and creates tiny segments. For logs, a 30-second refresh dramatically cuts indexing CPU.
+
+## Ingest pipelines
+
+Ingest pipelines run processors on ingest nodes before indexing, replacing some Logstash work:
+
+```json
+PUT _ingest/pipeline/web-logs
+{
+  "processors": [
+    { "grok":    { "field": "message",
+                   "patterns": ["%{IPORHOST:client.ip} %{WORD:http.method} %{URIPATHPARAM:url.path} %{NUMBER:http.status:int}"] } },
+    { "geoip":   { "field": "client.ip", "target_field": "client.geo" } },
+    { "user_agent": { "field": "ua", "ignore_missing": true } },
+    { "date":    { "field": "ts", "formats": ["ISO8601"], "target_field": "@timestamp" } },
+    { "remove":  { "field": ["ts", "ua"], "ignore_missing": true } }
+  ],
+  "on_failure": [ { "set": { "field": "error.message", "value": "{{ _ingest.on_failure_message }}" } } ]
+}
+```
+
+Test with `POST _ingest/pipeline/web-logs/_simulate` and attach via `index.default_pipeline` in the template. Shippers like Fluent Bit and Vector (see [log shippers](/infra-tools/log-shippers-fluent-bit-vector-and-logstash)) can do parsing before data reaches the cluster, which is usually cheaper than ingest-node CPU.
+
+## Shard sizing at index design time
+
+Shard count is fixed at index creation (changeable only via `_split`, `_shrink` or reindex). Rules of thumb from Elastic's guidance: aim for shards in the 10-50 GB range, avoid thousands of tiny shards per node, and for time-series data prefer rollover by size (`max_primary_shard_size: 50gb`) over fixed daily indices. Cluster-level operations are covered in [Elasticsearch and OpenSearch cluster operations](/infra-tools/elasticsearch-and-opensearch-cluster-operations).
+
+<KeyPoints>
+- Mappings are effectively immutable; changing a field type means a new index and a reindex, so put every production index behind an alias from day one.
+- Use `keyword` for anything you filter, sort or aggregate, `text` for full-text search, and multi-fields when you need both.
+- Set `dynamic: strict` (or `false`/`flattened` for arbitrary keys) to prevent mapping explosions that bloat cluster state.
+- Analyzers are char filters, a tokenizer and token filters; debug every analyzer with the `_analyze` API before shipping.
+- Prefer search-time synonyms with `updateable: true` so they can be reloaded without reindexing; use edge n-grams only on the index side for autocomplete.
+- Composable index templates, component templates and data streams automate time-series indices.
+- Bulk load with refresh disabled and replicas at zero, then restore; always inspect the `errors` flag in bulk responses.
+- Keep the canonical data elsewhere so any index can be rebuilt.
+</KeyPoints>
+
+<Interview>
+<QA q="What is the difference between text and keyword fields?" level="easy">`text` is analyzed into terms for full-text relevance search and cannot be sorted or aggregated efficiently. `keyword` is stored as a single exact term with doc values, used for exact filters, sorting and aggregations. Multi-fields index the same value both ways.</QA>
+<QA q="How do you change the type of a field in a live index?" level="medium">You cannot change it in place. Create a new index with the corrected mapping, reindex (via `_reindex` or from the source of truth), handle writes during the copy with dual-writes or a replay watermark, then atomically swap an alias from the old index to the new one.</QA>
+<QA q="Why is dynamic mapping dangerous in production?" level="medium">It guesses types from the first value seen (a number can lock a field to long), and user-controlled keys create unbounded fields, growing cluster state and slowing the master. Use strict mappings, dynamic false, or the flattened type.</QA>
+<QA q="How would you implement search-as-you-type autocomplete?" level="medium">Index a sub-field with an edge n-gram token filter (or use the search_as_you_type type or completion suggester) and analyze the query with a standard analyzer so the user's prefix matches indexed prefixes. Combine with a keyword field boost for exact matches.</QA>
+<QA q="Why might a bulk request return HTTP 200 but data is missing?" level="easy">Bulk returns 200 when the request was processed; individual items can fail with mapping conflicts or 429 rejections. Check the top-level `errors` flag and retry failed items with backoff.</QA>
+<QA q="Index-time versus search-time synonyms: which and why?" level="hard">Search-time synonyms with synonym_graph handle multi-word synonyms correctly, keep the index smaller, and can be reloaded via `_reload_search_analyzers` without reindexing. Index-time synonyms make queries slightly cheaper but require a full reindex to change and distort term statistics.</QA>
+<QA q="What does the nested type solve and what does it cost?" level="hard">It preserves object boundaries in arrays so conditions must match within the same object. Each nested object is indexed as a separate hidden Lucene document, increasing index size, and queries need the nested query wrapper, which is slower.</QA>
+</Interview>

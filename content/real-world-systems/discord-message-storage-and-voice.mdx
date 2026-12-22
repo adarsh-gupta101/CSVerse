@@ -1,0 +1,123 @@
+---
+title: "How Discord Stores Trillions of Messages and Runs Voice"
+description: "Discord's public engineering story: the Elixir gateway and guild processes, fanning out messages to huge servers, moving message storage from MongoDB to Cassandra to ScyllaDB, the bucketed partition key, hot partitions and a Rust data services layer with request coalescing, Rust rewrites for Read States, and how voice uses WebRTC to selective forwarding units in voice regions."
+difficulty: advanced
+tags: [discord, scylladb, cassandra, elixir, rust, voice, webrtc]
+---
+
+Discord has written some of the most detailed public engineering posts of any consumer company: "How Discord Stores Billions of Messages" (2017), "How Discord Stores Trillions of Messages" (2023), posts on scaling Elixir to millions of concurrent users, rewriting the Read States service in Rust, and how voice works. This lesson stitches them together.
+
+The generic designs are [design chat system](/system-design/design-chat-system) and [design team chat (Slack)](/system-design/design-team-chat-slack).
+
+## Real-time layer: Elixir
+
+Discord's real-time system is written in **Elixir** on the Erlang VM (BEAM), similar in spirit to WhatsApp:
+
+- Each connected client holds a WebSocket to a **gateway** process.
+- Each **guild** (a "server" in the UI) is an Elixir process (GenServer) that knows its members and their sessions.
+- When a message is posted, the API persists it, then the guild process fans the event out to the session processes of every member who should see it.
+
+### The fan-out problem
+
+A guild with hundreds of thousands of online members means one message becomes hundreds of thousands of sends. Discord's posts describe techniques:
+
+- **Manifold**: an open-source library that batches sends by destination node, so a guild process sends one message per remote node instead of one per member, and the node fans out locally.
+- Splitting heavy work out of the single guild process into relay processes, since one BEAM process is single-threaded.
+- **Lazy guilds**: clients do not receive the full member list for large guilds, only what is visible.
+- Writing a Rust NIF (native extension) for a sorted set used in member lists when Elixir data structures were too slow.
+
+## Message storage, generation 1 and 2
+
+Discord started with **MongoDB** in 2015 and moved to **Cassandra** in 2017 when data exceeded RAM and latency became unpredictable.
+
+Message access is very specific: read the latest messages in a channel, scroll back in time. So the 2017 schema was:
+
+```sql
+CREATE TABLE messages (
+  channel_id bigint,
+  bucket     int,          -- time window derived from the Snowflake ID
+  message_id bigint,       -- Snowflake: time-ordered
+  author_id  bigint,
+  content    text,
+  PRIMARY KEY ((channel_id, bucket), message_id)
+) WITH CLUSTERING ORDER BY (message_id DESC);
+```
+
+- **Partition key** `(channel_id, bucket)`: a channel's messages are split into time buckets (about 10 days each in the post) so no partition grows without bound.
+- **Clustering key** `message_id` descending: the newest messages are read with one sequential slice.
+- IDs are **Snowflakes** (64-bit time-ordered IDs; Discord's ID scheme is public in its API docs), so ordering by ID is ordering by time. See [Snowflake distributed ID generation](/real-world-systems/snowflake-distributed-id-generation).
+
+They started with 12 Cassandra nodes and grew to 177 by 2022, holding trillions of messages.
+
+## Why they left Cassandra
+
+The 2023 post describes the pain:
+
+- **Hot partitions**: a giant public server with a busy channel concentrates reads on one partition, overloading its replicas, which then slow every query touching those nodes.
+- **Garbage collection pauses** in the JVM caused latency spikes.
+- **Compaction** falling behind; operators did "gossip dances" taking nodes out of rotation to let them catch up.
+- Read latency was unpredictable, and on-call load was high.
+
+## Generation 3: ScyllaDB plus Rust data services
+
+Discord migrated to **ScyllaDB**, a Cassandra-compatible database written in C++ with a shard-per-core design and no GC. It reported going from 177 Cassandra nodes to 72 ScyllaDB nodes, and p99 read latency dropping from tens or hundreds of milliseconds to around 15 ms.
+
+The database change alone was not enough. They added a **data services layer in Rust** between the API and the database:
+
+- **Request coalescing**: if many users request the same rows at the same moment (everyone in a big channel loading the latest messages after a ping), the service makes one database query and shares the result with all waiters.
+- **Consistent hash routing** by channel ID so all requests for a channel hit the same data service instance, maximizing coalescing.
+
+```rust
+// Shape of request coalescing (illustrative)
+async fn get_messages(&self, channel: u64, before: u64) -> Arc<Vec<Message>> {
+    let key = (channel, before);
+    if let Some(fut) = self.inflight.get(&key) { return fut.clone().await; }
+    let fut = self.db_query(channel, before).shared();
+    self.inflight.insert(key, fut.clone());
+    let res = fut.await;
+    self.inflight.remove(&key);
+    res
+}
+```
+
+### The migration
+
+They first wrote a migrator using Spark that estimated three months. Instead they wrote a Rust migrator that read token ranges from Cassandra, checkpointed progress in SQLite, and wrote to Scylla at up to 3.2 million messages per second, finishing in about nine days. The system dual-wrote new data during migration and validated by reading from both.
+
+<Callout type="tip" title="Lesson">
+Hot partitions are a data-model problem first and a database problem second. Discord addressed them with bucketing, a faster database, and a coalescing layer that prevents a thundering herd from reaching storage at all.
+</Callout>
+
+## Read States in Rust
+
+Discord tracks, for each user and channel, which message was last read and mention counts (Read States). The Go service suffered latency spikes every two minutes from GC scanning a large LRU cache. Rewriting in Rust (2020 post) removed GC pauses and improved latency across the board. It is often cited as a case where GC behavior, not raw speed, drove a language change.
+
+## Voice and video
+
+Discord voice is built on **WebRTC**:
+
+- Clients connect to **voice servers** in voice regions; the server is a **Selective Forwarding Unit (SFU)** written in C++ (per Discord's 2018 post). It receives each speaker's audio stream and forwards it to other participants without mixing or decoding.
+- Audio uses **Opus**; the client does echo cancellation, noise suppression (Discord acquired Krisp-style noise suppression features), and voice activity detection so silence is not sent.
+- Discord customized WebRTC: its native clients use its own signaling over the gateway rather than standard SDP exchanges, and encryption uses its own scheme over UDP. In 2024 Discord announced end-to-end encryption for audio and video (the DAVE protocol), using MLS for group key agreement.
+- Voice servers are allocated per channel by a coordination service; if a server fails, clients are moved to a new one.
+
+See [Zoom and WebRTC internals](/real-world-systems/zoom-and-webrtc-internals).
+
+<KeyPoints>
+- Discord's real-time layer uses Elixir: one process per guild fanning events to session processes over WebSockets.
+- Large guild fan-out is optimized with node-level batching (Manifold), relay processes and lazy member lists.
+- Messages moved from MongoDB to Cassandra to ScyllaDB, keyed by (channel_id, time bucket) and clustered by Snowflake message ID.
+- Cassandra suffered from hot partitions, GC pauses and compaction backlog at trillions of messages.
+- A Rust data services layer coalesces identical concurrent reads and routes by channel with consistent hashing.
+- A custom Rust migrator moved trillions of messages in about nine days versus a three-month Spark estimate.
+- Voice uses WebRTC to C++ SFUs with Opus audio, and now end-to-end encryption via the DAVE protocol.
+</KeyPoints>
+
+<Interview>
+<QA q="Why does Discord's message table include a bucket in the partition key?" level="easy">Without it, a busy channel's partition would grow forever. Bucketing by time window caps partition size, keeps compaction and repairs manageable, and lets reads of recent messages target one recent partition.</QA>
+<QA q="What is a hot partition and how did Discord mitigate it?" level="medium">A partition receiving disproportionate traffic, such as a busy channel in a huge server, overloading its replica nodes. Discord added a Rust data services layer that coalesces identical concurrent requests and routes each channel to one instance, and moved to ScyllaDB for more predictable latency.</QA>
+<QA q="What is request coalescing?" level="medium">When multiple callers ask for the same data simultaneously, only the first triggers a backend query; others wait on that in-flight result. It protects databases from thundering herds after events like a mass ping.</QA>
+<QA q="Why did Discord rewrite Read States from Go to Rust?" level="medium">The Go service had periodic latency spikes from garbage collection scanning a large in-memory cache. Rust has no GC, so latency became consistent.</QA>
+<QA q="How does a Selective Forwarding Unit differ from an MCU?" level="hard">An SFU forwards each participant's encoded stream to others without decoding, which is cheap and keeps latency low but sends N-1 streams to each client. An MCU decodes and mixes into one stream per client, saving client bandwidth but costing heavy server CPU and adding latency.</QA>
+<QA q="How would you migrate trillions of rows between databases with minimal downtime?" level="hard">Dual-write new data to both stores, backfill historical data in parallel by token range with checkpointing, validate by comparing reads from both, shift reads gradually, then stop writing to the old store. Make the backfill idempotent so restarts are safe.</QA>
+</Interview>

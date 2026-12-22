@@ -1,0 +1,159 @@
+---
+title: "Virtual Threads in Spring Boot"
+description: "Using Java virtual threads in Spring Boot applications: enabling spring.threads.virtual.enabled, what changes for Tomcat, @Async, schedulers and messaging listeners, connection pool sizing and the database bottleneck, pinning with synchronized and native calls, ThreadLocal and observability, comparing with WebFlux, load-testing the change and a migration checklist."
+difficulty: intermediate
+tags: [spring, spring boot, virtual threads, loom, concurrency, tomcat, performance]
+---
+
+[Virtual threads](/java/virtual-threads) make blocking cheap: a blocked virtual thread unmounts from its carrier platform thread, so a JVM can hold hundreds of thousands of concurrent blocking operations. For Spring MVC applications, which use one thread per request, that removes the thread pool as the concurrency limit without rewriting code in the reactive style. Spring Boot 3.2+ supports them with one property.
+
+## Turning them on
+
+Requires Java 21 or later:
+
+```yaml
+spring:
+  threads:
+    virtual:
+      enabled: true
+```
+
+With this set, Spring Boot configures:
+
+| Component | Change |
+| --- | --- |
+| Tomcat / Jetty | Requests handled on virtual threads instead of the 200-thread pool |
+| `@Async`, `TaskExecutor` | `SimpleAsyncTaskExecutor` creating a virtual thread per task |
+| `@Scheduled` | Scheduled tasks run on virtual threads |
+| Kafka, RabbitMQ, JMS listeners | Listener containers use virtual threads |
+| `RestClient`, `JdkClientHttpRequestFactory` | Blocking HTTP calls park cheaply |
+| Redis (Lettuce), others | Where the library supports it, check its docs |
+
+Check it works:
+
+```java
+@GetMapping("/whoami")
+String thread() { return Thread.currentThread().toString(); }
+// VirtualThread[#81]/runnable@ForkJoinPool-1-worker-3
+```
+
+## What actually improves
+
+Consider an endpoint that calls two downstream services taking 200 ms each and runs a 20 ms query. With a 200-thread platform pool:
+
+- Max throughput ≈ 200 threads / 0.42 s ≈ 476 requests per second; beyond that, requests queue.
+
+With virtual threads, the thread limit disappears. Throughput is bounded by the next bottleneck: CPU, the database pool, or downstream capacity.
+
+Virtual threads **do not** make code faster per request. They raise concurrency for **I/O-bound** workloads. CPU-bound endpoints gain nothing; they are limited by cores either way.
+
+## The new bottleneck: connection pools
+
+The thread pool used to act as an accidental throttle. Remove it, and thousands of requests may try to get one of 10 database connections at once:
+
+```yaml
+spring:
+  datasource:
+    hikari:
+      maximum-pool-size: 20        # sized for the database, not the request count
+      connection-timeout: 2000     # fail fast instead of piling up waiters
+```
+
+- Size the pool for what the database can handle (cores, I/O, max connections), and accept that requests will wait for connections.
+- Set a short `connection-timeout` and return 503 quickly under overload instead of letting latency explode.
+- Add explicit limits for fragile downstreams with a `Semaphore` or Resilience4j **bulkhead**:
+
+```java
+@Bulkhead(name = "payments", type = Bulkhead.Type.SEMAPHORE)
+public Receipt charge(Order o) { return paymentsClient.charge(o); }
+```
+
+```yaml
+resilience4j.bulkhead.instances.payments.max-concurrent-calls: 50
+```
+
+## Pinning
+
+A virtual thread **pins** its carrier (cannot unmount) while running native code or, before JDK 24, while blocking inside a `synchronized` block. A pinned blocked thread wastes a carrier; with only as many carriers as cores, a few pinned threads can stall the whole app.
+
+- **JDK 24+** (JEP 491) removed pinning for `synchronized`, so object monitors no longer pin. On Java 21 LTS, it still applies.
+- On Java 21, replace `synchronized` around blocking I/O with `ReentrantLock`, or upgrade drivers that did so (recent JDBC drivers, including PostgreSQL's and MySQL Connector/J, have).
+- Detect pinning with JFR's `jdk.VirtualThreadPinned` event, or `-Djdk.tracePinnedThreads=full` on older JDKs.
+
+```bash
+jcmd <pid> JFR.start name=pin settings=profile duration=60s filename=pin.jfr
+jfr print --events jdk.VirtualThreadPinned pin.jfr
+```
+
+## ThreadLocal and context
+
+Virtual threads support `ThreadLocal`, and Spring's `RequestContextHolder`, `SecurityContextHolder`, transaction synchronization and MDC all work, because each request still runs on its own (virtual) thread. Two cautions:
+
+- Do not use `ThreadLocal` as a **cache** of expensive objects (for example, a per-thread `SimpleDateFormat` or buffer). With a new thread per task, the cache never gets reused and memory grows with concurrency.
+- For new code passing context to child tasks, consider **scoped values** ([structured concurrency and scoped values](/java/structured-concurrency-and-scoped-values)).
+
+## Parallel fan-out per request
+
+With cheap threads, fanning out within a request is simple blocking code:
+
+```java
+@GetMapping("/dashboard/{userId}")
+Dashboard dashboard(@PathVariable long userId) throws Exception {
+    try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+        Future<Profile> profile = executor.submit(() -> profiles.get(userId));
+        Future<List<Order>> orders = executor.submit(() -> orderClient.recent(userId));
+        Future<Loyalty> loyalty = executor.submit(() -> loyaltyClient.points(userId));
+        return new Dashboard(profile.get(), orders.get(), loyalty.get());
+    }
+}
+```
+
+Propagate security and tracing context to child threads when needed, for example by wrapping tasks with `DelegatingSecurityContextRunnable` or using Micrometer's context propagation; or use structured concurrency once it is final in your JDK.
+
+## Observability
+
+- Thread dumps: `jcmd <pid> Thread.dump_to_file -format=json dump.json` includes virtual threads; classic `jstack` output does not show them all.
+- Metrics: Tomcat's busy-thread metrics lose meaning. Watch request latency percentiles, Hikari pending connections (`hikaricp_connections_pending`), and CPU instead.
+- JFR events `jdk.VirtualThreadStart`, `jdk.VirtualThreadSubmitFailed` and pinning events.
+
+## Virtual threads or WebFlux?
+
+| | Spring MVC + virtual threads | Spring WebFlux |
+| --- | --- | --- |
+| Programming model | Imperative, blocking | Reactive operators |
+| Libraries | JDBC, JPA, any blocking client | R2DBC, reactive drivers, WebClient |
+| Debugging | Normal stack traces | Harder |
+| Backpressure, streaming | Manual | Built in |
+| Learning curve | Low | High |
+
+For most new request/response services, MVC with virtual threads is the simpler choice. WebFlux remains appropriate for streaming and for teams already invested in it ([Spring WebFlux](/spring/spring-webflux)).
+
+## Migration checklist
+
+<Steps>
+1. Upgrade to Java 21+ (24+ preferred to avoid `synchronized` pinning) and Spring Boot 3.2+.
+2. Enable `spring.threads.virtual.enabled=true` in a staging environment.
+3. Upgrade JDBC drivers, HTTP clients and other libraries to versions friendly to virtual threads.
+4. Review connection pool sizes and add bulkheads or rate limits for downstream services.
+5. Remove `ThreadLocal`-based object caches.
+6. Load-test with realistic concurrency (Gatling, k6) and compare latency percentiles and error rates.
+7. Check JFR for pinning and watch pool wait metrics in production.
+</Steps>
+
+<KeyPoints>
+- `spring.threads.virtual.enabled=true` switches Tomcat, `@Async`, schedulers and messaging listeners to virtual threads on Java 21+.
+- Virtual threads raise concurrency for I/O-bound work; they do not speed up CPU-bound code.
+- Removing the thread pool limit moves the bottleneck to database pools and downstream services; size pools for the backend and add bulkheads.
+- Pinning by `synchronized` was fixed in JDK 24; on Java 21 prefer `ReentrantLock` around blocking calls and detect pinning with JFR.
+- `ThreadLocal` works, but per-thread caches become useless and wasteful.
+- Thread-pool metrics lose meaning; monitor latency, pool waits and CPU.
+- MVC with virtual threads is usually simpler than WebFlux for request/response services.
+</KeyPoints>
+
+<Interview>
+<QA q="How do you enable virtual threads in Spring Boot and what does it affect?" level="easy">Set spring.threads.virtual.enabled=true on Java 21 or later. Boot then runs web requests, @Async tasks, scheduled tasks and many message listener containers on virtual threads.</QA>
+<QA q="After enabling virtual threads, the database starts timing out under load. Why?" level="medium">The servlet thread pool used to limit concurrency. With virtual threads, many more requests run concurrently and compete for a fixed number of database connections, causing waits and timeouts. Size the pool for the database, set connection timeouts and add bulkheads or rate limiting.</QA>
+<QA q="What is pinning and how do you detect it?" level="medium">Pinning happens when a virtual thread cannot unmount from its carrier, such as during native calls or, before JDK 24, blocking inside synchronized. It reduces the effective carriers. Detect it with the JFR jdk.VirtualThreadPinned event.</QA>
+<QA q="Do virtual threads make a CPU-heavy endpoint faster?" level="easy">No. They make blocking cheap, increasing concurrency for I/O-bound work. CPU-bound work is limited by the number of cores either way.</QA>
+<QA q="Why can ThreadLocal caches become a problem with virtual threads?" level="hard">Virtual threads are created per task and not pooled, so a per-thread cache is created for every task and never reused, wasting allocation and memory proportional to concurrency.</QA>
+</Interview>

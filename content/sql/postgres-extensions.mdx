@@ -1,0 +1,263 @@
+---
+title: "PostgreSQL Extensions: PostGIS, pgvector, TimescaleDB and More"
+description: "How PostgreSQL extensions work and the ones worth knowing: CREATE EXTENSION and shared_preload_libraries, pg_stat_statements for query analytics, pgvector for embeddings with HNSW and IVFFlat indexes, PostGIS for geospatial queries, TimescaleDB hypertables and continuous aggregates, pg_trgm, pgcrypto, uuid generation, pg_partman, pg_cron, postgres_fdw, citext, hstore, auto_explain, pg_repack, and how to evaluate extensions on managed services."
+difficulty: intermediate
+tags: [postgresql, extensions, pgvector, postgis, timescaledb, pg_stat_statements, pg_cron]
+---
+
+PostgreSQL was designed to be extended. Data types, operators, index methods, functions, background workers, even storage behaviour can be added without forking the server. This is a big part of why Postgres keeps absorbing workloads that once needed separate databases: geospatial (PostGIS), time series (TimescaleDB), vectors (pgvector), distributed SQL (Citus, see [Postgres at scale](/sql/postgres-at-scale-citus-and-sharding)).
+
+## How extensions work
+
+An extension is a package of SQL objects and often a shared library (`.so`). Installing has two steps:
+
+1. **Install the files on the server** (OS package, e.g. `apt install postgresql-17-pgvector`, or build from source). On managed services, the provider decides which extensions are available.
+2. **Create it in a database**: `CREATE EXTENSION vector;`. Extensions are per database, not per cluster.
+
+```sql
+SELECT name, default_version, installed_version FROM pg_available_extensions ORDER BY name;
+\dx                                   -- installed in current database
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
+ALTER EXTENSION vector UPDATE;        -- to newest installed version
+DROP EXTENSION pg_trgm;               -- fails if objects depend on it unless CASCADE
+```
+
+Some extensions hook into the server at startup and must be listed in `shared_preload_libraries` in `postgresql.conf`, followed by a **restart**:
+
+```ini
+shared_preload_libraries = 'pg_stat_statements,auto_explain,pg_cron,timescaledb'
+```
+
+<Callout type="warning" title="Extensions run inside the server">
+A C extension runs in the Postgres process with full access to memory. A bug can crash the server; a malicious one can do anything. Install only well-maintained extensions, pin versions, and test upgrades. This is why managed services offer curated allow-lists.
+</Callout>
+
+## pg_stat_statements: the first extension to enable
+
+`pg_stat_statements` aggregates statistics for every normalized query (literals replaced with `$1`): calls, total and mean time, rows, buffer hits and reads, WAL generated, planning time.
+
+```sql
+-- requires shared_preload_libraries = 'pg_stat_statements' and a restart
+CREATE EXTENSION pg_stat_statements;
+
+SELECT queryid,
+       calls,
+       round(total_exec_time::numeric, 1)  AS total_ms,
+       round(mean_exec_time::numeric, 2)   AS mean_ms,
+       rows,
+       round(100.0 * shared_blks_hit / nullif(shared_blks_hit + shared_blks_read, 0), 1) AS hit_pct,
+       left(query, 80) AS query
+FROM pg_stat_statements
+ORDER BY total_exec_time DESC
+LIMIT 15;
+
+SELECT pg_stat_statements_reset();  -- start a fresh measurement window
+```
+
+Sort by `total_exec_time` to find what consumes the most database time overall (often a fast query called millions of times), and by `mean_exec_time` to find individually slow queries. Useful settings: `pg_stat_statements.max` (number of tracked statements), `pg_stat_statements.track = all` to include statements inside functions. More in [monitoring Postgres](/sql/monitoring-postgres).
+
+### auto_explain
+
+`auto_explain` logs the execution plan of any statement slower than a threshold, so you capture the actual plan in production:
+
+```ini
+shared_preload_libraries = 'pg_stat_statements,auto_explain'
+auto_explain.log_min_duration = '500ms'
+auto_explain.log_analyze = on
+auto_explain.log_buffers = on
+auto_explain.sample_rate = 0.1      # analyze adds overhead; sample
+```
+
+## pgvector: embeddings and similarity search
+
+`pgvector` adds a `vector(n)` type, distance operators, and approximate nearest-neighbour indexes. It is the standard way to do retrieval-augmented generation (RAG) and semantic search inside Postgres. Background on embeddings: [vector databases and embeddings](/databases/vector-databases-and-embeddings).
+
+```sql
+CREATE EXTENSION vector;
+
+CREATE TABLE documents (
+  id        bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  tenant_id int NOT NULL,
+  content   text NOT NULL,
+  embedding vector(1536) NOT NULL
+);
+
+-- Operators: <-> L2 distance, <=> cosine distance, <#> negative inner product, <+> L1
+SELECT id, content, embedding <=> $1 AS distance
+FROM documents
+ORDER BY embedding <=> $1
+LIMIT 10;
+```
+
+Without an index this is an exact scan of every row. Two ANN index types:
+
+| Index | Build | Query | Notes |
+|---|---|---|---|
+| HNSW | Slower, more memory | Fast, high recall | Can be built on an empty table; tune `m`, `ef_construction`, query-time `hnsw.ef_search` |
+| IVFFlat | Faster | Good once trained | Build after data loaded; tune `lists` and `ivfflat.probes` |
+
+```sql
+CREATE INDEX ON documents USING hnsw (embedding vector_cosine_ops) WITH (m = 16, ef_construction = 64);
+SET hnsw.ef_search = 100;   -- higher = better recall, slower
+```
+
+The operator class must match the query operator: `vector_cosine_ops` for `<=>`, `vector_l2_ops` for `<->`, `vector_ip_ops` for `<#>`.
+
+<Callout type="tip" title="Filtering with ANN indexes">
+`WHERE tenant_id = 42 ORDER BY embedding <=> $1 LIMIT 10` can return fewer than 10 rows: the index finds the nearest candidates first, then the filter removes others. Recent pgvector versions add iterative index scans (`hnsw.iterative_scan`) to keep searching. For very selective filters, a partial index per large tenant, partitioning, or a plain B-tree filter plus exact distance can be better. Check current pgvector release notes.
+</Callout>
+
+Other pgvector types: `halfvec` (16-bit floats, half storage), `sparsevec`, and `bit` for binary quantization. Extensions such as `pgvectorscale` add disk-friendly indexes for larger datasets.
+
+### Hybrid search
+
+Combine full-text relevance with vector similarity, for example with reciprocal rank fusion:
+
+```sql
+WITH semantic AS (
+  SELECT id, row_number() OVER (ORDER BY embedding <=> $1) AS r
+  FROM documents ORDER BY embedding <=> $1 LIMIT 50
+), keyword AS (
+  SELECT id, row_number() OVER (ORDER BY ts_rank_cd(search, q) DESC) AS r
+  FROM documents, websearch_to_tsquery('english', $2) q
+  WHERE search @@ q LIMIT 50
+)
+SELECT id, sum(1.0 / (60 + r)) AS score
+FROM (SELECT * FROM semantic UNION ALL SELECT * FROM keyword) s
+GROUP BY id ORDER BY score DESC LIMIT 10;
+```
+
+(Assumes a `search tsvector` column as in [full-text search](/sql/full-text-search).)
+
+## PostGIS: geospatial
+
+PostGIS adds `geometry` (planar) and `geography` (spherical, metres) types, hundreds of spatial functions, and GiST-based spatial indexing. It is the reference open-source GIS database.
+
+```sql
+CREATE EXTENSION postgis;
+
+CREATE TABLE stores (
+  id   serial PRIMARY KEY,
+  name text,
+  geom geography(Point, 4326)        -- WGS 84 lon/lat
+);
+CREATE INDEX stores_geom_idx ON stores USING gist (geom);
+
+INSERT INTO stores (name, geom)
+VALUES ('Central', ST_MakePoint(-0.1276, 51.5072)::geography);
+
+-- Stores within 2 km, nearest first
+SELECT name, ST_Distance(geom, ST_MakePoint(-0.12, 51.50)::geography) AS metres
+FROM stores
+WHERE ST_DWithin(geom, ST_MakePoint(-0.12, 51.50)::geography, 2000)
+ORDER BY geom <-> ST_MakePoint(-0.12, 51.50)::geography
+LIMIT 10;
+```
+
+Key ideas: SRID identifies the coordinate system (4326 is lon/lat). `ST_DWithin` uses the index; `ST_Distance(...) < x` in a `WHERE` does not. `ST_Contains`, `ST_Intersects`, `ST_Buffer`, `ST_Transform` cover most needs. Related: `pgRouting` for shortest paths on road networks, `h3-pg` for hexagonal indexing.
+
+## TimescaleDB: time series
+
+TimescaleDB turns a table into a **hypertable**: automatically partitioned into time chunks, with native compression, continuous aggregates and retention policies.
+
+```sql
+CREATE EXTENSION timescaledb;   -- needs shared_preload_libraries
+
+CREATE TABLE metrics (
+  time   timestamptz NOT NULL,
+  device int NOT NULL,
+  cpu    double precision
+);
+SELECT create_hypertable('metrics', by_range('time', INTERVAL '1 day'));
+
+-- Continuous aggregate: an incrementally refreshed materialized view
+CREATE MATERIALIZED VIEW metrics_hourly WITH (timescaledb.continuous) AS
+SELECT time_bucket('1 hour', time) AS bucket, device, avg(cpu) AS avg_cpu, max(cpu) AS max_cpu
+FROM metrics GROUP BY bucket, device;
+
+SELECT add_continuous_aggregate_policy('metrics_hourly',
+  start_offset => INTERVAL '3 hours', end_offset => INTERVAL '1 hour', schedule_interval => INTERVAL '30 min');
+SELECT add_retention_policy('metrics', INTERVAL '90 days');
+ALTER TABLE metrics SET (timescaledb.compress, timescaledb.compress_segmentby = 'device');
+SELECT add_compression_policy('metrics', INTERVAL '7 days');
+```
+
+Check the license: parts of TimescaleDB are under the Timescale License rather than Apache 2.0, which affects which clouds offer them. Native declarative partitioning ([partitioning in Postgres](/sql/partitioning-in-postgres)) plus `pg_partman` covers simpler time-series needs.
+
+## Everyday utility extensions
+
+| Extension | What it gives you |
+|---|---|
+| `pg_trgm` | Trigram similarity, fuzzy search, indexed `ILIKE '%x%'` |
+| `pgcrypto` | `crypt()` password hashing, `pgp_sym_encrypt`, `digest`, `gen_random_bytes` |
+| `uuid-ossp` | UUID generators; `gen_random_uuid()` is built in since PG 13, and `uuidv7()` is built in from PG 18 |
+| `citext` | Case-insensitive text type (emails, usernames) |
+| `hstore` | Key-value column; mostly superseded by JSONB |
+| `btree_gin`, `btree_gist` | B-tree-style operators in GIN/GiST, needed for exclusion constraints on scalar + range |
+| `unaccent` | Strip accents for search |
+| `intarray` | Fast operators and indexes on integer arrays |
+| `ltree` | Hierarchical label paths (`'top.science.physics'`) with indexed ancestor queries |
+| `tablefunc` | `crosstab()` pivoting |
+
+## Operational extensions
+
+**pg_cron** schedules SQL jobs inside the database:
+
+```sql
+CREATE EXTENSION pg_cron;  -- shared_preload_libraries, runs in cron.database_name
+SELECT cron.schedule('nightly-refresh', '15 3 * * *', 'REFRESH MATERIALIZED VIEW CONCURRENTLY sales_daily');
+SELECT * FROM cron.job_run_details ORDER BY start_time DESC LIMIT 5;
+```
+
+**pg_partman** automates creating and dropping time- or ID-based partitions.
+
+**pg_repack** rebuilds bloated tables and indexes online with only brief locks, an alternative to `VACUUM FULL` (see [table and index bloat](/sql/table-and-index-bloat)).
+
+**postgres_fdw** queries tables on another Postgres server as if local, with predicate pushdown:
+
+```sql
+CREATE EXTENSION postgres_fdw;
+CREATE SERVER reporting FOREIGN DATA WRAPPER postgres_fdw OPTIONS (host 'reports.internal', dbname 'reports');
+CREATE USER MAPPING FOR app SERVER reporting OPTIONS (user 'reader', password 'secret');
+IMPORT FOREIGN SCHEMA public LIMIT TO (monthly_kpis) FROM SERVER reporting INTO remote;
+SELECT * FROM remote.monthly_kpis WHERE month = '2026-11-01';
+```
+
+Other foreign data wrappers exist for MySQL, files, S3/Parquet (via projects like `pg_duckdb` or `pg_parquet`), and more.
+
+**pgaudit** produces detailed audit logs of statements by class (read, write, DDL, role), often required for compliance. **hypopg** creates hypothetical indexes so you can test whether the planner would use an index without building it. **pg_hint_plan** lets you force plan choices with comments when the planner misbehaves (use as a last resort).
+
+**pg_duckdb** embeds DuckDB's vectorized engine for analytic queries on Postgres tables and Parquet files; check maturity for your use case.
+
+## Evaluating an extension
+
+<Steps>
+
+1. **Availability**: is it on your managed service (RDS, Cloud SQL, Azure, Supabase, Neon) and which version?
+2. **Maintenance**: recent releases, support for your major Postgres version, active maintainers.
+3. **License**: open source vs source-available terms.
+4. **Upgrade path**: does it block `pg_upgrade`? Many require matching versions installed on old and new clusters (see [Postgres upgrades](/sql/postgres-upgrades)).
+5. **Replication behaviour**: does it work with logical replication and physical standbys?
+6. **Benchmark** on your data before committing.
+
+</Steps>
+
+<KeyPoints>
+- Extensions add types, operators, index methods and background workers; install files on the server, then `CREATE EXTENSION` per database.
+- Hook-based extensions need `shared_preload_libraries` and a restart.
+- Enable `pg_stat_statements` everywhere; add `auto_explain` to capture slow plans in production.
+- pgvector stores embeddings and offers HNSW and IVFFlat ANN indexes; the operator class must match the distance operator.
+- PostGIS provides geography and geometry types with GiST indexes; use `ST_DWithin` for indexed radius search.
+- TimescaleDB adds hypertables, compression, continuous aggregates and retention; check its license.
+- pg_cron, pg_partman, pg_repack, postgres_fdw, pgaudit and hypopg solve common operational problems.
+- Treat extensions as dependencies: check availability, maintenance, license and upgrade impact.
+</KeyPoints>
+
+<Interview>
+<QA q="Why do some extensions require shared_preload_libraries and a restart?" level="easy">They install hooks or allocate shared memory at server start, for example to observe every query (pg_stat_statements, auto_explain) or run background workers (pg_cron, TimescaleDB). Shared memory and hooks cannot be added to a running postmaster, so the library must be loaded at startup.</QA>
+<QA q="How do you find the queries consuming the most database time?" level="easy">Use pg_stat_statements and order by `total_exec_time`. That surfaces both slow queries and fast queries executed very frequently. Look at calls, mean time, rows and buffer reads to decide between indexing, rewriting or caching.</QA>
+<QA q="HNSW versus IVFFlat in pgvector?" level="medium">HNSW builds a layered proximity graph: slower to build and more memory, but fast queries and high recall, and it can be built before data exists. IVFFlat clusters vectors into lists and searches the nearest lists: faster to build, but must be built after loading representative data and recall depends on `probes`. HNSW is the usual default.</QA>
+<QA q="A pgvector query with a tenant filter returns fewer rows than the LIMIT. Why?" level="hard">ANN index scans return the approximate nearest candidates first and the WHERE filter is applied afterwards, so if most candidates belong to other tenants the result is short. Fixes: iterative index scans in newer pgvector, raising `ef_search`, partial indexes or partitions per large tenant, or an exact scan when the filter is very selective.</QA>
+<QA q="Why does ST_DWithin perform better than ST_Distance less-than a radius?" level="medium">`ST_DWithin` includes an index-aware bounding box check that the planner can use with the GiST index before computing exact distances. `ST_Distance(a, b) < r` is an arbitrary function result compared to a value, so it must be evaluated on every row.</QA>
+<QA q="What risks do extensions add to a major version upgrade?" level="hard">pg_upgrade needs the same extensions installed for both old and new versions, and an extension may not yet support the new major version. Extension objects might need `ALTER EXTENSION UPDATE` after upgrading. Managed services may lag on extension versions. Inventory extensions with `\dx` and verify support before planning the upgrade.</QA>
+</Interview>

@@ -1,0 +1,200 @@
+---
+title: "Grafana Tempo and TraceQL"
+description: "How Grafana Tempo stores traces cheaply in object storage without indexing every attribute: architecture (distributor, ingester, querier, compactor, metrics generator), the Parquet block format, receiving OTLP, Jaeger and Zipkin data, TraceQL queries over spans, attributes, structure and aggregates, span metrics and service graphs, TraceQL metrics, linking traces to logs, metrics and profiles in Grafana, and running Tempo locally and on Kubernetes."
+difficulty: intermediate
+tags: [tempo, traceql, tracing, grafana, opentelemetry]
+---
+
+Grafana Tempo (2020) is a distributed tracing backend designed around one idea: **traces should be cheap enough to keep all of them**. Older backends (Jaeger with Elasticsearch or Cassandra) index span attributes, which becomes expensive at high volume. Tempo writes traces to object storage in a columnar format and relies on trace ID lookup, columnar scans and TraceQL to find what you need.
+
+## Architecture
+
+```text
+Apps/OTel SDKs ─▶ OTel Collector / Alloy ─▶ Distributor ─(hash by trace ID)─▶ Ingesters
+                                               │                              │ cut blocks
+                                               ▼                              ▼
+                                      Metrics generator              Object storage (Parquet)
+                                     (span metrics, service graph)         ▲
+                                               │ remote write              │
+                                               ▼                           │
+                                          Prometheus/Mimir     Querier ◀── Query frontend ◀── Grafana
+                                                                Compactor (merge, retention)
+```
+
+| Component | Role |
+|---|---|
+| Distributor | Receives spans via OTLP (gRPC 4317, HTTP 4318), Jaeger, Zipkin, OpenCensus; hashes by trace ID to ingesters |
+| Ingester | Batches spans of a trace, builds blocks with bloom filters, flushes to object storage |
+| Query frontend | Shards searches across blocks and time; routes trace ID lookups |
+| Querier | Finds trace by ID in ingesters and blocks; executes TraceQL scans |
+| Compactor | Merges blocks, deduplicates, applies retention |
+| Metrics generator | Derives RED metrics and service graphs from spans and remote-writes them |
+
+Recent Tempo releases introduced a new architecture with a Kafka-compatible queue between distributors and ingesters/block builders (similar to Mimir's ingest storage); check the docs for the version you deploy.
+
+### Storage format
+
+Blocks are stored in **Apache Parquet** (the `vParquet4` and later encodings), a columnar format: span attributes such as `service.name` or `http.response.status_code` are stored as columns, so a TraceQL query that filters on two attributes reads only those columns. Dedicated attribute columns can be configured for frequently queried attributes. Bloom filters per block speed trace ID lookups.
+
+## Running Tempo locally
+
+```yaml
+# tempo.yaml (monolithic, local storage)
+server:
+  http_listen_port: 3200
+distributor:
+  receivers:
+    otlp:
+      protocols:
+        grpc: { endpoint: "0.0.0.0:4317" }
+        http: { endpoint: "0.0.0.0:4318" }
+storage:
+  trace:
+    backend: local
+    local: { path: /var/tempo/traces }
+    wal: { path: /var/tempo/wal }
+metrics_generator:
+  storage:
+    path: /var/tempo/generator/wal
+    remote_write:
+      - url: http://prometheus:9090/api/v1/write
+        send_exemplars: true
+overrides:
+  defaults:
+    metrics_generator:
+      processors: [service-graphs, span-metrics, local-blocks]
+```
+
+```bash
+docker run -d --name tempo -p 3200:3200 -p 4317:4317 -p 4318:4318 \
+  -v $PWD/tempo.yaml:/etc/tempo.yaml grafana/tempo:latest -config.file=/etc/tempo.yaml
+```
+
+Prometheus needs `--web.enable-remote-write-receiver` to accept the generated metrics. For production on Kubernetes use the `tempo-distributed` Helm chart with S3, GCS or Azure storage.
+
+Point any OpenTelemetry SDK at `http://tempo:4318` (or better, at a Collector that forwards to Tempo; see [OpenTelemetry Collector pipelines](/observability/opentelemetry-collector-pipelines)).
+
+## TraceQL
+
+TraceQL is a query language for selecting **spans** and **traces** by attributes, structure and aggregates. A query returns spansets: groups of matching spans per trace.
+
+### Basics
+
+```traceql
+{ resource.service.name = "checkout" }                         # spans from a service
+{ span.http.response.status_code >= 500 }                      # attribute comparison
+{ status = error }                                              # intrinsic: span status
+{ duration > 2s }                                               # intrinsic: span duration
+{ name = "POST /api/orders" && kind = server }
+{ span.db.system = "postgresql" && duration > 500ms }
+{ .http.route =~ "/api/users/.*" }                              # unscoped attribute (span or resource)
+```
+
+Scopes: `span.`, `resource.`, `event.`, `link.`, `instrumentation.`, or `.` for either span or resource. Intrinsics: `name`, `status`, `statusMessage`, `duration`, `kind`, `traceDuration`, `rootName`, `rootServiceName`, `trace:id`, `span:id` and others.
+
+### Combining spansets and structure
+
+```traceql
+# traces with an error in payment AND a slow call in checkout
+{ resource.service.name = "payment" && status = error }
+  && { resource.service.name = "checkout" && duration > 1s }
+
+# structural: a checkout span with a descendant DB span over 500ms
+{ resource.service.name = "checkout" } >> { span.db.system != nil && duration > 500ms }
+
+# direct child
+{ name = "GET /cart" } > { resource.service.name = "redis" }
+
+# sibling
+{ name = "ChargeCard" } ~ { name = "ReserveInventory" }
+```
+
+Operators: `>>` descendant, `>` child, `<<` ancestor, `<` parent, `~` sibling, and negated forms `!>>`, `!>`.
+
+### Aggregates and selection
+
+```traceql
+{ resource.service.name = "checkout" } | count() > 50          # traces with more than 50 checkout spans (N+1)
+{ span.db.system = "postgresql" } | avg(duration) > 200ms
+{ status = error } | by(resource.service.name)
+{ rootServiceName = "api-gateway" } | select(span.http.route, span.user.tier)
+```
+
+### TraceQL metrics
+
+TraceQL can produce time series directly from spans (computed by queriers over recent blocks or by the metrics generator's local blocks):
+
+```traceql
+{ resource.service.name = "checkout" && status = error } | rate() by (span.http.route)
+{ span.db.system = "postgresql" } | quantile_over_time(duration, .99) by (span.db.name)
+{ } | histogram_over_time(duration) by (resource.service.name)
+```
+
+This lets you ask ad hoc RED questions without having pre-defined metrics.
+
+## Span metrics and service graphs
+
+The **metrics generator** processes all spans (before any downstream sampling at Tempo) and produces:
+
+- `traces_spanmetrics_calls_total{service, span_name, span_kind, status_code}` and `traces_spanmetrics_latency_bucket{...}`: RED metrics per operation.
+- `traces_service_graph_request_total{client, server}`, `..._failed_total`, `..._server_seconds_bucket`: edges between services, built by pairing CLIENT and SERVER spans.
+
+Grafana's **Service Graph** and Tempo **Drilldown (Explore Traces)** use these. Exemplars connect the metrics back to example traces. Configure additional dimensions (for example `http.route`) carefully, since each adds cardinality. The OTel Collector `spanmetrics` and `servicegraph` connectors produce equivalent metrics if you prefer to do it in the pipeline.
+
+## Correlation in Grafana
+
+Configure the Tempo data source to connect signals:
+
+| Setting | Effect |
+|---|---|
+| Trace to logs | Span → Loki query filtered by `trace_id` and service, with time shift |
+| Trace to metrics | Span → PromQL queries templated with span attributes |
+| Trace to profiles | Span → Pyroscope flame graph for that span (needs span profiles) |
+| Service graph | Uses the Prometheus data source with generated metrics |
+| Loki derived fields | Log line → trace (the reverse direction) |
+| Prometheus exemplars | Metric point → trace |
+
+With these, an investigation flows: alert → dashboard → exemplar → trace → logs → profile.
+
+## Operating Tempo
+
+- **Retention** via `compactor.compaction.block_retention` (for example 14d or 30d).
+- **Limits:** max bytes per trace (huge traces are truncated), ingestion rate per tenant, max search duration.
+- **Multi-tenancy** with `X-Scope-OrgID`.
+- **Search performance:** narrow time ranges; use `resource.service.name` and dedicated columns; scale queriers.
+- Monitor `tempo_distributor_spans_received_total`, `tempo_ingester_live_traces`, `tempo_discarded_spans_total`, and query latency.
+
+### Cost and sampling
+
+Tempo makes storing all traces feasible, but volume still costs network, compute and storage. Most teams still sample: keep 100% of errors and slow traces with tail sampling in the Collector, and a percentage of the rest. Generate span metrics before sampling. See [trace sampling strategies](/observability/trace-sampling-strategies).
+
+## Tempo versus Jaeger
+
+| | Tempo | Jaeger |
+|---|---|---|
+| Storage | Object storage, Parquet | Cassandra, Elasticsearch/OpenSearch, Badger, ClickHouse (via plugins) |
+| Indexing | No per-attribute index; columnar scan | Indexes tags in the storage backend |
+| Query | TraceQL | Tag search, trace ID |
+| UI | Grafana | Jaeger UI (or Grafana) |
+| Scale cost | Low per span | Grows with index size |
+
+Jaeger is covered in [Jaeger and Zipkin](/observability/jaeger-and-zipkin).
+
+<KeyPoints>
+- Tempo stores traces in object storage in Parquet columnar blocks, avoiding expensive per-attribute indexes.
+- Distributors hash spans by trace ID to ingesters, which flush blocks; queriers and a query frontend serve lookups and searches.
+- TraceQL selects spans by intrinsics and scoped attributes, supports structural operators and aggregates.
+- TraceQL metrics compute rates and quantiles over spans on demand.
+- The metrics generator derives span RED metrics and service graphs from all spans and remote-writes them.
+- Grafana links traces to logs, metrics and profiles through data source correlation settings.
+- Sample intelligently and generate span metrics before sampling to control cost.
+</KeyPoints>
+
+<Interview>
+<QA q="How can Tempo search without indexing attributes?" level="medium">Blocks are Parquet, so queries read only the columns referenced by the TraceQL filter, scanning in parallel across many queriers, with bloom filters for trace ID lookups and dedicated columns for hot attributes.</QA>
+<QA q="Write a TraceQL query for traces where checkout called a slow Postgres query." level="medium">`{ resource.service.name = "checkout" } >> { span.db.system = "postgresql" && duration > 500ms }`.</QA>
+<QA q="What does the metrics generator produce?" level="easy">Span metrics (call counts and latency histograms per service, operation and status) and service graph metrics describing edges between services, remote-written to Prometheus.</QA>
+<QA q="How does a service graph get built from spans?" level="hard">The generator pairs CLIENT spans with corresponding SERVER spans that share the parent relationship across services, within a time window, emitting request counts, failures and latency for each client-server edge.</QA>
+<QA q="How do you go from a log line to a trace in Grafana?" level="easy">Configure a Loki derived field that extracts trace_id from the log line and links it to the Tempo data source.</QA>
+<QA q="Detect N+1 queries with TraceQL." level="hard">`{ span.db.system != nil } | count() > 50`, possibly scoped by service, finds traces with an excessive number of database spans.</QA>
+</Interview>

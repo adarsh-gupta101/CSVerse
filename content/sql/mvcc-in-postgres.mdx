@@ -1,0 +1,168 @@
+---
+title: "MVCC in PostgreSQL"
+description: "How PostgreSQL's multi-version concurrency control really works: xmin and xmax, transaction IDs and the commit log, snapshots (xmin, xmax, xip), visibility rules, how UPDATE and DELETE create dead tuples, HOT updates and fillfactor, hint bits, the xmin horizon, transaction ID wraparound and freezing, multixacts, and comparing PostgreSQL's design with undo-log databases."
+difficulty: advanced
+tags: [postgresql, mvcc, concurrency, snapshots, hot updates, wraparound]
+---
+
+**MVCC** lets readers and writers work without blocking each other: each transaction sees a consistent snapshot while others change data. The general idea is in [MVCC and Postgres internals](/databases/mvcc-and-postgres-internals). This lesson shows exactly how PostgreSQL implements it and the operational consequences.
+
+## Tuple versions
+
+PostgreSQL never updates a row in place. Every tuple carries:
+
+- `xmin`: ID of the transaction that created this version.
+- `xmax`: ID of the transaction that deleted or locked it (0 if none).
+- `ctid`: its own location, or the location of the newer version.
+
+```sql
+CREATE TABLE t (id int PRIMARY KEY, v text);
+INSERT INTO t VALUES (1, 'a');
+SELECT ctid, xmin, xmax, * FROM t;    -- (0,1) | 1001 | 0 | 1 | a
+
+UPDATE t SET v = 'b' WHERE id = 1;
+SELECT ctid, xmin, xmax, * FROM t;    -- (0,2) | 1002 | 0 | 1 | b
+```
+
+With the `pageinspect` extension you can see that `(0,1)` still exists with `xmax = 1002`: a **dead tuple** once 1002 commits and no snapshot needs it.
+
+| Operation | Effect |
+|---|---|
+| INSERT | New tuple, xmin = current XID |
+| DELETE | Sets xmax on existing tuple |
+| UPDATE | Sets xmax on old tuple, inserts new tuple, old ctid points to new |
+| ROLLBACK | Nothing physical; the XID is marked aborted in `pg_xact` |
+
+Rollback is instant because nothing is undone: aborted versions are just invisible and later vacuumed.
+
+## Transaction IDs and the commit log
+
+Each writing transaction gets a 32-bit **XID** (read-only ones use a virtual XID and do not consume one). The commit status of every XID (in progress, committed, aborted) is stored in **pg_xact** (CLOG), two bits per transaction.
+
+```sql
+SELECT txid_current();        -- assigns an XID if none yet
+SELECT pg_current_xact_id();  -- PG 13+ name, 64-bit epoch-extended
+```
+
+## Snapshots
+
+A snapshot records which transactions' effects are visible:
+
+```sql
+SELECT pg_current_snapshot();   -- 1005:1010:1006,1008
+```
+
+- `xmin` (1005): all XIDs below are finished (committed or aborted).
+- `xmax` (1010): XIDs at or above had not started; invisible.
+- `xip` list (1006, 1008): in progress when the snapshot was taken; invisible.
+
+In Read Committed, each statement takes a new snapshot; in Repeatable Read and Serializable, the first statement's snapshot is reused. See [transactions and isolation in practice](/sql/transactions-and-isolation-in-practice).
+
+## Visibility rule (simplified)
+
+A tuple is visible to a snapshot if:
+
+1. Its `xmin` committed and is visible to the snapshot (or is our own transaction), **and**
+2. Its `xmax` is 0, or aborted, or not visible to the snapshot (still in progress or started later).
+
+Checking `pg_xact` for every tuple would be slow, so the first reader to discover a tuple's xmin/xmax status sets **hint bits** in the tuple header. This is why a `SELECT` right after a bulk load can write pages and generate WAL (with checksums on).
+
+## The cost: dead tuples
+
+Every UPDATE leaves a dead version; every DELETE leaves a dead tuple. A table updated heavily accumulates garbage until **VACUUM** removes tuples no snapshot can see. Without vacuum, tables and indexes grow without bound: [bloat](/sql/table-and-index-bloat).
+
+Also, every index normally gets a new entry for the new tuple version, even if indexed columns did not change, because index entries point to physical ctids.
+
+## HOT updates
+
+**Heap-Only Tuple** updates avoid index maintenance when:
+
+1. No indexed column changes, and
+2. The new version fits on the **same page**.
+
+The old tuple points to the new one through a redirect chain within the page; indexes keep pointing to the original line pointer. Dead HOT tuples can be pruned by any backend reading the page, without full vacuum.
+
+```sql
+SELECT relname, n_tup_upd, n_tup_hot_upd,
+       round(100.0 * n_tup_hot_upd / nullif(n_tup_upd, 0), 1) AS hot_pct
+FROM pg_stat_user_tables ORDER BY n_tup_upd DESC;
+```
+
+Increase HOT ratio by leaving free space on pages and avoiding indexes on frequently updated columns:
+
+```sql
+ALTER TABLE sessions SET (fillfactor = 80);   -- applies to newly written pages
+```
+
+## The xmin horizon
+
+VACUUM can only remove a dead tuple if **no** running transaction might still see it. The oldest snapshot across the cluster sets the **xmin horizon**. Things that hold it back:
+
+| Holder | Where to look |
+|---|---|
+| Long-running or idle-in-transaction sessions | `pg_stat_activity.backend_xmin` |
+| Replicas with `hot_standby_feedback = on` running long queries | `pg_stat_replication.backend_xmin` |
+| Abandoned replication slots | `pg_replication_slots.xmin`, `catalog_xmin` |
+| Forgotten prepared transactions | `pg_prepared_xacts` |
+
+```sql
+SELECT pid, now() - xact_start AS age, backend_xmin, state, left(query, 50)
+FROM pg_stat_activity WHERE backend_xmin IS NOT NULL
+ORDER BY age(backend_xmin) DESC LIMIT 5;
+```
+
+One forgotten six-hour transaction can make an entire busy database bloat.
+
+## Transaction ID wraparound
+
+XIDs are 32-bit and compared with modular arithmetic: about 2 billion XIDs are "in the past" and 2 billion "in the future". If a table's old tuples become more than ~2 billion transactions old, they would suddenly look like they are from the future and vanish.
+
+To prevent this, VACUUM **freezes** old tuples, marking them visible to everyone regardless of XID. Each table tracks `relfrozenxid`, the oldest unfrozen XID it may contain.
+
+```sql
+SELECT datname, age(datfrozenxid) FROM pg_database ORDER BY 2 DESC;
+SELECT relname, age(relfrozenxid) FROM pg_class WHERE relkind = 'r' ORDER BY 2 DESC LIMIT 10;
+```
+
+- At `autovacuum_freeze_max_age` (200 million), autovacuum forces an anti-wraparound vacuum even if disabled.
+- Near 2^31 minus a safety margin (about 3 million in recent versions, 40 million earlier), PostgreSQL **stops assigning XIDs** and refuses writes until a vacuum completes. This has caused multi-hour outages at well-known companies.
+
+<Callout type="warning" title="Monitor XID age">
+Alert when `age(datfrozenxid)` exceeds roughly 500 million to 1 billion. The usual culprit is something that blocks vacuum: the horizon holders listed above, or a table vacuum keeps failing on.
+</Callout>
+
+## Multixacts
+
+When several transactions lock the same row (for example `FOR SHARE` or foreign key checks with `FOR KEY SHARE`), xmax holds a **MultiXactId** that references a list of lockers in `pg_multixact`. Multixacts have their own wraparound and freezing (`autovacuum_multixact_freeze_max_age`). Heavy FK workloads on hot parent rows can generate many.
+
+## PostgreSQL vs undo-log MVCC
+
+| | PostgreSQL | Oracle, MySQL InnoDB, SQL Server (RCSI) |
+|---|---|---|
+| Old versions stored | In the table heap | In undo log / tempdb version store |
+| UPDATE writes | New full tuple | In-place, old version to undo |
+| Rollback | Instant | Must apply undo |
+| Cleanup | VACUUM | Purge of undo |
+| Index updates | Every version unless HOT | Only when indexed columns change |
+| Long transactions cause | Table bloat | Undo growth ("snapshot too old") |
+
+PostgreSQL's design makes reads of current data simple and rollback free but costs write amplification and vacuum work. Projects such as OrioleDB explore undo-based storage for PostgreSQL.
+
+<KeyPoints>
+- PostgreSQL stores every row version in the heap, tagged with xmin and xmax.
+- UPDATE is delete plus insert; rollback is instant because aborted versions are just invisible.
+- Snapshots list finished, in-progress and future transactions; visibility compares tuple XIDs against them.
+- Hint bits cache commit status in tuples, so first reads can dirty pages.
+- HOT updates skip index maintenance when no indexed column changes and the page has room; tune fillfactor.
+- The oldest snapshot, slot or prepared transaction sets the xmin horizon that limits vacuum.
+- Freezing prevents 32-bit XID wraparound; monitor age(datfrozenxid).
+</KeyPoints>
+
+<Interview>
+<QA q="What happens physically when you UPDATE a row in PostgreSQL?" level="medium">The old tuple's xmax is set to the current XID and a new tuple version is written (on the same page if possible). Indexes receive new entries pointing at the new version unless it qualifies as a HOT update. The old version becomes dead after commit once no snapshot needs it.</QA>
+<QA q="What is a HOT update and how do you get more of them?" level="hard">A heap-only tuple update where no indexed column changes and the new version fits on the same page, so no index entries are added. Increase them by lowering fillfactor to leave free space and by not indexing frequently updated columns.</QA>
+<QA q="Why can a long-running transaction cause bloat on unrelated tables?" level="medium">Its snapshot holds back the cluster-wide xmin horizon; vacuum cannot remove any dead tuple newer than that horizon in any table of the database, so dead tuples accumulate everywhere.</QA>
+<QA q="Explain transaction ID wraparound." level="hard">XIDs are 32-bit and compared circularly. Tuples older than about 2 billion XIDs would appear to be in the future and become invisible. VACUUM freezes old tuples to avoid this; if freezing falls too far behind, PostgreSQL stops accepting writes to protect data.</QA>
+<QA q="Why is ROLLBACK cheap in PostgreSQL?" level="easy">Changes are new tuple versions; rollback only marks the XID as aborted in pg_xact, making those versions invisible. Vacuum later cleans them up.</QA>
+<QA q="How does PostgreSQL's MVCC differ from InnoDB's?" level="hard">PostgreSQL keeps old versions in the table and needs VACUUM; InnoDB updates in place and keeps old versions in undo logs purged in the background, so it has less table bloat but rollback and long-snapshot reads must traverse undo.</QA>
+</Interview>

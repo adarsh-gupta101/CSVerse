@@ -1,0 +1,308 @@
+---
+title: "Networking with Retrofit, OkHttp and Ktor"
+description: "HTTP networking on Android: OkHttp's connection pooling, interceptors, caching and timeouts, Retrofit service interfaces with suspend functions and kotlinx.serialization, error handling and result types, authentication with token refresh via Authenticator, Ktor Client for multiplatform, network security config, certificate pinning, WebSockets, gRPC and testing with MockWebServer."
+difficulty: intermediate
+tags: [android, retrofit, okhttp, ktor, networking, http]
+---
+
+Almost every app talks to a server. On Android the de facto stack is **OkHttp** (the HTTP engine) plus **Retrofit** (type-safe API interfaces), with **Ktor Client** as the Kotlin Multiplatform alternative. HTTP itself is covered in [HTTP](/networks/http) and [REST and GraphQL](/web/rest-and-graphql); this lesson is about doing it well on a phone, where networks are slow, flaky and metered.
+
+## OkHttp
+
+OkHttp is an HTTP/1.1 and HTTP/2 client with connection pooling, transparent GZIP, response caching, retries on connectivity failures and TLS configuration. Create **one** `OkHttpClient` and share it; each client has its own connection pool and thread pool.
+
+```kotlin
+val client = OkHttpClient.Builder()
+    .connectTimeout(15, TimeUnit.SECONDS)
+    .readTimeout(30, TimeUnit.SECONDS)
+    .callTimeout(60, TimeUnit.SECONDS)                    // whole call including retries
+    .cache(Cache(File(context.cacheDir, "http"), 20L * 1024 * 1024))
+    .addInterceptor(UserAgentInterceptor(BuildConfig.VERSION_NAME))
+    .addInterceptor(AuthInterceptor(tokenStore))
+    .authenticator(TokenAuthenticator(tokenStore, authApi))
+    .apply {
+        if (BuildConfig.DEBUG) addInterceptor(HttpLoggingInterceptor().apply { level = HttpLoggingInterceptor.Level.BODY })
+    }
+    .build()
+```
+
+Derive variants with `client.newBuilder()` so they share the pool.
+
+### Interceptors
+
+Interceptors form a chain around each call:
+
+```kotlin
+class AuthInterceptor(private val tokens: TokenStore) : Interceptor {
+    override fun intercept(chain: Interceptor.Chain): Response {
+        val token = tokens.accessTokenBlocking() ?: return chain.proceed(chain.request())
+        val request = chain.request().newBuilder()
+            .header("Authorization", "Bearer $token")
+            .build()
+        return chain.proceed(request)
+    }
+}
+```
+
+- **Application interceptors** (`addInterceptor`) run once per call, see the original request, can short-circuit.
+- **Network interceptors** (`addNetworkInterceptor`) run per network request, see redirects and the actual wire headers, not called for cache hits.
+
+Interceptors run on OkHttp's background threads, so blocking there is acceptable (not on the main thread).
+
+### Token refresh with Authenticator
+
+When the server returns 401, OkHttp calls the `Authenticator`, which may return a new request to retry:
+
+```kotlin
+class TokenAuthenticator(
+    private val tokens: TokenStore,
+    private val authApi: AuthApi,         // uses a separate client without this authenticator
+) : Authenticator {
+    private val lock = Any()
+
+    override fun authenticate(route: Route?, response: Response): Request? {
+        if (responseCount(response) >= 2) return null       // give up, avoid loops
+        val failedToken = response.request.header("Authorization")?.removePrefix("Bearer ")
+        synchronized(lock) {
+            val current = tokens.accessTokenBlocking()
+            // Another thread already refreshed while we waited
+            if (current != null && current != failedToken) {
+                return response.request.newBuilder().header("Authorization", "Bearer $current").build()
+            }
+            val refreshed = runBlocking { runCatching { authApi.refresh(tokens.refreshTokenBlocking()!!) }.getOrNull() }
+                ?: run { tokens.clear(); return null }                     // force logout
+            tokens.saveBlocking(refreshed)
+            return response.request.newBuilder().header("Authorization", "Bearer ${refreshed.accessToken}").build()
+        }
+    }
+
+    private fun responseCount(r: Response): Int = generateSequence(r) { it.priorResponse }.count()
+}
+```
+
+The synchronization ensures ten concurrent 401s trigger one refresh, not ten. `runBlocking` is acceptable here because the authenticator already runs on an OkHttp background thread.
+
+## Retrofit
+
+Retrofit turns an annotated interface into an HTTP client:
+
+```kotlin
+@Serializable
+data class NoteDto(val id: String, val title: String, val body: String, @SerialName("updated_at") val updatedAt: Long)
+
+@Serializable
+data class PageDto<T>(val items: List<T>, @SerialName("next_cursor") val nextCursor: String? = null)
+
+interface NotesApi {
+    @GET("v1/notes")
+    suspend fun list(@Query("cursor") cursor: String? = null, @Query("limit") limit: Int = 50): PageDto<NoteDto>
+
+    @GET("v1/notes/{id}")
+    suspend fun get(@Path("id") id: String): NoteDto
+
+    @POST("v1/notes")
+    suspend fun create(@Body note: NoteDto): NoteDto
+
+    @PATCH("v1/notes/{id}")
+    suspend fun update(@Path("id") id: String, @Body note: NoteDto, @Header("If-Match") etag: String): Response<NoteDto>
+
+    @DELETE("v1/notes/{id}")
+    suspend fun delete(@Path("id") id: String): Response<Unit>
+
+    @Multipart
+    @POST("v1/attachments")
+    suspend fun upload(@Part file: MultipartBody.Part): AttachmentDto
+}
+
+val json = Json { ignoreUnknownKeys = true; explicitNulls = false }
+val api: NotesApi = Retrofit.Builder()
+    .baseUrl("https://api.example.com/")
+    .client(client)
+    .addConverterFactory(json.asConverterFactory("application/json".toMediaType()))
+    .build()
+    .create(NotesApi::class.java)
+```
+
+- `suspend` functions are main-safe; Retrofit enqueues the call on OkHttp's dispatcher.
+- Returning a body type throws `HttpException` for non-2xx; returning `Response<T>` gives access to status and headers without throwing.
+- `ignoreUnknownKeys = true` keeps old app versions working when the server adds fields. This matters on mobile, where old versions stay installed for years.
+- Moshi and Gson converters exist; kotlinx.serialization is the Kotlin-first choice and works in KMP.
+
+## Error handling
+
+Network calls fail in several distinct ways, each needing different UI:
+
+```kotlin
+sealed interface NetworkResult<out T> {
+    data class Success<T>(val data: T) : NetworkResult<T>
+    data class HttpError(val code: Int, val message: String?) : NetworkResult<Nothing>
+    data object NoConnection : NetworkResult<Nothing>
+    data class Unexpected(val cause: Throwable) : NetworkResult<Nothing>
+}
+
+suspend fun <T> safeApiCall(block: suspend () -> T): NetworkResult<T> = try {
+    NetworkResult.Success(block())
+} catch (e: CancellationException) {
+    throw e
+} catch (e: HttpException) {
+    NetworkResult.HttpError(e.code(), e.response()?.errorBody()?.string())
+} catch (e: IOException) {               // UnknownHost, SocketTimeout, connection reset
+    NetworkResult.NoConnection
+} catch (e: SerializationException) {
+    NetworkResult.Unexpected(e)
+}
+```
+
+Map these to user-facing messages in the ViewModel. Retry idempotent requests on `IOException` with exponential backoff; never auto-retry non-idempotent POSTs without an idempotency key.
+
+## Caching
+
+OkHttp's `Cache` honors HTTP caching headers (`Cache-Control`, `ETag`, `Last-Modified`). If your API sends good headers, you get conditional requests and 304s for free. For offline-first apps, though, the database is the cache and HTTP caching is secondary; see [offline-first](/android/offline-first-and-paging-3).
+
+Force cache when offline:
+
+```kotlin
+val request = Request.Builder().url(url).cacheControl(CacheControl.FORCE_CACHE).build()
+```
+
+## Ktor Client
+
+Ktor Client is JetBrains' coroutine-first HTTP client, multiplatform by design, with pluggable engines (OkHttp on Android, Darwin on iOS, CIO on JVM).
+
+```kotlin
+val http = HttpClient(OkHttp) {
+    install(ContentNegotiation) { json(Json { ignoreUnknownKeys = true }) }
+    install(HttpTimeout) { requestTimeoutMillis = 30_000 }
+    install(Logging) { level = LogLevel.HEADERS }
+    install(Auth) {
+        bearer {
+            loadTokens { BearerTokens(tokens.access(), tokens.refresh()) }
+            refreshTokens {
+                val r = client.post("https://api.example.com/v1/token/refresh") {
+                    markAsRefreshTokenRequest()
+                    setBody(RefreshRequest(oldTokens?.refreshToken.orEmpty()))
+                    contentType(ContentType.Application.Json)
+                }.body<TokenResponse>()
+                tokens.save(r); BearerTokens(r.accessToken, r.refreshToken)
+            }
+        }
+    }
+    defaultRequest { url("https://api.example.com/") }
+    expectSuccess = true
+}
+
+suspend fun listNotes(cursor: String?): PageDto<NoteDto> =
+    http.get("v1/notes") { parameter("cursor", cursor) }.body()
+```
+
+Choose Retrofit for Android-only apps with existing OkHttp infrastructure; choose Ktor when sharing networking code in Kotlin Multiplatform.
+
+## Network security configuration
+
+Cleartext HTTP is blocked by default since Android 9. Configure exceptions and trust anchors in XML:
+
+```xml
+<!-- res/xml/network_security_config.xml -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">10.0.2.2</domain>   <!-- emulator host for local dev -->
+    </domain-config>
+    <debug-overrides>
+        <trust-anchors>
+            <certificates src="user" />   <!-- allow proxy tools like Charles in debug builds only -->
+        </trust-anchors>
+    </debug-overrides>
+</network-security-config>
+```
+
+### Certificate pinning
+
+Pinning rejects connections unless the server presents a certificate with a known public key, defeating rogue CAs and some interception:
+
+```kotlin
+val pinner = CertificatePinner.Builder()
+    .add("api.example.com", "sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+    .add("api.example.com", "sha256/BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=")   // backup key
+    .build()
+```
+
+Always include backup pins and a rotation plan: a wrong pin bricks networking for every installed version until users update. Many teams pin only for high-risk apps (banking). See [Android app security](/android/android-app-security).
+
+## Being a good mobile citizen
+
+- **Batch and prefetch**: fewer, larger requests keep the radio in high-power state less often.
+- **Respect metered networks**: check `ConnectivityManager.isActiveNetworkMetered` before large downloads; let WorkManager constraints handle it.
+- **Compress**: OkHttp sends `Accept-Encoding: gzip` automatically; consider Brotli or protobuf for large payloads.
+- **Paginate** with cursors rather than offsets.
+- **Timeouts and cancellation**: coroutine cancellation cancels the OkHttp call, so leaving a screen stops its requests.
+- **Observe connectivity** with `callbackFlow` over `NetworkCallback` (see [coroutines on Android](/android/coroutines-and-flow-on-android)), but do not gate requests purely on it; try and handle failure.
+
+## WebSockets, SSE and gRPC
+
+```kotlin
+val ws = client.newWebSocket(Request.Builder().url("wss://api.example.com/live").build(), object : WebSocketListener() {
+    override fun onMessage(webSocket: WebSocket, text: String) { events.trySend(json.decodeFromString<LiveEvent>(text)) }
+    override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) { scheduleReconnect() }
+})
+```
+
+Keep sockets only while the app is in the foreground; use FCM push for background updates. gRPC on Android uses `grpc-okhttp` or `grpc-kotlin` with protobuf-lite. GraphQL clients like Apollo Kotlin generate typed models from queries and support normalized caching.
+
+## Testing with MockWebServer
+
+```kotlin
+class NotesApiTest {
+    private val server = MockWebServer()
+    private lateinit var api: NotesApi
+
+    @Before fun setUp() {
+        server.start()
+        api = Retrofit.Builder().baseUrl(server.url("/"))
+            .addConverterFactory(Json { ignoreUnknownKeys = true }.asConverterFactory("application/json".toMediaType()))
+            .build().create(NotesApi::class.java)
+    }
+    @After fun tearDown() = server.shutdown()
+
+    @Test fun parsesNotes() = runTest {
+        server.enqueue(MockResponse().setBody("""{"items":[{"id":"1","title":"A","body":"","updated_at":1,"extra":true}]}"""))
+        val page = api.list()
+        assertEquals("A", page.items.single().title)
+        assertEquals("/v1/notes?limit=50", server.takeRequest().path)
+    }
+}
+```
+
+Ktor has `MockEngine` for the same purpose.
+
+<KeyPoints>
+- Share a single OkHttpClient; derive variants with newBuilder to reuse the connection pool.
+- Application interceptors add headers and logging; network interceptors see wire-level requests.
+- Use an Authenticator with synchronization for 401 token refresh so concurrent failures trigger one refresh.
+- Retrofit suspend functions are main-safe; configure kotlinx.serialization with ignoreUnknownKeys for forward compatibility.
+- Classify failures into HTTP errors, connectivity errors and unexpected errors, and never swallow CancellationException.
+- Ktor Client is the multiplatform alternative with engines per platform.
+- Block cleartext with network security config; pin certificates only with backup pins and a rotation plan.
+- Test API layers with MockWebServer or Ktor MockEngine.
+</KeyPoints>
+
+<Interview>
+<QA q="Why should an app use a single OkHttpClient instance?" level="easy">
+Each OkHttpClient owns a connection pool, dispatcher thread pool and cache. Sharing one lets requests reuse TCP and TLS connections and HTTP/2 multiplexing, reducing latency and memory. Variants should be derived with newBuilder so they share those resources.
+</QA>
+<QA q="Application interceptor versus network interceptor?" level="medium">
+Application interceptors are called once per call, see the original request, can short-circuit, and run even for cache hits. Network interceptors run for each actual network request including redirects and retries, see the final wire headers such as Accept-Encoding, and are not invoked for cached responses.
+</QA>
+<QA q="How do you implement token refresh without refreshing many times concurrently?" level="hard">
+Use OkHttp's Authenticator for 401s. Inside a lock, compare the token used by the failed request with the current stored token; if it changed, another thread already refreshed, so retry with the new token. Otherwise call the refresh endpoint with a client lacking the authenticator, save the tokens and retry, giving up after a retry limit and logging out on refresh failure.
+</QA>
+<QA q="Why set ignoreUnknownKeys in the JSON configuration?" level="medium">
+Mobile apps stay installed for years at old versions. If the server adds a field and the parser is strict, old versions crash on parsing. Ignoring unknown keys makes clients forward compatible with additive API changes.
+</QA>
+<QA q="What are the risks of certificate pinning?" level="medium">
+If the server's key changes without matching pins in installed apps, those apps cannot connect at all until updated, which may take months. Mitigate with backup pins for future keys, pinning to intermediate or public keys, expiry plans, and monitoring.
+</QA>
+<QA q="When would you choose Ktor Client over Retrofit?" level="medium">
+When sharing networking code across platforms with Kotlin Multiplatform, since Ktor runs on Android, iOS, desktop and web with platform engines. Retrofit is JVM and Android only but is mature, widely known, and integrates directly with existing OkHttp setups.
+</QA>
+</Interview>

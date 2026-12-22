@@ -1,0 +1,293 @@
+---
+title: "Writing LLVM Passes"
+description: "How to extend LLVM with your own passes: reading LLVM IR, the new pass manager, writing a function pass that counts and instruments instructions, a transformation pass that folds and rewrites, analysis passes and preserved analyses, building out-of-tree plugins loaded by opt and clang, IRBuilder, and testing with lit and FileCheck."
+difficulty: advanced
+tags: [compilers, llvm, llvm ir, optimization, passes, instrumentation, opt, clang]
+---
+
+LLVM's optimizer is a pipeline of **passes**, each a small program that reads or rewrites IR. Sanitizers, coverage instrumentation, obfuscators, custom optimizations and research prototypes are all passes. Writing one is the best way to really understand IR and SSA. This lesson assumes you have seen [LLVM in practice](/compilers/llvm-in-practice) and [SSA](/compilers/ssa-and-dataflow-analysis).
+
+## IR refresher
+
+```c
+int sum(int *a, int n) {
+    int s = 0;
+    for (int i = 0; i < n; i++) s += a[i];
+    return s;
+}
+```
+
+```bash
+clang -O1 -S -emit-llvm -fno-discard-value-names sum.c -o sum.ll
+```
+
+```llvm
+define i32 @sum(ptr %a, i32 %n) {
+entry:
+  %cmp4 = icmp sgt i32 %n, 0
+  br i1 %cmp4, label %for.body.preheader, label %for.end
+
+for.body.preheader:
+  %wide.n = zext nneg i32 %n to i64
+  br label %for.body
+
+for.body:
+  %iv = phi i64 [ 0, %for.body.preheader ], [ %iv.next, %for.body ]
+  %s = phi i32 [ 0, %for.body.preheader ], [ %add, %for.body ]
+  %gep = getelementptr inbounds i32, ptr %a, i64 %iv
+  %v = load i32, ptr %gep, align 4
+  %add = add nsw i32 %v, %s
+  %iv.next = add nuw nsw i64 %iv, 1
+  %done = icmp eq i64 %iv.next, %wide.n
+  br i1 %done, label %for.end, label %for.body
+
+for.end:
+  %res = phi i32 [ 0, %entry ], [ %add, %for.body ]
+  ret i32 %res
+}
+```
+
+The object hierarchy you program against:
+
+| Class | Contains |
+|---|---|
+| `Module` | Functions, global variables, metadata, target info |
+| `Function` | Arguments and a list of `BasicBlock`s |
+| `BasicBlock` | A list of `Instruction`s ending in a terminator (`br`, `ret`, `switch`) |
+| `Instruction` | An operation; it is also a `Value` (its result) |
+| `Value` | Anything usable as an operand; tracks its **uses** |
+
+Because IR is SSA, every `Value` knows all its users (`V->users()`), and `V->replaceAllUsesWith(W)` rewires them in one call. That use-list is what makes transformations cheap.
+
+## The new pass manager
+
+The "new" pass manager (NPM) became the default in LLVM 13, and the legacy pass manager was later removed from the middle-end optimization pipeline (it survives only in parts of the backend). A pass is any class with a `run` method:
+
+```cpp
+struct MyPass : llvm::PassInfoMixin<MyPass> {
+    llvm::PreservedAnalyses run(llvm::Function &F, llvm::FunctionAnalysisManager &AM);
+};
+```
+
+The pass returns which analyses remain valid. Pass granularities: `Module`, `CGSCC` (call-graph strongly connected components, for inliners), `Function` and `Loop`.
+
+## Pass 1: an analysis-style counter
+
+```cpp
+// OpCounter.cpp
+#include "llvm/IR/PassManager.h"
+#include "llvm/Passes/PassBuilder.h"
+#include "llvm/Passes/PassPlugin.h"
+#include "llvm/Support/raw_ostream.h"
+#include <map>
+
+using namespace llvm;
+
+namespace {
+struct OpCounter : PassInfoMixin<OpCounter> {
+    PreservedAnalyses run(Function &F, FunctionAnalysisManager &) {
+        std::map<std::string, unsigned> counts;
+        for (BasicBlock &BB : F)
+            for (Instruction &I : BB)
+                ++counts[I.getOpcodeName()];
+        errs() << F.getName() << ":\n";
+        for (auto &[op, n] : counts) errs() << "  " << op << " " << n << "\n";
+        return PreservedAnalyses::all();        // we changed nothing
+    }
+    static bool isRequired() { return true; }   // run even on optnone functions
+};
+} // namespace
+
+extern "C" LLVM_ATTRIBUTE_WEAK PassPluginLibraryInfo llvmGetPassPluginInfo() {
+    return {LLVM_PLUGIN_API_VERSION, "OpCounter", LLVM_VERSION_STRING,
+            [](PassBuilder &PB) {
+                PB.registerPipelineParsingCallback(
+                    [](StringRef Name, FunctionPassManager &FPM,
+                       ArrayRef<PassBuilder::PipelineElement>) {
+                        if (Name == "op-counter") { FPM.addPass(OpCounter()); return true; }
+                        return false;
+                    });
+            }};
+}
+```
+
+### Building out of tree
+
+```cmake
+cmake_minimum_required(VERSION 3.20)
+project(OpCounter CXX)
+find_package(LLVM REQUIRED CONFIG)
+include_directories(${LLVM_INCLUDE_DIRS})
+add_definitions(${LLVM_DEFINITIONS})
+set(CMAKE_CXX_STANDARD 17)
+add_library(OpCounter MODULE OpCounter.cpp)
+if(NOT LLVM_ENABLE_RTTI)
+  target_compile_options(OpCounter PRIVATE -fno-rtti)
+endif()
+```
+
+```bash
+cmake -S . -B build -DLLVM_DIR=$(llvm-config --cmakedir) && cmake --build build
+opt -load-pass-plugin=build/libOpCounter.so -passes=op-counter -disable-output sum.ll
+```
+
+LLVM is usually built without RTTI, so plugins must match (`-fno-rtti`). The plugin must be built against the same LLVM version as `opt`.
+
+## Pass 2: a transformation
+
+A peephole pass that rewrites `x * 2^k` into `x << k` and `x + 0` into `x` (LLVM's InstCombine already does this; it is a teaching example):
+
+```cpp
+#include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/PatternMatch.h"
+using namespace llvm::PatternMatch;
+
+struct StrengthReduce : PassInfoMixin<StrengthReduce> {
+    PreservedAnalyses run(Function &F, FunctionAnalysisManager &) {
+        bool changed = false;
+        for (BasicBlock &BB : F) {
+            for (Instruction &I : make_early_inc_range(BB)) {   // safe to erase I
+                Value *X; const APInt *C;
+                if (match(&I, m_Mul(m_Value(X), m_APInt(C))) && C->isPowerOf2()) {
+                    IRBuilder<> B(&I);
+                    Value *Shl = B.CreateShl(X, C->logBase2(), I.getName() + ".shl");
+                    I.replaceAllUsesWith(Shl);
+                    I.eraseFromParent();
+                    changed = true;
+                } else if (match(&I, m_Add(m_Value(X), m_Zero()))) {
+                    I.replaceAllUsesWith(X);
+                    I.eraseFromParent();
+                    changed = true;
+                }
+            }
+        }
+        if (!changed) return PreservedAnalyses::all();
+        PreservedAnalyses PA;
+        PA.preserveSet<CFGAnalyses>();          // we did not change control flow
+        return PA;
+    }
+};
+```
+
+Things to note:
+
+- `make_early_inc_range` advances the iterator before the body runs, so erasing the current instruction is safe.
+- `PatternMatch` (`m_Mul`, `m_Value`, `m_APInt`, `m_Zero`) matches commuted forms only where requested (`m_c_Add` for commutative matching).
+- `IRBuilder` inserts new instructions before a chosen point and constant-folds automatically.
+- Flags matter: `mul nsw` → `shl nsw` is valid, but preserving `nuw`/`nsw` incorrectly introduces poison. A correct pass copies only flags that remain valid. Alive2 (alive2.llvm.org) can verify peephole rewrites formally.
+- Returning accurate `PreservedAnalyses` keeps the pipeline fast; claiming to preserve something you invalidated causes miscompiles.
+
+## Pass 3: instrumentation
+
+Insert a call to a runtime function at the entry of every function, a simplified version of what `-finstrument-functions` and coverage do:
+
+```cpp
+struct EntryTracer : PassInfoMixin<EntryTracer> {
+    PreservedAnalyses run(Module &M, ModuleAnalysisManager &) {
+        LLVMContext &Ctx = M.getContext();
+        auto *PtrTy = PointerType::getUnqual(Ctx);
+        FunctionCallee Hook = M.getOrInsertFunction(
+            "__trace_enter", FunctionType::get(Type::getVoidTy(Ctx), {PtrTy}, false));
+
+        for (Function &F : M) {
+            if (F.isDeclaration() || F.getName().starts_with("__trace")) continue;
+            IRBuilder<> B(&*F.getEntryBlock().getFirstInsertionPt());
+            Value *Name = B.CreateGlobalString(F.getName(), "fname");
+            B.CreateCall(Hook, {Name});
+        }
+        return PreservedAnalyses::none();
+    }
+};
+```
+
+```c
+// runtime.c
+#include <stdio.h>
+void __trace_enter(const char *f) { fprintf(stderr, "-> %s\n", f); }
+```
+
+```bash
+clang -O1 -fpass-plugin=build/libTracer.so app.c runtime.c -o app && ./app
+```
+
+`-fpass-plugin` runs your pass inside clang's normal pipeline. Register with `PB.registerPipelineStartEPCallback` or `registerOptimizerLastEPCallback` to choose where in the pipeline it runs (instrument late to avoid inhibiting optimizations, or early to see source-like code).
+
+## Using analyses
+
+Passes request analyses from the manager instead of recomputing them:
+
+```cpp
+PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM) {
+    auto &DT = AM.getResult<DominatorTreeAnalysis>(F);
+    auto &LI = AM.getResult<LoopAnalysis>(F);
+    auto &SE = AM.getResult<ScalarEvolutionAnalysis>(F);
+    for (Loop *L : LI)
+        if (const SCEV *TC = SE.getBackedgeTakenCount(L); !isa<SCEVCouldNotCompute>(TC))
+            errs() << "loop in " << F.getName() << " trip count " << *TC << "\n";
+    return PreservedAnalyses::all();
+}
+```
+
+Useful analyses: `DominatorTreeAnalysis`, `LoopAnalysis`, `ScalarEvolutionAnalysis` (closed-form induction variables), `AAManager` (alias analysis), `TargetLibraryAnalysis`, `MemorySSAAnalysis`, `BlockFrequencyAnalysis` (with profiles). Writing your own analysis means a class with `run` returning a result type and a static `AnalysisKey Key`.
+
+## Testing with lit and FileCheck
+
+LLVM tests are IR files with embedded commands and expected output:
+
+```llvm
+; RUN: opt -load-pass-plugin=%shlibdir/libStrengthReduce.so -passes=strength-reduce -S %s | FileCheck %s
+
+define i32 @f(i32 %x) {
+; CHECK-LABEL: @f(
+; CHECK-NEXT:    [[R:%.*]] = shl i32 %x, 3
+; CHECK-NEXT:    ret i32 [[R]]
+  %r = mul i32 %x, 8
+  ret i32 %r
+}
+```
+
+`llvm-lit test/` runs them. `utils/update_test_checks.py` generates CHECK lines automatically. Also run `opt -passes=verify` (or `-verify-each`) after your pass; the verifier catches malformed IR like instructions that do not dominate their uses.
+
+## Debugging tips
+
+- `opt -passes='default<O2>' -print-after-all` or `-print-changed` shows IR after each pass.
+- `-debug-pass-manager` lists passes run and analyses invalidated.
+- `llvm-reduce` and `bugpoint` shrink a failing input.
+- `-print-pipeline-passes` shows the textual pipeline for `-O2`, which you can edit and rerun.
+
+## Where to go next
+
+- MLIR, for passes over higher-level dialects ([MLIR and ML compilers](/compilers/mlir-and-ml-compilers)).
+- Machine passes (`MachineFunctionPass`) operating after instruction selection, for backend work.
+- Reading real passes: `InstCombine`, `SROA`, `GVN`, `LICM`, `LoopVectorize` in `llvm/lib/Transforms`.
+
+<KeyPoints>
+- LLVM IR is organized as Module, Function, BasicBlock and Instruction; every Value tracks its users.
+- New-pass-manager passes implement `run` and return `PreservedAnalyses`.
+- Out-of-tree plugins export `llvmGetPassPluginInfo` and load with `opt -load-pass-plugin` or `clang -fpass-plugin`.
+- Use `PatternMatch` to recognize IR shapes, `IRBuilder` to create instructions, `replaceAllUsesWith` and `eraseFromParent` to rewrite.
+- Preserve poison-generating flags only when still valid; verify rewrites with Alive2.
+- Request analyses like dominators, loops and scalar evolution through the analysis manager.
+- Test with lit and FileCheck and run the IR verifier after transformations.
+</KeyPoints>
+
+<Interview>
+<QA q="What does a pass return in LLVM's new pass manager and why?" level="medium">
+A `PreservedAnalyses` set describing which cached analyses remain valid after the pass. The manager invalidates the rest, so analyses are not recomputed unnecessarily and stale results are never used.
+</QA>
+<QA q="How do you safely delete instructions while iterating a basic block?" level="easy">
+Use `make_early_inc_range`, which advances the iterator before the loop body, or collect instructions in a worklist and erase them after iteration.
+</QA>
+<QA q="Why does SSA make replaceAllUsesWith possible?" level="medium">
+Each value has a single definition and LLVM maintains explicit use-lists, so all uses of a definition can be found and redirected directly without dataflow analysis.
+</QA>
+<QA q="What can go wrong when a pass preserves nsw/nuw flags incorrectly?" level="hard">
+Those flags make overflow produce poison. If a rewritten instruction claims no-overflow where overflow is possible, later passes may exploit the poison and miscompile valid programs.
+</QA>
+<QA q="How would you instrument every function entry in a program?" level="medium">
+Write a module pass that declares a runtime hook with `getOrInsertFunction`, then for each defined function inserts a call at the entry block's first insertion point with IRBuilder, and link a runtime implementing the hook.
+</QA>
+<QA q="How are LLVM passes tested?" level="easy">
+With lit tests: IR inputs containing RUN lines that invoke `opt` with the pass and pipe output to FileCheck, which matches CHECK patterns against the transformed IR.
+</QA>
+</Interview>

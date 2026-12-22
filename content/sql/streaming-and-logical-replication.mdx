@@ -1,0 +1,231 @@
+---
+title: "Streaming and Logical Replication in PostgreSQL"
+description: "How PostgreSQL replicates data: WAL shipping and physical streaming replication, setting up a standby with pg_basebackup, replication slots and their disk risks, synchronous_commit levels and synchronous_standby_names, hot standby queries and conflicts, measuring lag with pg_stat_replication, cascading replicas, logical replication with publications and subscriptions, row filters and column lists, logical decoding and CDC with Debezium, and using logical replication for zero-downtime upgrades."
+difficulty: advanced
+tags: [postgresql, replication, streaming replication, logical replication, wal, cdc, debezium]
+---
+
+Replication keeps copies of data on other servers for **high availability**, **read scaling**, **disaster recovery**, and **moving data** between systems. PostgreSQL has two families: **physical (streaming)** replication, which copies the write-ahead log byte for byte to produce an identical cluster, and **logical** replication, which sends row-level changes per table. Replication concepts in general (leader-follower, sync vs async, lag anomalies) are in [replication](/databases/replication); this lesson is how Postgres does it.
+
+## Everything starts with the WAL
+
+Every change in PostgreSQL is first written to the **write-ahead log** (WAL) before data files are modified (see [Postgres architecture](/sql/postgres-architecture)). The WAL is an ordered stream of records addressed by **LSN** (log sequence number), such as `0/3A2B1C8`. If another server replays the same WAL from the same starting point, it reaches the same state. Physical replication is exactly that.
+
+```sql
+SELECT pg_current_wal_lsn();                         -- on primary
+SELECT pg_last_wal_replay_lsn();                     -- on standby
+SELECT pg_wal_lsn_diff(pg_current_wal_lsn(), '0/3000000') AS bytes;
+```
+
+The `wal_level` setting controls how much is logged: `minimal`, `replica` (default, enough for physical replication and PITR) and `logical` (adds information needed to decode row changes).
+
+## Physical streaming replication
+
+A **standby** connects to the primary using the replication protocol. The primary's **walsender** process streams WAL records; the standby's **walreceiver** writes them to its WAL, and the **startup** process replays them. A standby with `hot_standby = on` (default) accepts read-only queries.
+
+### Setting up a standby
+
+On the primary:
+
+```sql
+CREATE ROLE replicator WITH REPLICATION LOGIN PASSWORD 'secret';
+```
+
+```ini
+# postgresql.conf (primary)
+wal_level = replica
+max_wal_senders = 10
+max_replication_slots = 10
+```
+
+```text
+# pg_hba.conf (primary)
+hostssl replication replicator 10.0.1.0/24 scram-sha-256
+```
+
+On the standby host, clone the primary:
+
+```bash
+sudo -u postgres pg_basebackup \
+  -h primary.internal -U replicator \
+  -D /var/lib/postgresql/17/main \
+  -X stream -C -S standby1 -R -P
+```
+
+- `-X stream` streams WAL during the backup so it is consistent.
+- `-C -S standby1` creates a **replication slot** named `standby1`.
+- `-R` writes `primary_conninfo` and `primary_slot_name` to `postgresql.auto.conf` and creates `standby.signal`, which tells the server to start as a standby.
+
+Start the standby. Verify on the primary:
+
+```sql
+SELECT client_addr, state, sync_state,
+       sent_lsn, write_lsn, flush_lsn, replay_lsn,
+       write_lag, flush_lag, replay_lag
+FROM pg_stat_replication;
+```
+
+And on the standby: `SELECT pg_is_in_recovery();` returns `true`, and `pg_stat_wal_receiver` shows the connection.
+
+### Replication slots
+
+Without a slot, the primary recycles old WAL according to `wal_keep_size`; a standby that falls too far behind finds the WAL it needs gone and must be rebuilt. A **slot** makes the primary retain WAL until the consumer confirms it.
+
+<Callout type="warning" title="An abandoned slot can fill the primary's disk">
+If a standby or logical consumer disappears, its slot keeps every WAL segment forever, and `pg_wal` grows until the disk is full and the primary stops. Set `max_slot_wal_keep_size` to cap retention (the slot is invalidated instead), alert on `pg_replication_slots` where `active = false` or retained bytes are large, and drop unused slots with `pg_drop_replication_slot('name')`.
+</Callout>
+
+```sql
+SELECT slot_name, slot_type, active, wal_status,
+       pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)) AS retained
+FROM pg_replication_slots;
+```
+
+## Synchronous versus asynchronous
+
+By default replication is **asynchronous**: the primary commits once WAL is flushed locally, and standbys catch up shortly after. If the primary dies, the last few transactions may be lost. **Synchronous** replication makes commits wait for standby confirmation.
+
+```ini
+synchronous_standby_names = 'FIRST 1 (standby1, standby2)'   # or 'ANY 1 (s1, s2, s3)'
+synchronous_commit = on
+```
+
+`synchronous_commit` levels, from weakest to strongest:
+
+| Value | Commit returns after |
+|---|---|
+| `off` | Not even local flush (risk losing recent commits on crash; no corruption) |
+| `local` | Local WAL flush only |
+| `remote_write` | Standby has written WAL to OS (not fsynced) |
+| `on` | Standby has flushed WAL to disk (default when sync standbys configured) |
+| `remote_apply` | Standby has replayed it, so reads there see the commit |
+
+It can be set per transaction: `SET LOCAL synchronous_commit = off` for unimportant writes, `remote_apply` for a write that must be immediately readable on replicas.
+
+The trade-off: each commit adds a network round trip, and if no synchronous standby is reachable, commits **block**. Use `ANY 1 (...)` with at least two candidates so one standby failure does not halt writes. Patroni manages this automatically (see [high availability with Patroni](/sql/high-availability-with-patroni)).
+
+## Reading from standbys
+
+Hot standbys serve read-only queries, offloading reporting and read traffic. Two issues appear.
+
+**Replication lag**: a user writes on the primary then reads stale data from a replica. Mitigations: route read-your-own-writes to the primary for a short window, use `remote_apply` for critical writes, or have the app wait until the replica's `pg_last_wal_replay_lsn()` passes the LSN returned after the write.
+
+**Query conflicts**: the standby must replay WAL that removes rows (VACUUM cleanup) a long-running replica query still needs. Replay waits up to `max_standby_streaming_delay` (default 30 s) and then cancels the query with "canceling statement due to conflict with recovery". Options:
+
+- Raise `max_standby_streaming_delay` on analytics replicas (lag grows during long queries).
+- `hot_standby_feedback = on`: the standby tells the primary which rows it still needs, so VACUUM on the primary does not remove them. This avoids cancellations but can cause bloat on the primary.
+
+```sql
+SELECT * FROM pg_stat_database_conflicts WHERE datname = 'shop';
+```
+
+### Topologies
+
+- **Cascading replication**: a standby streams to further standbys, reducing load on the primary and saving cross-region bandwidth.
+- **Delayed standby**: `recovery_min_apply_delay = '1h'` keeps a replica one hour behind, a fast recovery path for accidental `DROP TABLE`.
+- **WAL archiving** (`archive_mode`, `archive_command` or `archive_library`) ships WAL segments to object storage for PITR and to let replicas catch up from the archive. See [backups and PITR](/sql/backups-and-pitr).
+
+### Failover basics
+
+Promoting a standby: `SELECT pg_promote();` or `pg_ctl promote`. The old primary must not keep accepting writes (split brain); it must be stopped and later rejoined with `pg_rewind` or rebuilt. Doing this safely and automatically is what HA tooling is for.
+
+## Logical replication
+
+Physical replication copies the entire cluster, same major version, same architecture, read-only replicas. **Logical replication** decodes WAL into row changes (INSERT, UPDATE, DELETE, TRUNCATE) and applies them via SQL on a subscriber that is an independent, writable database. It enables:
+
+- Replicating a subset of tables or rows.
+- Replicating across **major versions** (zero-downtime upgrades).
+- Consolidating several databases into one, or feeding a reporting database with extra indexes.
+
+### Publications and subscriptions
+
+Publisher (`wal_level = logical`):
+
+```sql
+CREATE PUBLICATION shop_pub FOR TABLE orders, order_items, customers;
+-- or FOR ALL TABLES, or FOR TABLES IN SCHEMA app (PG 15+)
+
+-- PG 15+: row filters and column lists
+CREATE PUBLICATION eu_orders FOR TABLE orders (id, customer_id, total, created_at)
+  WHERE (region = 'eu');
+```
+
+Subscriber (schema must already exist; logical replication does not copy DDL):
+
+```sql
+CREATE SUBSCRIPTION shop_sub
+  CONNECTION 'host=primary.internal dbname=shop user=replicator password=secret'
+  PUBLICATION shop_pub;
+-- initial copy of existing data, then continuous streaming
+SELECT * FROM pg_stat_subscription;
+```
+
+### Requirements and limitations
+
+- Each replicated table needs a **replica identity** to locate rows for UPDATE and DELETE: the primary key by default, or `REPLICA IDENTITY FULL` (slow, sends the whole old row).
+- **DDL is not replicated.** Apply schema changes to subscriber first (for additive changes), then publisher.
+- **Sequences** are not replicated (support is being added in newer versions; check yours); set them manually before cutover.
+- Large objects are not replicated.
+- Conflicts (e.g. a unique violation on the subscriber) stop the apply worker until resolved; PG 15+ can `disable_on_error` and you can skip a transaction with `ALTER SUBSCRIPTION ... SKIP (lsn = ...)`.
+- Each subscription uses a logical replication slot on the publisher, with the same disk-retention risk as physical slots.
+- PG 16 allows logical decoding from standbys and parallel apply of large transactions; PG 17 preserves logical slots across `pg_upgrade` and adds failover slot synchronization. Check the release notes for your version.
+
+### Zero-downtime major upgrade with logical replication
+
+<Steps>
+
+1. Build a new cluster on the target version; restore schema only (`pg_dump --schema-only`).
+2. Create a publication on the old cluster and a subscription on the new one; wait for initial copy and catch-up.
+3. Verify row counts and checksums; run read traffic against the new cluster.
+4. Briefly stop writes, wait until lag is zero, copy sequence values.
+5. Point the application at the new cluster; keep reverse replication ready for rollback if desired.
+
+</Steps>
+
+Details and the `pg_upgrade` alternative are in [Postgres upgrades](/sql/postgres-upgrades).
+
+## Logical decoding and CDC
+
+Under logical replication is **logical decoding**: an output plugin turns WAL into a change stream for any consumer. `pgoutput` is the built-in plugin; `wal2json` outputs JSON.
+
+```sql
+SELECT * FROM pg_create_logical_replication_slot('cdc_demo', 'test_decoding');
+INSERT INTO customers(name) VALUES ('Ada');
+SELECT * FROM pg_logical_slot_get_changes('cdc_demo', NULL, NULL);
+-- table public.customers: INSERT: id[bigint]:7 name[text]:'Ada'
+SELECT pg_drop_replication_slot('cdc_demo');
+```
+
+**Change data capture (CDC)** tools such as **Debezium** (via Kafka Connect), AWS DMS, Fivetran, Airbyte or Estuary use this to stream every committed change into Kafka, a warehouse or a search index. It is the clean way to keep Elasticsearch, caches and analytics in sync, and pairs with the outbox pattern for reliable event publishing.
+
+Operational must-dos for CDC: monitor slot lag, set `max_slot_wal_keep_size`, include tables in a publication explicitly, and plan for slot re-creation (with a fresh snapshot) after failover unless failover slots are configured.
+
+## Physical versus logical at a glance
+
+| | Physical streaming | Logical |
+|---|---|---|
+| Unit | WAL bytes, whole cluster | Row changes, per table |
+| Subscriber | Read-only identical copy | Independent writable DB |
+| Versions | Same major version | Across major versions |
+| DDL | Replicated | Not replicated |
+| Use cases | HA, read replicas, DR | Upgrades, partial sync, CDC, consolidation |
+| Overhead | Low | Higher (decoding, apply via SQL) |
+
+<KeyPoints>
+- Physical replication streams WAL to standbys that replay it into an identical, read-only cluster.
+- `pg_basebackup -X stream -C -S name -R` clones a primary and configures a standby in one step.
+- Replication slots prevent WAL loss for lagging consumers but can fill the disk; cap with `max_slot_wal_keep_size` and alert on inactive slots.
+- `synchronous_commit` trades latency for durability; use `ANY 1` over multiple standbys to avoid blocking writes.
+- Hot standby reads face lag and recovery conflicts; tune `max_standby_streaming_delay` or `hot_standby_feedback`.
+- Logical replication uses publications and subscriptions, works across major versions, and does not replicate DDL or sequences.
+- Logical decoding powers CDC tools like Debezium for streaming changes to other systems.
+</KeyPoints>
+
+<Interview>
+<QA q="What is the difference between physical and logical replication in PostgreSQL?" level="easy">Physical replication ships WAL and replays it byte for byte, producing an identical read-only copy of the whole cluster on the same major version. Logical replication decodes WAL into row changes for selected tables and applies them through SQL on an independent, writable database, possibly on a different major version.</QA>
+<QA q="The primary's disk is filling up with WAL. What do you check?" level="medium">Check `pg_replication_slots` for inactive or lagging slots retaining WAL, failing `archive_command` (look at `pg_stat_archiver`), and `wal_keep_size`. Drop abandoned slots, fix archiving, and set `max_slot_wal_keep_size` to prevent recurrence.</QA>
+<QA q="What does synchronous_commit = remote_apply guarantee that on does not?" level="medium">With `on`, the commit waits until the synchronous standby has flushed the WAL to disk, so the data is durable there but may not yet be visible to queries. With `remote_apply`, the commit waits until the standby has replayed it, so a read on that standby immediately sees the change.</QA>
+<QA q="Queries on a replica fail with conflict with recovery. Why and what are the options?" level="medium">WAL replay needs to remove or modify rows that a long replica query still needs, typically due to VACUUM cleanup on the primary. After max_standby_streaming_delay the query is cancelled. Options: increase the delay on reporting replicas, enable hot_standby_feedback (risking primary bloat), or run long analytics elsewhere.</QA>
+<QA q="How would you perform a near-zero-downtime major version upgrade?" level="hard">Create a new cluster on the new version with the schema, set up logical replication from old to new, let it copy and catch up, validate, then briefly pause writes, confirm zero lag, sync sequence values, and switch application connections. Keep the old cluster for rollback. Limitations are DDL freezes during migration and tables needing replica identity.</QA>
+<QA q="How does Debezium get changes from PostgreSQL?" level="medium">It creates a logical replication slot using the pgoutput plugin and a publication, takes an initial snapshot, then streams decoded INSERT, UPDATE and DELETE events from the slot into Kafka topics, confirming LSNs as they are processed so the slot releases WAL.</QA>
+</Interview>

@@ -1,0 +1,315 @@
+---
+title: "Project: An API Gateway with Rate Limiting in Go"
+description: "Build a small production-style API gateway in Go: a reverse proxy with httputil.ReverseProxy, routing and load balancing across healthy backends, active health checks, token bucket and sliding window rate limiters (in-memory and Redis-backed with Lua), JWT authentication middleware, request IDs, metrics, graceful reloads and load testing."
+difficulty: advanced
+tags: [go, project, api gateway, reverse proxy, rate limiting, token bucket, redis, load balancing, middleware]
+---
+
+API gateways (Kong, Envoy, Traefik, cloud gateways) sit in front of services to route, authenticate, rate limit and observe traffic. Traefik and Caddy are written in Go, and many companies run custom Go gateways. This project builds one, exercising `net/http` internals, concurrency, and a classic interview topic: rate limiting.
+
+## Features
+
+- Route by path prefix to upstream pools: `/api/orders/` to the orders service.
+- Round-robin load balancing across **healthy** backends with active health checks.
+- Per-client rate limiting: token bucket in memory, sliding window in Redis for multi-instance gateways.
+- JWT auth, request IDs, access logs and Prometheus metrics.
+- Graceful shutdown and config reload.
+
+## Step 1: the reverse proxy core
+
+```go
+type Backend struct {
+	URL     *url.URL
+	Proxy   *httputil.ReverseProxy
+	healthy atomic.Bool
+}
+
+func newBackend(raw string, transport http.RoundTripper) (*Backend, error) {
+	u, err := url.Parse(raw)
+	if err != nil { return nil, err }
+	b := &Backend{URL: u}
+	b.Proxy = &httputil.ReverseProxy{
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.SetURL(u)        // scheme, host, path joining
+			pr.SetXForwarded()  // X-Forwarded-For/Host/Proto
+			pr.Out.Header.Set("X-Request-ID", requestID(pr.In.Context()))
+		},
+		Transport: transport,
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			slog.WarnContext(r.Context(), "upstream error", "backend", u.Host, "err", err)
+			b.healthy.Store(false) // passive health check
+			http.Error(w, "bad gateway", http.StatusBadGateway)
+		},
+	}
+	b.healthy.Store(true)
+	return b, nil
+}
+```
+
+Use `Rewrite` (Go 1.20) rather than the older `Director`: it strips hop-by-hop headers correctly and prevents clients from smuggling `X-Forwarded-*` values. The proxy streams bodies in both directions; set `FlushInterval: -1` for server-sent events.
+
+A shared Transport tuned for upstreams (see [net/http internals](/go/net-http-internals-in-go)):
+
+```go
+transport := &http.Transport{
+	MaxIdleConns: 1000, MaxIdleConnsPerHost: 200, IdleConnTimeout: 90 * time.Second,
+	DialContext: (&net.Dialer{Timeout: 2 * time.Second}).DialContext,
+	ResponseHeaderTimeout: 10 * time.Second,
+}
+```
+
+## Step 2: pools and load balancing
+
+```go
+type Pool struct {
+	backends []*Backend
+	next     atomic.Uint64
+}
+
+func (p *Pool) Pick() *Backend {
+	n := len(p.backends)
+	for i := 0; i < n; i++ {
+		b := p.backends[int(p.next.Add(1)%uint64(n))]
+		if b.healthy.Load() { return b }
+	}
+	return nil
+}
+
+func (p *Pool) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	b := p.Pick()
+	if b == nil { http.Error(w, "no healthy upstream", http.StatusServiceUnavailable); return }
+	b.Proxy.ServeHTTP(w, r)
+}
+```
+
+Lock-free round robin via an atomic counter. Alternatives worth implementing as extensions: least-connections (track in-flight with atomics), weighted round robin, power of two random choices (pick two at random, choose the less loaded), consistent hashing for cache affinity.
+
+## Step 3: active health checks
+
+```go
+func (p *Pool) HealthCheck(ctx context.Context, interval time.Duration, client *http.Client) {
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			var wg sync.WaitGroup
+			for _, b := range p.backends {
+				wg.Go(func() {
+					ctx, cancel := context.WithTimeout(ctx, time.Second)
+					defer cancel()
+					req, _ := http.NewRequestWithContext(ctx, http.MethodGet, b.URL.String()+"/healthz", nil)
+					resp, err := client.Do(req)
+					ok := err == nil && resp.StatusCode == http.StatusOK
+					if resp != nil { io.Copy(io.Discard, resp.Body); resp.Body.Close() }
+					if b.healthy.Swap(ok) != ok {
+						slog.Info("backend health changed", "backend", b.URL.Host, "healthy", ok)
+					}
+				})
+			}
+			wg.Wait()
+		}
+	}
+}
+```
+
+Production refinements: require N consecutive failures before marking down and M successes before marking up (hysteresis) to avoid flapping.
+
+## Step 4: routing
+
+```go
+type Route struct {
+	Prefix    string
+	Pool      *Pool
+	RateLimit rate.Limit
+	Burst     int
+	Auth      bool
+}
+
+func buildMux(routes []Route, lim *Limiters, auth *Authenticator) http.Handler {
+	mux := http.NewServeMux()
+	for _, rt := range routes {
+		var h http.Handler = http.StripPrefix(strings.TrimSuffix(rt.Prefix, "/"), rt.Pool)
+		h = lim.Middleware(rt.Prefix, rt.RateLimit, rt.Burst)(h)
+		if rt.Auth { h = auth.Middleware(h) }
+		mux.Handle(rt.Prefix, h)
+	}
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok")) })
+	return chain(mux, recoverer, withRequestID, accessLog, metrics)
+}
+```
+
+## Step 5: rate limiting algorithms
+
+| Algorithm | Idea | Pros | Cons |
+| --- | --- | --- | --- |
+| Fixed window | count per minute bucket | trivial | 2x burst at window edges |
+| Sliding window log | store timestamps | exact | memory per request |
+| Sliding window counter | weighted current + previous window | accurate, O(1) memory | approximate |
+| Token bucket | tokens refill at rate r up to burst b | allows bursts, smooth | per-key state |
+| Leaky bucket | queue drained at fixed rate | smooth output | adds latency |
+| GCRA | token bucket as a single timestamp | O(1), one value per key | less intuitive |
+
+### In-memory token bucket per client
+
+`golang.org/x/time/rate` implements a token bucket. Per-client limiters need a map with eviction:
+
+```go
+type Limiters struct {
+	mu      sync.Mutex
+	clients map[string]*entry
+}
+type entry struct {
+	lim      *rate.Limiter
+	lastSeen time.Time
+}
+
+func (l *Limiters) get(key string, r rate.Limit, burst int) *rate.Limiter {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	e, ok := l.clients[key]
+	if !ok {
+		e = &entry{lim: rate.NewLimiter(r, burst)}
+		l.clients[key] = e
+	}
+	e.lastSeen = time.Now()
+	return e.lim
+}
+
+func (l *Limiters) Middleware(scope string, r rate.Limit, burst int) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			key := scope + "|" + clientKey(req) // API key or authenticated user, else IP
+			lim := l.get(key, r, burst)
+			if !lim.Allow() {
+				w.Header().Set("Retry-After", "1")
+				http.Error(w, "rate limit exceeded", http.StatusTooManyRequests)
+				return
+			}
+			next.ServeHTTP(w, req)
+		})
+	}
+}
+
+// Evict idle clients so memory stays bounded
+func (l *Limiters) Janitor(ctx context.Context) {
+	t := time.NewTicker(time.Minute)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done(): return
+		case <-t.C:
+			l.mu.Lock()
+			for k, e := range l.clients {
+				if time.Since(e.lastSeen) > 10*time.Minute { delete(l.clients, k) }
+			}
+			l.mu.Unlock()
+		}
+	}
+}
+```
+
+The single mutex becomes contended at very high request rates: shard the map by key hash.
+
+Client identification: behind a load balancer `r.RemoteAddr` is the balancer; parse `X-Forwarded-For` only from trusted proxies (take the right-most untrusted address), otherwise clients spoof it.
+
+### Distributed sliding window with Redis
+
+With several gateway instances, in-memory limits multiply by instance count. Use Redis with an atomic Lua script:
+
+```go
+var slidingWindow = redis.NewScript(`
+local key = KEYS[1]
+local now = tonumber(ARGV[1])
+local window = tonumber(ARGV[2])
+local limit = tonumber(ARGV[3])
+local cur = math.floor(now / window)
+local curKey = key .. ":" .. cur
+local prevKey = key .. ":" .. (cur - 1)
+local curCount = tonumber(redis.call("GET", curKey) or "0")
+local prevCount = tonumber(redis.call("GET", prevKey) or "0")
+local elapsed = (now % window) / window
+local estimated = prevCount * (1 - elapsed) + curCount
+if estimated >= limit then return 0 end
+redis.call("INCR", curKey)
+redis.call("PEXPIRE", curKey, window * 2)
+return 1
+`)
+
+func (r *RedisLimiter) Allow(ctx context.Context, key string) (bool, error) {
+	now := time.Now().UnixMilli()
+	res, err := slidingWindow.Run(ctx, r.rdb, []string{"rl:" + key}, now, r.window.Milliseconds(), r.limit).Int()
+	return res == 1, err
+}
+```
+
+Lua scripts execute atomically in Redis, so concurrent gateways cannot race between read and increment. Decide **fail-open or fail-closed** when Redis is unavailable (most gateways fail open with a local fallback limiter). Use a short timeout on Redis calls so the limiter never becomes the bottleneck.
+
+## Step 6: authentication
+
+```go
+func (a *Authenticator) Middleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if !ok { http.Error(w, "unauthorized", http.StatusUnauthorized); return }
+		tok, err := jwt.Parse(raw, a.keyFunc, jwt.WithValidMethods([]string{"RS256"}), jwt.WithAudience("api"), jwt.WithExpirationRequired())
+		if err != nil || !tok.Valid { http.Error(w, "unauthorized", http.StatusUnauthorized); return }
+		sub, _ := tok.Claims.GetSubject()
+		r.Header.Set("X-User-ID", sub) // upstreams trust gateway-set headers only
+		next.ServeHTTP(w, r.WithContext(withUser(r.Context(), sub)))
+	})
+}
+```
+
+`keyFunc` fetches public keys from the identity provider's JWKS endpoint with caching. Strip any client-supplied `X-User-ID` before setting it.
+
+## Step 7: observability and lifecycle
+
+- Request ID middleware: reuse incoming `X-Request-ID` or generate one; propagate upstream and into logs.
+- Metrics: `gateway_requests_total{route,code}`, `gateway_request_duration_seconds` histogram, `gateway_upstream_healthy{backend}`, `gateway_ratelimited_total`.
+- Graceful shutdown with `Server.Shutdown`; config reload on SIGHUP by building a new handler and swapping it with `atomic.Pointer[http.Handler]`:
+
+```go
+var current atomic.Pointer[http.Handler]
+root := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { (*current.Load()).ServeHTTP(w, r) })
+// on SIGHUP: h := buildMux(loadConfig()); current.Store(&h)
+```
+
+## Step 8: load test
+
+```bash
+# k6, vegeta, or hey
+echo "GET http://localhost:8080/api/orders/1" | vegeta attack -rate=2000 -duration=30s | vegeta report
+```
+
+Watch: p99 latency added by the gateway (target low single-digit ms), 429 rates matching configured limits, connection reuse to upstreams (no TIME_WAIT explosion), CPU profile for hot spots (often JSON logging and header copying).
+
+## Extensions
+
+- Circuit breaker per backend; retries for idempotent methods only.
+- Response caching for GETs with `Cache-Control`.
+- Canary routing by header or percentage.
+- gRPC proxying (HTTP/2 end to end).
+- WebSocket support (ReverseProxy handles upgrade requests).
+
+<KeyPoints>
+- httputil.ReverseProxy with Rewrite, SetURL and SetXForwarded is a production-ready proxy core.
+- Lock-free round robin uses an atomic counter; skip unhealthy backends.
+- Combine active health checks with passive failure detection and hysteresis.
+- Token bucket allows bursts at a sustained rate; x/time/rate implements it per key.
+- Per-client limiter maps need eviction and possibly sharding.
+- Distributed limits need shared state: atomic Redis Lua scripts, with a fail-open or fail-closed decision.
+- Only trust X-Forwarded-For from known proxies; strip client-supplied identity headers.
+- Swap handlers atomically for zero-downtime config reloads; load test and profile the gateway.
+</KeyPoints>
+
+<Interview>
+<QA q="Compare token bucket and sliding window rate limiting." level="medium">Token bucket refills tokens at a fixed rate up to a burst size, allowing short bursts while bounding the average. Sliding window counts requests in a moving time window, giving a stricter cap without bursts above the limit. Token bucket needs per-key state of tokens and timestamp; sliding window counter needs two counters.</QA>
+<QA q="How do you rate limit across 10 gateway instances?" level="hard">Keep counters in shared storage such as Redis and update them atomically with a Lua script or INCR with expiry; alternatively divide limits by instance count approximately, or use a dedicated rate limit service like Envoy's.</QA>
+<QA q="Why is the fixed window algorithm problematic?" level="easy">A client can send the full limit at the end of one window and again at the start of the next, doubling the effective rate briefly.</QA>
+<QA q="Why prefer Rewrite over Director in ReverseProxy?" level="medium">Rewrite runs after hop-by-hop headers are removed and gives separate inbound and outbound requests, preventing clients from injecting forwarding headers that Director-based code may trust or forward.</QA>
+<QA q="How do you identify clients for rate limiting behind a load balancer?" level="medium">Prefer authenticated identity or API key; for IP limits, parse X-Forwarded-For using only entries added by trusted proxies, since clients can forge leading entries.</QA>
+<QA q="Should a rate limiter fail open or closed when Redis is down?" level="medium">It depends on risk: most public APIs fail open with a local fallback limiter to preserve availability, while security-sensitive limits like login attempts may fail closed.</QA>
+</Interview>

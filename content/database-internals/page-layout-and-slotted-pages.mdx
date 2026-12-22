@@ -1,0 +1,201 @@
+---
+title: "Files, Pages and Slotted Page Layout"
+description: "How databases organize data on disk: heap files and page directories, page headers, LSNs and checksums, slotted pages with line pointers growing toward tuple data, tuple headers and null bitmaps, alignment and padding, variable-length and oversized values with TOAST and overflow pages, free space maps, record IDs, fill factor, compaction, and log-structured alternatives."
+difficulty: intermediate
+tags: [database internals, pages, slotted pages, heap file, toast, storage]
+---
+
+A database file is not a stream of rows. It is an array of fixed-size **pages** (also called blocks), and each page has an internal layout designed to support variable-length records, in-place updates, deletion, and quick lookup by a stable identifier. This lesson builds that layout from scratch and shows how PostgreSQL, InnoDB and SQLite implement it.
+
+## Why fixed-size pages
+
+- Devices and OS caches work in blocks (4 KiB typical).
+- The buffer pool can manage a simple array of equal-sized frames.
+- A page number times page size gives the file offset: no index needed to find page N.
+- Page size is a trade-off: larger pages mean higher B+tree fanout and better sequential throughput, smaller pages waste less I/O on point lookups. PostgreSQL uses 8 KiB, InnoDB 16 KiB, SQLite 4 KiB by default, SQL Server 8 KiB.
+
+## Organizing pages into a file
+
+A **heap file** is an unordered collection of pages holding a table's tuples. The engine must find pages with free space and enumerate all pages for a scan. Options:
+
+- **Linked list:** a header page points to lists of full and free pages. Simple, but finding space means walking the list.
+- **Page directory:** special pages record each data page's location and free space. Fast lookup.
+- **Free space map (FSM):** PostgreSQL keeps a separate `_fsm` fork, a tree of one byte per page approximating free space, so inserts find a page in a few lookups.
+
+PostgreSQL stores each table as files named by relfilenode, split into 1 GiB segments, with **forks**: main (data), `_fsm`, and `_vm` (visibility map: which pages are all-visible or all-frozen).
+
+```sql
+SELECT pg_relation_filepath('orders');   -- base/16384/24576
+```
+
+## The page header
+
+Every page starts with a header. PostgreSQL's `PageHeaderData` (24 bytes) includes:
+
+| Field | Purpose |
+|---|---|
+| `pd_lsn` | LSN of the last WAL record that modified the page; enforces WAL-before-data |
+| `pd_checksum` | Detects corruption (if checksums enabled) |
+| `pd_flags` | E.g. has free line pointers, all-visible |
+| `pd_lower` | Offset to start of free space (end of line pointer array) |
+| `pd_upper` | Offset to end of free space (start of tuple data) |
+| `pd_special` | Offset to index-specific area (used by B-tree pages for sibling links) |
+
+## Slotted pages
+
+Records vary in length. The **slotted page** layout handles this:
+
+```
++----------------------------------------------------------+
+| header | slot1 | slot2 | slot3 | ->  free space  <- | t3 | t2 | t1 |
++----------------------------------------------------------+
+           slot array grows ->           <- tuple data grows
+```
+
+- A **slot array** (line pointers) grows forward from the header. Each slot holds the offset and length of a tuple.
+- **Tuple data** grows backward from the end of the page.
+- Free space is the gap between them. The page is full when they meet.
+
+A record is addressed by a **record ID** (RID): `(page number, slot number)`. PostgreSQL calls this the `ctid`:
+
+```sql
+SELECT ctid, * FROM orders LIMIT 3;
+--  ctid  | id | ...
+-- (0,1)  |  1 |
+-- (0,2)  |  2 |
+```
+
+The indirection is the point. The engine can move a tuple **within** the page (to compact free space) by updating only the slot's offset; the RID stays the same, so indexes pointing at it remain valid.
+
+### Deleting and compacting
+
+Deleting a tuple marks its slot unused (or, in MVCC systems, just sets a deleted-by transaction ID and leaves cleanup to vacuum). Free space becomes fragmented. **Compaction** slides remaining tuples together and updates slot offsets. Slots themselves cannot be reused while any index might still point at them; PostgreSQL marks them `LP_DEAD` and later `LP_UNUSED` only after index entries are gone.
+
+### A minimal slotted page in Python
+
+```python
+import struct
+PAGE = 4096
+HDR = struct.Struct("<HH")        # num_slots, free_end
+SLOT = struct.Struct("<HH")       # offset, length (length 0 = deleted)
+
+class Page:
+    def __init__(self, raw=None):
+        self.b = bytearray(raw or PAGE)
+        if raw is None:
+            HDR.pack_into(self.b, 0, 0, PAGE)
+
+    def _hdr(self): return HDR.unpack_from(self.b, 0)
+
+    def free_space(self):
+        n, end = self._hdr()
+        return end - (HDR.size + n * SLOT.size)
+
+    def insert(self, rec: bytes) -> int:
+        if self.free_space() < len(rec) + SLOT.size:
+            raise ValueError("page full")
+        n, end = self._hdr()
+        end -= len(rec)
+        self.b[end:end + len(rec)] = rec
+        SLOT.pack_into(self.b, HDR.size + n * SLOT.size, end, len(rec))
+        HDR.pack_into(self.b, 0, n + 1, end)
+        return n                         # slot number
+
+    def get(self, slot: int) -> bytes | None:
+        off, ln = SLOT.unpack_from(self.b, HDR.size + slot * SLOT.size)
+        return None if ln == 0 else bytes(self.b[off:off + ln])
+
+    def delete(self, slot: int):
+        off, _ = SLOT.unpack_from(self.b, HDR.size + slot * SLOT.size)
+        SLOT.pack_into(self.b, HDR.size + slot * SLOT.size, off, 0)
+
+p = Page(); s = p.insert(b"alice|42"); print(s, p.get(s), p.free_space())
+```
+
+Adding a `compact()` that rewrites live tuples contiguously and updates offsets is a good exercise; it is what PostgreSQL's `PageRepairFragmentation` does.
+
+## Tuple layout
+
+Inside the record itself, the engine stores a header and the column values.
+
+PostgreSQL's `HeapTupleHeaderData` (23 bytes, padded to 24) contains:
+
+- `t_xmin`, `t_xmax`: inserting and deleting transaction IDs (for MVCC).
+- `t_cid`: command ID within the transaction.
+- `t_ctid`: pointer to the newer version of this row (for update chains).
+- `t_infomask` bits: hint bits such as "xmin committed", "has nulls", "has variable-width".
+- `t_hoff`: offset to the data.
+- A **null bitmap** if any column is null: one bit per column. Null values take no space in the data area.
+
+Values follow in column order, each **aligned** to its type's boundary (int8 on 8 bytes, int4 on 4). Column order therefore affects size:
+
+```sql
+-- Wasteful: bool (1) + pad (7) + bigint (8) + bool (1) + pad (7) + bigint (8) = 32 bytes
+CREATE TABLE t1 (a bool, b bigint, c bool, d bigint);
+-- Compact: bigint, bigint, bool, bool = 18 bytes
+CREATE TABLE t2 (b bigint, d bigint, a bool, c bool);
+```
+
+On wide tables with hundreds of millions of rows, reordering columns from largest alignment to smallest can save gigabytes.
+
+InnoDB's compact row format stores a variable-length field length list, a null bitmap, a 5-byte record header (including the next-record pointer, since InnoDB records in a page form a singly linked list in key order), then the clustered key, the 6-byte transaction ID, the 7-byte roll pointer into the undo log, and remaining columns.
+
+## Large values: TOAST and overflow pages
+
+A tuple should fit in a page. When it does not:
+
+- **PostgreSQL TOAST** (The Oversized-Attribute Storage Technique): when a row exceeds about 2 KiB, large variable-length values are first compressed (pglz or lz4), and if still large, moved to a separate TOAST table in about 2 KiB chunks. The main tuple keeps an 18-byte pointer. Column storage modes: `PLAIN`, `MAIN`, `EXTERNAL`, `EXTENDED`.
+- **InnoDB** with DYNAMIC row format stores long columns fully off-page, leaving a 20-byte pointer.
+- **SQLite** uses overflow page chains.
+
+Consequence: `SELECT *` on a table with large JSON or text columns fetches TOAST chunks you may not need. Selecting only required columns avoids de-TOASTing.
+
+```sql
+ALTER TABLE docs ALTER COLUMN body SET COMPRESSION lz4;  -- PostgreSQL 14+
+```
+
+## Fill factor and HOT updates
+
+**Fill factor** leaves free space in each page on insert. In PostgreSQL, if an UPDATE's new version fits in the same page and no indexed column changed, it performs a **heap-only tuple (HOT)** update: no index entries are added, and the old version's `t_ctid` points to the new one. A fill factor of 70-90 on frequently updated tables increases the HOT ratio.
+
+```sql
+ALTER TABLE sessions SET (fillfactor = 80);
+SELECT n_tup_upd, n_tup_hot_upd FROM pg_stat_user_tables WHERE relname = 'sessions';
+```
+
+## Alternatives to slotted pages
+
+- **Log-structured storage:** records are appended to a log or sorted run; there are no in-place updates, so no slots are needed. An index maps keys to file offsets (Bitcask) or files are themselves sorted (LSM SSTables).
+- **Index-organized tables:** the table *is* a B+tree keyed on the primary key (InnoDB clustered index, SQLite rowid tables, Oracle IOTs, SQL Server clustered indexes). Leaf pages are still slotted, but tuples are kept sorted.
+- **Column-oriented pages:** each page holds values of one column (or PAX: one minipage per column within a page).
+
+## Checksums and corruption detection
+
+PostgreSQL computes a 16-bit checksum over each page when it is written, if the cluster was initialized with `--data-checksums` (the default for new clusters in PostgreSQL 18; check your version). InnoDB uses CRC32C per page. Checksums detect torn writes and bit rot, but they cannot fix them; recovery relies on replicas, backups or WAL full-page images.
+
+```bash
+pg_checksums --check -D /var/lib/postgresql/data   # offline verification
+```
+
+<Callout type="tip" title="Inspecting real pages">
+PostgreSQL's `pageinspect` extension shows headers, line pointers and tuple headers: `SELECT * FROM page_header(get_raw_page('orders', 0));` and `SELECT lp, lp_off, lp_len, t_xmin, t_xmax, t_ctid FROM heap_page_items(get_raw_page('orders', 0));`. It is the fastest way to make this lesson concrete.
+</Callout>
+
+<KeyPoints>
+- Files are arrays of fixed-size pages; page N lives at offset N times page size.
+- Slotted pages store a slot array growing forward and tuple data growing backward; RIDs are (page, slot).
+- Slot indirection lets tuples move within a page without invalidating index pointers.
+- Tuple headers carry MVCC metadata, null bitmaps and alignment padding; column order affects row size.
+- Oversized values go to TOAST tables or overflow pages, so selecting only needed columns matters.
+- Fill factor reserves space for in-page updates, enabling PostgreSQL HOT updates that skip index maintenance.
+- Page LSNs and checksums tie pages to the WAL and detect corruption.
+</KeyPoints>
+
+<Interview>
+<QA q="Why do slotted pages use a slot array instead of storing record offsets directly in indexes?" level="medium">The slot array adds one level of indirection. Records can be moved within the page during compaction or growth by updating only the slot's offset, while the record ID (page, slot) stored in indexes stays valid.</QA>
+<QA q="What is the ctid in PostgreSQL and is it stable?" level="medium">The ctid is the physical location (block number, line pointer index) of a tuple version. It is not stable: an UPDATE creates a new version with a new ctid, and VACUUM FULL or CLUSTER rewrite the table. It should never be used as a persistent identifier.</QA>
+<QA q="Why can column order change table size in PostgreSQL?" level="easy">Each value is aligned to its type's alignment boundary, so placing a 1-byte boolean before an 8-byte bigint inserts 7 bytes of padding. Ordering columns from widest alignment to narrowest minimizes padding.</QA>
+<QA q="How does PostgreSQL store a 1 MB text value?" level="medium">Through TOAST: the value is compressed if possible and, if still large, split into chunks stored in a separate TOAST table, with an 18-byte pointer in the main tuple. It is only fetched and decompressed when the column is accessed.</QA>
+<QA q="What is a HOT update and what conditions enable it?" level="hard">A heap-only tuple update places the new row version in the same page as the old one and chains them via ctid, without inserting new index entries. It requires that no indexed column changed and that the page has enough free space, which a lower fill factor helps ensure.</QA>
+<QA q="How does InnoDB's page organization differ from PostgreSQL's heap?" level="medium">InnoDB stores rows in the leaf pages of the clustered primary key B+tree, kept in key order via a linked list of records and a page directory of slots for binary search. PostgreSQL stores rows in an unordered heap, and all indexes, including the primary key, point to heap ctids.</QA>
+</Interview>

@@ -1,0 +1,148 @@
+---
+title: "Table and Index Bloat"
+description: "Understanding and fixing PostgreSQL bloat: what bloat is and why MVCC causes it, how tables and B-tree indexes bloat differently, estimating bloat with statistics queries and measuring exactly with pgstattuple, the performance impact, preventing bloat with autovacuum tuning, fillfactor and schema design, and removing it with REINDEX CONCURRENTLY, pg_repack and pg_squeeze."
+difficulty: advanced
+tags: [postgresql, bloat, vacuum, pg_repack, reindex, maintenance]
+---
+
+**Bloat** is space inside tables and indexes occupied by dead tuples or empty slots that a query still has to read past. A table with 10 GB of live data stored in 40 GB of pages makes sequential scans four times slower, wastes cache and inflates backups. It is a direct consequence of [MVCC](/sql/mvcc-in-postgres) combined with insufficient [vacuuming](/sql/vacuum-and-autovacuum).
+
+## How bloat forms
+
+1. UPDATEs and DELETEs leave dead tuples.
+2. VACUUM marks their space as free, available for future inserts **in that table**.
+3. If vacuum falls behind (or is blocked), the table keeps growing to fit new versions.
+4. Once vacuum catches up, the extra pages remain, mostly empty. The file does not shrink.
+
+Some free space is healthy: it lets new versions land on the same page (enabling HOT updates). Bloat becomes a problem when free space is large relative to live data and is not being reused, for example after a one-time mass delete.
+
+## Index bloat is different
+
+B-tree pages split when full but rarely merge. Patterns that bloat indexes:
+
+- Deleting most of a key range (old rows by id): pages become sparse but stay allocated until fully empty.
+- Random-key inserts (UUIDv4) cause page splits leaving pages half full.
+- Non-HOT updates add an index entry per version in every index.
+
+PG 13 deduplication and PG 14 **bottom-up index deletion** (removing obsolete version entries before splitting) greatly reduce version-churn bloat. Use time-ordered keys (bigint identity or UUIDv7) to reduce split bloat.
+
+## Estimating bloat
+
+Exact measurement requires reading the whole table, so start with estimation from statistics. A minimal table estimate:
+
+```sql
+SELECT relname,
+       pg_size_pretty(pg_table_size(oid)) AS size,
+       n_live_tup, n_dead_tup
+FROM pg_class c JOIN pg_stat_user_tables s ON s.relid = c.oid
+ORDER BY pg_table_size(oid) DESC LIMIT 20;
+```
+
+Widely used estimation queries (from the PostgreSQL wiki, ioguix's `pgsql-bloat-estimation`, or check_postgres) compute the expected size from `pg_stats.avg_width` and row counts and compare to actual pages. They are approximate, especially with TOAST or variable-width columns, but good for ranking.
+
+## Measuring exactly with pgstattuple
+
+```sql
+CREATE EXTENSION pgstattuple;
+
+SELECT * FROM pgstattuple('orders');
+-- table_len | tuple_count | tuple_len | tuple_percent | dead_tuple_count |
+-- dead_tuple_len | dead_tuple_percent | free_space | free_percent
+
+SELECT * FROM pgstattuple_approx('orders');     -- uses visibility map; much faster
+
+SELECT avg_leaf_density, leaf_fragmentation FROM pgstatindex('orders_pkey');
+```
+
+A freshly built B-tree has about 90% leaf density (fillfactor default 90). Density around 50% or below means the index is roughly twice as large as necessary.
+
+<Callout type="info" title="Run on a replica">
+pgstattuple reads every page and pollutes cache. Run it on a replica (it works on hot standbys) or during quiet periods, and prefer `pgstattuple_approx` for tables.
+</Callout>
+
+## Impact of bloat
+
+| Effect | Why |
+|---|---|
+| Slower seq scans | More pages to read |
+| Lower cache hit ratio | Dead space occupies shared buffers |
+| Slower index scans | More levels and pages; more heap visits to dead tuples |
+| Longer vacuums | More pages to scan |
+| Bigger backups and replicas | Physical copies include bloat |
+| Worse planner estimates | relpages vs live rows skew costs |
+
+Bloat matters most on large, frequently scanned tables and indexes. A 30% bloated 100 MB table is not worth fixing.
+
+## Preventing bloat
+
+1. **Tune autovacuum** for big and hot tables: low scale factors, high cost limits.
+2. **Eliminate horizon holders**: `idle_in_transaction_session_timeout`, monitor replication slots and long queries.
+3. **Fillfactor** on update-heavy tables (`fillfactor = 70-90`) so new versions fit on the same page.
+4. **Avoid indexing hot columns** so updates can be HOT.
+5. **Partition and drop** rather than mass-delete; see [partitioning in Postgres](/sql/partitioning-in-postgres).
+6. **Split hot and cold columns**: a narrow `user_last_seen` table instead of updating a wide `users` row every request.
+7. **Batch deletes** with vacuum in between so freed space is reused.
+
+## Removing bloat
+
+### Indexes: REINDEX CONCURRENTLY
+
+```sql
+REINDEX INDEX CONCURRENTLY orders_created_at_idx;
+REINDEX TABLE CONCURRENTLY orders;
+```
+
+Builds a new index alongside, swaps, drops the old one. Needs extra disk temporarily. On failure it leaves an `_ccnew` invalid index to drop.
+
+### Tables: pg_repack
+
+```bash
+pg_repack -h db -d appdb --table public.orders --jobs 4 --no-superuser-check
+```
+
+How it works:
+
+<Steps>
+
+1. Creates a log table and triggers to capture changes on the original.
+2. Copies live rows into a new table and builds its indexes.
+3. Replays captured changes.
+4. Takes a brief ACCESS EXCLUSIVE lock to swap the files and drop the old table.
+
+</Steps>
+
+Requirements: a primary key or unique not-null index, the extension installed, and free space for a full copy plus indexes. The brief final lock can still queue behind long transactions, so run it at quiet times and with `--wait-timeout`.
+
+### pg_squeeze
+
+Uses logical decoding instead of triggers, can be scheduled from inside the database, and is lighter on the source table. Requires `wal_level = logical`.
+
+### VACUUM FULL / CLUSTER
+
+Simplest, but holds an exclusive lock for the whole rewrite. Acceptable for small tables or maintenance windows. `CLUSTER` also orders rows by an index, improving correlation.
+
+## Worked scenario
+
+A `sessions` table showed 48 GB with 2 million rows. `pgstattuple_approx` reported 6% live tuples. Root cause: an analytics job held a REPEATABLE READ transaction open for eight hours nightly, so vacuum removed nothing during that time. Fixes:
+
+1. Moved the analytics job to a replica without `hot_standby_feedback`.
+2. Set `idle_in_transaction_session_timeout` and `autovacuum_vacuum_scale_factor = 0.02` on `sessions`.
+3. Ran `pg_repack` once. The table dropped to 3 GB and stayed there.
+
+<KeyPoints>
+- Bloat is dead or empty space inside relations that queries still read.
+- It forms when dead tuples accumulate faster than vacuum reclaims them; files do not shrink afterward.
+- B-tree indexes bloat from sparse deletes, random-key splits and non-HOT updates.
+- Estimate with statistics-based queries; measure exactly with pgstattuple and pgstatindex.
+- Prevent bloat with autovacuum tuning, removing horizon holders, fillfactor, HOT-friendly indexing and partitioning.
+- Fix indexes with REINDEX CONCURRENTLY and tables with pg_repack or pg_squeeze.
+- Only fix bloat on relations where it measurably hurts.
+</KeyPoints>
+
+<Interview>
+<QA q="What causes table bloat in PostgreSQL?" level="easy">MVCC leaves dead tuple versions on update and delete; if vacuum cannot keep up or is blocked by an old snapshot, the table grows to hold new versions and the space is not returned afterward.</QA>
+<QA q="How would you measure bloat on a 500 GB table without hurting production?" level="medium">Start with statistics-based estimation queries, then run pgstattuple_approx (which uses the visibility map) or pgstattuple on a physical replica to get exact numbers without loading the primary.</QA>
+<QA q="How does pg_repack rebuild a table online?" level="medium">It creates a new table, copies live rows, uses triggers to log concurrent changes, builds indexes, replays the log, and briefly takes an exclusive lock to swap the relations.</QA>
+<QA q="Why do UUIDv4 primary keys bloat indexes?" level="medium">Random keys insert into random leaf pages, causing frequent page splits that leave pages roughly half full and poor cache locality. Time-ordered keys like bigint or UUIDv7 append to the right edge.</QA>
+<QA q="How can schema design reduce bloat?" level="hard">Partition time-based data and drop partitions instead of deleting; separate frequently updated columns into narrow tables; avoid indexing hot columns so HOT updates apply; set fillfactor on update-heavy tables.</QA>
+</Interview>

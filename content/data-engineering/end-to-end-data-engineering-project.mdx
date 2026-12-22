@@ -1,0 +1,520 @@
+---
+title: "End-to-End Data Engineering Project"
+description: "Build a complete local data platform you can run on a laptop: Postgres as a source with Debezium CDC into Redpanda, raw events landed as Parquet in MinIO, DuckDB and dbt for bronze, silver and gold models with tests, Dagster orchestration, data quality checks, a Superset or Evidence dashboard, plus CI, documentation and ideas for extending the project into a portfolio piece."
+difficulty: intermediate
+tags: [data engineering, project, dbt, duckdb, dagster, debezium, docker, portfolio]
+---
+
+Reading about pipelines is no substitute for building one. This lesson walks through a complete, runnable project that exercises most of the track: CDC from an operational database, a streaming backbone, object storage, layered transformations, tests, orchestration and a dashboard. It runs on a laptop with Docker and costs nothing.
+
+The domain is a small e-commerce store. The output is a dashboard of daily revenue, orders by status and customer cohorts, built from data that changes continuously.
+
+## Architecture
+
+```
+ Postgres (shop DB) --Debezium--> Redpanda (Kafka API) --> loader --> MinIO (S3) bronze Parquet
+       ^                                                                    |
+   data generator                                                           v
+                                                            DuckDB + dbt: bronze -> silver -> gold
+                                                                            |
+                                                   Dagster orchestrates     v
+                                                   assets + checks     Superset / Evidence dashboard
+```
+
+| Component | Role | Production equivalent |
+|---|---|---|
+| Postgres | Source OLTP database | Any service database |
+| Debezium | CDC | Same |
+| Redpanda | Kafka-compatible broker, single binary | Kafka, MSK, Confluent |
+| MinIO | S3-compatible object storage | S3, GCS, ADLS |
+| DuckDB | Query engine | Snowflake, BigQuery, Trino, Spark |
+| dbt | Transformations and tests | Same |
+| Dagster | Orchestration | Same, or Airflow |
+| Superset / Evidence | BI | Looker, Tableau, Superset |
+
+DuckDB stands in for a warehouse; the dbt models port to Snowflake or BigQuery with minor changes. See [DuckDB and Polars](/data-engineering/duckdb-and-polars).
+
+## Repository layout
+
+```
+shop-data-platform/
+  docker-compose.yml
+  generator/generate.py
+  connectors/postgres-shop.json
+  loader/load_to_bronze.py
+  dbt_shop/
+    dbt_project.yml
+    profiles.yml
+    models/
+      bronze/sources.yml
+      silver/stg_orders.sql
+      silver/stg_customers.sql
+      gold/fct_orders.sql
+      gold/dim_customers.sql
+      gold/agg_daily_revenue.sql
+      gold/schema.yml
+  orchestration/definitions.py
+  .github/workflows/ci.yml
+  README.md
+```
+
+## Step 1: infrastructure with Docker Compose
+
+```yaml
+# docker-compose.yml
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: shop
+      POSTGRES_PASSWORD: shop
+      POSTGRES_DB: shop
+    command: ["postgres", "-c", "wal_level=logical"]
+    ports: ["5432:5432"]
+
+  redpanda:
+    image: redpandadata/redpanda:latest
+    command:
+      - redpanda start --overprovisioned --smp 1 --memory 1G
+      - --kafka-addr PLAINTEXT://0.0.0.0:9092
+      - --advertise-kafka-addr PLAINTEXT://redpanda:9092
+    ports: ["9092:9092"]
+
+  connect:
+    image: quay.io/debezium/connect:latest
+    depends_on: [redpanda, postgres]
+    environment:
+      BOOTSTRAP_SERVERS: redpanda:9092
+      GROUP_ID: connect-cluster
+      CONFIG_STORAGE_TOPIC: _connect_configs
+      OFFSET_STORAGE_TOPIC: _connect_offsets
+      STATUS_STORAGE_TOPIC: _connect_status
+    ports: ["8083:8083"]
+
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: minio
+      MINIO_ROOT_PASSWORD: minio12345
+    ports: ["9000:9000", "9001:9001"]
+```
+
+Pin image versions in a real project rather than using `latest`; check current Debezium and Redpanda releases.
+
+```bash
+docker compose up -d
+docker compose ps
+```
+
+## Step 2: source schema and data generator
+
+```sql
+-- run via: docker compose exec postgres psql -U shop -d shop
+CREATE TABLE customers (
+  customer_id SERIAL PRIMARY KEY,
+  email       TEXT UNIQUE NOT NULL,
+  country     TEXT NOT NULL,
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE orders (
+  order_id     SERIAL PRIMARY KEY,
+  customer_id  INT NOT NULL REFERENCES customers(customer_id),
+  status       TEXT NOT NULL,
+  amount_cents INT NOT NULL CHECK (amount_cents >= 0),
+  created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+ALTER TABLE orders REPLICA IDENTITY FULL;
+ALTER TABLE customers REPLICA IDENTITY FULL;
+CREATE PUBLICATION dbz_pub FOR TABLE customers, orders;
+```
+
+A generator that creates customers, places orders and advances their status (including some cancellations and deletes, so CDC has something interesting to capture):
+
+```python
+# generator/generate.py
+import random, time, psycopg
+from faker import Faker
+
+fake = Faker()
+STATUSES = ["PENDING", "PAID", "SHIPPED"]
+
+with psycopg.connect("postgresql://shop:shop@localhost:5432/shop", autocommit=True) as conn:
+    while True:
+        cur = conn.cursor()
+        if random.random() < 0.2:
+            cur.execute("INSERT INTO customers (email, country) VALUES (%s, %s)",
+                        (fake.unique.email(), random.choice(["US", "IN", "DE", "BR", "GB"])))
+        cur.execute("SELECT customer_id FROM customers ORDER BY random() LIMIT 1")
+        row = cur.fetchone()
+        if row:
+            cur.execute("INSERT INTO orders (customer_id, status, amount_cents) VALUES (%s,'PENDING',%s)",
+                        (row[0], random.randint(500, 25000)))
+        # advance a random order
+        cur.execute("""
+            UPDATE orders SET status = CASE status WHEN 'PENDING' THEN 'PAID'
+                                                   WHEN 'PAID' THEN 'SHIPPED' ELSE status END,
+                              updated_at = now()
+            WHERE order_id = (SELECT order_id FROM orders WHERE status <> 'SHIPPED'
+                              ORDER BY random() LIMIT 1)""")
+        if random.random() < 0.03:
+            cur.execute("""UPDATE orders SET status='CANCELLED', updated_at=now()
+                           WHERE order_id = (SELECT order_id FROM orders WHERE status='PENDING'
+                                             ORDER BY random() LIMIT 1)""")
+        if random.random() < 0.005:
+            cur.execute("DELETE FROM orders WHERE order_id = (SELECT min(order_id) FROM orders)")
+        time.sleep(0.2)
+```
+
+```bash
+pip install psycopg[binary] faker
+python generator/generate.py
+```
+
+## Step 3: CDC with Debezium
+
+```json
+{
+  "name": "postgres-shop",
+  "config": {
+    "connector.class": "io.debezium.connector.postgresql.PostgresConnector",
+    "database.hostname": "postgres",
+    "database.port": "5432",
+    "database.user": "shop",
+    "database.password": "shop",
+    "database.dbname": "shop",
+    "topic.prefix": "shop",
+    "plugin.name": "pgoutput",
+    "publication.name": "dbz_pub",
+    "slot.name": "dbz_shop",
+    "table.include.list": "public.customers,public.orders",
+    "key.converter": "org.apache.kafka.connect.json.JsonConverter",
+    "value.converter": "org.apache.kafka.connect.json.JsonConverter",
+    "key.converter.schemas.enable": "false",
+    "value.converter.schemas.enable": "false",
+    "transforms": "unwrap",
+    "transforms.unwrap.type": "io.debezium.transforms.ExtractNewRecordState",
+    "transforms.unwrap.add.fields": "op,source.ts_ms,source.lsn",
+    "transforms.unwrap.delete.handling.mode": "rewrite",
+    "transforms.unwrap.drop.tombstones": "true"
+  }
+}
+```
+
+```bash
+curl -X POST -H "Content-Type: application/json" \
+  --data @connectors/postgres-shop.json http://localhost:8083/connectors
+curl -s http://localhost:8083/connectors/postgres-shop/status
+
+# Watch events arrive
+docker compose exec redpanda rpk topic consume shop.public.orders -n 3
+```
+
+Each message is the flattened row plus `__op`, `__source_ts_ms`, `__source_lsn` and `__deleted`. Production practice uses Avro or Protobuf with a schema registry (Redpanda includes one); JSON keeps the project simple. Background: [CDC with Debezium for data pipelines](/data-engineering/cdc-with-debezium-for-data-pipelines).
+
+## Step 4: land raw events in object storage
+
+A micro-batch loader consumes topics and writes Parquet files to MinIO, partitioned by ingestion date. Offsets are committed only after a file is written, giving at-least-once delivery; downstream models dedupe.
+
+```python
+# loader/load_to_bronze.py
+import json, time, uuid, datetime as dt
+import pyarrow as pa, pyarrow.parquet as pq, pyarrow.fs as pafs
+from confluent_kafka import Consumer
+
+s3 = pafs.S3FileSystem(access_key="minio", secret_key="minio12345",
+                       endpoint_override="localhost:9000", scheme="http")
+TOPICS = ["shop.public.orders", "shop.public.customers"]
+consumer = Consumer({"bootstrap.servers": "localhost:9092", "group.id": "bronze-loader",
+                     "enable.auto.commit": False, "auto.offset.reset": "earliest"})
+consumer.subscribe(TOPICS)
+
+def flush(topic, rows):
+    if not rows:
+        return
+    table_name = topic.split(".")[-1]
+    now = dt.datetime.now(dt.timezone.utc)
+    path = (f"lake/bronze/{table_name}/ingest_date={now:%Y-%m-%d}/"
+            f"{now:%H%M%S}-{uuid.uuid4().hex[:8]}.parquet")
+    for r in rows:
+        r["_ingested_at"] = now.isoformat()
+    pq.write_table(pa.Table.from_pylist(rows), path, filesystem=s3, compression="zstd")
+    print(f"wrote {len(rows)} rows to {path}")
+
+while True:
+    buffers, deadline = {t: [] for t in TOPICS}, time.time() + 60
+    while time.time() < deadline:
+        msg = consumer.poll(1.0)
+        if msg is None or msg.error() or msg.value() is None:
+            continue
+        buffers[msg.topic()].append(json.loads(msg.value()))
+    for topic, rows in buffers.items():
+        flush(topic, rows)
+    consumer.commit(asynchronous=False)
+```
+
+Create the `lake` bucket first in the MinIO console (http://localhost:9001) or with `mc mb`. This loader produces one file per topic per minute; in production you would use a Kafka Connect S3 or Iceberg sink. See [Kafka as the data pipeline backbone](/data-engineering/kafka-as-the-data-pipeline-backbone).
+
+## Step 5: transformations with dbt and DuckDB
+
+```yaml
+# dbt_shop/profiles.yml
+dbt_shop:
+  target: dev
+  outputs:
+    dev:
+      type: duckdb
+      path: shop.duckdb
+      extensions: [httpfs, parquet]
+      settings:
+        s3_endpoint: "localhost:9000"
+        s3_access_key_id: "minio"
+        s3_secret_access_key: "minio12345"
+        s3_use_ssl: false
+        s3_url_style: "path"
+```
+
+```yaml
+# dbt_shop/models/bronze/sources.yml
+version: 2
+sources:
+  - name: bronze
+    meta:
+      external_location: "read_parquet('s3://lake/bronze/{name}/*/*.parquet', hive_partitioning=true)"
+    tables:
+      - name: orders
+        loaded_at_field: "cast(_ingested_at as timestamp)"
+        freshness:
+          warn_after: { count: 15, period: minute }
+          error_after: { count: 60, period: minute }
+      - name: customers
+```
+
+### Silver: current state from CDC
+
+```sql
+-- models/silver/stg_orders.sql
+{{ config(materialized='table') }}
+
+with ranked as (
+  select
+    order_id, customer_id, status, amount_cents,
+    epoch_ms(created_at::bigint // 1000) as created_at,   -- Debezium microsecond timestamps
+    __op as op, __source_lsn as lsn, __deleted = 'true' as is_deleted,
+    row_number() over (partition by order_id order by __source_lsn desc) as rn
+  from {{ source('bronze', 'orders') }}
+)
+select order_id, customer_id, status, amount_cents / 100.0 as amount, created_at
+from ranked
+where rn = 1 and not is_deleted
+```
+
+Debezium encodes `TIMESTAMPTZ` as an ISO string and `TIMESTAMP` as epoch microseconds depending on configuration; inspect a message and adjust the cast. Getting types right at the silver layer is a real part of the job.
+
+`stg_customers` follows the same pattern. Note the logic is the CDC merge pattern implemented as a full rebuild; at larger scale you'd make it incremental. See [dbt advanced](/data-engineering/dbt-advanced-incremental-models-tests-and-macros).
+
+### Gold: facts, dimensions and aggregates
+
+```sql
+-- models/gold/fct_orders.sql
+select
+  o.order_id, o.customer_id, o.status, o.amount,
+  o.created_at, cast(o.created_at as date) as order_date,
+  c.country
+from {{ ref('stg_orders') }} o
+left join {{ ref('stg_customers') }} c using (customer_id)
+```
+
+```sql
+-- models/gold/agg_daily_revenue.sql
+select
+  order_date, country,
+  count(*)                                              as orders,
+  count(*) filter (where status = 'CANCELLED')          as cancelled_orders,
+  sum(amount) filter (where status <> 'CANCELLED')      as revenue
+from {{ ref('fct_orders') }}
+group by 1, 2
+```
+
+```sql
+-- models/gold/dim_customers.sql
+select
+  c.customer_id, c.country, c.created_at,
+  date_trunc('month', c.created_at)        as cohort_month,
+  count(o.order_id)                        as lifetime_orders,
+  coalesce(sum(o.amount), 0)               as lifetime_revenue
+from {{ ref('stg_customers') }} c
+left join {{ ref('fct_orders') }} o using (customer_id)
+group by 1, 2, 3
+```
+
+### Tests
+
+```yaml
+# models/gold/schema.yml
+version: 2
+models:
+  - name: fct_orders
+    columns:
+      - name: order_id
+        data_tests: [unique, not_null]
+      - name: customer_id
+        data_tests:
+          - not_null
+          - relationships: { to: ref('dim_customers'), field: customer_id }
+      - name: status
+        data_tests:
+          - accepted_values:
+              values: ['PENDING', 'PAID', 'SHIPPED', 'CANCELLED']
+      - name: amount
+        data_tests:
+          - dbt_utils.accepted_range: { min_value: 0 }
+  - name: agg_daily_revenue
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          combination_of_columns: [order_date, country]
+```
+
+```bash
+cd dbt_shop
+pip install dbt-duckdb
+dbt deps        # with dbt_utils in packages.yml
+dbt source freshness
+dbt build       # runs models and tests in dependency order
+dbt docs generate && dbt docs serve
+```
+
+See [data quality](/data-engineering/data-quality-and-great-expectations).
+
+## Step 6: orchestration with Dagster
+
+Dagster's dbt integration turns each dbt model into a software-defined asset, with tests as asset checks:
+
+```python
+# orchestration/definitions.py
+from pathlib import Path
+from dagster import Definitions, ScheduleDefinition, define_asset_job
+from dagster_dbt import DbtCliResource, DbtProject, dbt_assets
+
+project = DbtProject(project_dir=Path(__file__).parent.parent / "dbt_shop")
+project.prepare_if_dev()
+
+@dbt_assets(manifest=project.manifest_path)
+def shop_dbt_assets(context, dbt: DbtCliResource):
+    yield from dbt.cli(["build"], context=context).stream()
+
+refresh_job = define_asset_job("refresh_shop", selection="*")
+
+defs = Definitions(
+    assets=[shop_dbt_assets],
+    jobs=[refresh_job],
+    schedules=[ScheduleDefinition(job=refresh_job, cron_schedule="*/15 * * * *")],
+    resources={"dbt": DbtCliResource(project_dir=project)},
+)
+```
+
+```bash
+pip install dagster dagster-webserver dagster-dbt
+dagster dev -f orchestration/definitions.py
+# open http://localhost:3000 to see the asset graph and run history
+```
+
+The asset graph shows lineage from bronze sources to gold tables. A failing test blocks downstream assets. See [Dagster and Prefect](/data-engineering/dagster-and-prefect); the equivalent Airflow setup uses Cosmos to render dbt as tasks.
+
+## Step 7: dashboard
+
+Two lightweight options:
+
+- **Evidence**: BI as code; Markdown pages with SQL queries against DuckDB, version-controlled with the project.
+- **Superset**: a full BI tool in Docker; connect via the DuckDB SQLAlchemy driver.
+
+An Evidence page:
+
+````markdown
+# Daily Revenue
+
+```sql revenue
+select order_date, sum(revenue) as revenue, sum(orders) as orders
+from shop.agg_daily_revenue
+group by 1 order by 1
+```
+
+<LineChart data={revenue} x=order_date y=revenue />
+````
+
+## Step 8: CI
+
+Run dbt against a fresh DuckDB file with seed data on every pull request:
+
+```yaml
+# .github/workflows/ci.yml
+name: ci
+on: [pull_request]
+jobs:
+  dbt:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install dbt-duckdb sqlfluff
+      - run: sqlfluff lint dbt_shop/models --dialect duckdb
+      - run: cd dbt_shop && dbt deps && dbt build --target ci
+```
+
+The `ci` target points at local seed CSVs instead of MinIO, so CI needs no infrastructure.
+
+## Verifying it works
+
+<Steps>
+
+1. Start the stack, generator, connector and loader. Confirm Parquet files appear in MinIO every minute.
+2. Run `dbt build`; all tests pass.
+3. Delete an order in Postgres; after the next load and build, it disappears from `fct_orders`. This proves delete handling.
+4. Cancel an order; revenue for that day drops.
+5. Stop the loader for 30 minutes; `dbt source freshness` warns, then errors. This proves monitoring.
+6. Insert a duplicate message by resetting the loader's consumer group offsets; `fct_orders` stays unique. This proves idempotency.
+
+</Steps>
+
+## Extending the project
+
+Ideas that turn this into a strong portfolio piece, each tied to a lesson in this track:
+
+| Extension | Teaches |
+|---|---|
+| Replace Parquet folders with Iceberg tables via PyIceberg and a REST catalog | [Apache Iceberg in depth](/data-engineering/apache-iceberg-in-depth) |
+| Make `stg_orders` an incremental MERGE model | [dbt advanced](/data-engineering/dbt-advanced-incremental-models-tests-and-macros) |
+| SCD Type 2 snapshot of customers (country changes) | [Slowly changing dimensions](/data-engineering/slowly-changing-dimensions-and-incremental-loads) |
+| Add a Flink job computing per-minute revenue in real time | [Apache Flink in depth](/data-engineering/apache-flink-in-depth) |
+| Swap DuckDB for Spark and run the same models with dbt-spark | [PySpark in practice](/data-engineering/pyspark-in-practice) |
+| Write a data contract for the orders topic and check it in CI | [Data contracts](/data-engineering/data-contracts) |
+| Add Elementary anomaly tests and Slack alerts | [Data observability](/data-engineering/data-observability-and-pipeline-monitoring) |
+| Sync high-value customers to a mock CRM API | [Reverse ETL](/data-engineering/reverse-etl-and-operational-analytics) |
+| Ingest metadata into OpenMetadata or DataHub | [Data catalogs](/data-engineering/data-catalogs-and-metadata) |
+
+<Callout type="tip" title="Write the README like a design doc">
+A portfolio project is judged by its README: architecture diagram, why each tool was chosen, what the production equivalent would be, trade-offs, how to run it, and what you would do differently at scale. That document demonstrates more judgment than the code itself.
+</Callout>
+
+<KeyPoints>
+- A laptop-scale stack of Postgres, Debezium, Redpanda, MinIO, DuckDB, dbt and Dagster mirrors production architecture.
+- Enable logical WAL, REPLICA IDENTITY FULL and a publication so Debezium captures inserts, updates and deletes.
+- Land raw CDC events as partitioned Parquet in object storage, committing offsets only after writes succeed.
+- Build silver current-state tables by deduplicating on primary key ordered by LSN and dropping deleted rows.
+- Gold facts, dimensions and aggregates carry dbt tests for keys, relationships, accepted values and grain.
+- Dagster turns dbt models into assets with lineage, schedules and test-gated execution.
+- Verify deletes, freshness alerts and idempotency deliberately rather than assuming them.
+- Extend with Iceberg, incremental models, SCD2, Flink, contracts and observability to cover the whole track.
+</KeyPoints>
+
+<Interview>
+<QA q="Walk me through the architecture of a data project you built." level="easy">Describe sources, ingestion method, storage layers, transformation tool, orchestration, quality checks and serving, then explain why each tool was chosen, what its production equivalent would be and what trade-offs were made. For this project: Postgres CDC via Debezium into Redpanda, Parquet bronze in MinIO, dbt on DuckDB for silver and gold, Dagster orchestration and a BI dashboard.</QA>
+<QA q="How did you make the ingestion idempotent?" level="medium">The loader commits Kafka offsets only after a Parquet file is durably written, giving at-least-once delivery. Silver models deduplicate by primary key using the highest LSN, so duplicate events from replays produce the same final rows.</QA>
+<QA q="How are deletes in the source reflected in the gold tables?" level="medium">Debezium emits delete events, the unwrap transform rewrites them as rows with a deleted flag, and the silver model keeps the latest change per key and filters out keys whose latest change is a delete, so they vanish from downstream models on the next build.</QA>
+<QA q="What would you change to run this at 100 times the scale?" level="hard">Use managed Kafka with a schema registry and Avro, replace the custom loader with an Iceberg sink or Flink, store tables in Iceberg with a REST catalog and compaction, make silver models incremental merges, move compute to Spark, Trino or a cloud warehouse, add partitioning and clustering, and introduce observability, contracts and cost attribution.</QA>
+<QA q="Why DuckDB rather than Spark for this project?" level="medium">The data fits easily on one machine, and DuckDB runs in-process with no cluster, reads Parquet from S3-compatible storage directly and is fast for analytical SQL. Spark adds operational overhead that only pays off for data and parallelism beyond a single node.</QA>
+</Interview>

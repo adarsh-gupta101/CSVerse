@@ -1,0 +1,217 @@
+---
+title: "Timeouts, Retries and Backoff"
+description: "Production-grade timeouts and retries: choosing timeouts from latency distributions, deadlines and deadline propagation, connect vs request timeouts, which errors are retryable, exponential backoff with jitter, retry budgets and token buckets, retry amplification across layers, idempotency keys, and configuration in gRPC, Envoy and common clients."
+difficulty: intermediate
+tags: [sre, timeouts, retries, backoff, jitter, resilience]
+---
+
+Every network call can hang or fail. Timeouts bound how long you wait; retries recover from transient failures. Configured badly, both become outage amplifiers. This lesson focuses on operational practice; the theory is in [RPC, timeouts, retries and backpressure](/distributed-systems/rpc-timeouts-retries-and-backpressure).
+
+## Every call needs a timeout
+
+Many libraries default to **no timeout** or very long ones. A hung dependency then holds a thread, connection and memory forever; Little's Law does the rest and the caller runs out of resources.
+
+```python
+import requests
+# BAD: no timeout; can hang indefinitely
+requests.get("https://inventory.internal/items/42")
+# GOOD: (connect timeout, read timeout)
+requests.get("https://inventory.internal/items/42", timeout=(0.5, 2.0))
+```
+
+```go
+client := &http.Client{Timeout: 2 * time.Second} // whole request incl. body
+ctx, cancel := context.WithTimeout(r.Context(), 800*time.Millisecond)
+defer cancel()
+req, _ := http.NewRequestWithContext(ctx, "GET", url, nil)
+resp, err := client.Do(req)
+```
+
+Distinguish:
+
+- **Connect timeout:** time to establish TCP/TLS. Should be short (100 ms to 1 s inside a datacenter).
+- **Request/read timeout:** time for the response. Based on the dependency's latency distribution.
+- **Idle timeouts** on pooled connections, aligned between client and server and load balancer (client idle timeout shorter than the server's to avoid reusing a connection the server just closed).
+
+## Choosing timeout values
+
+Base them on measured latency, not guesses: a common starting point is a bit above the dependency's p99.9 latency, bounded by your own latency budget. If the dependency's p99.9 is 300 ms and your SLO requires responding in 1 s, a 400 to 500 ms timeout per attempt leaves room for one retry.
+
+Too short: you time out healthy-but-slow requests, creating errors and retries. Too long: hung calls consume resources and users wait anyway.
+
+## Deadlines and propagation
+
+A **deadline** is an absolute time by which the whole operation must complete. Propagating it downstream prevents wasted work: if the user's request has 200 ms left, there is no point in a downstream service spending 2 s.
+
+gRPC propagates deadlines automatically through context:
+
+```go
+// The incoming ctx carries the caller's deadline; downstream calls inherit it.
+func (s *server) GetOrder(ctx context.Context, req *pb.GetOrderRequest) (*pb.Order, error) {
+    if dl, ok := ctx.Deadline(); ok && time.Until(dl) < 20*time.Millisecond {
+        return nil, status.Error(codes.DeadlineExceeded, "insufficient time left")
+    }
+    inv, err := s.inventory.Check(ctx, &pb.CheckRequest{Sku: req.Sku})
+    ...
+}
+```
+
+For HTTP, pass a header such as `X-Request-Deadline` or remaining budget, and have servers check it before expensive work. Servers should also stop work when the client disconnects (context cancellation).
+
+## Which failures to retry
+
+| Retry | Do not retry |
+|---|---|
+| Connection refused/reset before request was sent | 4xx client errors (400, 401, 403, 404, 422) |
+| 503 Service Unavailable, 502 from a proxy | Non-idempotent operations without idempotency keys |
+| 429 with Retry-After (respect the delay) | Errors after the deadline has passed |
+| gRPC UNAVAILABLE; RESOURCE_EXHAUSTED with care | gRPC INVALID_ARGUMENT, PERMISSION_DENIED, NOT_FOUND |
+| Timeouts on idempotent reads | Timeouts on non-idempotent writes (unless idempotent by key) |
+
+A timeout on a write is ambiguous: the operation may have succeeded. Retry only if the operation is idempotent.
+
+## Idempotency keys
+
+Make writes safely retryable by sending a unique key; the server stores the result and returns it for duplicates:
+
+```http
+POST /v1/payments HTTP/1.1
+Idempotency-Key: 7f1c2e9a-3b4d-4f5a-9c8e-1d2f3a4b5c6d
+Content-Type: application/json
+
+{"amount": 4200, "currency": "USD", "source": "tok_abc"}
+```
+
+```sql
+CREATE TABLE idempotency_keys (
+  key         text PRIMARY KEY,
+  request_hash text NOT NULL,
+  response    jsonb,
+  created_at  timestamptz NOT NULL DEFAULT now()
+);
+-- Insert first; on conflict, return the stored response instead of reprocessing.
+```
+
+Stripe's API popularized this pattern; the IETF has a draft standard for the `Idempotency-Key` header.
+
+## Exponential backoff with jitter
+
+Retrying immediately hammers a struggling service. Back off exponentially and add **jitter** (randomness) so clients do not retry in synchronized waves. AWS's Builders' Library and architecture blog analyzed variants; "full jitter" performs well:
+
+```python
+import random, time
+
+def call_with_retries(fn, max_attempts=3, base=0.1, cap=2.0):
+    for attempt in range(max_attempts):
+        try:
+            return fn()
+        except RetryableError:
+            if attempt == max_attempts - 1:
+                raise
+            sleep = random.uniform(0, min(cap, base * 2 ** attempt))  # full jitter
+            time.sleep(sleep)
+```
+
+Without jitter, thousands of clients that failed at the same moment retry at the same moments: a thundering herd that can keep a recovering service down. The June 2025 Google Cloud incident report noted that in one region, restarting tasks created a herd effect on infrastructure because retry logic lacked randomized exponential backoff.
+
+## Retry amplification
+
+Retries multiply across layers. If each of 4 layers retries 3 times (1 original plus 2 retries, so 3 attempts), a failing bottom layer sees 3^4 = 81 attempts for one user request. During an outage, that is 81x load on the component least able to handle it.
+
+Rules:
+
+- **Retry at one layer**, usually closest to the user or at the client of the failing dependency, not at every hop.
+- Keep attempt counts low (2 to 3 total).
+- Use **retry budgets**: limit retries to a fraction of normal requests.
+
+## Retry budgets
+
+A retry budget caps retries as a percentage of successful or total requests, for example, retries may add at most 10% extra load. Google's SRE book describes per-request retry limits plus a per-client budget; Linkerd and Finagle implement budgets natively.
+
+```python
+class RetryBudget:
+    """Token bucket: each request deposits 0.1 tokens; each retry costs 1."""
+    def __init__(self, ratio=0.1, min_tokens=10, max_tokens=100):
+        self.ratio, self.tokens, self.max = ratio, float(min_tokens), max_tokens
+    def on_request(self):
+        self.tokens = min(self.max, self.tokens + self.ratio)
+    def can_retry(self) -> bool:
+        if self.tokens >= 1:
+            self.tokens -= 1
+            return True
+        return False
+```
+
+When the dependency is healthy, retries are rare and the budget is full. When it is failing broadly, the budget drains and retries stop, so load does not multiply. gRPC's retry throttling works similarly.
+
+## Configuration examples
+
+Envoy route retries with budget-like limits:
+
+```yaml
+route:
+  cluster: inventory
+  timeout: 1s
+  retry_policy:
+    retry_on: "connect-failure,refused-stream,unavailable,503"
+    num_retries: 2
+    per_try_timeout: 0.4s
+    retry_back_off: {base_interval: 0.05s, max_interval: 0.5s}
+clusters:
+  - name: inventory
+    circuit_breakers:
+      thresholds:
+        - retry_budget: {budget_percent: {value: 10.0}, min_retry_concurrency: 3}
+```
+
+gRPC service config:
+
+```json
+{
+  "methodConfig": [{
+    "name": [{"service": "inventory.Inventory"}],
+    "timeout": "1s",
+    "retryPolicy": {
+      "maxAttempts": 3,
+      "initialBackoff": "0.05s",
+      "maxBackoff": "0.5s",
+      "backoffMultiplier": 2,
+      "retryableStatusCodes": ["UNAVAILABLE"]
+    }
+  }],
+  "retryThrottling": {"maxTokens": 10, "tokenRatio": 0.1}
+}
+```
+
+## Client behavior matters most
+
+Mobile apps and SDKs are the largest source of retry storms because you cannot patch them quickly. Ship clients with jittered backoff, respect for `Retry-After`, and server-controlled retry configuration. A popular app retrying aggressively after an outage can generate a load spike far beyond normal peak when service returns.
+
+<KeyPoints>
+- Every network call needs a timeout; many library defaults are infinite.
+- Set connect timeouts short and request timeouts from measured latency within your own budget.
+- Propagate deadlines so downstream services stop work the caller no longer needs.
+- Retry only transient, retryable errors; make writes safe with idempotency keys.
+- Use exponential backoff with full jitter to avoid synchronized retry waves.
+- Retries multiply across layers; retry at one layer with low attempt counts.
+- Retry budgets limit retries to a fraction of traffic so they stop during broad failures.
+- Client and mobile retry behavior must be conservative and remotely configurable.
+</KeyPoints>
+
+<Interview>
+<QA q="Why add jitter to exponential backoff?" level="easy">
+Without jitter, clients that failed together retry together in synchronized waves, overloading the recovering service repeatedly. Jitter spreads retries over time.
+</QA>
+<QA q="Why is retrying a timed-out POST dangerous?" level="medium">
+The original request may have succeeded on the server even though the client timed out, so retrying can duplicate the side effect, such as charging a card twice. Retry only with an idempotency key or idempotent semantics.
+</QA>
+<QA q="Each of 3 service layers makes up to 3 attempts. How many requests reach the bottom layer when it is failing?" level="medium">
+3^3 = 27 attempts per user request. This amplification is why retries should happen at one layer and be governed by budgets.
+</QA>
+<QA q="What is a retry budget and why is it better than a fixed retry count?" level="hard">
+A cap on retries as a proportion of normal traffic, often implemented as a token bucket. A fixed count still multiplies load during broad failures; a budget allows retries for isolated transient errors but automatically stops them when many requests fail, preventing retry storms.
+</QA>
+<QA q="How do you choose a timeout for a call to a dependency?" level="hard">
+Measure the dependency's latency distribution and set the per-attempt timeout slightly above its high percentile such as p99.9, constrained by your own end-to-end latency budget and deadline, leaving room for at most one retry. Revisit as latency changes, and use deadline propagation so downstream work stops when the caller gives up.
+</QA>
+</Interview>

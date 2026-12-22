@@ -1,0 +1,257 @@
+---
+title: "Elasticsearch Queries and Relevance Tuning"
+description: "Writing and tuning Elasticsearch queries in production: query versus filter context, match, multi_match, term and bool queries, BM25 scoring and the explain API, field boosting, function_score and decay functions, phrase and fuzzy matching, aggregations, pagination with search_after and point-in-time, hybrid lexical plus vector search with RRF, the Profile API and measuring relevance with the Ranking Evaluation API."
+difficulty: advanced
+tags: [elasticsearch, opensearch, search, relevance, bm25, query dsl]
+---
+
+Getting documents into Elasticsearch is the easy part. Getting the *right* documents to the top, quickly, is where search teams spend years. This lesson covers the Query DSL you actually use, how scoring works, the knobs for tuning relevance, and how to measure whether a change helped. Index design is in [indexing, mappings and analyzers](/infra-tools/elasticsearch-indexing-mappings-and-analyzers); the inverted index and BM25 internals are in [Elasticsearch internals](/infra-internals/elasticsearch-internals).
+
+## Query context versus filter context
+
+Every clause runs in one of two contexts:
+
+- **Query context** asks "how well does this document match?" and computes a `_score`.
+- **Filter context** asks "does it match, yes or no?" No scoring, and results are cached in a per-segment bitset cache.
+
+Put everything that does not affect ranking (status, tenant, date range, permissions) in `filter`. It is faster and keeps scores meaningful.
+
+```json
+GET /products/_search
+{
+  "query": {
+    "bool": {
+      "must":   [ { "match": { "name": "trail running shoes" } } ],
+      "should": [ { "term": { "brand": { "value": "acme", "boost": 2 } } } ],
+      "filter": [
+        { "term":  { "in_stock": true } },
+        { "range": { "price": { "gte": 20, "lte": 150 } } },
+        { "terms": { "tenant_id": ["t-42"] } }
+      ],
+      "must_not": [ { "term": { "discontinued": true } } ]
+    }
+  }
+}
+```
+
+| Clause | Must match? | Scores? |
+|---|---|---|
+| `must` | Yes | Yes |
+| `should` | No (unless no must/filter, or `minimum_should_match`) | Yes, adds to score |
+| `filter` | Yes | No, cached |
+| `must_not` | Must not | No |
+
+## The core leaf queries
+
+- **`match`**: analyzes the input with the field's search analyzer and builds a bool of term queries. `operator: "and"` requires all terms; `minimum_should_match: "75%"` is a softer middle ground.
+- **`match_phrase`**: terms must appear in order; `slop` allows gaps.
+- **`multi_match`**: one query across fields. Types matter:
+  - `best_fields` (default): score of the best single field. Good when the full query should land in one field.
+  - `most_fields`: sum across fields. Good for the same text indexed several ways (stemmed, unstemmed, shingles).
+  - `cross_fields`: treats fields as one big field. Good for person names split into first/last.
+  - `phrase`, `phrase_prefix`, `bool_prefix` (for search_as_you_type).
+- **`term` / `terms`**: exact, unanalyzed. Use on `keyword` fields. Running `term` against a `text` field is the classic bug: `term: {name: "Shoes"}` finds nothing because the index holds `shoe`.
+- **`range`, `exists`, `prefix`, `wildcard`, `regexp`**: prefix and wildcard on big keyword fields are expensive; leading wildcards scan the term dictionary (use the `wildcard` field type if you need them).
+- **`fuzzy`** or `match` with `"fuzziness": "AUTO"`: Levenshtein edits (0 for 1-2 char terms, 1 for 3-5, 2 for longer). Add `prefix_length: 1` to keep it fast.
+- **`query_string` / `simple_query_string`**: Lucene syntax for power users. Never expose `query_string` to end users; malformed input throws errors and it can produce very expensive queries. `simple_query_string` never errors.
+
+## How scoring works: BM25
+
+Elasticsearch's default similarity is **BM25**. For each query term in a document:
+
+- **Term frequency (tf)**: more occurrences raise the score, with saturation controlled by `k1` (default 1.2). The tenth occurrence adds little.
+- **Inverse document frequency (idf)**: rare terms count more than common ones.
+- **Field length normalization**: matching in a short field (title) beats matching in a long field (body), controlled by `b` (default 0.75).
+
+Scores from different clauses are summed (in `bool`) and multiplied by boosts. Use `explain` to see the math for one document:
+
+```json
+GET /products/_explain/SKU-1
+{ "query": { "match": { "name": "running shoes" } } }
+```
+
+<Callout type="warning" title="Scores are not comparable across queries">
+A score of 12.3 means nothing in isolation. It depends on the query, the shard's term statistics and the index contents. Never threshold results on absolute score. Also note that idf is computed per shard; on small indices with many shards, rankings can look inconsistent. `search_type=dfs_query_then_fetch` computes global statistics at extra cost, mostly useful for testing.
+</Callout>
+
+## Boosting fields and terms
+
+The cheapest tuning is field weighting:
+
+```json
+{
+  "query": {
+    "multi_match": {
+      "query": "acme trail shoe",
+      "fields": ["name^3", "brand^2", "tags^1.5", "description"],
+      "type": "best_fields",
+      "tie_breaker": 0.3
+    }
+  }
+}
+```
+
+`tie_breaker` adds a fraction of the non-best field scores, a useful middle point between `best_fields` and `most_fields`.
+
+An effective pattern is layering precision signals as `should` clauses on top of a recall-oriented `must`:
+
+```json
+{
+  "bool": {
+    "must": { "match": { "name": { "query": "running shoes", "fuzziness": "AUTO" } } },
+    "should": [
+      { "match_phrase": { "name": { "query": "running shoes", "boost": 3 } } },
+      { "term": { "name.raw": { "value": "running shoes", "boost": 10 } } }
+    ]
+  }
+}
+```
+
+The fuzzy `must` finds candidates; the phrase and exact-match clauses lift the best ones.
+
+## function_score: business signals
+
+Text relevance alone rarely matches business intent. `function_score` combines it with popularity, recency, margin or distance:
+
+```json
+{
+  "query": {
+    "function_score": {
+      "query": { "match": { "name": "running shoes" } },
+      "functions": [
+        { "field_value_factor": { "field": "sales_30d", "modifier": "log1p", "factor": 1.2, "missing": 0 } },
+        { "gauss": { "created_at": { "origin": "now", "scale": "30d", "decay": 0.5 } } },
+        { "filter": { "term": { "promoted": true } }, "weight": 1.5 }
+      ],
+      "score_mode": "sum",
+      "boost_mode": "multiply"
+    }
+  }
+}
+```
+
+- Always dampen popularity with `log1p` or `sqrt`; raw counts let one bestseller dominate every query.
+- Decay functions (`gauss`, `exp`, `linear`) work on dates, numbers and geo points.
+- `script_score` allows arbitrary Painless scripts but costs CPU per matched document; prefer precomputed fields.
+- The `rank_feature` field type and query offer an efficient alternative for static signals like PageRank-style scores.
+
+## Aggregations
+
+Aggregations power facets, dashboards and analytics:
+
+```json
+GET /products/_search
+{
+  "size": 0,
+  "query": { "match": { "name": "shoes" } },
+  "aggs": {
+    "brands": { "terms": { "field": "brand", "size": 20 } },
+    "price_ranges": { "range": { "field": "price",
+        "ranges": [ { "to": 50 }, { "from": 50, "to": 100 }, { "from": 100 } ] } },
+    "per_day": { "date_histogram": { "field": "created_at", "calendar_interval": "day" },
+                 "aggs": { "revenue": { "sum": { "field": "price" } } } },
+    "unique_buyers": { "cardinality": { "field": "buyer_id" } }
+  }
+}
+```
+
+Things that bite: `terms` aggregations are approximate across shards (each shard returns its top `shard_size`); `cardinality` uses HyperLogLog++ and is approximate; high-cardinality `terms` aggs use heap. For faceted navigation where selecting a facet should not shrink its own counts, use `post_filter` plus filtered aggregations.
+
+## Pagination
+
+`from` + `size` is fine for the first pages but limited by `index.max_result_window` (10,000) because each shard must return `from + size` hits. For deep pagination use **`search_after` with a point-in-time (PIT)**:
+
+```bash
+# Open a PIT (consistent view while paging)
+curl -X POST 'localhost:9200/products/_pit?keep_alive=2m'
+# => {"id":"46ToAwMDaWR..."}
+```
+
+```json
+GET /_search
+{
+  "size": 100,
+  "pit": { "id": "46ToAwMDaWR...", "keep_alive": "2m" },
+  "sort": [ { "created_at": "desc" }, { "_shard_doc": "asc" } ],
+  "search_after": [ 1766361600000, 4294967298 ]
+}
+```
+
+Pass the last hit's sort values as the next `search_after`. The `scroll` API still exists but is discouraged for new code in favor of PIT.
+
+## Hybrid search: lexical plus vectors
+
+Modern relevance usually mixes BM25 with semantic vectors. Map a `dense_vector` with `index: true` and query with `knn`:
+
+```json
+GET /products/_search
+{
+  "retriever": {
+    "rrf": {
+      "retrievers": [
+        { "standard": { "query": { "match": { "name": "shoes for muddy trails" } } } },
+        { "knn": { "field": "name_vector", "query_vector": [0.12, -0.03, 0.88],
+                   "k": 50, "num_candidates": 200 } }
+      ],
+      "rank_window_size": 50
+    }
+  }
+}
+```
+
+**Reciprocal Rank Fusion (RRF)** merges ranked lists by rank position rather than raw score, sidestepping the incomparability of BM25 and cosine scores. Retriever syntax and RRF licensing have changed across Elasticsearch 8.x and 9.x, and OpenSearch uses a `hybrid` query with a normalization search pipeline instead; check current docs for your version. Vector internals are covered in [vector database internals](/infra-internals/vector-database-internals). Learning-to-rank plugins (Elastic LTR, OpenSearch LTR) and semantic rerankers apply a trained model to the top N results.
+
+## Diagnosing slow queries
+
+1. **Profile API**: add `"profile": true` to see time per query component and per shard. Kibana's Search Profiler visualizes it.
+2. **Slow logs**: per index thresholds.
+
+```json
+PUT /products/_settings
+{
+  "index.search.slowlog.threshold.query.warn": "2s",
+  "index.search.slowlog.threshold.query.info": "500ms",
+  "index.search.slowlog.threshold.fetch.warn": "1s"
+}
+```
+
+3. Usual culprits: leading wildcards or regexes, `script_score` over millions of hits, deep `from` pagination, huge `terms` aggregations, fetching large `_source` (use `_source` filtering or `fields`), and queries hitting every index via a broad pattern like `logs-*` over a year of data.
+
+## Measuring relevance
+
+Tuning by gut feel and "it looks better for my query" breaks other queries. Build a **judgment list**: a set of real queries with graded relevant documents. Then use the **Ranking Evaluation API**:
+
+```json
+GET /products/_rank_eval
+{
+  "requests": [
+    { "id": "q1", "request": { "query": { "match": { "name": "trail shoes" } } },
+      "ratings": [ { "_index": "products", "_id": "SKU-1", "rating": 3 },
+                   { "_index": "products", "_id": "SKU-9", "rating": 1 } ] }
+  ],
+  "metric": { "dcg": { "k": 10, "normalize": true } }
+}
+```
+
+NDCG@10, precision@k, MRR and recall@k give a number to compare before and after. Online, track click-through rate, zero-result rate, query reformulation rate and conversion with A/B tests. Logging every query with its result IDs and the clicked position is the foundation of all of this.
+
+<KeyPoints>
+- Put non-ranking constraints in `filter` context: faster, cached and keeps scores meaningful.
+- Use `term` only on keyword fields; `match` analyzes input with the field's analyzer.
+- BM25 balances term frequency with saturation, inverse document frequency and field length; use `_explain` to inspect scores.
+- Layer precision signals (phrase match, exact keyword match) as boosted `should` clauses over a recall-oriented `must`.
+- Use `function_score` with log-dampened popularity and decay functions for business signals; avoid per-hit scripts.
+- Use `search_after` with point-in-time for deep pagination, not large `from` values.
+- Hybrid search fuses BM25 and kNN results, typically with reciprocal rank fusion.
+- Measure relevance with judgment lists and NDCG via `_rank_eval`, plus online metrics like CTR and zero-result rate.
+</KeyPoints>
+
+<Interview>
+<QA q="What is the difference between query and filter context?" level="easy">Query context computes a relevance score for each match; filter context is a yes/no match with no scoring and results cached as bitsets. Filters are faster and should hold all non-ranking constraints.</QA>
+<QA q="Why does a term query on a text field return nothing?" level="easy">The text field was analyzed at index time (lowercased, stemmed), so the inverted index holds tokens like `shoe`, while term queries are not analyzed and look for the literal `Shoes`. Use match on text or term on a keyword sub-field.</QA>
+<QA q="Explain BM25 in simple terms." level="medium">Each matching query term contributes a score that grows with how often it appears in the document (with diminishing returns via k1), is larger for rare terms (idf), and is larger in shorter fields (length normalization via b). Clause scores are summed.</QA>
+<QA q="How do you combine popularity with text relevance without letting popular items dominate?" level="medium">Use function_score with field_value_factor and a log1p or sqrt modifier, cap or weight it, and pick boost_mode deliberately (multiply or sum). Or use rank_feature queries with saturation functions.</QA>
+<QA q="How do you paginate to page 5,000 of results?" level="medium">Not with from/size, which is capped by max_result_window and costs O(from+size) per shard. Open a point-in-time and use search_after with a tiebreaker sort such as _shard_doc.</QA>
+<QA q="Why use reciprocal rank fusion for hybrid search?" level="hard">BM25 scores and vector similarity scores are on different, unbounded scales, so summing them is arbitrary. RRF scores each document by the sum of 1/(k + rank) across result lists, so it depends only on rank positions and needs no score normalization or tuning.</QA>
+<QA q="How would you prove that a relevance change is an improvement?" level="hard">Offline, evaluate against a judgment list of representative queries with graded relevance using NDCG@k via the Ranking Evaluation API, checking for regressions per query class. Online, run an A/B test measuring CTR, conversion, zero-result and reformulation rates.</QA>
+</Interview>

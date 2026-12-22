@@ -1,0 +1,245 @@
+---
+title: "Slowly Changing Dimensions and Incremental Loads"
+description: "How to track history and load data efficiently: SCD types 0, 1, 2, 3, 4 and 6 with SQL MERGE implementations, effective dating and current flags, point-in-time joins from facts, dbt snapshots, incremental loading by watermark, CDC-based loading, handling deletes, late-arriving facts and dimensions, and testing incremental logic."
+difficulty: intermediate
+tags: [data engineering, scd, incremental loads, merge, data warehouse, dbt]
+---
+
+Source systems store the **current** state. A customer moves from Berlin to Paris and the `customers.city` column is overwritten. But analysts asking "revenue by customer city last year" want the city the customer lived in **when they ordered**. Slowly changing dimensions (SCDs) are the standard techniques for keeping that history. Incremental loads are the techniques for processing only what changed instead of reloading everything. The two are tightly linked: you detect changes incrementally, then decide how to record them.
+
+## The SCD types
+
+| Type | Behavior | History kept | Typical use |
+|---|---|---|---|
+| 0 | Never change after insert | Original value only | Date of birth, original signup channel |
+| 1 | Overwrite in place | None | Corrections, attributes nobody analyzes historically |
+| 2 | Add a new row per change with validity dates | Full | Customer segment, address, product category |
+| 3 | Add a "previous value" column | One prior value | Reorganizations where before/after comparison is needed |
+| 4 | Current table plus separate history table | Full, separated | Rapidly changing attributes, mini-dimensions |
+| 6 | Type 2 rows plus a type 1 "current" column | Full plus current | Report by historical or current value easily |
+
+The choice is **per attribute**, not per table. A customer dimension might overwrite `email` (type 1) while versioning `segment` and `country` (type 2).
+
+## Type 1: overwrite
+
+```sql
+MERGE INTO dim_customer AS t
+USING stg_customers AS s
+  ON t.customer_id = s.customer_id
+WHEN MATCHED AND (t.email IS DISTINCT FROM s.email OR t.full_name IS DISTINCT FROM s.full_name) THEN
+  UPDATE SET email = s.email, full_name = s.full_name, updated_at = current_timestamp
+WHEN NOT MATCHED THEN
+  INSERT (customer_key, customer_id, email, full_name, updated_at)
+  VALUES (nextval('customer_key_seq'), s.customer_id, s.email, s.full_name, current_timestamp);
+```
+
+Simple, but past reports change retroactively. Acceptable for corrections and attributes where only the latest value matters.
+
+## Type 2: versioned rows
+
+Each version of an entity is a separate row with its own surrogate key and a validity interval.
+
+| customer_key | customer_id | city | segment | valid_from | valid_to | is_current |
+|---|---|---|---|---|---|---|
+| 101 | C-42 | Berlin | smb | 2024-03-01 | 2026-06-15 | false |
+| 588 | C-42 | Paris | smb | 2026-06-15 | 2026-11-02 | false |
+| 912 | C-42 | Paris | enterprise | 2026-11-02 | 9999-12-31 | true |
+
+Conventions:
+
+- Use a far-future `valid_to` (`9999-12-31`) or NULL for the current row; far-future dates make range joins simpler.
+- Define intervals as half-open: `valid_from <= t < valid_to`. This avoids a timestamp matching two rows.
+- Include a `row_hash` of tracked attributes to detect changes cheaply.
+
+### Implementing type 2 with MERGE
+
+The classic trick: one MERGE both expires the old row and inserts the new one, by feeding changed records twice, once with a matching key (to expire) and once with a NULL merge key (to force insert).
+
+```sql
+MERGE INTO dim_customer AS t
+USING (
+  -- New and changed customers: rows to insert (merge_key NULL never matches)
+  SELECT NULL AS merge_key, s.*
+  FROM stg_customers s
+  LEFT JOIN dim_customer d ON d.customer_id = s.customer_id AND d.is_current
+  WHERE d.customer_id IS NULL OR d.row_hash <> s.row_hash
+  UNION ALL
+  -- Changed customers: rows to expire
+  SELECT s.customer_id AS merge_key, s.*
+  FROM stg_customers s
+  JOIN dim_customer d ON d.customer_id = s.customer_id AND d.is_current
+  WHERE d.row_hash <> s.row_hash
+) AS src
+ON t.customer_id = src.merge_key AND t.is_current
+WHEN MATCHED THEN
+  UPDATE SET valid_to = src.extracted_at, is_current = FALSE
+WHEN NOT MATCHED THEN
+  INSERT (customer_key, customer_id, city, segment, row_hash, valid_from, valid_to, is_current)
+  VALUES (md5(src.customer_id || '|' || CAST(src.extracted_at AS VARCHAR)),
+          src.customer_id, src.city, src.segment, src.row_hash,
+          src.extracted_at, TIMESTAMP '9999-12-31 00:00:00', TRUE);
+```
+
+This syntax works in Snowflake, Databricks/Delta, BigQuery (with minor changes) and Postgres 15+. Run it inside one transaction so readers never see an expired row without its replacement.
+
+### dbt snapshots
+
+dbt implements type 2 for you:
+
+```sql
+-- snapshots/customers_snapshot.sql
+{% snapshot customers_snapshot %}
+{{ config(
+    target_schema='snapshots',
+    unique_key='customer_id',
+    strategy='check',
+    check_cols=['city', 'segment'],
+    invalidate_hard_deletes=True
+) }}
+select customer_id, city, segment, email from {{ source('crm', 'customers') }}
+{% endsnapshot %}
+```
+
+`dbt snapshot` adds `dbt_valid_from`, `dbt_valid_to` and `dbt_scd_id`. The `timestamp` strategy uses an `updated_at` column instead of comparing columns. Snapshots only capture changes that exist when they run; if a value changes twice between runs, the intermediate value is lost. CDC avoids that gap.
+
+## Point-in-time joins from facts
+
+With type 2 dimensions, facts must reference the version valid at event time. Ideally the surrogate key is assigned when the fact is loaded:
+
+```sql
+INSERT INTO fact_orders (order_id, order_ts, customer_key, amount)
+SELECT o.order_id, o.created_at, d.customer_key, o.amount
+FROM stg_orders o
+LEFT JOIN dim_customer d
+  ON d.customer_id = o.customer_id
+ AND o.created_at >= d.valid_from
+ AND o.created_at <  d.valid_to;
+```
+
+Then "revenue by city at time of order" is a normal star join, and "revenue by **current** city" joins through `customer_id` to the current row. Type 6 adds a `current_city` column on every version, updated type-1 style, so both are available without the extra join.
+
+<Callout type="warning" title="Range joins can be slow">
+Joining billions of facts to a dimension on a time range is expensive in some engines because it cannot use a plain hash join. Assign surrogate keys at load time so later queries are equi-joins, and in Spark consider bucketing by `customer_id` or using range-join hints (Databricks) for large backfills.
+</Callout>
+
+## Incremental loads
+
+Reloading an entire 2-billion-row table every night is wasteful. Incremental loading processes only new or changed data.
+
+### Watermark-based increments
+
+Track the maximum `updated_at` successfully processed and pull rows beyond it.
+
+```sql
+-- Extract from source
+SELECT * FROM orders
+WHERE updated_at > :last_watermark - INTERVAL '10 minutes'   -- overlap for clock skew and in-flight transactions
+  AND updated_at <= :run_upper_bound;
+```
+
+Then upsert into the target. Pitfalls:
+
+- `updated_at` must be maintained by every code path that writes the row, including bulk scripts and triggers.
+- **Hard deletes are invisible.** A deleted row simply stops appearing.
+- Long-running transactions can commit rows with an `updated_at` earlier than the watermark you already advanced past. The overlap window mitigates this.
+
+### dbt incremental models
+
+```sql
+-- models/marts/fct_orders.sql
+{{ config(materialized='incremental', unique_key='order_id', incremental_strategy='merge') }}
+
+select order_id, customer_id, status, amount, updated_at
+from {{ ref('stg_shop__orders') }}
+{% if is_incremental() %}
+where updated_at > (select coalesce(max(updated_at), '1900-01-01') from {{ this }}) - interval '3 days'
+{% endif %}
+```
+
+The lookback absorbs late updates; the `unique_key` merge prevents duplicates. See [dbt advanced: incremental models, tests and macros](/data-engineering/dbt-advanced-incremental-models-tests-and-macros).
+
+### CDC-based increments
+
+[Change data capture](/data-engineering/cdc-with-debezium-for-data-pipelines) reads the database's transaction log and emits every insert, update and delete with an operation type and position. Applying it:
+
+```sql
+MERGE INTO orders_current t
+USING (
+  SELECT * FROM (
+    SELECT *, row_number() OVER (PARTITION BY order_id ORDER BY lsn DESC) AS rn
+    FROM cdc_orders_batch
+  ) WHERE rn = 1          -- keep only the latest change per key in this batch
+) s
+ON t.order_id = s.order_id
+WHEN MATCHED AND s.op = 'd' THEN DELETE
+WHEN MATCHED THEN UPDATE SET status = s.status, amount = s.amount, updated_at = s.updated_at
+WHEN NOT MATCHED AND s.op <> 'd' THEN INSERT (order_id, status, amount, updated_at)
+  VALUES (s.order_id, s.status, s.amount, s.updated_at);
+```
+
+Deduplicating to the latest change per key within a batch is essential; MERGE fails or behaves non-deterministically when multiple source rows match one target row. The full CDC history can also feed a type 2 table directly, capturing every intermediate state.
+
+## Handling deletes
+
+| Strategy | How |
+|---|---|
+| CDC | Delete events arrive explicitly |
+| Soft deletes in source | `deleted_at` column; filter downstream |
+| Periodic full key comparison | Extract all primary keys, anti-join against target, mark missing as deleted |
+| Type 2 | Close the current row and optionally mark `is_deleted` |
+
+For GDPR erasure requests, deletion must propagate through history too, including type 2 versions and snapshots. Plan for it; table formats support row-level deletes.
+
+## Late-arriving facts and dimensions
+
+- **Late-arriving fact:** an order from last week arrives today. Look up the dimension version valid at the order's timestamp, not the current one. Reprocessing a trailing window of partitions handles most cases.
+- **Early-arriving fact (late dimension):** an order references a customer not yet in the dimension. Options: assign the unknown member key (`-1`) and fix later, or insert an **inferred member** (a placeholder dimension row with just the natural key) that is updated when full attributes arrive.
+
+## Testing incremental logic
+
+Incremental models drift from full rebuilds when logic has bugs. Defenses:
+
+- Periodically compare an incremental table with a full refresh on a sample of partitions.
+- Test uniqueness of the business key (and of `customer_id` plus `is_current` for type 2).
+- Test that type 2 intervals do not overlap and have no gaps:
+
+```sql
+SELECT customer_id
+FROM (
+  SELECT customer_id, valid_from,
+         lag(valid_to) OVER (PARTITION BY customer_id ORDER BY valid_from) AS prev_to
+  FROM dim_customer
+) x
+WHERE prev_to IS NOT NULL AND prev_to <> valid_from;   -- should return zero rows
+```
+
+<KeyPoints>
+- SCDs record how dimension attributes change; choose the type per attribute.
+- Type 1 overwrites, type 2 versions rows with half-open validity intervals, type 6 combines historical and current values.
+- Implement type 2 with a single transactional MERGE or with dbt snapshots; snapshots miss changes between runs.
+- Assign the valid surrogate key when loading facts so historical queries are equi-joins.
+- Watermark increments need an overlap window and miss hard deletes; CDC captures every change including deletes.
+- Deduplicate to the latest change per key before MERGE.
+- Use unknown or inferred members for early-arriving facts, and test incremental tables against full rebuilds.
+</KeyPoints>
+
+<Interview>
+<QA q="What is a slowly changing dimension?" level="easy">
+A dimension whose attributes change occasionally over time, such as a customer's address or segment. SCD techniques define whether to overwrite the value, keep full history as new rows, or keep a limited prior value, so that facts can be analyzed by historical or current attributes.
+</QA>
+<QA q="Explain SCD type 1 versus type 2." level="easy">
+Type 1 overwrites the attribute, losing history, so old reports change. Type 2 inserts a new row with a new surrogate key and validity dates for each change, preserving history so facts can be attributed to the version valid when they happened.
+</QA>
+<QA q="How do you implement SCD type 2 with MERGE?" level="medium">
+Stage changed records twice: once with the natural key as merge key to match and expire the current row by setting valid_to and is_current false, and once with a null merge key so it never matches and is inserted as the new current version. New keys appear only once for insert. Run it in a transaction and compare row hashes to detect changes.
+</QA>
+<QA q="What are the weaknesses of watermark-based incremental loading?" level="medium">
+It depends on every writer maintaining updated_at, cannot see hard deletes, can miss rows from long-running transactions that commit with older timestamps, and is sensitive to clock skew. Use an overlap window plus upserts, periodic full reconciliation of keys, or switch to log-based CDC.
+</QA>
+<QA q="How do you handle a fact that references a dimension member that does not exist yet?" level="medium">
+Either map it to an unknown member key and repair later, or insert an inferred member containing only the natural key, which is later updated with full attributes when the dimension record arrives. Inferred members keep the fact correctly linked without waiting.
+</QA>
+<QA q="A MERGE from a CDC batch fails with 'multiple source rows matched'. Why, and how do you fix it?" level="hard">
+The batch contains several changes for the same primary key, such as an insert followed by updates. MERGE requires at most one source row per target row. Deduplicate within the batch by keeping the latest change per key using row_number over the log sequence number, then apply deletes, updates and inserts based on the operation type. If full history is needed, write all changes to a separate history table first.
+</QA>
+</Interview>

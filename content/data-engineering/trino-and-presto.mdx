@@ -1,0 +1,226 @@
+---
+title: "Trino and Presto"
+description: "Distributed SQL query engines for the lakehouse: the history of Presto at Facebook and the Trino fork, coordinator and worker architecture, the connector SPI and catalogs, query planning into stages, tasks, splits and pages, pipelined in-memory execution, join distribution and dynamic filtering, cost-based optimization, federated queries across systems, fault-tolerant execution, Iceberg and Hive connectors, resource groups, security, deployment and tuning."
+difficulty: intermediate
+tags: [trino, presto, sql, query engine, lakehouse, federation, iceberg]
+---
+
+Trino is a distributed SQL query engine that runs interactive analytical queries over data where it lives: Parquet and Iceberg tables in object storage, PostgreSQL and MySQL databases, Kafka topics, Elasticsearch indexes, and dozens of other sources, all through one ANSI SQL interface. It does not store data. It is the engine behind Amazon Athena, Starburst, and lakehouse platforms at Netflix, LinkedIn, Lyft, Airbnb and many others. Understanding Trino means understanding how a query engine separated from storage plans and executes SQL at scale, and when that model works better or worse than Spark or a warehouse. For the table formats it usually reads, see [Apache Iceberg in depth](/data-engineering/apache-iceberg-in-depth).
+
+## Presto and Trino: a short history
+
+Facebook built **Presto** in 2012 because Hive, which compiled SQL into MapReduce jobs, took minutes to hours for queries analysts wanted answered in seconds. Presto executed queries in memory with pipelined operators instead of writing intermediate results to disk. It was open-sourced in 2013.
+
+In 2019 Presto's original creators left Facebook and forked the project as **PrestoSQL**, renamed **Trino** in 2020 after a trademark dispute. Facebook's line continued as **PrestoDB** under the Linux Foundation's Presto Foundation, with Meta investing in **Presto C++ (Prestissimo)**, a native worker built on the Velox execution library. Trino has the larger open-source community and connector ecosystem; Presto is used heavily at Meta, Uber and IBM (watsonx.data). The architectures remain similar. This lesson uses Trino syntax.
+
+## Architecture
+
+```text
+Client (CLI, JDBC, BI tool, dbt)
+   |
+Coordinator
+   - parse, analyze, plan, optimize
+   - schedule tasks, track workers
+   - metadata via connectors
+   |
+Workers (many)
+   - execute tasks: scan, filter, join, aggregate
+   - exchange data with each other over HTTP
+   |
+Data sources via connectors:
+   Iceberg/Delta/Hive on S3 | PostgreSQL | MySQL | Kafka | Elasticsearch | ...
+```
+
+- The **coordinator** is a single process (one per cluster) that receives queries, plans them, and schedules work. It is a single point of coordination but not on the data path for large results except the final output.
+- **Workers** execute the plan fragments. Adding workers increases throughput and parallelism.
+- **Connectors** implement the Service Provider Interface (SPI): metadata (schemas, tables, columns, statistics), splits (units of data to read), and page sources and sinks (reading and writing data).
+- A **catalog** is a configured instance of a connector, defined in `etc/catalog/*.properties`. Tables are addressed as `catalog.schema.table`.
+
+```properties
+# etc/catalog/lake.properties
+connector.name=iceberg
+iceberg.catalog.type=rest
+iceberg.rest-catalog.uri=https://catalog.internal/api/catalog
+iceberg.rest-catalog.warehouse=analytics
+fs.native-s3.enabled=true
+s3.region=us-east-1
+
+# etc/catalog/pg.properties
+connector.name=postgresql
+connection-url=jdbc:postgresql://orders-db:5432/shop
+connection-user=trino_reader
+connection-password=${ENV:PG_PASSWORD}
+```
+
+## How a query executes
+
+<Steps>
+
+1. **Parse and analyze.** The coordinator parses SQL, resolves tables through connector metadata, and checks types and permissions.
+2. **Plan and optimize.** It builds a logical plan and applies rule-based and cost-based optimizations: predicate and projection pushdown, join reordering, choosing join distribution, partial aggregation.
+3. **Fragment into stages.** The plan is cut at points where data must be redistributed (exchanges). Each fragment becomes a **stage**.
+4. **Create tasks and splits.** Each stage runs as **tasks** on multiple workers. Source stages are given **splits**, for example a byte range of a Parquet file, enumerated by the connector.
+5. **Execute pipelined.** Within a task, **drivers** run chains of **operators** over **pages** (columnar batches of rows). Results stream to the next stage through in-memory exchange buffers without waiting for the previous stage to finish.
+6. **Return results.** The root stage streams final results to the client through the coordinator.
+
+</Steps>
+
+```sql
+EXPLAIN (TYPE DISTRIBUTED)
+SELECT c.region, sum(o.amount)
+FROM lake.sales.orders o
+JOIN lake.sales.customers c ON o.customer_id = c.customer_id
+WHERE o.order_date >= DATE '2026-12-01'
+GROUP BY c.region;
+
+EXPLAIN ANALYZE ...   -- runs the query and shows per-operator rows, CPU and memory
+```
+
+### Pipelined, in-memory execution
+
+Traditional MapReduce and Hive wrote intermediate results to disk between stages. Trino streams pages through memory across stages, so a query's stages run concurrently and the first results can arrive before scanning finishes. This is why Trino is fast for interactive queries. The trade-off: by default, if a worker fails mid-query, the whole query fails, and a query whose intermediate state (hash tables for joins, aggregation state) exceeds cluster memory fails rather than spilling indefinitely.
+
+### Fault-tolerant execution
+
+For long ETL queries, Trino offers **fault-tolerant execution** (`retry-policy=TASK`), which spools intermediate exchange data to object storage (an exchange manager) so individual failed tasks can be retried. This makes Trino viable for batch workloads that previously needed Spark, at the cost of extra latency. `retry-policy=QUERY` retries whole small queries.
+
+```properties
+# config.properties
+retry-policy=TASK
+exchange.deduplication-buffer-size=1GB
+
+# exchange-manager.properties
+exchange-manager.name=filesystem
+exchange.base-directories=s3://trino-spool/exchange
+```
+
+## Joins and dynamic filtering
+
+Trino chooses between two join distributions:
+
+- **Broadcast (replicated)**: the build side (right side) is sent to every worker. Good when it is small.
+- **Partitioned (hash)**: both sides are hash-partitioned on the join key across workers. Required when both sides are large.
+
+With `join_distribution_type=AUTOMATIC` (default) and table statistics, the cost-based optimizer picks the distribution and reorders joins. Statistics come from connectors: Iceberg and Delta metadata, or `ANALYZE lake.sales.orders` for Hive tables.
+
+**Dynamic filtering** is a major optimization for star-schema queries. When joining a large fact table to a filtered dimension, Trino collects the join keys from the build side as it is built and pushes them to the probe-side scan as a runtime filter. For a partitioned fact table, this prunes whole partitions and files; for others, it filters rows early and uses min/max statistics.
+
+```sql
+SELECT sum(f.amount)
+FROM lake.sales.fact_orders f
+JOIN lake.sales.dim_date d ON f.date_key = d.date_key
+WHERE d.fiscal_quarter = '2026-Q4';
+-- The date keys for Q4 are pushed into the fact scan at runtime.
+```
+
+## Federated queries
+
+Because each catalog is a connector, one query can join across systems:
+
+```sql
+SELECT c.segment, count(*) AS orders, sum(o.amount) AS revenue
+FROM lake.sales.orders o                 -- Iceberg on S3
+JOIN pg.public.customers c               -- live PostgreSQL
+  ON o.customer_id = c.id
+WHERE o.order_date = current_date - INTERVAL '1' DAY
+GROUP BY c.segment;
+```
+
+Trino pushes down what each connector supports: filters, projections, limits, and for JDBC connectors, aggregations and some joins, executed in the source database. Federation is excellent for ad hoc analysis and for avoiding pipelines for small reference data. It is risky for heavy recurring workloads: scans of production OLTP databases can hurt their performance, and cross-system joins move large amounts of data over the network. For recurring workloads, replicate into the lakehouse via CDC (see [CDC with Debezium](/data-engineering/cdc-with-debezium-for-data-pipelines)).
+
+## Writing data
+
+Trino is not only a reader. With Iceberg and Delta connectors it supports `CREATE TABLE AS SELECT`, `INSERT`, `UPDATE`, `DELETE` and `MERGE`, plus table maintenance:
+
+```sql
+CREATE TABLE lake.gold.daily_revenue
+WITH (partitioning = ARRAY['month(order_date)'], format = 'PARQUET')
+AS SELECT order_date, region, sum(amount) AS revenue
+   FROM lake.silver.orders GROUP BY 1, 2;
+
+MERGE INTO lake.silver.customers t
+USING lake.bronze.customer_updates s ON t.id = s.id
+WHEN MATCHED THEN UPDATE SET email = s.email, updated_at = s.updated_at
+WHEN NOT MATCHED THEN INSERT (id, email, updated_at) VALUES (s.id, s.email, s.updated_at);
+
+ALTER TABLE lake.silver.orders EXECUTE optimize(file_size_threshold => '128MB');
+ALTER TABLE lake.silver.orders EXECUTE expire_snapshots(retention_threshold => '7d');
+SELECT * FROM lake.silver."orders$snapshots";
+```
+
+dbt has a Trino adapter, making Trino a common transformation engine in open lakehouses.
+
+## Resource management
+
+Multiple users share a Trino cluster, so you need admission control:
+
+- **Resource groups** limit concurrent queries, queued queries, memory and CPU per group, with selectors mapping users, sources or client tags to groups. A typical setup separates dashboards, ad hoc users and ETL.
+
+```json
+{
+  "rootGroups": [
+    {"name": "etl", "softMemoryLimit": "50%", "hardConcurrencyLimit": 10, "maxQueued": 100},
+    {"name": "bi",  "softMemoryLimit": "30%", "hardConcurrencyLimit": 40, "maxQueued": 500},
+    {"name": "adhoc", "softMemoryLimit": "20%", "hardConcurrencyLimit": 10, "maxQueued": 50}
+  ],
+  "selectors": [
+    {"source": "airflow.*", "group": "etl"},
+    {"source": "superset|tableau", "group": "bi"},
+    {"group": "adhoc"}
+  ]
+}
+```
+
+- **Memory limits**: `query.max-memory` (cluster-wide per query) and `query.max-memory-per-node`. Queries exceeding them fail with a clear error; spill to disk can be enabled for some operators but is not a cure-all.
+- **Trino Gateway** routes queries across multiple clusters, enabling blue-green upgrades and workload separation.
+
+## Security
+
+- Authentication: password files, LDAP, OAuth 2.0/OIDC, Kerberos, JWT, certificates. TLS is required for authenticated clusters.
+- Authorization: file-based access control rules, or integrations with Apache Ranger and Open Policy Agent for fine-grained policies, including row filters and column masks.
+- Catalog-level credentials and, with Iceberg REST catalogs, vended storage credentials.
+
+## Deployment and tuning
+
+Trino runs on VMs or Kubernetes (official Helm chart). Managed options include Amazon Athena (serverless, priced per TB scanned; check current pricing), Starburst Galaxy and Enterprise, and cloud marketplaces.
+
+Practical guidance:
+
+- **Workers**: large memory machines; a JVM heap around 70 to 80% of machine memory; Java version as required by the Trino release.
+- **Coordinator**: a dedicated node; do not schedule work on it in production (`node-scheduler.include-coordinator=false`).
+- **File layout matters more than cluster size.** Trino reads Parquet efficiently but cannot fix millions of small files, missing partitioning, or unsorted data; compact and cluster tables.
+- **Statistics** enable good join orders; keep table stats fresh.
+- **Autoscaling** workers works, but draining nodes gracefully (`shutdown` via the API) avoids failing in-flight queries without fault-tolerant execution.
+
+## Trino versus Spark versus warehouses
+
+| Aspect | Trino | Spark | Cloud warehouse |
+|---|---|---|---|
+| Primary strength | Interactive SQL, federation | Large batch ETL, ML, streaming, programmatic APIs | Managed SQL analytics with storage |
+| Execution | Pipelined in memory; optional spooling | Stage-by-stage with shuffle files on disk | MPP, proprietary |
+| Storage | None; reads sources | None; reads sources | Own storage plus external tables |
+| Startup latency | Low (long-running cluster) | Higher (job submission) unless warm | Low |
+| Languages | SQL | SQL, Python, Scala, Java, R | SQL plus some Python |
+| Failure handling | Query fails unless TASK retry enabled | Task-level retries built in | Managed |
+
+A common open lakehouse pattern uses Spark or Flink for heavy ingestion and transformation, and Trino for interactive queries, BI and lighter dbt transformations over the same Iceberg tables.
+
+<KeyPoints>
+- Trino and Presto are distributed SQL engines that query data in place through connectors and store nothing themselves.
+- Presto was built at Facebook to replace slow Hive queries; Trino is the 2019 fork by its creators with the larger community.
+- A coordinator parses, plans and schedules; workers execute stages as tasks over splits, streaming columnar pages through memory.
+- Pipelined in-memory execution gives low latency but queries fail on worker loss unless fault-tolerant execution spools exchanges.
+- The cost-based optimizer chooses broadcast or partitioned joins; dynamic filtering pushes build-side keys into fact scans.
+- Federated queries join catalogs like Iceberg and PostgreSQL in one SQL statement, but heavy federation can strain source systems.
+- Iceberg and Delta connectors support writes, MERGE and table maintenance; dbt works with Trino.
+- Resource groups, memory limits, authentication and authorization integrations make multi-tenant clusters manageable.
+</KeyPoints>
+
+<Interview>
+<QA q="What is the difference between Trino and a data warehouse?" level="easy">Trino is only a query engine: it has no storage and reads data in place from many sources through connectors. A warehouse manages its own storage format and compute together. Trino gives flexibility and federation over open formats; warehouses give managed storage, tuning and features like cloning.</QA>
+<QA q="Explain stages, tasks, splits and pages in Trino." level="medium">The plan is cut at exchanges into stages. Each stage runs as tasks on several workers. Source tasks process splits, which are chunks of data such as a file range given by the connector. Operators within tasks process pages, columnar batches of rows, streaming them to downstream stages.</QA>
+<QA q="Why is Trino faster than Hive on MapReduce for interactive queries?" level="medium">Trino keeps long-running workers, avoids job startup, and pipelines data through memory across concurrent stages instead of materializing intermediate results to disk between MapReduce jobs. Vectorized columnar operators and pushdown into Parquet further reduce work.</QA>
+<QA q="What is dynamic filtering?" level="hard">During a join, Trino collects the distinct join keys or their range from the smaller build side and pushes them as runtime predicates to the probe side scan. The scan can then skip partitions, files and row groups, and drop rows early, which greatly speeds star-schema queries with filtered dimensions.</QA>
+<QA q="What are the risks of federated queries against an OLTP database?" level="medium">Large scans compete with production traffic and can slow the application, pushdown may be limited so lots of data crosses the network, and results reflect live changing data without snapshot consistency across sources. For recurring heavy use, replicate the data into the lakehouse via CDC.</QA>
+<QA q="How does fault-tolerant execution change Trino's behavior?" level="hard">With retry-policy TASK, intermediate exchange data is written to an exchange manager on durable storage, so failed tasks can be retried individually instead of failing the whole query, and memory pressure is reduced. It makes long batch ETL queries reliable at the cost of higher latency from spooling.</QA>
+</Interview>

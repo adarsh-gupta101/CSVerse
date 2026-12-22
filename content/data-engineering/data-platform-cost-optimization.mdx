@@ -1,0 +1,228 @@
+---
+title: "Data Platform Cost Optimization"
+description: "Controlling the cost of a data platform: understanding the cost drivers of warehouses, lakehouses, Spark and streaming, attributing spend to teams and pipelines, query-level optimizations (partition pruning, clustering, avoiding SELECT *), warehouse sizing and auto-suspend, incremental models instead of full rebuilds, storage lifecycle and table maintenance, spot instances, and building a FinOps practice for data."
+difficulty: intermediate
+tags: [data engineering, cost optimization, finops, snowflake, bigquery, spark, databricks, storage]
+---
+
+Data platforms have a habit of getting expensive quietly. Nobody decides to spend an extra few hundred thousand a year; it accumulates from a dashboard refreshing every five minutes, a dbt model rebuilding a 4 TB table nightly when only yesterday changed, a forgotten development cluster, and years of never-deleted snapshots. Because consumption-based pricing hides costs behind queries, the people generating spend rarely see it.
+
+This lesson covers where money goes and the techniques that reliably cut it, usually by 30 to 60 percent on a platform that has never been optimized. Always check current pricing for your provider; the principles hold even as prices change.
+
+## Where the money goes
+
+| Component | Billing model (typical) | Main drivers |
+|---|---|---|
+| Snowflake | Credits per second per warehouse size, while running | Warehouse size, uptime, concurrency scaling |
+| BigQuery on-demand | Bytes scanned per query | Columns and partitions read |
+| BigQuery editions | Slot-hours (autoscaling reservations) | Slot consumption |
+| Databricks | DBUs per hour plus underlying VMs | Cluster size, uptime, photon, serverless vs classic |
+| Redshift | Node-hours or RPU-hours (serverless) | Cluster size, idle time |
+| Spark on EMR / Dataproc / K8s | VM-hours | Executor count, idle time, inefficient jobs |
+| Kafka / streaming | Broker-hours, partitions, throughput, storage | Retention, replication factor, over-provisioning |
+| Object storage | GB-month plus requests plus egress | Data volume, snapshots, small files, cross-region reads |
+| ELT tools | Monthly active rows or similar | Number of changed rows synced |
+| Observability, BI | Seats, table counts, query volume | Tool sprawl |
+
+In most warehouse-centric platforms, **compute dominates**, often 70 to 90 percent of spend. Storage is cheap per GB but becomes visible at petabyte scale or with unbounded retention.
+
+## Step one: attribution
+
+You cannot optimize what you cannot attribute. Before tuning anything, find out who and what spends.
+
+### Tag everything
+
+- Use **separate warehouses or clusters per workload** (ingestion, transformation, BI, data science, ad hoc), so cost maps to purpose.
+- **Query tags**: Snowflake `QUERY_TAG`, BigQuery job labels, Databricks cluster and job tags. dbt can set these automatically per model.
+- **Cloud resource tags** on clusters, buckets and streaming resources, with team and pipeline keys enforced via policy.
+
+```sql
+-- dbt_project.yml can set query_tag per model; or in a session:
+ALTER SESSION SET QUERY_TAG = '{"team":"growth","pipeline":"dbt","model":"fct_sessions"}';
+```
+
+### Find the top spenders
+
+Snowflake: approximate cost by query, grouped by tag:
+
+```sql
+SELECT
+  query_tag,
+  warehouse_name,
+  COUNT(*)                                    AS queries,
+  SUM(execution_time) / 1000 / 3600           AS exec_hours,
+  SUM(bytes_scanned) / POWER(1024, 4)         AS tb_scanned
+FROM snowflake.account_usage.query_history
+WHERE start_time >= DATEADD(day, -30, CURRENT_TIMESTAMP())
+GROUP BY 1, 2
+ORDER BY exec_hours DESC
+LIMIT 25;
+```
+
+Snowflake also exposes `QUERY_ATTRIBUTION_HISTORY` for per-query credit attribution, and `WAREHOUSE_METERING_HISTORY` for actual credits billed.
+
+BigQuery: bytes billed by user and label:
+
+```sql
+SELECT
+  user_email,
+  (SELECT value FROM UNNEST(labels) WHERE key = 'dbt_model') AS model,
+  COUNT(*) AS jobs,
+  SUM(total_bytes_billed) / POW(1024, 4) AS tib_billed
+FROM `region-us`.INFORMATION_SCHEMA.JOBS
+WHERE creation_time >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 30 DAY)
+  AND job_type = 'QUERY'
+GROUP BY 1, 2
+ORDER BY tib_billed DESC
+LIMIT 25;
+```
+
+The result is almost always a power law: a handful of pipelines, dashboards or users account for most spend. Start there.
+
+## Query-level optimizations
+
+These apply everywhere because they reduce the amount of data read and processed.
+
+1. **Select only needed columns.** Columnar storage (see [Parquet, ORC and Avro](/data-engineering/parquet-orc-and-avro)) means `SELECT *` on a 200-column table reads 200 columns. In BigQuery on-demand, that is directly billed.
+2. **Filter on partition and cluster columns.** A filter on `event_date` prunes partitions; a filter wrapped in a function (`WHERE DATE(event_ts) = ...` on a table partitioned by `event_ts`) may not, depending on the engine. Check the plan.
+3. **Cluster or sort large tables** by common filter columns (Snowflake clustering keys, BigQuery clustering, Delta liquid clustering or Z-order, Iceberg sort orders) so min/max statistics skip files.
+4. **Avoid exploding joins.** Join fan-out followed by `DISTINCT` is a classic waste. Fix the grain instead.
+5. **Pre-aggregate for dashboards.** A BI tool hitting a raw 10-billion-row fact table on every filter change is expensive; serve dashboards from aggregates or materialized views.
+6. **Use approximate functions** where precision isn't required: `APPROX_COUNT_DISTINCT` (HyperLogLog) instead of `COUNT(DISTINCT ...)` on huge sets.
+
+<Callout type="tip" title="Read the query profile">
+Every engine shows partitions or files scanned versus total. If a query scans 98% of partitions when it filters on one day, pruning isn't working. That single number finds more savings than any other metric.
+</Callout>
+
+## Compute sizing and idle time
+
+### Warehouses
+
+- **Auto-suspend aggressively**: Snowflake bills per second with a 60-second minimum on resume. An auto-suspend of 60 seconds for transformation warehouses versus the default 10 minutes can remove a large share of idle billing. BI warehouses may want slightly longer to keep the cache warm.
+- **Right-size**: doubling a Snowflake warehouse doubles credits per hour. If a query runs in roughly half the time, cost is equal; if it doesn't speed up (because it's not parallelizable or is spilling for other reasons), you pay double for nothing. Test sizes per workload.
+- **Separate workloads**: one huge always-on warehouse for everyone is the most expensive pattern. Small, auto-suspending warehouses per workload are cheaper and isolate noisy neighbors.
+- **Resource monitors and budgets**: set credit quotas that notify, then suspend, per warehouse.
+
+```sql
+CREATE RESOURCE MONITOR transform_monthly
+  WITH CREDIT_QUOTA = 3000
+  FREQUENCY = MONTHLY START_TIMESTAMP = IMMEDIATELY
+  TRIGGERS ON 80 PERCENT DO NOTIFY
+           ON 100 PERCENT DO SUSPEND;
+
+ALTER WAREHOUSE transform_wh SET
+  RESOURCE_MONITOR = transform_monthly
+  AUTO_SUSPEND = 60
+  AUTO_RESUME = TRUE;
+```
+
+- **BigQuery**: compare on-demand versus editions (slot reservations) based on your query pattern; set per-user and per-project custom quotas on bytes scanned; require partition filters on large tables (`require_partition_filter = true`).
+
+### Spark and Databricks
+
+- **Job clusters, not all-purpose clusters**, for scheduled work: they start for the job and terminate after.
+- **Auto-termination** on interactive clusters (for example 20 to 30 minutes idle).
+- **Spot or preemptible instances** for workers, with on-demand drivers. Spark tolerates executor loss via recomputation; use spot for batch, be careful with long streaming jobs.
+- **Autoscaling** with sensible min and max, plus dynamic allocation.
+- **Fix the job before scaling it**: skew, excessive shuffles and spills waste far more than instance choice. See [Spark performance tuning](/data-engineering/spark-performance-tuning) and [joins and skew](/data-engineering/spark-joins-and-data-skew).
+- **Cluster policies** restrict instance types and sizes users can launch.
+
+## Do less work: incremental processing
+
+The biggest structural saving in most platforms: **stop rebuilding everything every day**.
+
+A dbt model materialized as `table` recomputes all history each run. If a fact table has five years of events and only the last day changes, 99.9% of the work is redundant. Switch to incremental:
+
+```sql
+{{ config(
+    materialized='incremental',
+    unique_key='event_id',
+    incremental_strategy='merge',
+    partition_by={'field': 'event_date', 'data_type': 'date'},
+    cluster_by=['user_id']
+) }}
+
+select * from {{ ref('stg_events') }}
+{% if is_incremental() %}
+where event_date >= date_sub(current_date(), interval 3 day)  -- lookback for late data
+{% endif %}
+```
+
+Related techniques:
+
+- **Run less often.** Does the marketing dashboard need hourly refresh, or is daily enough? Ask consumers; most say daily is fine.
+- **Build only what changed.** dbt `state:modified+` selection in CI and slim CI avoid rebuilding the whole project on every pull request.
+- **Delete unused models and dashboards.** Use access logs and lineage to find tables not queried in 90 days. Often 20 to 40 percent of models are dead.
+- **Materialized views and dynamic tables** let the engine refresh incrementally, though they have their own costs; measure.
+
+See [advanced dbt](/data-engineering/dbt-advanced-incremental-models-tests-and-macros) and [incremental loads](/data-engineering/slowly-changing-dimensions-and-incremental-loads).
+
+## Storage optimization
+
+- **Lifecycle policies** on object storage: move raw landing files to infrequent-access or archive tiers after 30 to 90 days; delete temp and staging data automatically.
+
+```json
+{
+  "Rules": [{
+    "ID": "raw-landing-tiering",
+    "Filter": { "Prefix": "raw/landing/" },
+    "Status": "Enabled",
+    "Transitions": [
+      { "Days": 30, "StorageClass": "STANDARD_IA" },
+      { "Days": 180, "StorageClass": "GLACIER_IR" }
+    ],
+    "Expiration": { "Days": 730 }
+  }]
+}
+```
+
+- **Table maintenance**: expire old snapshots and remove orphan files in Iceberg and Delta (`expire_snapshots`, `remove_orphan_files`, `VACUUM`). Unexpired snapshots keep every overwritten file alive.
+- **Compaction**: thousands of small files increase request costs and slow queries. Compact regularly.
+- **Time Travel and fail-safe retention** in Snowflake cost storage for changed data; reduce `DATA_RETENTION_TIME_IN_DAYS` on large, frequently rewritten transient tables, and use transient tables for staging.
+- **Compression and formats**: Parquet with ZSTD is typically much smaller than CSV or JSON; never keep long-term data as raw JSON if it is queried.
+- **Avoid cross-region and egress charges**: keep compute in the same region as storage; egress to the internet or other clouds is often the surprise line item.
+
+## Streaming cost
+
+- Right-size partition counts; over-partitioned topics cost money on managed services.
+- Use tiered storage for long retention instead of large broker disks.
+- Compress at the producer (`compression.type=zstd` or `lz4`).
+- Question real-time requirements: a Flink job running 24/7 to feed a dashboard viewed once a day is a batch job in disguise.
+
+## Building a data FinOps practice
+
+<Steps>
+
+1. **Make cost visible**: a dashboard of spend by team, pipeline and warehouse, refreshed daily, shared widely.
+2. **Assign owners**: every warehouse, cluster and major pipeline has a team accountable for its cost.
+3. **Set budgets and alerts**: resource monitors, cloud budgets, anomaly alerts on daily spend.
+4. **Show cost per unit**: cost per dashboard view, per model run, per million events ingested; unit costs reveal waste better than totals.
+5. **Review regularly**: a monthly review of the top 20 cost items with owners.
+6. **Bake it into development**: show estimated bytes scanned in PRs, block queries without partition filters on large tables, and include cost in design reviews.
+7. **Negotiate commitments** once usage is understood: capacity commitments and reserved instances are cheaper than on-demand, but only after waste is removed.
+
+</Steps>
+
+<Callout type="warning" title="Do not optimize blindly">
+Cutting warehouse size or refresh frequency without talking to consumers can break SLAs. Every cost change should name who is affected and what they agreed to.
+</Callout>
+
+<KeyPoints>
+- Compute usually dominates data platform spend; storage matters at scale and with unbounded retention.
+- Attribute cost first with separate warehouses, query tags, labels and resource tags; spend follows a power law.
+- Read query profiles for partitions scanned; pruning, clustering and selecting fewer columns cut cost everywhere.
+- Auto-suspend, right-size and separate warehouses per workload; set resource monitors and budgets.
+- Use job clusters, auto-termination, autoscaling and spot workers for Spark, and fix inefficient jobs before scaling.
+- Switching full rebuilds to incremental models and deleting unused models are the largest structural savings.
+- Lifecycle policies, snapshot expiration, compaction and reduced Time Travel control storage costs.
+- A FinOps practice needs visibility, owners, budgets, unit costs and regular reviews.
+</KeyPoints>
+
+<Interview>
+<QA q="Your Snowflake bill doubled this quarter. Where do you start?" level="easy">Query ACCOUNT_USAGE metering and query history to break spend down by warehouse, query tag, user and pipeline, find the top contributors, and look for idle time, oversized warehouses, new full-refresh models or high-frequency dashboards that explain the increase.</QA>
+<QA q="Why can doubling a warehouse size cost nothing extra, or cost double?" level="medium">Credits per hour double, so if the query runs in half the time total credits are equal. If the query does not parallelize well or is bound by something else, runtime barely drops and you pay roughly double for the same result.</QA>
+<QA q="How do you reduce BigQuery on-demand costs?" level="medium">Select only needed columns, partition and cluster large tables and filter on those columns, require partition filters, pre-aggregate for dashboards, use incremental models, set custom quotas, and evaluate editions with slot reservations if usage is steady.</QA>
+<QA q="What storage costs are hidden in a lakehouse with Iceberg or Delta?" level="medium">Unexpired snapshots retain all overwritten and deleted files, orphan files from failed writes accumulate, small files increase request costs, and raw landing data kept forever in standard tiers. Expire snapshots, remove orphans, compact, and apply lifecycle tiering.</QA>
+<QA q="A nightly Spark job on 200 on-demand nodes takes 4 hours. How would you cut its cost?" level="hard">Profile it first: fix skew, unnecessary shuffles, spills and poor partitioning, and enable AQE. Process incrementally instead of the full history if possible. Then use spot workers with on-demand driver, autoscaling, appropriately sized instances and job clusters that terminate after the run.</QA>
+<QA q="How do you build cost awareness among analysts and engineers?" level="hard">Publish spend dashboards by team and pipeline, attach cost estimates or bytes scanned to PRs, assign ownership, set budgets with alerts, report unit costs, run monthly reviews of top spenders, and add guardrails such as required partition filters and warehouse size policies.</QA>
+</Interview>

@@ -1,0 +1,141 @@
+---
+title: "How AWS S3 Works"
+description: "What is publicly known about Amazon S3's internals: the key-value object model, the front end, index (metadata) and storage tiers, erasure coding across availability zones, the 11 nines durability claim and how it is defended, ShardStore and lightweight formal methods, the 2020 move to strong read-after-write consistency, request-rate partitioning by key prefix, storage classes, and the 2017 us-east-1 outage."
+difficulty: advanced
+tags: [aws, s3, object storage, erasure coding, durability, consistency]
+---
+
+Amazon S3 launched in March 2006 and now stores hundreds of trillions of objects (AWS has publicly cited "over 350 trillion objects" and peaks of over 100 million requests per second; check current re:Invent talks for updated figures). AWS has never published a full architecture paper for S3, but a surprising amount is public through re:Invent talks, the SOSP 2021 ShardStore paper, Werner Vogels' and Andy Warfield's blog posts, and the documentation itself. This lesson separates what is documented from what is inferred. For the interview-style design, see [design object storage (S3)](/system-design/design-object-storage-s3).
+
+## The object model
+
+S3 is a flat key-value store, not a file system:
+
+- A **bucket** is a namespace owned by an account, living in one region.
+- An **object** is a key (up to 1024 bytes of UTF-8), a value (up to 5 TB), and metadata.
+- "Folders" are a console illusion: `photos/2026/cat.jpg` is one key; `ListObjectsV2` with `Prefix` and `Delimiter=/` fakes directories.
+
+```bash
+aws s3api put-object --bucket my-bucket --key photos/2026/cat.jpg --body cat.jpg
+aws s3api list-objects-v2 --bucket my-bucket --prefix photos/ --delimiter /
+aws s3api head-object --bucket my-bucket --key photos/2026/cat.jpg
+```
+
+Objects over 5 GB must use **multipart upload**: parts of 5 MB to 5 GB uploaded in parallel, then committed with `CompleteMultipartUpload`. The ETag of a multipart object is not the MD5 of the whole file; it is derived from part MD5s plus a part count.
+
+## The high-level architecture (as described publicly)
+
+AWS talks (notably Andy Warfield's FAST 2023 keynote "Building and operating a pretty big storage system called S3") describe S3 as composed of many microservices, broadly:
+
+```
+ Client (HTTPS REST)
+     │
+ DNS → front-end fleet (request auth, SigV4, routing, throttling)
+     │
+     ├── Index / metadata subsystem: key → where the bytes live
+     │
+     └── Storage subsystem: tens of millions of hard drives,
+         objects split into shards, erasure coded across AZs
+```
+
+| Layer | Public facts |
+|---|---|
+| Front end | Terminates HTTPS, verifies Signature Version 4, applies bucket policy, IAM, throttling (503 SlowDown) |
+| Index | Maps bucket+key to object location; partitioned by key ranges; must be strongly consistent since 2020 |
+| Storage | Hard drives (HDD dominate), data stored as erasure-coded shards; ShardStore is the per-disk storage node software |
+
+Warfield described individual drives of over 20 TB and noted that the dominant engineering challenge is that drive capacity grows but drive IOPS stays roughly flat, so "heat management" (spreading hot data across many spindles) matters enormously. Because each customer's data is spread over very many drives, one customer's burst lands on a tiny slice of each.
+
+## Durability: what "11 nines" means
+
+S3 Standard is designed for 99.999999999 percent durability per object per year. That is a design target from a model, not a measured guarantee. The documented ingredients:
+
+- **Redundancy across at least three Availability Zones** for Standard (One Zone-IA explicitly uses one AZ).
+- **Erasure coding**: an object is split into k data shards plus m parity shards; any k of k+m reconstruct it. Compared with 3x replication, this gives better durability at much lower storage overhead (for example a 5+4 or similar scheme; exact parameters are not public).
+- **Continuous background auditing** that reads data, checks checksums, and repairs lost shards faster than drives fail. Durability is a race between failure rate and repair rate.
+- **End-to-end checksums**: S3 now computes and stores checksums (CRC32, CRC32C, SHA-1, SHA-256, CRC64NVME) and you can supply your own with `--checksum-algorithm`.
+
+```python
+import boto3
+s3 = boto3.client("s3")
+s3.put_object(Bucket="b", Key="k", Body=b"data", ChecksumAlgorithm="SHA256")
+print(s3.head_object(Bucket="b", Key="k", ChecksumMode="ENABLED")["ChecksumSHA256"])
+```
+
+<Callout type="info" title="Durability is not availability">
+Durability means bytes are not lost. Availability (S3 Standard designed for 99.99 percent) means you can reach them right now. The 2017 outage below lost no data but made S3 in us-east-1 unavailable for hours.
+</Callout>
+
+## ShardStore and formal methods
+
+The SOSP 2021 paper "Using Lightweight Formal Methods to Validate a Key-Value Storage Node in Amazon S3" describes **ShardStore**, a storage node written in Rust that stores shards on disk using a log-structured merge tree with soft-updates style crash consistency. AWS validated it with:
+
+- Executable reference models (a simple in-memory model the real code is compared against).
+- Property-based testing and model checking of crash consistency and concurrency (using tools like the Shuttle and Loom style schedulers).
+
+The lesson AWS draws publicly: full formal proofs are too expensive, but lightweight checking caught many bugs before production. AWS has also used TLA+ on S3 and DynamoDB designs (CACM 2015 "How Amazon Web Services Uses Formal Methods").
+
+## Strong consistency (December 2020)
+
+Until late 2020, S3 offered read-after-write consistency for new PUTs but **eventual consistency** for overwrites, deletes and listings. Tools like Netflix's S3mper and EMRFS consistent view existed purely to paper over that.
+
+In December 2020 AWS announced **strong read-after-write consistency** for all operations at no extra cost. Werner Vogels' post "Diving Deep on S3 Consistency" describes the approach:
+
+- The metadata subsystem had a per-object cache that could serve stale entries.
+- AWS added a **replicated, journaled witness** that tracks the latest write sequence for each object; reads consult it to know whether cached metadata is current.
+- They verified correctness with formal methods before rollout.
+
+Since 2024 S3 also supports **conditional writes**: `If-None-Match: *` on PUT (create only if absent) and `If-Match` with an ETag, which lets you build locks and leader election directly on S3.
+
+```bash
+aws s3api put-object --bucket b --key lock.json --body me.json --if-none-match '*'
+# second caller gets 412 PreconditionFailed
+```
+
+## Request rates and key partitioning
+
+The index is partitioned by key range. AWS documents that each **prefix** supports at least 3,500 PUT/COPY/POST/DELETE and 5,500 GET/HEAD requests per second, and S3 automatically splits partitions as load grows. Bursts beyond that before splitting return `503 SlowDown`; clients should retry with exponential backoff. Old advice to add random hash prefixes is largely unnecessary since 2018, but spreading load over many prefixes still increases parallel throughput.
+
+## Storage classes
+
+| Class | Notes |
+|---|---|
+| Standard | Multi-AZ, millisecond access |
+| Intelligent-Tiering | Moves objects between tiers by access pattern |
+| Standard-IA / One Zone-IA | Cheaper storage, retrieval fee |
+| Glacier Instant / Flexible / Deep Archive | Archive; minutes to hours retrieval for the last two |
+| Express One Zone | Single-AZ "directory buckets", single-digit ms latency, for ML and analytics |
+
+Lifecycle rules move or expire objects automatically. Check current pricing; it changes.
+
+Recent additions show S3 becoming a data platform: **S3 Tables** (managed Apache Iceberg tables), **S3 Vectors**, and **S3 Metadata** (queryable object metadata).
+
+## The February 28, 2017 outage
+
+AWS's public summary: an engineer debugging the billing system ran a command intended to remove a small number of servers from an S3 subsystem, but a typo removed far more, including servers of the **index subsystem** and the **placement subsystem** in us-east-1. Both needed full restarts, which had not been done at that scale for years and took hours. Many services depending on S3 (including the AWS status dashboard itself) failed. Fixes: tooling that removes capacity more slowly and refuses to drop below minimums, and partitioning subsystems into smaller "cells" to limit blast radius.
+
+## Takeaways for system design
+
+- Separate metadata (small, hot, must be consistent) from data (huge, cold, must be durable).
+- Erasure coding plus fast repair beats replication for durability per dollar.
+- Spread every customer across many disks so no single workload creates a hot drive.
+- Invest in correctness tooling for the storage node itself.
+
+<KeyPoints>
+- S3 is a flat key-value store; folders are a listing convention over key prefixes.
+- Publicly it has a front-end fleet, a metadata index subsystem, and a huge HDD storage tier.
+- 11 nines durability comes from erasure coding across three or more AZs, checksums and continuous repair.
+- ShardStore, the Rust storage node, was validated with lightweight formal methods (SOSP 2021).
+- Since December 2020 all S3 operations are strongly read-after-write consistent; conditional writes arrived in 2024.
+- Request capacity scales per key prefix with automatic partition splits; 503 SlowDown means back off.
+- The 2017 outage was a capacity-removal typo that forced cold restarts of core subsystems.
+</KeyPoints>
+
+<Interview>
+<QA q="Why does S3 use erasure coding instead of three full replicas?" level="medium">Erasure coding (k data + m parity shards) tolerates m losses with storage overhead of (k+m)/k, often around 1.5x or less, versus 3x for replication, while giving equal or better durability when shards are spread across AZs and repaired quickly.</QA>
+<QA q="What changed with S3 consistency in 2020?" level="easy">S3 moved from eventual consistency for overwrites, deletes and lists to strong read-after-write consistency for all operations, by adding a mechanism to detect stale metadata cache entries.</QA>
+<QA q="Why might S3 return 503 SlowDown and what should a client do?" level="medium">Request rate on a key-range partition exceeded its current capacity before S3 split it. Retry with exponential backoff and jitter and distribute requests across more prefixes.</QA>
+<QA q="Explain the difference between durability and availability with an S3 example." level="easy">Durability is the probability data is not lost; availability is the probability you can access it now. In the 2017 outage no data was lost (durable) but us-east-1 S3 was unreachable for hours (unavailable).</QA>
+<QA q="How would you implement a distributed lock using S3?" level="hard">Use a conditional PUT with If-None-Match: * on a lock key; only one writer succeeds. Include an expiry and owner in the body, and use If-Match with the ETag to renew or release, plus fencing tokens in the protected resource since S3 cannot stop a paused holder.</QA>
+<QA q="What is the main hardware trend shaping S3's design according to AWS?" level="hard">Drive capacity keeps rising while per-drive IOPS stays flat, so IOPS per TB falls. S3 must spread data and load across very many drives and manage heat so hot objects do not saturate individual spindles.</QA>
+</Interview>

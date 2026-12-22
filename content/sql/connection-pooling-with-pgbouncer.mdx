@@ -1,0 +1,230 @@
+---
+title: "Connection Pooling with PgBouncer"
+description: "Why PostgreSQL's process-per-connection model makes pooling essential, PgBouncer's session, transaction and statement pool modes, what breaks in transaction mode (session state, advisory locks, LISTEN, prepared statements and the max_prepared_statements fix), sizing default_pool_size against max_connections, a full pgbouncer.ini, auth_query and userlist, the admin console with SHOW POOLS, application-side pools, and alternatives such as PgCat, Supavisor, Odyssey and RDS Proxy."
+difficulty: intermediate
+tags: [postgresql, pgbouncer, connection pooling, performance, operations]
+---
+
+PostgreSQL forks one operating system process per client connection. Each backend costs several megabytes of memory, a slot in shared structures such as the lock table and the proc array, and CPU time for snapshot building that grows with the number of connections. A server that runs well with 100 connections can fall over with 5,000 idle ones. Modern applications, with dozens of pods each holding a pool of 20 connections, plus serverless functions that open a connection per invocation, hit that wall quickly. A **connection pooler** sits between clients and Postgres and multiplexes many client connections onto a small number of server connections.
+
+For the application-side picture (ORM pools, the N+1 problem) see [connection pooling, ORMs and N+1](/databases/connection-pooling-orms-and-the-n-plus-1-problem). This lesson is about PgBouncer, the most widely deployed Postgres pooler.
+
+## Why connections are expensive in Postgres
+
+| Cost | Where it comes from |
+|---|---|
+| Fork and startup | A new backend process, authentication, catalog cache warm-up (milliseconds, more with TLS) |
+| Memory | Per-backend private memory, catalog and relation caches, plus `work_mem` per sort/hash during queries |
+| Snapshot overhead | `GetSnapshotData` scans all active backends; improved in PostgreSQL 14 but still non-zero |
+| Contention | More active backends than CPU cores means context switching and lock contention, not more throughput |
+
+The throughput of a database peaks at a number of *active* connections roughly a small multiple of CPU cores. Beyond that, queries queue inside the kernel and the lock manager instead of in an orderly queue. A pooler makes that queue explicit and cheap.
+
+## Pool modes
+
+PgBouncer assigns a server connection to a client according to `pool_mode`:
+
+| Mode | Server connection returned to pool when | Compatibility |
+|---|---|---|
+| `session` | The client disconnects | Full: every Postgres feature works |
+| `transaction` | The transaction ends (COMMIT/ROLLBACK, or each autocommit statement) | Most apps; session state is not preserved |
+| `statement` | Each statement ends; multi-statement transactions are refused | Rare; only for strict autocommit workloads |
+
+**Session mode** only helps with connection churn (clients connect and disconnect often). It does not reduce the number of server connections below the number of concurrent clients.
+
+**Transaction mode** is what most people deploy. 2,000 client connections can share 50 server connections because most clients are idle between transactions.
+
+### What breaks in transaction mode
+
+Because consecutive transactions from one client may land on different server backends, anything that relies on per-session state is unsafe:
+
+- `SET search_path`, `SET timezone`, `SET statement_timeout` at session level (use `SET LOCAL` inside the transaction, or set them per role/database with `ALTER ROLE ... SET`).
+- Session-level advisory locks (`pg_advisory_lock`); use `pg_advisory_xact_lock` instead.
+- `LISTEN`/`NOTIFY` listeners: the `LISTEN` lives on one backend. Run listeners on a direct or session-mode connection.
+- Temporary tables that outlive a transaction.
+- `WITH HOLD` cursors.
+- Protocol-level **prepared statements**, historically the biggest pain point.
+
+### Prepared statements
+
+Drivers such as JDBC, asyncpg, pgx and Npgsql prepare statements on the server by name. In transaction mode, statement `S_1` prepared on backend A is not there when the next transaction lands on backend B, yielding errors like `prepared statement "S_1" does not exist`.
+
+PgBouncer 1.21 (late 2023) added `max_prepared_statements`: PgBouncer tracks protocol-level prepared statements per client and transparently prepares them on whichever server connection the client gets. Set it to a non-zero value (for example 200) and modern drivers work in transaction mode. SQL-level `PREPARE`/`EXECUTE` is still not tracked. On older versions, disable server-side prepares in the driver (`prepareThreshold=0` for JDBC, `statement_cache_size=0` for asyncpg).
+
+<Callout type="warning" title="Check your PgBouncer version">
+Many distro packages lag behind. Run `SHOW VERSION;` on the admin console and confirm you have a release that supports `max_prepared_statements` before relying on it.
+</Callout>
+
+## A working configuration
+
+```ini
+; /etc/pgbouncer/pgbouncer.ini
+[databases]
+; logical name = connection string to the real server
+appdb = host=10.0.0.5 port=5432 dbname=appdb
+; wildcard fallback
+* = host=10.0.0.5 port=5432
+
+[pgbouncer]
+listen_addr = 0.0.0.0
+listen_port = 6432
+unix_socket_dir = /var/run/postgresql
+
+auth_type = scram-sha-256
+auth_file = /etc/pgbouncer/userlist.txt
+; or look up passwords from Postgres itself:
+; auth_user = pgbouncer_auth
+; auth_query = SELECT usename, passwd FROM pgbouncer.get_auth($1)
+
+pool_mode = transaction
+max_client_conn = 5000
+default_pool_size = 40
+min_pool_size = 10
+reserve_pool_size = 10
+reserve_pool_timeout = 3
+max_db_connections = 80
+max_prepared_statements = 200
+
+server_idle_timeout = 600
+server_lifetime = 3600
+query_wait_timeout = 30
+client_idle_timeout = 0
+idle_transaction_timeout = 60
+
+admin_users = pgbouncer_admin
+stats_users = monitoring
+ignore_startup_parameters = extra_float_digits,options
+```
+
+```text
+# /etc/pgbouncer/userlist.txt
+"app" "SCRAM-SHA-256$4096:...stored verifier copied from pg_authid..."
+```
+
+Key settings:
+
+- **`max_client_conn`**: how many clients PgBouncer accepts. Cheap; PgBouncer is a single-threaded event loop using little memory per client. Raise the OS file descriptor limit to match.
+- **`default_pool_size`**: server connections per (database, user) pair. Every distinct pair gets its own pool, so ten users times 40 equals 400 server connections.
+- **`max_db_connections`**: a hard ceiling per database across users. Use it to protect Postgres.
+- **`reserve_pool_size`**: extra connections allowed when clients have waited longer than `reserve_pool_timeout`.
+- **`query_wait_timeout`**: how long a client may queue before getting an error. Fail fast rather than hang.
+- **`idle_transaction_timeout`**: kills server connections stuck "idle in transaction", which otherwise pin a pool slot and block VACUUM.
+
+### auth_query instead of a static file
+
+Copying password hashes into `userlist.txt` is fragile. With `auth_query`, PgBouncer connects as `auth_user` and fetches the hash. Create a `SECURITY DEFINER` function so the auth user does not need superuser:
+
+```sql
+CREATE SCHEMA pgbouncer;
+CREATE ROLE pgbouncer_auth LOGIN PASSWORD 'change-me';
+CREATE FUNCTION pgbouncer.get_auth(p_usename text)
+RETURNS TABLE(usename name, passwd text)
+LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog AS $$
+  SELECT usename, passwd FROM pg_shadow WHERE usename = p_usename;
+$$;
+REVOKE ALL ON FUNCTION pgbouncer.get_auth(text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION pgbouncer.get_auth(text) TO pgbouncer_auth;
+```
+
+## Sizing the pool
+
+Start from what Postgres can actually execute concurrently, not from how many clients you have.
+
+<Steps>
+
+1. Estimate useful concurrency: a common starting point is `cores * 2` to `cores * 4` active connections for OLTP on SSDs.
+2. Set `max_db_connections` near that number and keep Postgres `max_connections` somewhat higher (for admin, replication, monitoring and migrations).
+3. Divide among (db, user) pools with `default_pool_size`; most apps use one user, so one pool.
+4. Watch `cl_waiting` and `maxwait` in `SHOW POOLS`. Sustained waiting with low database CPU means the pool is too small; waiting with saturated CPU means the database is the bottleneck and a bigger pool will make it worse.
+
+</Steps>
+
+If you run PgBouncer as a sidecar in every application pod, remember the multiplication: 50 pods times a pool of 20 is 1,000 server connections. A central PgBouncer tier (two or more instances behind a load balancer or DNS) keeps the total bounded.
+
+## The admin console
+
+Connect to the virtual `pgbouncer` database:
+
+```bash
+psql -h 127.0.0.1 -p 6432 -U pgbouncer_admin pgbouncer
+```
+
+```sql
+SHOW POOLS;    -- cl_active, cl_waiting, sv_active, sv_idle, maxwait per pool
+SHOW STATS;    -- totals and averages: xact count, query time, bytes
+SHOW CLIENTS;  -- every client connection
+SHOW SERVERS;  -- every server connection
+SHOW CONFIG;
+RELOAD;        -- re-read pgbouncer.ini
+PAUSE appdb;   -- wait for transactions to finish, hold new ones
+RESUME appdb;
+```
+
+`PAUSE`/`RESUME` is a practical trick for switchovers and short maintenance: clients queue in PgBouncer instead of receiving errors while you restart or fail over the database, as long as the pause is shorter than client timeouts.
+
+| SHOW POOLS column | Meaning |
+|---|---|
+| `cl_active` | Clients linked to a server connection or idle with no work |
+| `cl_waiting` | Clients that sent a query and wait for a server connection |
+| `sv_active` | Server connections in use by a client |
+| `sv_idle` | Server connections ready for reuse |
+| `maxwait` | Seconds the oldest waiting client has waited |
+
+Export these to Prometheus with `pgbouncer_exporter` and alert on `cl_waiting > 0` sustained or `maxwait` above a second or two. See [monitoring Postgres](/sql/monitoring-postgres).
+
+## Scaling PgBouncer itself
+
+PgBouncer is single-threaded. One process handles tens of thousands of transactions per second, but on a busy system it can saturate one core. Options:
+
+- Run several PgBouncer processes on the same port with `so_reuseport = 1` (supported since 1.12); the kernel spreads connections.
+- Run multiple instances behind a TCP load balancer.
+- Use TLS offload carefully: TLS handshakes are CPU-expensive in a single thread.
+
+## Application pools versus PgBouncer
+
+They are complementary. An application pool (HikariCP, SQLAlchemy's pool, pgxpool) avoids connect latency inside a process. PgBouncer bounds the total across all processes and absorbs connection storms. Keep app pools small (5 to 20) when a central pooler exists, and set short app-side connection lifetimes so they rebalance across PgBouncer instances.
+
+Serverless platforms are the strongest case for an external pooler, because each function instance may open its own connection and there is no long-lived process to share a pool.
+
+## Alternatives
+
+| Pooler | Notes |
+|---|---|
+| **PgCat** | Rust, multi-threaded, transaction pooling, load balancing across replicas, sharding features |
+| **Supavisor** | Elixir, built by Supabase for very large numbers of tenants and clients |
+| **Odyssey** | Multi-threaded pooler from Yandex |
+| **pgpool-II** | Older; pooling plus load balancing, query caching and failover features; more complex |
+| **RDS Proxy / Cloud SQL / Azure built-in PgBouncer** | Managed options; check their pinning rules, which play the role of transaction-mode caveats |
+
+Managed services often bundle PgBouncer (Azure Flexible Server, Supabase, Neon, Crunchy Bridge). The same transaction-mode rules apply.
+
+<Callout type="tip" title="Detect session-state leaks">
+Set `server_reset_query = DISCARD ALL` only for session mode; in transaction mode it is not used. In transaction mode, audit code for session-level `SET`, `LISTEN`, advisory locks and temp tables before switching.
+</Callout>
+
+## Troubleshooting checklist
+
+- **`no more connections allowed (max_client_conn)`**: raise `max_client_conn` and the `ulimit -n`.
+- **`sorry, too many clients already` from Postgres**: pools across users and databases exceed `max_connections`; set `max_db_connections`.
+- **`prepared statement "..." does not exist`**: enable `max_prepared_statements` or disable driver-side server prepares.
+- **Queries hang then fail with `query_wait_timeout`**: pool saturated; check for long transactions or "idle in transaction" sessions holding slots.
+- **Wrong `search_path` intermittently**: a session-level `SET` leaked across clients in transaction mode.
+
+<KeyPoints>
+- Postgres uses a process per connection, so thousands of connections waste memory and CPU; throughput peaks at a modest number of active connections.
+- PgBouncer multiplexes many clients onto few server connections; transaction mode is the common choice.
+- Transaction mode breaks session state: session `SET`, session advisory locks, `LISTEN`, temp tables and, on older versions, prepared statements.
+- `max_prepared_statements` (PgBouncer 1.21+) makes protocol-level prepared statements work in transaction mode.
+- Pools are per (database, user); cap the total with `max_db_connections` below Postgres `max_connections`.
+- `SHOW POOLS` with `cl_waiting` and `maxwait` tells you whether the pool or the database is the bottleneck.
+- PgBouncer is single-threaded; scale with `so_reuseport` or multiple instances, or consider PgCat/Supavisor.
+</KeyPoints>
+
+<Interview>
+<QA q="Why does PostgreSQL need an external connection pooler more than many other databases?" level="easy">Each connection is a separate OS process with its own memory and shared-state overhead, and snapshot work scales with connection count. Thousands of mostly idle connections hurt performance, so a pooler keeps the number of server backends small.</QA>
+<QA q="Explain session, transaction and statement pooling." level="easy">Session mode binds a server connection to a client until it disconnects. Transaction mode binds it only for one transaction, then returns it to the pool. Statement mode returns it after each statement and forbids multi-statement transactions. Transaction mode gives the best multiplexing for typical apps.</QA>
+<QA q="What features break under transaction pooling and how do you work around them?" level="medium">Session-level SET (use SET LOCAL or ALTER ROLE SET), session advisory locks (use pg_advisory_xact_lock), LISTEN/NOTIFY (use a dedicated direct connection), temp tables across transactions, WITH HOLD cursors, and prepared statements on old PgBouncer versions (enable max_prepared_statements or disable driver prepares).</QA>
+<QA q="Your app has 40 pods each with a pool of 25 connections. What problem do you foresee and what do you do?" level="medium">Up to 1,000 server connections, likely above max_connections and far beyond useful concurrency. Put a central PgBouncer tier in transaction mode, shrink per-pod pools, and cap max_db_connections near the database's useful concurrency.</QA>
+<QA q="SHOW POOLS shows high cl_waiting but database CPU is at 20 percent. What could be wrong?" level="hard">The pool is too small or server connections are pinned by long or idle-in-transaction sessions. Check SHOW SERVERS and pg_stat_activity for idle in transaction, set idle_transaction_timeout, then raise default_pool_size if real work is queuing.</QA>
+<QA q="How would you perform a database restart with minimal client errors using PgBouncer?" level="hard">Issue PAUSE on the database so in-flight transactions finish and new ones queue, restart or switch over Postgres, update the target if needed and RELOAD, then RESUME. It works as long as the pause is shorter than client and query_wait timeouts.</QA>
+</Interview>

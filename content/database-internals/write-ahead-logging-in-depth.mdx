@@ -1,0 +1,210 @@
+---
+title: "Write-Ahead Logging in Depth"
+description: "How a write-ahead log works inside a database: the WAL protocol, log sequence numbers, physical, logical and physiological log records, record formats with prev-LSN chains, the log buffer, group commit and commit latency, full-page writes, PostgreSQL WAL segments and pg_waldump, InnoDB redo logs and mini-transactions, synchronous_commit options, WAL for replication and change data capture, and log-structured alternatives."
+difficulty: advanced
+tags: [database internals, wal, write-ahead logging, durability, redo log]
+---
+
+The write-ahead log is the most important data structure in a transactional database. It is what makes commits durable, crash recovery possible, replication work, and change data capture feasible. The [databases track](/databases/write-ahead-logging-and-crash-recovery) introduces the idea; this lesson covers how real logs are structured and tuned.
+
+## The WAL protocol
+
+Two rules, together called write-ahead logging:
+
+1. **Log before data (undo rule):** before a modified data page is written to disk, all log records describing modifications to it must be on stable storage.
+2. **Log before commit (redo rule):** before a transaction is reported committed, all its log records, including the commit record, must be on stable storage.
+
+Rule 1 ensures any uncommitted change that reached disk can be undone. Rule 2 ensures any committed change can be redone. Together they permit the **steal/no-force** buffer policy.
+
+## Log sequence numbers
+
+Every log record has an **LSN**, a monotonically increasing identifier. Often it is simply the byte offset of the record in the logical log stream (PostgreSQL: a 64-bit position shown as `16/B374D848`; InnoDB: a byte count). LSNs appear in several places:
+
+| Where | Meaning |
+|---|---|
+| Each page header (`pageLSN`) | LSN of the latest record that modified this page |
+| Each transaction (`lastLSN`) | Its most recent log record, for chaining undo |
+| Buffer manager (`flushedLSN`) | Log is durable up to here |
+| Checkpoint record | Where recovery must start |
+| Replicas | How far they have received, flushed, replayed |
+
+The WAL rule becomes a simple comparison: a page may be written only if `pageLSN <= flushedLSN`.
+
+Page LSNs also make redo **idempotent**: during recovery, a record with LSN L is applied to a page only if `pageLSN < L`. If the page on disk already reflects the change, it is skipped.
+
+## Kinds of log records
+
+**Physical logging:** record byte-level changes ("at page 7 offset 312, old bytes X, new bytes Y"). Simple and exact, but large (index splits move many bytes) and tied to physical layout.
+
+**Logical logging:** record operations ("insert row R into table T"). Compact, but replay requires the database to be in a consistent state to re-execute operations, and is slow. Statement-based binlogs in MySQL are logical (at the SQL level).
+
+**Physiological logging** (the common choice): **physical to a page, logical within it**. "On page 7, insert this tuple into slot 4." Redo operates per page (so pages can be recovered independently, in any order across pages), while the in-page layout may differ (compaction can move tuples). PostgreSQL and InnoDB records are physiological.
+
+## Record structure
+
+A typical record:
+
+```
++-----+--------+--------+------+-----------+------------------+-----+
+| LSN | prevLSN| txn_id | type | page_id(s)| redo / undo data | CRC |
++-----+--------+--------+------+-----------+------------------+-----+
+```
+
+- `prevLSN` links a transaction's records backward, so undo can walk them without scanning the whole log.
+- Types include UPDATE, INSERT, DELETE, COMMIT, ABORT, CHECKPOINT, and **CLR** (compensation log record, written during undo; see ARIES).
+- CRC detects torn or corrupt tail records; recovery stops at the first invalid record.
+
+## The log buffer and group commit
+
+Log records are first appended to an in-memory **log buffer**. A commit needs the buffer flushed through its commit record. If each commit fsynced separately, throughput would be capped by fsync latency (1,000 commits/s at 1 ms).
+
+**Group commit:** while one fsync is in progress, other committing transactions append their records and wait. The next fsync covers all of them. Throughput scales with concurrency even though each fsync is equally slow.
+
+```text
+T1 commit -> append, start fsync (covers T1)
+T2, T3, T4 commit during fsync -> append, wait
+fsync done: T1 acked; start fsync covering T2-T4
+```
+
+PostgreSQL's `commit_delay` and `commit_siblings` optionally wait briefly to batch more commits. InnoDB has a dedicated log writer and flusher threads.
+
+## Durability knobs
+
+### PostgreSQL synchronous_commit
+
+| Setting | Commit waits for | Risk |
+|---|---|---|
+| `off` | Nothing (WAL flushed within ~3 × `wal_writer_delay`) | Lose recent commits on crash; no corruption |
+| `local` | Local WAL flush | None locally |
+| `on` (default) | Local flush, plus standby flush if synchronous replication configured | None |
+| `remote_write` | Standby received and wrote to OS | Standby OS crash |
+| `remote_apply` | Standby replayed, so reads there see it | Slowest |
+
+`synchronous_commit = off` can be set per transaction for non-critical writes:
+
+```sql
+BEGIN; SET LOCAL synchronous_commit = off; INSERT INTO page_views ...; COMMIT;
+```
+
+### InnoDB innodb_flush_log_at_trx_commit
+
+- `1` (default): write and flush redo at each commit. Fully durable.
+- `2`: write to OS at commit, flush once per second. Survives mysqld crash, not OS crash.
+- `0`: write and flush once per second. Can lose a second of commits on mysqld crash.
+
+Plus `sync_binlog=1` to fsync the binary log, which MySQL coordinates with InnoDB via internal two-phase commit.
+
+## Full-page writes
+
+PostgreSQL logs the entire page image the first time a page is modified after a checkpoint (`full_page_writes = on`). This protects against torn pages: recovery restores the full image, then applies later records. Cost: WAL volume spikes right after each checkpoint. `wal_compression` (lz4/zstd in PostgreSQL 15+) compresses these images.
+
+## PostgreSQL WAL anatomy
+
+- Stored in `pg_wal/` as 16 MiB segment files (configurable at initdb with `--wal-segsize`).
+- Names encode timeline and position: `000000010000001600000003`.
+- Each record has a resource manager ID (Heap, Btree, XLOG, Transaction...) identifying the redo function.
+
+```bash
+pg_waldump -p $PGDATA/pg_wal -s 16/B3000000 -n 5
+# rmgr: Heap   len (rec/tot): 59/59, tx: 7841, lsn: 16/B3000028, prev 16/B2FFFFD0,
+#       desc: INSERT off: 4, flags: 0x00, blkref #0: rel 1663/16384/24576 blk 12
+# rmgr: Btree  len (rec/tot): 64/64, tx: 7841, lsn: 16/B3000068, ...
+#       desc: INSERT_LEAF off: 101, blkref #0: rel 1663/16384/24580 blk 3
+# rmgr: Transaction len: 34, tx: 7841, desc: COMMIT 2026-12-22 10:15:03.12 UTC
+```
+
+Useful queries:
+
+```sql
+SELECT pg_current_wal_lsn(), pg_walfile_name(pg_current_wal_lsn());
+SELECT pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), '16/B0000000'));
+SELECT * FROM pg_stat_wal;
+```
+
+`wal_level` controls detail: `minimal` (crash recovery only), `replica` (default; physical replication and archiving), `logical` (adds information for logical decoding).
+
+## InnoDB redo log and mini-transactions
+
+InnoDB's redo log (since MySQL 8.0.30, files in `#innodb_redo/` sized by `innodb_redo_log_capacity`) is a circular log. Writes are grouped into **mini-transactions (mtr)**: an atomic set of page changes (for example, a B+tree split touching three pages). An mtr acquires page latches, generates redo records into a private buffer, and at mtr commit copies them into the log buffer and marks pages dirty with the mtr's end LSN. Redo replay applies whole mtrs, so structures are never left half-modified.
+
+InnoDB keeps **undo** information separately in undo tablespaces (as pages, themselves redo-logged), used both for rollback and MVCC reads. The redo log is purely physical/physiological redo.
+
+MySQL 8.0 redesigned the log buffer to be lock-free: threads reserve space with an atomic add on the LSN, copy their records concurrently, and dedicated threads write and flush.
+
+## The WAL as a stream
+
+Because the WAL captures every change in order, it doubles as:
+
+- **Physical replication:** PostgreSQL streaming replication ships WAL to standbys, which replay it. InnoDB-based systems use the logical binlog instead.
+- **Point-in-time recovery:** base backup plus archived WAL (`archive_command` or `archive_library`) restores to any moment.
+- **Logical decoding / CDC:** PostgreSQL decodes WAL into row changes via output plugins (`pgoutput`, `wal2json`); Debezium streams them to Kafka.
+- **Disaggregated storage:** Aurora and Neon send only WAL to the storage tier, which materializes pages from it (covered in the Aurora lesson).
+
+```sql
+SELECT * FROM pg_create_logical_replication_slot('cdc', 'pgoutput');
+SELECT slot_name, active, restart_lsn,
+       pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)) AS retained
+FROM pg_replication_slots;
+```
+
+<Callout type="warning" title="Replication slots retain WAL">
+An inactive replication slot forces PostgreSQL to keep all WAL since its restart_lsn. Abandoned CDC slots are a classic cause of disks filling up. Set `max_slot_wal_keep_size` and monitor retained WAL.
+</Callout>
+
+## A minimal WAL in Python
+
+```python
+import os, struct, zlib
+
+class WAL:
+    HDR = struct.Struct("<QII")    # lsn, length, crc
+
+    def __init__(self, path):
+        self.f = open(path, "ab+"); self.lsn = self.f.seek(0, 2)
+
+    def append(self, payload: bytes) -> int:
+        lsn = self.lsn
+        self.f.write(self.HDR.pack(lsn, len(payload), zlib.crc32(payload)) + payload)
+        self.lsn += self.HDR.size + len(payload)
+        return lsn
+
+    def flush(self):               # group commit point
+        self.f.flush(); os.fsync(self.f.fileno())
+
+    @staticmethod
+    def replay(path):
+        with open(path, "rb") as f:
+            while hdr := f.read(WAL.HDR.size):
+                if len(hdr) < WAL.HDR.size: break
+                lsn, n, crc = WAL.HDR.unpack(hdr)
+                data = f.read(n)
+                if len(data) < n or zlib.crc32(data) != crc: break   # torn tail
+                yield lsn, data
+```
+
+## Alternatives and variations
+
+- **Shadow paging:** write new versions of pages elsewhere and atomically switch a root pointer (LMDB, early System R). No log, but poor locality and single writer.
+- **Command logging** (VoltDB): log only transaction invocations; deterministic replay from a snapshot. Tiny logs, but requires deterministic execution.
+- **Distributed logs as the WAL:** systems like Neon's safekeepers, Aurora's storage quorum, or Kafka-backed designs replace the local WAL with a replicated service.
+- **Persistent memory WAL:** with byte-addressable persistent memory, log flushes become cache-line flushes; research engines exploit this, though Intel Optane was discontinued.
+
+<KeyPoints>
+- WAL has two rules: log before data page writes (enables undo) and log before commit acknowledgment (enables redo).
+- LSNs order records; pageLSN versus flushedLSN enforces the WAL rule and makes redo idempotent.
+- Physiological records (physical to a page, logical within it) are the common compromise.
+- Group commit amortizes fsync across many concurrent commits.
+- synchronous_commit and innodb_flush_log_at_trx_commit trade durability for latency.
+- Full-page writes guard against torn pages at the cost of WAL volume after checkpoints.
+- InnoDB groups page changes into atomic mini-transactions; undo lives separately in undo tablespaces.
+- The WAL also powers replication, point-in-time recovery, CDC and disaggregated storage.
+</KeyPoints>
+
+<Interview>
+<QA q="What are the two rules of write-ahead logging?" level="easy">Before a dirty page is written to disk, the log records describing its changes must be durable, so uncommitted changes can be undone. Before a commit is acknowledged, all of the transaction's log records including the commit record must be durable, so committed changes can be redone.</QA>
+<QA q="What is physiological logging and why is it preferred?" level="medium">Log records identify a specific page physically but describe the change logically within the page, such as insert this tuple. Redo can be applied page by page independently, records are smaller than byte-level diffs, and page-internal reorganization does not invalidate records.</QA>
+<QA q="How does group commit improve throughput?" level="medium">Commits arriving while an fsync is in progress wait and are flushed together by the next fsync. One fsync then acknowledges many transactions, so throughput grows with concurrency instead of being capped at one commit per fsync latency.</QA>
+<QA q="How do page LSNs make redo idempotent?" level="medium">Each page stores the LSN of the last change applied to it. During redo, a record is applied only if its LSN is greater than the page's LSN. Changes already on disk are skipped, so recovery can be re-run safely after a crash during recovery.</QA>
+<QA q="What does synchronous_commit = off risk in PostgreSQL?" level="medium">Commits return before the WAL is flushed, so a crash can lose the last few hundred milliseconds of committed transactions. It cannot corrupt the database because the WAL rule for data pages still holds.</QA>
+<QA q="Why can an abandoned replication slot fill the disk?" level="medium">PostgreSQL retains all WAL needed by every replication slot from its restart_lsn onward. An inactive slot never advances, so WAL accumulates indefinitely unless max_slot_wal_keep_size limits it or the slot is dropped.</QA>
+</Interview>

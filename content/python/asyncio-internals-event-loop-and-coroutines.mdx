@@ -1,0 +1,265 @@
+---
+title: "asyncio Internals: Event Loop, Coroutines, Futures and Tasks"
+description: "How asyncio works under the hood: generators to native coroutines, the await protocol and __await__, Futures and callbacks, how a Task drives a coroutine with send(), the event loop's ready queue, timers and selector-based I/O, transports and protocols, run_in_executor, contextvars propagation, uvloop, writing a toy event loop from scratch, and debugging blocked loops."
+difficulty: advanced
+tags: [python, asyncio, event loop, coroutines, futures, internals, concurrency]
+---
+
+Most asyncio tutorials explain `async def` and `await` as syntax. Senior engineers need the mechanism: what actually suspends, who resumes it, and why one blocking call freezes everything. Read [Concurrency & asyncio](/python/python-concurrency-and-asyncio) and [asyncio in Practice](/python/asyncio-in-practice-taskgroups-cancellation-and-timeouts) first.
+
+## From generators to coroutines
+
+A generator can pause at `yield` and be resumed with `send()`:
+
+```python
+def gen():
+    received = yield "first"
+    print("got", received)
+    yield "second"
+
+g = gen()
+next(g)            # 'first'
+g.send(42)         # prints 'got 42', returns 'second'
+```
+
+`yield from` (PEP 380) delegates to a sub-generator, passing `send` values and exceptions straight through. Early asyncio (3.4) built coroutines on exactly this. Native coroutines (`async def`, PEP 492) are a separate type with the same machinery: `await x` is essentially `yield from x.__await__()`.
+
+```python
+async def f():
+    return 7
+
+coro = f()
+try:
+    coro.send(None)        # run until it suspends or finishes
+except StopIteration as e:
+    print(e.value)         # 7: return values travel in StopIteration
+```
+
+**Key insight**: a coroutine never suspends on its own. Suspension happens only when the innermost awaited object's `__await__` **yields**. Everything in asyncio bottoms out in a `Future` that yields itself.
+
+## The await protocol
+
+An awaitable is a coroutine, or an object whose `__await__` returns an iterator. Minimal custom awaitable:
+
+```python
+class Ready:
+    def __init__(self, value): self.value = value
+    def __await__(self):
+        return self.value
+        yield                     # makes this a generator function
+
+async def main():
+    print(await Ready(5))       # 5, no suspension
+```
+
+## Futures
+
+An `asyncio.Future` is a placeholder for a result with a state (`pending`, `finished`, `cancelled`), a result or exception, and a list of done callbacks. Its `__await__` is approximately:
+
+```python
+def __await__(self):
+    if not self.done():
+        self._asyncio_future_blocking = True
+        yield self                 # hand the future up to the Task
+    return self.result()           # resumed after set_result
+```
+
+`fut.set_result(v)` marks it done and schedules every callback with `loop.call_soon`.
+
+## Tasks drive coroutines
+
+`asyncio.create_task(coro)` wraps a coroutine in a `Task` (a `Future` subclass) and schedules its `__step` method. Simplified:
+
+```python
+class Task(Future):
+    def __init__(self, coro, loop):
+        super().__init__(loop=loop)
+        self._coro = coro
+        loop.call_soon(self.__step)
+
+    def __step(self, exc=None):
+        try:
+            if exc is None:
+                yielded = self._coro.send(None)
+            else:
+                yielded = self._coro.throw(exc)
+        except StopIteration as e:
+            self.set_result(e.value)
+        except BaseException as e:
+            self.set_exception(e)
+        else:
+            # the coroutine is waiting on a Future: resume us when it completes
+            yielded.add_done_callback(self.__wakeup)
+
+    def __wakeup(self, fut):
+        self.__step()
+```
+
+So a Task runs its coroutine until the coroutine awaits an unfinished Future, registers a callback on that Future, and returns control to the loop. When the Future completes, the callback schedules the next `__step`. Cancellation is implemented by throwing `CancelledError` into the coroutine at its current `await` on the next step.
+
+<Callout type="warning" title="Keep references to tasks">
+The loop holds only weak references to tasks. A task created with `create_task` and not stored anywhere can be garbage collected mid-flight. Keep tasks in a set (discarding them in a done callback) or, better, use `TaskGroup`.
+</Callout>
+
+## The event loop
+
+At its core the loop is:
+
+```text
+while not stopping:
+    timeout = time until nearest timer, or 0 if ready queue non-empty, or None
+    events = selector.select(timeout)     # epoll / kqueue / IOCP, blocks here
+    for each ready fd: schedule its callback
+    move due timers from the heap to the ready queue
+    run every callback currently in the ready queue (once each)
+```
+
+Data structures: a **ready deque** of `Handle`s (`call_soon`), a **heap of timers** (`call_later`, `call_at`, used by `asyncio.sleep`), and a **selector** registering file descriptors for readability/writability. On Windows the default is `ProactorEventLoop` using IOCP (completion-based rather than readiness-based).
+
+`asyncio.sleep(d)` creates a Future, uses `call_later(d, fut.set_result, None)`, and awaits it. `asyncio.sleep(0)` is special-cased to yield exactly once, which is how you let other tasks run inside a long CPU loop.
+
+## A toy event loop
+
+Building one makes the model concrete:
+
+```python
+import heapq, selectors, socket, time
+from collections import deque
+
+class Fut:
+    def __init__(self): self.done, self.result, self.cbs = False, None, []
+    def set(self, v):
+        self.done, self.result = True, v
+        for cb in self.cbs: loop.ready.append(cb)
+    def __await__(self):
+        if not self.done:
+            yield self
+        return self.result
+
+class Loop:
+    def __init__(self):
+        self.ready, self.timers = deque(), []
+        self.sel = selectors.DefaultSelector()
+
+    def spawn(self, coro):
+        def step(value=None):
+            try:
+                fut = coro.send(value)
+            except StopIteration:
+                return
+            fut.cbs.append(lambda: step(fut.result))
+        self.ready.append(step)
+
+    def sleep(self, d):
+        f = Fut()
+        heapq.heappush(self.timers, (time.monotonic() + d, id(f), f))
+        return f
+
+    def readable(self, sock):
+        f = Fut()
+        def cb():
+            self.sel.unregister(sock)
+            f.set(None)
+        self.sel.register(sock, selectors.EVENT_READ, cb)
+        return f
+
+    def run(self):
+        while self.ready or self.timers or self.sel.get_map():
+            timeout = 0 if self.ready else (
+                max(0, self.timers[0][0] - time.monotonic()) if self.timers else None)
+            for key, _ in self.sel.select(timeout):
+                key.data()
+            while self.timers and self.timers[0][0] <= time.monotonic():
+                heapq.heappop(self.timers)[2].set(None)
+            for _ in range(len(self.ready)):
+                self.ready.popleft()()
+
+loop = Loop()
+
+async def worker(name, d):
+    for i in range(3):
+        await loop.sleep(d)
+        print(name, i)
+
+loop.spawn(worker("a", 0.1))
+loop.spawn(worker("b", 0.15))
+loop.run()
+```
+
+Around sixty lines give interleaved coroutines, timers and socket readiness. The real asyncio adds cancellation, exception handling, transports, thread safety (`call_soon_threadsafe`) and executors.
+
+## Transports and protocols
+
+Below streams (`asyncio.open_connection`) sits a callback layer: a **transport** owns the socket and buffering; a **protocol** receives `connection_made`, `data_received`, `eof_received`, `connection_lost`. High-performance servers (uvicorn's `httptools` mode) use protocols directly to avoid stream overhead.
+
+```python
+class Echo(asyncio.Protocol):
+    def connection_made(self, transport): self.t = transport
+    def data_received(self, data): self.t.write(data)
+
+server = await loop.create_server(Echo, "127.0.0.1", 8888)
+```
+
+## Blocking code and executors
+
+The loop is one thread. Any call that blocks (`time.sleep`, `requests.get`, heavy CPU, a synchronous DB driver) stops every task. Offload it:
+
+```python
+result = await asyncio.to_thread(blocking_io, arg)              # default thread pool
+result = await loop.run_in_executor(process_pool, cpu_bound, arg)
+```
+
+`run_in_executor` submits to a `concurrent.futures` executor and wraps its future with `asyncio.wrap_future`, bridging thread completion back to the loop via `call_soon_threadsafe` (which writes to a self-pipe to wake the selector).
+
+## contextvars
+
+Each Task copies the current `contextvars.Context` when created and runs every step inside it. This gives per-request values (request ID, tenant, tracing span) that behave like thread-locals but are correct across tasks:
+
+```python
+import contextvars
+request_id = contextvars.ContextVar("request_id", default="-")
+
+async def handler(rid):
+    request_id.set(rid)
+    await asyncio.sleep(0)
+    log(f"[{request_id.get()}] done")     # still this task's value
+```
+
+## Debugging and performance
+
+- `PYTHONASYNCIODEBUG=1` or `asyncio.run(main(), debug=True)` logs callbacks slower than 100 ms, never-awaited coroutines and non-threadsafe calls.
+- `loop.slow_callback_duration` tunes the threshold.
+- `python -m asyncio ps PID` / `pstree` (3.14) inspect running tasks of a live process; `asyncio.all_tasks()` and `task.print_stack()` work in-process.
+- **uvloop** replaces the loop with one built on libuv, often 2-4x faster for networking: `uvloop.run(main())`.
+- Eager task factory (3.12+): `loop.set_task_factory(asyncio.eager_task_factory)` runs a new task synchronously until its first real suspension, saving a loop iteration for cached results.
+
+<KeyPoints>
+- A native coroutine is a generator-like object; await delegates to __await__, and only a yield at the bottom of the chain suspends.
+- A Future holds a result and callbacks; awaiting an unfinished Future yields it up to the Task.
+- A Task steps its coroutine with send(), registers a wakeup callback on the yielded Future, and is resumed when that Future completes.
+- The event loop alternates between selector polling, moving due timers, and running the ready queue of callbacks.
+- Cancellation throws CancelledError into the coroutine at its current await point.
+- Blocking calls freeze the single loop thread; use to_thread or run_in_executor.
+- Tasks run inside a copied contextvars context; keep strong references to tasks, prefer TaskGroup, and use debug mode or uvloop as needed.
+</KeyPoints>
+
+<Interview>
+<QA q="What actually causes a coroutine to suspend?" level="hard">
+Only a yield inside the innermost awaitable's __await__. In asyncio that is an unfinished Future yielding itself; the yielded Future propagates up through the await chain to the Task's send() call, which attaches a wakeup callback and returns control to the event loop.
+</QA>
+<QA q="What is the difference between a coroutine, a Future and a Task?" level="medium">
+A coroutine is the paused function object produced by calling an async def. A Future is a low-level result placeholder with callbacks. A Task is a Future that owns a coroutine and drives it on the event loop, completing with the coroutine's return value.
+</QA>
+<QA q="Why can one time.sleep call freeze an asyncio server?" level="easy">
+The loop runs all callbacks on one thread; time.sleep blocks that thread so no other callbacks, timers or I/O events are processed until it returns. asyncio.sleep instead yields a Future resolved by a timer.
+</QA>
+<QA q="How does cancellation work internally?" level="hard">
+task.cancel() marks a cancel request and, on the next step, the Task throws CancelledError into the coroutine at the await where it is suspended (also cancelling the Future it awaits). The coroutine may run cleanup in finally blocks; swallowing CancelledError breaks structured concurrency.
+</QA>
+<QA q="How does a thread pool result get back into the event loop?" level="medium">
+run_in_executor wraps the concurrent.futures Future; when the worker thread finishes, a callback uses call_soon_threadsafe, which appends to the ready queue and writes to a self-pipe to wake the selector, and the asyncio Future is then resolved on the loop thread.
+</QA>
+<QA q="Why might a background task disappear without running to completion?" level="medium">
+The event loop keeps only weak references to tasks, so if nothing else references a task created with create_task it can be garbage collected. Store tasks or use TaskGroup.
+</QA>
+</Interview>

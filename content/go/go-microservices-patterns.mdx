@@ -1,0 +1,255 @@
+---
+title: "Microservices in Go: Service Template, Messaging, Resilience and Operations"
+description: "A production Go microservice from the ground up: a service template with config, structured logging, health and readiness, graceful lifecycle with errgroup, messaging with Kafka (franz-go) and NATS, idempotent consumers and the transactional outbox, timeouts, retries, circuit breakers and rate limits, service discovery, OpenTelemetry instrumentation, and Kubernetes deployment concerns."
+difficulty: advanced
+tags: [go, microservices, kafka, nats, outbox, resilience, circuit breaker, opentelemetry, kubernetes]
+---
+
+Go is the language of cloud infrastructure (Kubernetes, Docker, etcd, Prometheus, Terraform) and of many microservice fleets. This lesson assembles the pieces from earlier lessons into a production service and adds messaging and resilience patterns. Architecture concepts in general are in the system design and distributed systems tracks.
+
+## A service template
+
+```
+orders/
+  cmd/orders/main.go          wiring only
+  internal/
+    config/                   env parsing and validation
+    http/                     handlers, middleware, routes
+    grpc/                     gRPC server implementation
+    orders/                   domain logic (no transport, no SQL)
+    store/                    postgres repository (sqlc)
+    events/                   kafka producer/consumer, outbox relay
+    platform/                 logging, tracing, metrics setup
+  migrations/
+  Dockerfile
+```
+
+Dependency direction: transports and adapters depend on the domain; the domain depends on small interfaces it defines.
+
+### main: wiring and lifecycle
+
+```go
+func main() {
+	if err := run(); err != nil {
+		slog.Error("fatal", "err", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	cfg, err := config.Load() // env vars, validated, fail fast
+	if err != nil { return err }
+
+	logger := platform.NewLogger(cfg.LogLevel)
+	slog.SetDefault(logger)
+	shutdownOTel, err := platform.SetupOTel(ctx, cfg.ServiceName)
+	if err != nil { return err }
+	defer shutdownOTel(context.Background())
+
+	pool, err := pgxpool.New(ctx, cfg.DatabaseURL)
+	if err != nil { return err }
+	defer pool.Close()
+
+	store := store.New(pool)
+	svc := orders.NewService(store, clock.Real{})
+	httpSrv := httpapi.NewServer(cfg.HTTPAddr, svc)
+	relay := events.NewOutboxRelay(pool, events.NewKafkaProducer(cfg.Brokers))
+
+	g, gctx := errgroup.WithContext(ctx)
+	g.Go(func() error { return httpSrv.Run(gctx) })     // returns on gctx.Done after Shutdown
+	g.Go(func() error { return relay.Run(gctx) })
+	g.Go(func() error { return events.Consume(gctx, cfg, svc) })
+	return g.Wait()
+}
+```
+
+Each component's `Run(ctx)` blocks until ctx is cancelled, then shuts down gracefully within a deadline. If any component fails, errgroup cancels the rest and the process exits non-zero so the orchestrator restarts it.
+
+### Config
+
+Twelve-factor: configuration from environment variables, parsed into a typed struct and validated at startup (`caarlos0/env` or `kelseyhightower/envconfig`, or a small hand-written loader). Secrets come from the environment or mounted files, injected by the platform (Kubernetes Secrets, Vault, cloud secret managers), never committed.
+
+### Health endpoints
+
+| Endpoint | Meaning | Checks |
+| --- | --- | --- |
+| `/livez` | process is alive; restart if failing | nothing external (avoid cascading restarts) |
+| `/readyz` | can serve traffic; remove from load balancer if failing | DB ping with short timeout, draining flag |
+| `/startupz` | slow initialisation finished | warm caches, migrations done |
+
+On SIGTERM: flip readiness to failing, sleep a few seconds so endpoints are removed, then `Shutdown`.
+
+## Messaging
+
+Asynchronous events decouple services: `OrderPlaced` is consumed by payments, inventory and email without the orders service knowing them.
+
+### Kafka with franz-go
+
+```go
+cl, err := kgo.NewClient(
+	kgo.SeedBrokers(cfg.Brokers...),
+	kgo.ConsumerGroup("payments"),
+	kgo.ConsumeTopics("orders.events"),
+	kgo.DisableAutoCommit(),
+)
+defer cl.Close()
+
+for {
+	fetches := cl.PollFetches(ctx)
+	if fetches.IsClientClosed() || ctx.Err() != nil { return ctx.Err() }
+	fetches.EachError(func(t string, p int32, err error) { slog.Error("fetch", "topic", t, "err", err) })
+	var failed bool
+	fetches.EachRecord(func(r *kgo.Record) {
+		if failed { return }
+		if err := handle(ctx, r); err != nil {
+			failed = true // stop; don't commit past a failed record
+		}
+	})
+	if !failed {
+		if err := cl.CommitUncommittedOffsets(ctx); err != nil { slog.Error("commit", "err", err) }
+	}
+}
+```
+
+Kafka clients in Go: `franz-go` (pure Go, feature complete, fast), `segmentio/kafka-go`, `confluent-kafka-go` (cgo, librdkafka), Sarama (IBM, mature). Key concepts: partitions give ordering per key (use order ID as key), consumer groups distribute partitions, commit offsets **after** processing for at-least-once delivery.
+
+### NATS and JetStream
+
+NATS is lightweight pub/sub with request-reply; JetStream adds persistence, consumers with acks and replay. Natural for Go (written in Go, embeddable server for tests). Other options: RabbitMQ (`amqp091-go`), cloud queues (SQS, Pub/Sub). The messaging track covers the brokers themselves.
+
+### Idempotent consumers
+
+At-least-once delivery means duplicates. Make handlers idempotent:
+
+```sql
+CREATE TABLE processed_events (event_id uuid PRIMARY KEY, processed_at timestamptz DEFAULT now());
+```
+
+```go
+func (h *Handler) handle(ctx context.Context, ev Event) error {
+	return pgx.BeginFunc(ctx, h.pool, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `INSERT INTO processed_events (event_id) VALUES ($1) ON CONFLICT DO NOTHING`, ev.ID)
+		if err != nil { return err }
+		if tag.RowsAffected() == 0 { return nil } // duplicate: already applied
+		return h.apply(ctx, tx, ev)             // same transaction as the dedupe record
+	})
+}
+```
+
+### Transactional outbox
+
+Writing to the database and publishing to Kafka are two systems; doing both directly risks one succeeding and the other failing. The outbox pattern writes the event into an `outbox` table **in the same transaction** as the state change; a relay publishes and marks rows sent.
+
+```go
+func (s *Store) PlaceOrder(ctx context.Context, o Order) error {
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if err := insertOrder(ctx, tx, o); err != nil { return err }
+		payload, _ := json.Marshal(OrderPlaced{OrderID: o.ID, Total: o.Total})
+		_, err := tx.Exec(ctx, `INSERT INTO outbox (id, topic, key, payload) VALUES ($1,$2,$3,$4)`,
+			uuid.New(), "orders.events", o.ID, payload)
+		return err
+	})
+}
+
+// relay loop
+rows := `SELECT id, topic, key, payload FROM outbox WHERE sent_at IS NULL ORDER BY created_at LIMIT 100 FOR UPDATE SKIP LOCKED`
+```
+
+`FOR UPDATE SKIP LOCKED` lets multiple relay instances work without double-claiming. Alternatively, use CDC (Debezium) on the outbox table.
+
+## Resilience for outbound calls
+
+| Mechanism | Go implementation |
+| --- | --- |
+| Timeouts | context deadlines on every call; transport timeouts |
+| Retries with backoff and jitter | `cenkalti/backoff/v4`, `hashicorp/go-retryablehttp`, gRPC retry policy |
+| Circuit breaker | `sony/gobreaker` |
+| Rate limiting (client side) | `golang.org/x/time/rate` |
+| Bulkheads | per-dependency semaphores or separate pools |
+| Load shedding | reject when in-flight requests exceed a limit; adaptive limiters |
+| Hedged requests | send a second request after p95 latency, take first response |
+
+```go
+var cb = gobreaker.NewCircuitBreaker[*Rates](gobreaker.Settings{
+	Name:        "fx-rates",
+	MaxRequests: 5,                    // half-open probes
+	Timeout:     30 * time.Second,     // open duration
+	ReadyToTrip: func(c gobreaker.Counts) bool { return c.ConsecutiveFailures >= 5 },
+})
+
+func (c *Client) Rates(ctx context.Context) (*Rates, error) {
+	return cb.Execute(func() (*Rates, error) {
+		ctx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+		defer cancel()
+		return c.fetch(ctx)
+	})
+}
+```
+
+Retry only idempotent operations (or use idempotency keys), cap total time by the caller's deadline, and add jitter to avoid synchronized retry storms. Details in [HTTP clients and resilience](/go/http-clients-and-resilience-in-go).
+
+Server-side rate limiting:
+
+```go
+lim := rate.NewLimiter(rate.Limit(100), 200) // 100 rps, burst 200
+func limit(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !lim.Allow() { http.Error(w, "rate limited", http.StatusTooManyRequests); return }
+		next.ServeHTTP(w, r)
+	})
+}
+```
+
+Per-client limits need a map of limiters (with eviction) or a distributed limiter in Redis.
+
+## Service discovery and communication
+
+In Kubernetes, services are found via DNS (`orders.default.svc.cluster.local`). For gRPC, use headless services with `dns:///` and round-robin, or a service mesh (Istio, Linkerd) that adds mTLS, retries and traffic shifting transparently. Outside Kubernetes, Consul or cloud service registries fill the role.
+
+## Observability
+
+- **Logs**: `log/slog` JSON with trace IDs injected from context.
+- **Metrics**: Prometheus client (`prometheus/client_golang`) or OpenTelemetry metrics; RED metrics per endpoint (rate, errors, duration histograms).
+- **Traces**: OpenTelemetry SDK with `otelhttp`, `otelgrpc`, pgx tracer, Kafka header propagation.
+
+Covered in [observability in Go](/go/observability-in-go).
+
+## Kubernetes concerns for Go services
+
+| Concern | Setting |
+| --- | --- |
+| CPU limits | correct GOMAXPROCS (Go 1.25+ automatic; older: automaxprocs) |
+| Memory limits | `GOMEMLIMIT` at about 90% of the limit |
+| Graceful shutdown | `terminationGracePeriodSeconds` greater than your Shutdown timeout plus preStop delay |
+| Probes | liveness cheap; readiness checks dependencies |
+| Image | multi-stage build, `CGO_ENABLED=0`, distroless or scratch, non-root user |
+| Startup | binary starts in milliseconds; avoid blocking startup on remote calls without timeouts |
+
+## Testing a microservice
+
+- Unit-test the domain with fakes.
+- Integration-test the store with testcontainers Postgres, and messaging with testcontainers Kafka/Redpanda or an embedded NATS server.
+- Contract tests between services (Pact, or buf breaking for protos).
+- End-to-end smoke tests in a preview environment.
+
+<KeyPoints>
+- Keep main as wiring; run components under an errgroup with a signal-aware context for coordinated shutdown.
+- Load config from environment into a validated struct; expose separate liveness and readiness probes.
+- Kafka consumers commit offsets after processing for at-least-once delivery; franz-go is a strong pure-Go client.
+- Make consumers idempotent with a processed-events table written in the same transaction.
+- Use the transactional outbox with FOR UPDATE SKIP LOCKED relays to publish events reliably.
+- Wrap outbound calls in timeouts, jittered retries, circuit breakers and rate limiters.
+- In Kubernetes set GOMAXPROCS and GOMEMLIMIT correctly, and align grace periods with shutdown logic.
+</KeyPoints>
+
+<Interview>
+<QA q="How do you publish an event reliably when the database update succeeds?" level="hard">Use the transactional outbox: insert the event into an outbox table within the same transaction as the state change, then a relay publishes outbox rows to the broker and marks them sent. Consumers must tolerate duplicates.</QA>
+<QA q="Why should liveness probes not check the database?" level="medium">If the database is down, every pod fails liveness and Kubernetes restarts them all, which does not fix the database and causes a restart storm. Dependencies belong in readiness.</QA>
+<QA q="How do you make a Kafka consumer at-least-once and idempotent?" level="medium">Disable auto-commit, commit offsets only after processing succeeds, and deduplicate by event ID in the same transaction as the side effects.</QA>
+<QA q="Describe how a circuit breaker works." level="medium">It tracks failures to a dependency; after a threshold it opens and fails fast for a period, then half-opens to let a few probe requests through, closing again if they succeed. This protects both caller and dependency.</QA>
+<QA q="How do you coordinate shutdown of an HTTP server, a consumer and a relay in one process?" level="medium">Run each with Run(ctx) in an errgroup derived from a signal.NotifyContext; on SIGTERM or any component error the context is cancelled and each component drains within a deadline, then the process exits.</QA>
+<QA q="Why add jitter to retries?" level="easy">Without jitter, many clients retry at the same moments after an outage, creating synchronized load spikes; jitter spreads retries out.</QA>
+</Interview>

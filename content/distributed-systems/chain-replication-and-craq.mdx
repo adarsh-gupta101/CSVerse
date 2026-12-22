@@ -1,0 +1,192 @@
+---
+title: "Chain Replication and CRAQ"
+description: "How chain replication orders writes through a head-to-tail chain of replicas for strong consistency with high throughput, how failures of head, middle and tail nodes are repaired by a configuration master, why reads from the tail are linearizable, how CRAQ adds apportioned reads from every node with clean and dirty versions, and where the design shows up in real systems such as Azure Storage, FAWN-KV, Hibari and object stores."
+difficulty: advanced
+tags: [distributed systems, replication, chain replication, craq, consistency, linearizability]
+---
+
+Most replication lessons start with primary-backup or quorum systems. **Chain replication**, introduced by van Renesse and Schneider in 2004, is a third design that is simple to reason about, gives linearizability, and spreads work across replicas in a way that primary-backup does not. It is worth knowing because it appears in real storage systems and because interviewers like it as a contrast to Raft and Dynamo-style quorums. Background: [replication strategies](/distributed-systems/replication-strategies) and [replicated logs](/distributed-systems/replicated-logs-and-state-machine-replication).
+
+## The basic idea
+
+Arrange the `n` replicas of an object in a line:
+
+```
+client write ──► HEAD ──► R2 ──► R3 ──► TAIL ──► ack to client
+client read  ─────────────────────────► TAIL ──► reply
+```
+
+- **Writes** go to the **head**. The head applies the update and forwards it to its successor, which applies it and forwards it, until it reaches the **tail**.
+- The tail is the point of commit. Once the tail has applied a write, it is **committed** and the tail sends the acknowledgement (to the client, and back up the chain so predecessors can discard pending state).
+- **Reads** go to the **tail**, which only ever holds committed writes.
+
+Because every write passes through every replica in the same order, and reads only see what the tail has, the system is **linearizable** with no voting and no quorum intersection math.
+
+## Why it is fast
+
+| Property | Primary-backup | Chain replication |
+|---|---|---|
+| Who does the fan-out | Primary sends to all n-1 backups | Each node sends to one successor |
+| Primary network load | O(n) per write | O(1) per node per write |
+| Read path | Primary | Tail |
+| Write latency | One round to slowest backup | n sequential hops |
+| Tolerates | n-1 failures | n-1 failures |
+
+The trade is latency for throughput. Each node only receives and sends one copy, so bandwidth is balanced across the chain and the head is not a hotspot for outbound replication. Write latency grows linearly with chain length, which is why chains are usually 3 nodes.
+
+Throughput can be improved further by pipelining: the head does not wait for the tail before accepting the next write. Writes flow down the chain like a production line.
+
+## Each node's state
+
+Each replica keeps:
+
+- **Hist**: the sequence of updates it has applied.
+- **Sent / pending**: updates forwarded to its successor but not yet acknowledged by the tail.
+
+An invariant holds along the chain: a predecessor's history is always a prefix-extension of its successor's. Formally, `Hist(tail) ⊆ ... ⊆ Hist(R2) ⊆ Hist(head)`. This prefix property is what makes repair easy.
+
+## Failure handling
+
+Chain replication assumes **fail-stop** servers and a separate, fault-tolerant **configuration master** (in practice a Paxos/Raft group or a ZooKeeper/etcd ensemble, see [ZooKeeper, etcd and Consul](/distributed-systems/zookeeper-etcd-and-consul)). The master detects failures and tells nodes their new predecessor and successor. The chain itself never runs consensus.
+
+<Steps>
+
+### Head fails
+
+The master makes the second node the new head. Any write that was at the old head but not yet forwarded is lost, but it was never acknowledged, so the client times out and retries. Correct.
+
+### Tail fails
+
+The master makes the predecessor the new tail. The predecessor's history is a superset of the old tail's, so it may contain writes the old tail never committed. Those now become committed, and pending acks are sent. Reads from the new tail see at least everything the old tail showed. Correct.
+
+### Middle node fails
+
+Node S fails between S- and S+. The master links S- to S+. S- must resend to S+ every update in its pending set that S+ might be missing. Because of the prefix property, S- just resends its `Sent` list; S+ ignores duplicates by sequence number.
+
+### Adding a node
+
+New nodes join at the **tail**. The current tail copies its state to the new node (bulk transfer while still serving), then forwards in-flight updates, then the master switches the tail role. Clients redirect reads.
+
+</Steps>
+
+<Callout type="warning" title="The master is the real consensus">
+Chain replication moves agreement out of the data path into the configuration service. If two nodes both believe they are the tail (a split brain because the master's view was not respected), linearizability breaks. Use epochs or chain version numbers on every message so nodes reject traffic from an old configuration, the same idea as [fencing tokens](/distributed-systems/distributed-locks-leases-and-fencing).
+</Callout>
+
+## A minimal simulation
+
+```python
+class Node:
+    def __init__(self, name):
+        self.name, self.store, self.pending = name, {}, []
+        self.next = None
+
+    def write(self, seq, key, value):
+        self.store[key] = (seq, value)
+        if self.next:
+            self.pending.append(seq)
+            self.next.write(seq, key, value)
+            self.pending.remove(seq)   # tail acked back up
+        return "committed" if self.next is None else "ok"
+
+    def read(self, key):
+        assert self.next is None, "only the tail serves reads"
+        return self.store.get(key)
+
+head, mid, tail = Node("A"), Node("B"), Node("C")
+head.next, mid.next = mid, tail
+head.write(1, "x", 10)
+print(tail.read("x"))  # (1, 10)
+```
+
+A real implementation is asynchronous, with sequence numbers, retransmission and the master's chain-version check on every message, but the control flow is the same.
+
+## The read bottleneck and CRAQ
+
+Plain chain replication sends **all reads to the tail**. For read-heavy workloads that tail is a hotspot while the other replicas sit idle. **CRAQ** (Chain Replication with Apportioned Queries, Terrace and Freedman, 2009) fixes this.
+
+In CRAQ each node can store **multiple versions** of an object:
+
+- When a write passes through a node going down the chain, the node appends the new version and marks it **dirty**.
+- When the tail commits, an ack travels back up the chain; each node marks that version **clean** and deletes older versions.
+
+A read arriving at any node:
+
+1. If the latest version is **clean**, return it immediately. It is committed.
+2. If it is **dirty**, ask the tail "what is the latest committed version number for this key?" (a small version query, not the data) and return that version from local storage.
+
+```
+          write v2 ──►
+HEAD [v1 clean, v2 dirty] ─► MID [v1 clean, v2 dirty] ─► TAIL [v2 clean]
+             ◄── ack v2 (mark clean) ◄──────────────────────┘
+read at MID before ack: v2 dirty → ask tail → "v2 committed" → return v2
+```
+
+Reads stay **linearizable** because a dirty read always defers to the tail's committed version. For read-mostly keys, nearly all reads are clean and served locally, so read throughput scales with the number of replicas.
+
+CRAQ also offers weaker modes: **eventual** (return the newest version held locally, even if dirty) and **bounded staleness** (return a dirty version if it is younger than some bound). This lets clients choose consistency per read.
+
+| Aspect | Chain replication | CRAQ |
+|---|---|---|
+| Reads served by | Tail only | Any node |
+| Read throughput | ~1 node | ~n nodes (read-heavy) |
+| Extra cost | none | Version storage, version queries on dirty reads |
+| Consistency | Linearizable | Linearizable (default), optional weaker modes |
+
+## Multi-chain deployments
+
+A single chain stores a single shard. Real systems partition the keyspace and assign many chains across a cluster, with each server participating in several chains in different positions (head for some, tail for others). This spreads both write load (heads) and read load (tails) evenly. Placement is usually done with [consistent hashing](/distributed-systems/consistent-hashing-and-data-placement): a key hashes to a ring position and the next three servers form its chain.
+
+CRAQ's paper also describes **multi-datacenter chains** where the chain spans sites; writes pay inter-DC latency per hop, but reads stay local in each site with clean versions.
+
+## Comparison with Raft and quorums
+
+| | Raft / Multi-Paxos | Dynamo quorums | Chain replication |
+|---|---|---|---|
+| Consistency | Linearizable | Tunable, often eventual | Linearizable |
+| Agreement in data path | Yes (majority) | No | No (external master) |
+| Failures tolerated per group | f of 2f+1 | depends on R, W | n-1 of n (with live master) |
+| Write latency | 1 RTT to majority | 1 RTT to W replicas | n hops |
+| Slow replica effect | Hidden (majority) | Hidden (W of N) | Stalls the chain |
+
+The last row is the main weakness: one slow node slows every write, because writes are sequential. Raft tolerates a slow minority; chains do not. Systems mitigate this with aggressive failure detection and by removing slow nodes from the chain.
+
+Chains also tolerate more failures per replica count (n-1 out of n instead of a minority), because the configuration master supplies the agreement. This makes 3-replica chains survive 2 failures, where a 3-node Raft group survives 1.
+
+## Where it is used
+
+- **Microsoft Azure Storage** stream layer replicates extents with a chain-like pipeline: the primary forwards to secondaries in sequence and acks after all have it.
+- **FAWN-KV** (CMU) used chain replication on low-power nodes.
+- **Hibari** (a key-value store from Gemini Mobile) is built on chain replication.
+- **HDFS write pipelines** forward blocks through a pipeline of DataNodes, a chain in all but name (see [GFS and HDFS](/distributed-systems/gfs-hdfs-and-distributed-file-systems)).
+- **Object stores and some NVMe-over-fabrics systems** use chained replication for bandwidth balance.
+
+<Callout type="tip" title="Interview framing">
+When asked "how would you replicate this store with strong consistency?", mention chain replication as an alternative to Raft: simpler data path, better write throughput and balanced bandwidth, linearizable tail reads, but higher write latency, sensitivity to slow nodes, and reliance on an external consensus service for membership.
+</Callout>
+
+## Common pitfalls
+
+- **Forgetting the master needs consensus.** The chain is only as correct as its configuration source.
+- **Long chains.** Latency grows linearly; keep chains short and use many chains for scale.
+- **Gray failures.** A node that is slow but alive is not removed by fail-stop detection; add latency-based health checks.
+- **Reconfiguration races.** Always tag messages with chain version numbers.
+
+<KeyPoints>
+- Chain replication orders writes head to tail; the tail is the commit point and serves reads, giving linearizability without quorums.
+- Each node forwards to one successor, so bandwidth is balanced and throughput is high, at the cost of write latency linear in chain length.
+- Failures are repaired by an external configuration master; the prefix property of histories makes head, tail and middle repair simple.
+- New nodes join at the tail after copying state.
+- CRAQ lets every node serve reads by tracking clean and dirty versions and querying the tail on dirty reads, scaling read throughput.
+- A slow node slows the whole chain; Raft tolerates a slow minority, chains do not.
+- Real systems run many short chains placed with consistent hashing; Azure Storage and HDFS pipelines use chain-like replication.
+</KeyPoints>
+
+<Interview>
+<QA q="Why are reads from the tail linearizable in chain replication?" level="medium">The tail only applies a write after every other node has, and a write is acknowledged only when the tail applies it. So the tail's state is exactly the set of committed writes, in order. Any read at the tail sees all writes acknowledged before it, and no uncommitted ones.</QA>
+<QA q="What happens when the tail fails?" level="medium">The configuration master promotes the predecessor to tail. Its history is a superset of the old tail's, so writes it holds but the old tail did not become committed and their acks are sent. No acknowledged write is lost and reads never go backwards.</QA>
+<QA q="How does CRAQ allow reads from any node while staying strongly consistent?" level="hard">Nodes keep multiple versions and mark new writes dirty until the tail's ack returns. A read at a node with a clean latest version returns it. If dirty, the node asks the tail which version is committed and returns that version. Only a small version number crosses the network, so read load spreads across all replicas.</QA>
+<QA q="Compare chain replication with Raft." level="hard">Both are linearizable. Raft runs agreement in the data path and needs a majority, tolerating f failures of 2f+1 and hiding slow minorities, with one round trip to commit. Chain replication has no voting in the data path, tolerates n-1 failures of n given a live master, balances bandwidth, but has n sequential hops and stalls on any slow node.</QA>
+<QA q="Why do new nodes join at the tail rather than the head?" level="medium">Joining at the tail lets the new node copy state from the current tail while writes keep flowing; once caught up, it becomes the new tail. The prefix property is preserved because the new node only ever holds committed state plus forwarded updates. Inserting at the head would require it to be fully up to date before accepting writes.</QA>
+<QA q="What role does the configuration master play and what goes wrong without it?" level="medium">It detects failures and assigns head, tail and successor relationships. It must itself be fault tolerant (Paxos/Raft). Without a single authoritative view, two nodes could both act as tail or head, breaking ordering and linearizability; chain version numbers on messages prevent stale nodes from acting.</QA>
+</Interview>

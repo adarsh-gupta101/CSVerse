@@ -1,0 +1,244 @@
+---
+title: "Kong and API Gateway Operations"
+description: "Running an API gateway in production with Kong as the example: architecture on NGINX and OpenResty, services, routes, consumers and plugins, DB-backed versus DB-less declarative config with decK, hybrid control and data planes, authentication, rate limiting, request transformation, the Kong Ingress Controller and Gateway API, observability, plugin ordering, performance and how Kong compares with Apigee, AWS API Gateway, Tyk and Envoy-based gateways."
+difficulty: intermediate
+tags: [kong, api gateway, openresty, rate limiting, authentication, kubernetes, decK]
+---
+
+An API gateway is a reverse proxy specialized for APIs: it authenticates callers, enforces quotas, transforms requests, routes to services and produces per-consumer analytics. Kong is one of the most widely deployed open-source gateways, and its concepts (services, routes, consumers, plugins) map onto almost every other gateway. For the general pattern see [API gateway](/system-design/proxies-api-gateway-and-service-discovery); this lesson focuses on operations.
+
+## Architecture
+
+Kong is built on **OpenResty**: NGINX plus LuaJIT. Each NGINX worker runs Lua code at NGINX phases (`rewrite`, `access`, `header_filter`, `body_filter`, `log`). Kong's core loads configuration into worker memory, builds a router, and executes plugins in each phase. Because request handling is NGINX event-loop code, the hot path is fast; plugins that block (synchronous HTTP calls, heavy Lua) are the usual performance problem.
+
+Plugins can be written in Lua, Go, JavaScript or Python (via plugin servers), and newer versions support Wasm filters. Most production plugins are Lua for performance.
+
+## Core entities
+
+| Entity | Meaning |
+|---|---|
+| **Service** | an upstream API (URL or upstream name) |
+| **Route** | matching rules (hosts, paths, methods, headers, SNIs) that send traffic to a service |
+| **Upstream / Target** | a load-balanced pool with health checks; targets are host:port entries |
+| **Consumer** | an API client identity (an app, partner or user) |
+| **Credential** | key, JWT secret, OAuth2 client, basic-auth or mTLS cert attached to a consumer |
+| **Plugin** | behavior attached globally, or to a service, route, consumer or combination |
+| **Certificate / SNI** | TLS material for the proxy |
+
+Plugin scoping is precise: a rate-limiting plugin on a consumer plus route applies only to that consumer on that route. When multiple instances of the same plugin match, the most specific wins (consumer+route+service beats route beats service beats global).
+
+## Deployment modes
+
+**Traditional (DB-backed).** Every Kong node reads config from PostgreSQL. The Admin API (port 8001) writes to the database and nodes poll for changes (`db_update_frequency`). Simple, but every node needs database access and the DB is in the critical path for config changes.
+
+**DB-less.** Each node loads a declarative YAML file at startup or via `POST /config`. No database, stateless nodes, ideal for Kubernetes and GitOps. Some plugins that need shared state (like `rate-limiting` with the `cluster` policy) are unavailable; use `redis` or `local` policies.
+
+**Hybrid.** A **control plane** (with Postgres) holds configuration and exposes the Admin API; **data planes** have no database and receive config over a persistent WebSocket with mTLS. Data planes cache the last config to disk, so they keep serving if the control plane is down. This is the recommended mode for multi-region or large fleets, and the model behind Kong's managed control plane (Konnect).
+
+```bash
+# control plane
+KONG_ROLE=control_plane KONG_CLUSTER_CERT=/certs/cluster.crt \
+KONG_CLUSTER_CERT_KEY=/certs/cluster.key KONG_DATABASE=postgres kong start
+
+# data plane
+KONG_ROLE=data_plane KONG_DATABASE=off KONG_CLUSTER_CONTROL_PLANE=cp.internal:8005 \
+KONG_CLUSTER_CERT=/certs/cluster.crt KONG_CLUSTER_CERT_KEY=/certs/cluster.key kong start
+```
+
+## Declarative config with decK
+
+Clicking in an admin UI does not scale or audit well. `decK` manages Kong configuration as YAML in Git:
+
+```yaml
+_format_version: "3.0"
+services:
+- name: orders
+  url: http://orders.svc.cluster.local:8080
+  connect_timeout: 3000
+  read_timeout: 30000
+  retries: 2
+  routes:
+  - name: orders-v1
+    paths: ["/v1/orders"]
+    methods: [GET, POST]
+    strip_path: false
+  plugins:
+  - name: rate-limiting
+    config:
+      minute: 600
+      policy: redis
+      redis:
+        host: redis.internal
+      limit_by: consumer
+      fault_tolerant: true
+  - name: key-auth
+    config:
+      key_names: [x-api-key]
+      hide_credentials: true
+- name: payments
+  host: payments-upstream
+  protocol: http
+  routes:
+  - name: payments
+    hosts: [api.example.com]
+    paths: ["/v1/payments"]
+  plugins:
+  - name: jwt
+  - name: request-size-limiting
+    config: { allowed_payload_size: 1 }
+
+upstreams:
+- name: payments-upstream
+  algorithm: least-connections
+  healthchecks:
+    active:
+      http_path: /healthz
+      healthy: { interval: 5, successes: 2 }
+      unhealthy: { interval: 5, http_failures: 3, timeouts: 3 }
+    passive:
+      unhealthy: { http_failures: 5 }
+  targets:
+  - target: 10.0.2.10:8080
+  - target: 10.0.2.11:8080
+
+consumers:
+- username: mobile-app
+  keyauth_credentials:
+  - key: ${{ env "DECK_MOBILE_KEY" }}
+  plugins:
+  - name: rate-limiting
+    config: { minute: 6000, policy: redis, redis: { host: redis.internal } }
+```
+
+```bash
+deck gateway validate kong.yaml
+deck gateway diff kong.yaml      # show what would change
+deck gateway sync kong.yaml      # apply
+deck gateway dump -o current.yaml
+deck file openapi2kong -s openapi.yaml -o kong.yaml   # generate from OpenAPI
+```
+
+A CI pipeline runs `diff` on pull requests and `sync` on merge. Generating routes from OpenAPI specs keeps the gateway aligned with the contract.
+
+## Authentication plugins
+
+| Plugin | Use |
+|---|---|
+| `key-auth` | API keys in header or query |
+| `jwt` | verify JWTs signed with consumer secrets or public keys |
+| `openid-connect` | full OIDC (enterprise) |
+| `oauth2` | Kong acting as an OAuth 2.0 authorization server (rarely ideal; prefer an IdP) |
+| `basic-auth`, `hmac-auth`, `ldap-auth`, `mtls-auth` | other schemes |
+| `acl` | allow or deny consumer groups per route |
+
+After authentication Kong adds headers such as `X-Consumer-ID`, `X-Consumer-Username` and `X-Credential-Identifier` to the upstream request. Backends can trust these only if they are reachable exclusively through the gateway (network policy or mTLS between gateway and services), otherwise a caller can forge them.
+
+## Rate limiting details
+
+The `rate-limiting` plugin uses fixed windows (second, minute, hour, day, month) with three policies:
+
+- `local`: counters in each node's memory. Fast, but the effective limit is multiplied by node count.
+- `cluster`: counters in Kong's database. Accurate but adds DB writes per request; unsuitable at high RPS.
+- `redis`: shared counters in Redis. The usual production choice.
+
+The advanced plugin adds sliding windows and synchronization intervals to batch counter updates. `fault_tolerant: true` lets traffic through if Redis is unreachable; decide deliberately whether a Redis outage should fail open or closed. Response headers (`RateLimit-Limit`, `RateLimit-Remaining`, `RateLimit-Reset`, `Retry-After`) tell clients how to back off. For theory, see [rate limiter design](/system-design/rate-limiting).
+
+## Transformation and traffic plugins
+
+- `request-transformer` and `response-transformer`: add, remove, rename headers, query parameters and JSON body fields.
+- `cors`, `ip-restriction`, `bot-detection`, `request-size-limiting`.
+- `proxy-cache`: cache responses in memory (or Redis in enterprise).
+- `canary` (enterprise) or weighted upstream targets for gradual rollouts.
+- `correlation-id`: inject a request ID header.
+- `grpc-gateway` and `grpc-web`: translate REST or browser calls to gRPC.
+- AI plugins (`ai-proxy`, `ai-rate-limiting-advanced`, prompt guards) route and meter LLM API calls; check current editions for availability.
+
+### Plugin execution order
+
+Plugins run by a fixed **priority** number, not the order you list them. Authentication plugins run before rate limiting (so limits can be per consumer), which run before transformations, with logging last. Newer versions allow dynamic ordering for specific cases. A frequent surprise: `request-transformer` runs after authentication, so you cannot use it to inject a header that an auth plugin reads.
+
+## Kong on Kubernetes
+
+The **Kong Ingress Controller (KIC)** watches Kubernetes resources and pushes DB-less config to Kong:
+
+```yaml
+apiVersion: configuration.konghq.com/v1
+kind: KongPlugin
+metadata:
+  name: rl-per-consumer
+plugin: rate-limiting
+config:
+  minute: 100
+  policy: redis
+  redis:
+    host: redis.kong.svc
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: orders
+  annotations:
+    konghq.com/plugins: rl-per-consumer,key-auth
+spec:
+  parentRefs: [{ name: kong }]
+  hostnames: [api.example.com]
+  rules:
+  - matches: [{ path: { type: PathPrefix, value: /v1/orders } }]
+    backendRefs: [{ name: orders, port: 8080 }]
+```
+
+KIC supports `Ingress` and the Gateway API, with `KongConsumer` and Secrets holding credentials. Kong routes directly to pod IPs from EndpointSlices (bypassing kube-proxy), enabling its own health checks and load balancing.
+
+## Observability
+
+- `prometheus` plugin: request counts, latencies (`kong_request_latency_ms`, `kong_upstream_latency_ms`, `kong_kong_latency_ms`), bandwidth, per service and route.
+- `opentelemetry` plugin: traces with spans for each phase and plugin.
+- Log plugins: `http-log`, `file-log`, `tcp-log`, `kafka-log`, `datadog`, `syslog`.
+
+The latency split is crucial: `kong_latency` high means plugins or the gateway itself; `upstream_latency` high means the backend. A gateway should add single-digit milliseconds.
+
+## Operating any API gateway
+
+1. **Keep the gateway thin.** Auth, quotas, routing and observability belong there; business logic and heavy aggregation do not.
+2. **Treat config as code** with diffs, review and automated sync.
+3. **Scale horizontally and statelessly**; put shared state (rate counters) in Redis.
+4. **Plan for control plane outages**: data planes must keep serving cached config.
+5. **Version APIs at the route level** (`/v1`, `/v2`, or header-based) so migrations are gateway changes.
+6. **Set timeouts and retries per service**, and never retry non-idempotent calls blindly.
+7. **Protect the Admin API**: bind it to localhost or an internal network with RBAC; an exposed Admin API is full control of your traffic.
+
+## Comparing gateways
+
+| Gateway | Base | Notes |
+|---|---|---|
+| Kong | NGINX/OpenResty | large plugin ecosystem, hybrid mode, Konnect SaaS |
+| Tyk | Go | open-source gateway, built-in analytics |
+| Apache APISIX | NGINX/OpenResty plus etcd | dynamic config via etcd, high performance |
+| Envoy Gateway, Gloo, Emissary | Envoy | Gateway API native, xDS-based |
+| AWS API Gateway | managed | Lambda integration, usage plans, pay per request |
+| Apigee | managed (Google) | full API management: developer portal, monetization, analytics |
+| Azure API Management | managed | policies in XML, developer portal |
+
+See [Envoy proxy and xDS in depth](/infra-tools/envoy-proxy-and-xds-in-depth) for the Envoy-based option.
+
+<Callout type="warning" title="Admin API exposure">
+Kong's Admin API on port 8001 has no authentication in the open-source edition. Bind it to `127.0.0.1` or an internal interface (`admin_listen`), or front it with Kong itself using auth plugins. Scanners actively look for exposed Admin APIs.
+</Callout>
+
+<KeyPoints>
+- Kong runs Lua plugins inside OpenResty (NGINX plus LuaJIT) at each NGINX phase.
+- Services, routes, upstreams, consumers and plugins are the core entities; the most specific plugin scope wins.
+- DB-less and hybrid modes remove the database from the data path; data planes cache config and survive control plane outages.
+- decK manages configuration as YAML in Git with validate, diff and sync, and can generate config from OpenAPI.
+- Rate limiting policies are local, cluster or redis; Redis is the usual choice, and fail-open versus fail-closed must be decided.
+- Plugins execute by priority: auth, then rate limiting, then transformation, then logging.
+- Separate gateway latency from upstream latency in metrics; keep business logic out of the gateway.
+</KeyPoints>
+
+<Interview>
+<QA q="What is the difference between a service and a route in Kong?" level="easy">A service represents an upstream API and where to send traffic. A route defines matching rules such as host, path, method and headers that map incoming requests to a service. One service can have many routes.</QA>
+<QA q="Explain Kong's hybrid mode and why it is useful." level="medium">A control plane with a database owns configuration and the Admin API; data planes have no database and receive config over a mutual-TLS connection, caching it locally. Data planes are stateless and easy to scale across regions, and they keep serving traffic if the control plane fails.</QA>
+<QA q="Why might a rate limit of 100 per minute allow 500 requests per minute?" level="medium">With the local policy each node counts independently, so five gateway nodes allow five times the limit. Use a shared Redis policy, or divide the limit by node count with consistent load balancing.</QA>
+<QA q="How should backends trust consumer identity headers added by the gateway?" level="hard">Only if requests cannot bypass the gateway: restrict backend ingress to gateway pods via network policies or require mTLS from the gateway, and strip any client-supplied identity headers at the gateway. Better still, forward a signed token (JWT) that backends verify.</QA>
+<QA q="What belongs in an API gateway and what does not?" level="medium">Cross-cutting concerns belong there: TLS termination, authentication, coarse authorization, quotas, routing, versioning, request IDs and metrics. Business logic, complex orchestration and data aggregation belong in services or a BFF; putting them in the gateway creates a fragile shared bottleneck.</QA>
+</Interview>

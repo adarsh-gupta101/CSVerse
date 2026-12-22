@@ -1,0 +1,298 @@
+---
+title: "Case Study: Real-Time Analytics Pipeline"
+description: "Designing a real-time ad and product analytics pipeline: requirements and latency budgets, event collection and Kafka partitioning, Flink jobs for deduplication, enrichment and windowed aggregation with watermarks, exactly-once sinks, serving with Apache Pinot or ClickHouse, reconciliation with a batch layer, handling late data, hot keys, backfills, failure modes, scaling numbers, and monitoring."
+difficulty: advanced
+tags: [data engineering, real-time analytics, streaming, flink, kafka, pinot, clickhouse, case study]
+---
+
+Real-time analytics is the area where data engineering looks most like distributed systems engineering. Latency budgets, partitioning, state, exactly-once semantics and failure recovery all matter at once. This lesson designs a complete pipeline for a realistic scenario and explains every decision.
+
+## The scenario
+
+**AdCo** runs an advertising network. Advertisers want a dashboard showing impressions, clicks, spend and click-through rate for their campaigns, **updated within seconds**, sliceable by campaign, country, device and minute. Internally, the pacing system needs per-campaign spend in near real time so it stops serving ads when budgets run out. Finance needs exact numbers for billing.
+
+This is closely related to the [ad click aggregator](/system-design/design-ad-click-aggregator) system design problem; here the focus is the data engineering implementation.
+
+## Requirements
+
+| Requirement | Target |
+|---|---|
+| Ingest volume | 1M events/s average, 3M/s peak (impressions dominate) |
+| Dashboard freshness | p95 under 10 s from event to queryable |
+| Pacing freshness | Per-campaign spend under 5 s |
+| Query latency | p95 under 500 ms for advertiser dashboards with filters |
+| Correctness | Real-time numbers within 1% of final; billing numbers exact and reconciled |
+| Late data | Mobile events may arrive up to hours late (offline devices) |
+| Retention | Minute granularity 90 days, raw events 13 months in the lake |
+| Advertisers | 200,000 campaigns, highly skewed (top 1% generate 40% of events) |
+
+Two different correctness needs show up immediately: **fast and approximately right** for dashboards and pacing, **slow and exactly right** for billing. Designing for both explicitly is the key insight.
+
+## Sizing
+
+- 1M events/s at around 500 bytes (compact Avro) is about 500 MB/s, about 43 TB/day raw on Kafka before compression; with zstd around 5 to 8x, roughly 6 to 9 TB/day stored.
+- Kafka: at a conservative 5 to 10 MB/s per partition for this workload, 3M/s peak (about 1.5 GB/s) needs on the order of 200 to 300 partitions for the impression topic. Choose 256 or 512 to allow consumer parallelism.
+- Aggregated output: 200k campaigns times a few dimension combinations per minute is far smaller, perhaps tens of millions of rows per day.
+
+## Architecture
+
+```
+ Ad servers --> collectors --> Kafka raw.impressions / raw.clicks (keyed by event_id)
+                                   |
+                                   v
+                     Flink job 1: validate, dedupe, enrich (campaign dim from CDC)
+                                   |
+                                   v
+                     Kafka clean.ad_events (keyed by campaign_id)
+                       |                    |                         |
+                       v                    v                         v
+          Flink job 2: 1-min windowed   Flink job 3: pacing      Iceberg sink (raw clean events)
+          aggregates per campaign x     running spend per            |
+          country x device              campaign                    v
+                       |                    |                   Batch layer (Spark/dbt):
+                       v                    v                   exact daily billing,
+                 Pinot / ClickHouse      Redis / KV store       reconciliation
+                       |                    |
+                       v                    v
+              Advertiser dashboard API   Ad server pacing
+```
+
+## Event collection
+
+Ad servers emit impression and click events to a local collector (or directly via the Kafka producer with batching). Requirements on the producer:
+
+- **Event ID** generated at the source (UUIDv7 or similar), so duplicates from retries can be removed downstream.
+- **Event time** stamped at the source, separate from ingestion time.
+- `acks=all`, idempotent producer, `compression.type=zstd`, `linger.ms` of 5 to 20 ms for batching.
+
+Raw topics are keyed by `event_id` for even distribution. They are retained for 3 to 7 days for replay (with tiered storage for longer if needed).
+
+## Flink job 1: clean, dedupe, enrich
+
+### Deduplication
+
+Retries and at-least-once delivery produce duplicates. Deduplicate by `event_id` with keyed state and a TTL matching the maximum expected duplicate delay:
+
+```sql
+-- Flink SQL: keep first occurrence of each event_id
+CREATE TEMPORARY VIEW deduped AS
+SELECT * FROM (
+  SELECT *,
+    ROW_NUMBER() OVER (PARTITION BY event_id ORDER BY proc_time ASC) AS rn
+  FROM raw_ad_events
+) WHERE rn = 1;
+```
+
+```sql
+SET 'table.exec.state.ttl' = '2 h';
+```
+
+State size: at 1M events/s with a 2-hour TTL that's around 7 billion keys. At tens of bytes each in RocksDB that is a few hundred GB of state spread across the cluster, which is feasible with the RocksDB backend and incremental checkpoints, but it is the largest cost in this job. Alternatives: a shorter TTL (most duplicates arrive within minutes), or a Bloom-filter-based approximate dedupe if a tiny false-positive rate is acceptable for the real-time path (billing dedupes exactly in batch).
+
+### Enrichment
+
+Events carry `campaign_id`; dashboards need advertiser, budget, and so on. Campaign data lives in Postgres. Stream it via CDC into a compacted Kafka topic and join it as a **temporal (versioned) table** so each event is enriched with the campaign attributes valid at event time:
+
+```sql
+SELECT e.*, c.advertiser_id, c.bid_type, c.cpm_micros
+FROM deduped AS e
+JOIN campaigns FOR SYSTEM_TIME AS OF e.event_time AS c
+  ON e.campaign_id = c.campaign_id;
+```
+
+The output goes to `clean.ad_events`, re-keyed by `campaign_id` for the aggregation jobs. See [Flink SQL and state management](/data-engineering/flink-sql-and-state-management).
+
+## Flink job 2: windowed aggregation
+
+Per minute, per campaign, country and device: impressions, clicks, spend.
+
+```sql
+INSERT INTO agg_minute
+SELECT
+  window_start,
+  campaign_id, country, device,
+  COUNT(*) FILTER (WHERE event_type = 'impression') AS impressions,
+  COUNT(*) FILTER (WHERE event_type = 'click')      AS clicks,
+  SUM(cost_micros)                                  AS spend_micros
+FROM TABLE(
+  TUMBLE(TABLE clean_ad_events, DESCRIPTOR(event_time), INTERVAL '1' MINUTE))
+GROUP BY window_start, window_end, campaign_id, country, device;
+```
+
+### Watermarks and late data
+
+Event-time windows need a **watermark**, the job's estimate that no more events older than time T will arrive. See [windowing, watermarks and late data](/data-engineering/windowing-watermarks-and-late-data).
+
+```sql
+WATERMARK FOR event_time AS event_time - INTERVAL '10' SECOND
+```
+
+A 10-second bounded out-of-orderness keeps dashboard latency low. But mobile events can be hours late. Options:
+
+1. **Drop late events from the real-time path**, and let the batch layer include them. Real-time numbers are slightly low for recent minutes; batch corrects.
+2. **Allowed lateness / updating results**: emit early results and **update** the window's row when late events arrive. The sink must support upserts keyed by window plus dimensions, which Pinot upsert tables and ClickHouse ReplacingMergeTree or SummingMergeTree support.
+3. **Side output late events** to a separate topic and aggregate them into correction rows.
+
+AdCo uses 2 with a bounded lateness of 1 hour for dashboards, and 1 for anything older, with batch reconciliation as the source of truth.
+
+### Hot keys
+
+The top campaigns generate 40% of events. Keyed by `campaign_id`, one Flink subtask would get a huge share and become the bottleneck (backpressure propagates up to Kafka consumption). Fixes:
+
+- **Two-phase (local-global) aggregation**: pre-aggregate per subtask before the keyed shuffle. Flink SQL does this with `table.optimizer.agg-phase-strategy = TWO_PHASE` plus mini-batch:
+
+```sql
+SET 'table.exec.mini-batch.enabled' = 'true';
+SET 'table.exec.mini-batch.allow-latency' = '2 s';
+SET 'table.exec.mini-batch.size' = '5000';
+SET 'table.optimizer.agg-phase-strategy' = 'TWO_PHASE';
+```
+
+- **Key salting**: aggregate by `(campaign_id, hash(event_id) % 16)` then sum the 16 partial results. Distinct counts need care (HyperLogLog sketches merge correctly; plain counts of distinct do not).
+
+## Flink job 3: pacing
+
+Pacing needs running per-campaign spend for the day, pushed to a low-latency store the ad servers read. A keyed process function accumulates spend and writes to Redis every second or on threshold crossings:
+
+```java
+public class PacingFn extends KeyedProcessFunction<Long, AdEvent, SpendUpdate> {
+  private ValueState<Long> spendToday;
+
+  @Override public void open(OpenContext ctx) {
+    spendToday = getRuntimeContext().getState(
+        new ValueStateDescriptor<>("spend", Long.class));
+  }
+
+  @Override public void processElement(AdEvent e, Context ctx, Collector<SpendUpdate> out)
+      throws Exception {
+    long s = (spendToday.value() == null ? 0L : spendToday.value()) + e.costMicros;
+    spendToday.update(s);
+    long now = ctx.timerService().currentProcessingTime();
+    ctx.timerService().registerProcessingTimeTimer(now - (now % 1000) + 1000); // flush each second
+  }
+
+  @Override public void onTimer(long ts, OnTimerContext ctx, Collector<SpendUpdate> out)
+      throws Exception {
+    out.collect(new SpendUpdate(ctx.getCurrentKey(), spendToday.value(), ts));
+  }
+}
+```
+
+Writes to Redis are idempotent (`SET campaign:123:spend <value>`), so replays after failure simply overwrite with correct cumulative values. Pacing tolerates slight overspend; the business sets a safety margin.
+
+## Exactly-once and sinks
+
+Flink provides exactly-once **state** via checkpoints. End-to-end exactly-once requires the sink to cooperate. See [exactly-once in stream processing](/data-engineering/exactly-once-in-stream-processing).
+
+| Sink | Strategy |
+|---|---|
+| Kafka | Transactional producer with two-phase commit tied to checkpoints |
+| Iceberg | Flink Iceberg sink commits files on checkpoint completion |
+| Pinot / ClickHouse | Idempotent upserts keyed by window plus dimensions |
+| Redis | Idempotent overwrites of cumulative values |
+
+Note that transactional Kafka sinks add latency: downstream `read_committed` consumers see data only after the checkpoint commits. Checkpoint interval (for example 10 seconds) therefore becomes part of the latency budget.
+
+## Serving layer
+
+Advertiser dashboards need sub-second filtered aggregations over billions of rows with high concurrency (thousands of advertisers). That is the job of a **real-time OLAP** store. See [real-time OLAP: Druid and Pinot](/data-engineering/real-time-olap-druid-and-pinot) and [ClickHouse in depth](/data-engineering/clickhouse-in-depth).
+
+| | Apache Pinot | ClickHouse | Apache Druid |
+|---|---|---|---|
+| Kafka ingestion | Native real-time tables | Kafka engine / ClickPipes | Native supervisor |
+| Upserts | Upsert tables by primary key | ReplacingMergeTree (merge-time), lightweight updates | Limited |
+| High-concurrency user-facing | Designed for it (LinkedIn, Uber) | Strong, needs tuning | Strong |
+| Pre-aggregation | Star-tree index | Materialized views, AggregatingMergeTree | Rollup at ingest |
+| SQL completeness | Improving (multi-stage engine) | Very rich | Good |
+
+AdCo picks **Pinot** for its upsert support and star-tree index for many-dimension slicing at high concurrency. ClickHouse is an equally defensible choice, especially if the team values SQL richness and simpler operations.
+
+A Pinot real-time table reads `agg_minute` from Kafka directly; a ClickHouse equivalent:
+
+```sql
+CREATE TABLE agg_minute
+(
+  window_start DateTime,
+  campaign_id  UInt64,
+  country      LowCardinality(String),
+  device       LowCardinality(String),
+  impressions  UInt64,
+  clicks       UInt64,
+  spend_micros UInt64,
+  version      UInt64
+)
+ENGINE = ReplacingMergeTree(version)
+PARTITION BY toYYYYMMDD(window_start)
+ORDER BY (campaign_id, window_start, country, device)
+TTL window_start + INTERVAL 90 DAY;
+
+-- Queries use FINAL (or argMax) to see the latest version of updated windows
+SELECT toStartOfHour(window_start) AS h, sum(impressions), sum(clicks),
+       sum(clicks) / nullIf(sum(impressions), 0) AS ctr
+FROM agg_minute FINAL
+WHERE campaign_id = 42 AND window_start >= now() - INTERVAL 1 DAY
+GROUP BY h ORDER BY h;
+```
+
+## Batch layer and reconciliation
+
+Clean events also land in Iceberg via the Flink sink. A daily Spark or dbt job computes **exact** totals: deduplicating across the full day with no TTL, including events arriving hours late, applying fraud filters (invalid traffic removal) that need more context than streaming has. This produces billing tables.
+
+A reconciliation job compares real-time and batch totals per campaign per day:
+
+```sql
+SELECT b.campaign_id,
+       b.spend_micros AS batch_spend,
+       r.spend_micros AS rt_spend,
+       ABS(b.spend_micros - r.spend_micros) / NULLIF(b.spend_micros, 0) AS pct_diff
+FROM billing.daily_campaign_spend b
+JOIN rt_rollup.daily_campaign_spend r USING (campaign_id, day)
+WHERE day = CURRENT_DATE - 1
+  AND ABS(b.spend_micros - r.spend_micros) / NULLIF(b.spend_micros, 0) > 0.01;
+```
+
+Breaching the 1% target triggers investigation. Optionally, batch results overwrite older real-time data in the serving store so dashboards converge to the billed numbers. This is a pragmatic Lambda-style hybrid, and it is the norm for money-related streaming.
+
+## Failure modes
+
+| Failure | Effect | Handling |
+|---|---|---|
+| Flink TaskManager dies | Job restarts from last checkpoint | Replays from Kafka offsets in the checkpoint; idempotent sinks absorb duplicates |
+| Kafka broker loss | Partitions fail over to replicas | RF=3, `min.insync.replicas=2` |
+| Pinot server loss | Segments served from replicas | Replication factor 2 to 3 |
+| Bug in aggregation logic | Wrong numbers in dashboards | Deploy fix as new job reading from earlier offsets into new table, swap; batch layer unaffected |
+| Upstream event schema change | Deserialization failures | Schema registry compatibility; dead-letter topic for poison messages |
+| Backpressure from hot key | Growing consumer lag | Two-phase aggregation, salting, scale parallelism |
+| Checkpoint timeouts | Restarts, falling behind | Incremental RocksDB checkpoints, unaligned checkpoints, tune state TTL |
+
+**Backfills**: to reprocess, start a new job version from a savepoint or from earlier Kafka offsets, writing to a new output table, and switch the serving layer once it catches up. For periods older than Kafka retention, replay from the Iceberg clean table with a bounded Flink or Spark batch job.
+
+## Monitoring
+
+- **End-to-end latency**: inject synthetic canary events with known timestamps and measure when they appear in Pinot. The single best freshness SLI.
+- **Consumer lag** per Flink source and per Pinot ingestion consumer.
+- **Flink**: checkpoint duration and size, backpressure ratio per operator, watermark lag (`currentWatermark` versus wall clock), late-record counts.
+- **Serving**: query p95 and p99, error rate, segment counts.
+- **Reconciliation drift** between real-time and batch.
+
+See [data observability](/data-engineering/data-observability-and-pipeline-monitoring).
+
+<KeyPoints>
+- Separate fast, approximately correct paths for dashboards and pacing from slow, exact paths for billing.
+- Generate event IDs and event times at the source so dedupe and event-time windowing work downstream.
+- Flink handles dedupe with keyed state and TTL, temporal joins for enrichment, and windowed aggregation with watermarks.
+- Late data is handled with upserting window results, bounded lateness and batch reconciliation.
+- Hot keys need two-phase aggregation or key salting to avoid backpressure.
+- End-to-end exactly-once requires cooperating sinks: transactional Kafka, checkpoint-committed Iceberg, idempotent upserts.
+- Real-time OLAP stores such as Pinot or ClickHouse serve high-concurrency, sub-second dashboards.
+- Monitor end-to-end latency with canary events, lag, checkpoints, watermarks and reconciliation drift.
+</KeyPoints>
+
+<Interview>
+<QA q="Why keep a batch layer if you have real-time aggregation?" level="easy">Streaming trades completeness for latency: bounded dedupe state, watermarks dropping very late events and limited context for fraud filtering. A batch layer over the full day computes exact numbers for billing and reconciles real-time results.</QA>
+<QA q="How do you deduplicate a million events per second in Flink?" level="medium">Key by event_id and keep the first occurrence using keyed state in RocksDB with a TTL covering the realistic duplicate window, with incremental checkpoints. Reduce state with a shorter TTL or an approximate Bloom filter for the real-time path, and do exact dedupe in batch.</QA>
+<QA q="How do you handle events that arrive an hour late?" level="medium">Use event-time windows with a watermark for fast results, then either update the affected window rows via upserts in the serving store within a bounded allowed lateness, route very late events to a side output for corrections, and rely on the batch layer for final numbers.</QA>
+<QA q="A few campaigns cause backpressure. What do you do?" level="medium">Enable mini-batch and two-phase local-global aggregation so partial sums are computed before the keyed shuffle, or salt keys and sum partial aggregates in a second stage. Increase parallelism and verify that Kafka partitions are evenly loaded.</QA>
+<QA q="How do you get end-to-end exactly-once from Kafka through Flink to Pinot?" level="hard">Flink checkpoints source offsets and operator state atomically. Kafka sinks use transactional two-phase commit on checkpoints, and downstream consumers read committed only. Pinot ingestion is made idempotent with upsert tables keyed by window and dimensions, so replays after failure overwrite rather than double count.</QA>
+<QA q="How would you deploy a fix to the aggregation logic without downtime?" level="hard">Start the new job version from an earlier Kafka offset or savepoint writing to a new output topic and table, let it catch up, validate against the old output and batch numbers, then switch the dashboard API to the new table and stop the old job. Older periods are corrected from the batch layer.</QA>
+</Interview>

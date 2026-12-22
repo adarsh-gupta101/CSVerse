@@ -1,0 +1,306 @@
+---
+title: "Instrumenting Applications with Prometheus Client Libraries"
+description: "Hands-on instrumentation with the official Prometheus client libraries in Go, Python, Java (Micrometer and Spring Boot Actuator) and Node.js: registering counters, gauges and histograms, HTTP middleware, default process and runtime metrics, exemplars linking metrics to traces, multiprocess mode for Gunicorn, custom collectors for computed metrics, testing instrumentation, and when to use OpenTelemetry metrics instead."
+difficulty: intermediate
+tags: [prometheus, instrumentation, go, python, java, nodejs, micrometer]
+---
+
+Exporters cover third-party software; for your own services you instrument directly with a client library. The official libraries (Go, Java, Python, Ruby, Rust) and well-maintained community ones (Node.js `prom-client`, .NET `prometheus-net`) all follow the same model: define metrics once at startup, update them in code, and expose a `/metrics` handler. This lesson shows the idioms per language. Metric type theory is in [metric types and instrumentation principles](/observability/metric-types-and-instrumentation-principles).
+
+## Go: client_golang
+
+```go
+package main
+
+import (
+	"net/http"
+	"strconv"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+)
+
+var (
+	requests = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "http_requests_total",
+		Help: "HTTP requests by route, method and status.",
+	}, []string{"route", "method", "code"})
+
+	latency = promauto.NewHistogramVec(prometheus.HistogramOpts{
+		Name:    "http_request_duration_seconds",
+		Help:    "Request latency.",
+		Buckets: []float64{.005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5},
+		// Enable native histograms alongside classic buckets:
+		NativeHistogramBucketFactor: 1.1,
+	}, []string{"route"})
+
+	inFlight = promauto.NewGauge(prometheus.GaugeOpts{
+		Name: "http_requests_in_flight", Help: "In-flight requests.",
+	})
+)
+
+type statusRecorder struct {
+	http.ResponseWriter
+	code int
+}
+
+func (r *statusRecorder) WriteHeader(c int) { r.code = c; r.ResponseWriter.WriteHeader(c) }
+
+func instrument(route string, h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		inFlight.Inc()
+		defer inFlight.Dec()
+		rec := &statusRecorder{w, 200}
+		start := time.Now()
+		h(rec, r)
+		latency.WithLabelValues(route).Observe(time.Since(start).Seconds())
+		requests.WithLabelValues(route, r.Method, strconv.Itoa(rec.code)).Inc()
+	}
+}
+
+func main() {
+	http.HandleFunc("/orders", instrument("/orders", func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("ok"))
+	}))
+	http.Handle("/metrics", promhttp.Handler())
+	http.ListenAndServe(":8080", nil)
+}
+```
+
+The default registry automatically exports Go runtime metrics (`go_goroutines`, `go_gc_duration_seconds`, `go_memstats_*`) and process metrics (`process_cpu_seconds_total`, `process_resident_memory_bytes`, `process_open_fds`). The `promhttp` package also provides `InstrumentHandlerDuration`, `InstrumentHandlerCounter` and friends if you prefer ready-made middleware.
+
+### Exemplars in Go
+
+```go
+if span := trace.SpanFromContext(r.Context()); span.SpanContext().IsSampled() {
+	latency.WithLabelValues(route).(prometheus.ExemplarObserver).
+		ObserveWithExemplar(d, prometheus.Labels{"trace_id": span.SpanContext().TraceID().String()})
+}
+```
+
+Exemplars are only exposed in OpenMetrics format; Prometheus must have `--enable-feature=exemplar-storage` (check whether your version still needs the flag), and Grafana shows them as dots that link to traces.
+
+## Python: prometheus_client
+
+```python
+from prometheus_client import Counter, Histogram, start_http_server
+from flask import Flask, request
+import time
+
+app = Flask(__name__)
+REQS = Counter("http_requests_total", "Requests", ["route", "method", "code"])
+LAT = Histogram("http_request_duration_seconds", "Latency", ["route"])
+
+@app.before_request
+def _start():
+    request._t0 = time.perf_counter()
+
+@app.after_request
+def _record(resp):
+    route = request.url_rule.rule if request.url_rule else "unmatched"
+    LAT.labels(route).observe(time.perf_counter() - request._t0)
+    REQS.labels(route, request.method, str(resp.status_code)).inc()
+    return resp
+
+@app.get("/orders/<int:oid>")
+def order(oid):
+    return {"id": oid}
+
+if __name__ == "__main__":
+    start_http_server(9000)   # /metrics on a separate port
+    app.run(port=8080)
+```
+
+Note `request.url_rule.rule` gives the templated route (`/orders/<int:oid>`), not the raw path; this keeps cardinality bounded.
+
+Decorators help for functions:
+
+```python
+@LAT.labels("batch").time()
+def do_batch(): ...
+
+IN_PROGRESS = Gauge("jobs_in_progress", "Jobs")
+@IN_PROGRESS.track_inprogress()
+def run_job(): ...
+```
+
+### Multiprocess mode
+
+Gunicorn and uWSGI run several worker processes, each with its own memory. Scraping one hits a random worker. The fix is multiprocess mode: each worker writes to memory-mapped files in a shared directory and a special collector merges them.
+
+```python
+# gunicorn.conf.py
+from prometheus_client import multiprocess
+def child_exit(server, worker):
+    multiprocess.mark_process_dead(worker.pid)
+```
+
+```bash
+export PROMETHEUS_MULTIPROC_DIR=/tmp/prom && rm -rf $PROMETHEUS_MULTIPROC_DIR && mkdir -p $PROMETHEUS_MULTIPROC_DIR
+gunicorn -c gunicorn.conf.py app:app
+```
+
+```python
+from prometheus_client import CollectorRegistry, generate_latest, multiprocess
+@app.get("/metrics")
+def metrics():
+    reg = CollectorRegistry()
+    multiprocess.MultiProcessCollector(reg)
+    return generate_latest(reg), 200, {"Content-Type": "text/plain; version=0.0.4"}
+```
+
+Gauges need a `multiprocess_mode` (`livesum`, `max`, `min`, `all`). FastAPI users often use `prometheus-fastapi-instrumentator`.
+
+## Java: Micrometer and Spring Boot
+
+In the JVM world, **Micrometer** is the dominant facade (like SLF4J for metrics) with registries for Prometheus, OTLP, Datadog and others. Spring Boot Actuator uses it out of the box.
+
+```xml
+<dependency>
+  <groupId>org.springframework.boot</groupId>
+  <artifactId>spring-boot-starter-actuator</artifactId>
+</dependency>
+<dependency>
+  <groupId>io.micrometer</groupId>
+  <artifactId>micrometer-registry-prometheus</artifactId>
+</dependency>
+```
+
+```yaml
+# application.yml
+management:
+  endpoints.web.exposure.include: health,info,prometheus
+  metrics:
+    tags:
+      application: orders
+    distribution:
+      percentiles-histogram:
+        http.server.requests: true
+      slo:
+        http.server.requests: 100ms,300ms,1s
+```
+
+Now `/actuator/prometheus` exposes `http_server_requests_seconds_bucket`, JVM memory and GC metrics, Tomcat or Netty thread pools, HikariCP connection pool metrics and more. Custom metrics:
+
+```java
+@Service
+public class OrderService {
+    private final Counter created;
+    private final Timer charge;
+
+    public OrderService(MeterRegistry reg) {
+        created = Counter.builder("orders.created").tag("channel", "web").register(reg);
+        charge = Timer.builder("payment.charge").publishPercentileHistogram().register(reg);
+    }
+
+    public void place(Order o) {
+        charge.record(() -> paymentClient.charge(o));
+        created.increment();
+    }
+}
+```
+
+`@Timed` and `@Counted` annotations work with the AOP config. Micrometer's Observation API (Spring Boot 3+) produces metrics and traces from the same instrumentation point. See the [Spring track](/spring) for Actuator details.
+
+The plain Prometheus Java client (`io.prometheus:prometheus-metrics-core`, 1.x) is a good choice outside Spring.
+
+## Node.js: prom-client
+
+```js
+const express = require("express");
+const client = require("prom-client");
+
+client.collectDefaultMetrics();   // event loop lag, heap, GC, handles
+const httpDuration = new client.Histogram({
+  name: "http_request_duration_seconds",
+  help: "Latency",
+  labelNames: ["route", "method", "code"],
+  buckets: [0.01, 0.05, 0.1, 0.25, 0.5, 1, 2.5],
+});
+
+const app = express();
+app.use((req, res, next) => {
+  const end = httpDuration.startTimer();
+  res.on("finish", () =>
+    end({ route: req.route?.path ?? "unmatched", method: req.method, code: res.statusCode }));
+  next();
+});
+app.get("/orders/:id", (req, res) => res.json({ id: req.params.id }));
+app.get("/metrics", async (_req, res) => {
+  res.set("Content-Type", client.register.contentType);
+  res.end(await client.register.metrics());
+});
+app.listen(8080);
+```
+
+`nodejs_eventloop_lag_seconds` is the most valuable default metric for Node: it reveals CPU-bound work blocking the loop. With the cluster module, use `AggregatorRegistry` to merge workers.
+
+## Custom collectors
+
+Sometimes the value already exists elsewhere (a cache size, a DB row count) and you want it computed at scrape time rather than updated continuously:
+
+```python
+from prometheus_client.core import GaugeMetricFamily, REGISTRY
+
+class QueueCollector:
+    def collect(self):
+        g = GaugeMetricFamily("work_queue_depth", "Pending jobs", labels=["queue"])
+        for name, depth in redis_queue_depths().items():
+            g.add_metric([name], depth)
+        yield g
+
+REGISTRY.register(QueueCollector())
+```
+
+Keep `collect()` fast and cheap: it runs on every scrape, and slow collectors cause scrape timeouts.
+
+## Testing instrumentation
+
+```go
+func TestCounter(t *testing.T) {
+	requests.Reset()
+	// ... call handler ...
+	if got := testutil.ToFloat64(requests.WithLabelValues("/orders", "GET", "200")); got != 1 {
+		t.Fatalf("want 1, got %v", got)
+	}
+}
+```
+
+Python's `REGISTRY.get_sample_value("http_requests_total", {...})` serves the same purpose. Also lint the output in CI:
+
+```bash
+curl -s localhost:8080/metrics | promtool check metrics
+```
+
+`promtool check metrics` flags naming problems such as counters without `_total` and non-base units.
+
+## Prometheus client or OpenTelemetry?
+
+| Prometheus client | OpenTelemetry metrics SDK |
+|---|---|
+| Mature, minimal, fast | Vendor-neutral, one SDK for traces, metrics, logs |
+| Pull only (natively) | Push via OTLP, or Prometheus exporter for pull |
+| Best when the backend is Prometheus and you only need metrics | Best when you also trace or may switch backends |
+
+Many teams now instrument with OTel and expose a Prometheus endpoint or push OTLP into Prometheus 3.x. Micrometer also bridges to OTLP. Either way, the design principles are the same.
+
+<KeyPoints>
+- Define metrics once at startup and update them in middleware or business code; expose /metrics for scraping.
+- Use templated routes as labels, never raw paths, to keep cardinality bounded.
+- Default collectors give process and runtime metrics such as GC, heap, goroutines and event loop lag.
+- Exemplars attach trace IDs to histogram observations and require OpenMetrics exposition.
+- Python multiprocess servers need PROMETHEUS_MULTIPROC_DIR and a MultiProcessCollector.
+- In Spring Boot, Micrometer and Actuator expose rich metrics at /actuator/prometheus with minimal config.
+- Custom collectors compute values at scrape time and must be fast; test metrics with testutil and promtool check metrics.
+</KeyPoints>
+
+<Interview>
+<QA q="Why does a Flask app under Gunicorn show inconsistent counters?" level="medium">Each Gunicorn worker is a separate process with its own registry, so each scrape hits a different worker. Use prometheus_client multiprocess mode with a shared directory and MultiProcessCollector.</QA>
+<QA q="How do you avoid high cardinality from URL paths?" level="easy">Label with the router's templated route such as /orders/:id rather than the raw path, and use a fixed value for unmatched routes.</QA>
+<QA q="What is Micrometer?" level="easy">A vendor-neutral metrics facade for the JVM, used by Spring Boot, with registries that export to Prometheus, OTLP, Datadog and others.</QA>
+<QA q="When would you write a custom collector instead of updating a gauge?" level="medium">When the value is owned by another system or expensive to track continuously, such as queue depth in Redis or row counts, so it is read on demand at scrape time.</QA>
+<QA q="What does nodejs_eventloop_lag_seconds tell you?" level="medium">How long timers are delayed beyond their scheduled time, indicating synchronous CPU work blocking the event loop and delaying all requests.</QA>
+<QA q="How are exemplars produced and consumed?" level="hard">The client records a trace ID alongside a histogram or counter observation, exposed in OpenMetrics format. Prometheus stores them with exemplar storage enabled, and Grafana renders them on graphs linking to the trace in Tempo or Jaeger.</QA>
+</Interview>

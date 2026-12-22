@@ -1,0 +1,276 @@
+---
+title: "SPIFFE and SPIRE: Workload Identity"
+description: "How SPIFFE gives every workload a cryptographic identity without shared secrets: SPIFFE IDs and trust domains, X.509 and JWT SVIDs, the Workload API and trust bundles; how SPIRE implements it with servers, agents, node attestation (AWS, GCP, Azure, Kubernetes PSAT, TPM) and workload attestation (Kubernetes, Unix, Docker selectors), registration entries, rotation, federation between trust domains, nested and HA deployments, and integrations with Envoy, Istio, service meshes, Vault and cloud IAM."
+difficulty: advanced
+tags: [spiffe, spire, workload identity, mtls, zero trust, security, kubernetes]
+---
+
+Humans prove identity with passwords, passkeys and MFA through an identity provider like [Keycloak](/infra-tools/keycloak-and-identity-servers). But most traffic in a modern system is **service to service**: the payments service calling the ledger service, a batch job reading from a database. Historically those services authenticated with shared secrets: API keys in environment variables, database passwords in config files, long-lived certificates copied around. Those secrets leak, never rotate, and say nothing about *which workload* is using them.
+
+**SPIFFE** (Secure Production Identity Framework For Everyone) is a set of open standards for giving every workload a short-lived, automatically rotated, cryptographically verifiable identity based on *what it is and where it runs*, not on a secret it was given. **SPIRE** is the reference implementation. Both are CNCF graduated projects. The ideas are behind identity in Istio, Consul's mesh and many internal platforms, and they are central to [zero-trust networking](/security/network-security-firewalls-ids-and-zero-trust).
+
+## The secret zero problem
+
+To fetch a secret from Vault, a service needs a credential for Vault. Where does *that* come from? Every secret-based system bottoms out in a "secret zero" that must be distributed somehow. SPIFFE's answer is **attestation**: instead of presenting a secret, a workload is identified by verifiable properties of its environment, such as the signed instance identity document from AWS, the Kubernetes service account token of its pod, or the Unix UID of its process, as observed by a trusted local agent.
+
+## SPIFFE concepts
+
+### SPIFFE ID
+
+A URI naming a workload:
+
+```
+spiffe://prod.acme.com/ns/payments/sa/payments-api
+spiffe://prod.acme.com/region/us-east-1/service/ledger
+```
+
+The host part is the **trust domain** (a security boundary with one root of trust, often one per environment or organization). The path is free-form; conventions like Kubernetes namespace and service account are common.
+
+### SVID: SPIFFE Verifiable Identity Document
+
+The credential proving a SPIFFE ID, in two forms:
+
+| Type | Format | Use |
+|---|---|---|
+| **X.509-SVID** | X.509 certificate with the SPIFFE ID as a URI SAN, plus private key | mTLS between services; the preferred form |
+| **JWT-SVID** | Signed JWT with `sub` = SPIFFE ID and an `aud` | When TLS can't be end-to-end (through L7 proxies), or to authenticate to external systems such as cloud IAM |
+
+X.509-SVIDs are short-lived (commonly one hour or less) and renewed automatically well before expiry. JWT-SVIDs are vulnerable to replay within their lifetime, so they need an audience and short TTLs.
+
+```bash
+openssl x509 -in svid.pem -noout -text | grep -A1 "Subject Alternative Name"
+#   X509v3 Subject Alternative Name: critical
+#       URI:spiffe://prod.acme.com/ns/payments/sa/payments-api
+```
+
+### Trust bundle
+
+The set of CA certificates (for X.509) and public keys (for JWT) for a trust domain. A workload verifies peers by checking that their SVID chains to the bundle of the peer's trust domain, then authorizes based on the SPIFFE ID.
+
+### Workload API
+
+A local, unauthenticated gRPC endpoint (typically a Unix domain socket like `/run/spire/sockets/agent.sock`) that workloads call to get their SVIDs and trust bundles, and to receive streamed updates when they rotate. The workload presents no credential: the agent identifies the caller by inspecting the kernel's view of the connecting process. This is the elegant trick that eliminates secret zero.
+
+## SPIRE architecture
+
+```
+                 ┌───────────────── SPIRE Server (HA) ─────────────────┐
+                 │  CA (or upstream CA), registration entries,         │
+                 │  node attestor plugins, datastore (SQL)             │
+                 └──────────────▲──────────────────────────────────────┘
+                                │ mTLS (agent SVID)
+       ┌────────────────────────┴─────────────────────┐
+       │ SPIRE Agent (one per node, DaemonSet on k8s) │
+       │ node attestation, workload attestation,      │
+       │ SVID cache, Workload API socket              │
+       └───────▲───────────────▲──────────────────────┘
+               │ UDS            │ UDS
+          workload A        workload B
+```
+
+### Step 1: node attestation
+
+When an agent starts, it proves the node's identity to the server using a **node attestor** plugin:
+
+| Attestor | Evidence |
+|---|---|
+| `aws_iid` | AWS signed instance identity document; server can verify via AWS APIs |
+| `gcp_iit` | GCP instance identity token |
+| `azure_msi` | Azure managed identity token |
+| `k8s_psat` | Projected service account token of the agent pod, validated via TokenReview |
+| `tpm_devid`, `tpm` plugins | Hardware-rooted TPM attestation for bare metal |
+| `x509pop` | Proof of possession of a pre-provisioned certificate |
+| `join_token` | One-time token, for bootstrapping or labs |
+
+The server issues the agent its own SVID, e.g. `spiffe://prod.acme.com/spire/agent/k8s_psat/prod-cluster/<node-uid>`, along with **selectors** describing the node (`k8s_psat:cluster:prod-cluster`, `aws_iid:tag:role:web`).
+
+### Step 2: workload attestation
+
+When a process connects to the Workload API socket, the agent reads the caller's PID from the socket (`SO_PEERCRED`) and uses **workload attestor** plugins to discover its properties:
+
+- `unix`: UID, GID, binary path, SHA-256 of the binary.
+- `k8s`: namespace, service account, pod labels, container image, by querying the local kubelet with the PID's cgroup.
+- `docker`, `systemd`: container labels and image IDs, systemd unit name.
+
+These become workload selectors like `k8s:ns:payments`, `k8s:sa:payments-api`, `unix:uid:1001`.
+
+### Step 3: registration entries
+
+A registration entry maps selectors to a SPIFFE ID under a parent (a node or set of nodes):
+
+```bash
+# Nodes in the prod cluster form a node alias
+spire-server entry create -node \
+  -spiffeID spiffe://prod.acme.com/k8s/prod-cluster \
+  -selector k8s_psat:cluster:prod-cluster
+
+# Any pod with SA payments-api in ns payments on those nodes gets this identity
+spire-server entry create \
+  -parentID spiffe://prod.acme.com/k8s/prod-cluster \
+  -spiffeID spiffe://prod.acme.com/ns/payments/sa/payments-api \
+  -selector k8s:ns:payments -selector k8s:sa:payments-api \
+  -x509SVIDTTL 3600
+```
+
+All selectors in an entry must match. The server pushes to each agent only the entries relevant to that node, the agent pre-mints SVIDs, and workloads matching selectors receive them instantly. On Kubernetes, the **SPIRE Controller Manager** creates entries automatically from `ClusterSPIFFEID` resources, so you rarely run `entry create` by hand:
+
+```yaml
+apiVersion: spire.spiffe.io/v1alpha1
+kind: ClusterSPIFFEID
+metadata:
+  name: default-workloads
+spec:
+  spiffeIDTemplate: "spiffe://{{ .TrustDomain }}/ns/{{ .PodMeta.Namespace }}/sa/{{ .PodSpec.ServiceAccountName }}"
+  podSelector:
+    matchLabels:
+      spiffe.io/enabled: "true"
+```
+
+## Configuration example
+
+```hcl
+# server.conf
+server {
+  bind_address = "0.0.0.0"
+  bind_port    = "8081"
+  trust_domain = "prod.acme.com"
+  data_dir     = "/run/spire/data"
+  ca_ttl              = "24h"
+  default_x509_svid_ttl = "1h"
+}
+plugins {
+  DataStore "sql" {
+    plugin_data {
+      database_type     = "postgres"
+      connection_string = "dbname=spire host=pg user=spire"
+    }
+  }
+  NodeAttestor "k8s_psat" {
+    plugin_data { clusters = { "prod-cluster" = { service_account_allow_list = ["spire:spire-agent"] } } }
+  }
+  KeyManager "disk" { plugin_data { keys_path = "/run/spire/data/keys.json" } }
+  UpstreamAuthority "awspca" {
+    plugin_data {
+      region                    = "us-east-1"
+      certificate_authority_arn = "arn:aws:acm-pca:..."
+    }
+  }
+}
+```
+
+```hcl
+# agent.conf
+agent {
+  server_address = "spire-server.spire"
+  server_port    = "8081"
+  socket_path    = "/run/spire/sockets/agent.sock"
+  trust_domain   = "prod.acme.com"
+  trust_bundle_path = "/run/spire/bundle/bundle.crt"
+}
+plugins {
+  NodeAttestor "k8s_psat" { plugin_data { cluster = "prod-cluster" } }
+  WorkloadAttestor "k8s" { plugin_data { skip_kubelet_verification = false } }
+  KeyManager "memory" { plugin_data {} }
+}
+```
+
+An **UpstreamAuthority** plugin chains SPIRE's signing CA to an existing PKI (Vault PKI, AWS Private CA, cert-manager, or an offline root on disk), so SPIFFE identities fit into corporate trust.
+
+## Using SVIDs in applications
+
+### SDK (go-spiffe)
+
+```go
+import (
+    "github.com/spiffe/go-spiffe/v2/spiffeid"
+    "github.com/spiffe/go-spiffe/v2/spiffetls/tlsconfig"
+    "github.com/spiffe/go-spiffe/v2/workloadapi"
+)
+
+func client(ctx context.Context) *http.Client {
+    src, err := workloadapi.NewX509Source(ctx,
+        workloadapi.WithClientOptions(workloadapi.WithAddr("unix:///run/spire/sockets/agent.sock")))
+    if err != nil { log.Fatal(err) }
+    ledger := spiffeid.RequireFromString("spiffe://prod.acme.com/ns/ledger/sa/ledger-api")
+    tlsCfg := tlsconfig.MTLSClientConfig(src, src, tlsconfig.AuthorizeID(ledger))
+    return &http.Client{Transport: &http.Transport{TLSClientConfig: tlsCfg}}
+}
+```
+
+The source keeps SVIDs rotated in memory; the server side uses `tlsconfig.MTLSServerConfig` with `AuthorizeMemberOf(trustDomain)` or a custom authorizer. Libraries exist for Java, Python, Rust and others.
+
+### Without code changes
+
+- **spiffe-helper** writes SVIDs to files and signals a process on rotation, for apps (or databases like Postgres) that read certificates from disk.
+- **Envoy** fetches SVIDs over SDS (secret discovery service) directly from the SPIRE agent, which acts as an SDS server. Sidecars then handle mTLS ([Envoy and xDS](/infra-tools/envoy-proxy-and-xds-in-depth)).
+- **Istio** issues SPIFFE-format identities from istiod by default and can integrate SPIRE as its identity provider for stronger attestation; **Consul**, Linkerd and Cilium likewise use SPIFFE IDs. See [service mesh](/containers/service-mesh-istio-and-linkerd).
+- The **SPIFFE CSI driver** mounts the Workload API socket into pods without hostPath volumes.
+
+### Authenticating to other systems with JWT-SVIDs
+
+- **Cloud IAM**: AWS IAM Roles Anywhere accepts X.509 certificates from a registered CA; AWS, GCP and Azure workload identity federation accept OIDC tokens. SPIRE's **OIDC Discovery Provider** publishes the trust domain's JWKS at a public URL so clouds can validate JWT-SVIDs. A workload on-prem can assume an AWS role with no AWS keys.
+- **Vault**: the JWT auth method or cert auth method validates SVIDs, mapping SPIFFE IDs to policies ([Vault](/infra-tools/vault-architecture-auth-and-dynamic-secrets)).
+- **Databases**: Postgres and MySQL can authenticate clients by certificate, mapping the SPIFFE ID to a role.
+
+## Federation
+
+Separate trust domains (two companies, prod and staging, two clusters with independent SPIRE servers) can trust each other by exchanging bundles via **bundle endpoints**:
+
+```hcl
+server {
+  federation {
+    bundle_endpoint {
+      address = "0.0.0.0"
+      port    = 8443
+    }
+    federates_with "partner.example" {
+      bundle_endpoint_url = "https://spire.partner.example:8443"
+      bundle_endpoint_profile "https_spiffe" {
+        endpoint_spiffe_id = "spiffe://partner.example/spire/server"
+      }
+    }
+  }
+}
+```
+
+Registration entries list `-federatesWith partner.example`, so those workloads receive the partner's bundle and can verify its SVIDs, while authorization still checks exact IDs.
+
+## Deployment and operations
+
+- **HA**: multiple SPIRE servers share a SQL datastore (Postgres or MySQL) and the signing keys or upstream authority. Agents cache SVIDs and keep serving workloads during short server outages; size `default_x509_svid_ttl` so workloads survive a plausible outage.
+- **Nested SPIRE**: downstream SPIRE servers in each cluster get their signing CA from a root SPIRE server, giving one trust domain across many clusters with local failure isolation.
+- **Key management**: store server keys in KMS (`aws_kms`, `gcp_kms`, `azure_key_vault` KeyManager plugins) rather than disk.
+- **Monitoring**: telemetry to Prometheus; alert on agent attestation failures, SVID expiry approaching without rotation, and datastore errors. `spire-server healthcheck` and `spire-agent healthcheck` for probes.
+- **Debugging**: `spire-server entry show -spiffeID ...`, `spire-server agent list`, and on the node `spire-agent api fetch x509 -socketPath /run/spire/sockets/agent.sock`.
+
+<Callout type="warning" title="Identity is not authorization">
+An SVID proves *who* is calling. You still need policy deciding *what* that identity may do: mesh authorization policies, OPA rules on SPIFFE IDs, or application checks. A wildcard "any ID in my trust domain" check grants every workload access to everything.
+</Callout>
+
+## SPIFFE compared with alternatives
+
+| Approach | Weakness | SPIFFE improvement |
+|---|---|---|
+| Shared API keys | Static, leak-prone, not workload-specific | Attested, short-lived, per-workload |
+| Cloud IAM roles | Only within one cloud | Same identity across clouds, on-prem and Kubernetes |
+| Kubernetes service account tokens | Only meaningful inside the cluster | Portable IDs, federation, X.509 for mTLS |
+| Mesh-issued certs (Istio CA) | Tied to one mesh | Standard IDs; SPIRE can back the mesh with stronger attestation |
+
+<KeyPoints>
+- SPIFFE standardizes workload identity: SPIFFE IDs (spiffe://trust-domain/path), X.509 and JWT SVIDs, trust bundles, and a local Workload API.
+- Attestation replaces secret zero: identity comes from verifiable properties of the node and process rather than a distributed secret.
+- SPIRE servers act as CA and hold registration entries; agents attest their node, then attest workloads by inspecting the connecting process.
+- Registration entries map selectors (namespace, service account, UID, image) to SPIFFE IDs; ClusterSPIFFEID automates this on Kubernetes.
+- Applications use SDKs, spiffe-helper, Envoy SDS or service meshes; JWT-SVIDs and OIDC discovery enable keyless access to cloud IAM and Vault.
+- Federation exchanges bundles between trust domains; HA servers, nested SPIRE and KMS-backed keys make production deployments robust.
+- Identity must be paired with authorization policies on SPIFFE IDs.
+</KeyPoints>
+
+<Interview>
+<QA q="What is the secret zero problem and how does SPIFFE solve it?" level="medium">Any secret-based scheme needs an initial credential to fetch further secrets, and that first secret must be distributed and protected. SPIFFE uses attestation instead: a trusted node agent verifies the platform's evidence for the node, then identifies local processes via the kernel and issues SVIDs, so no initial secret is given to the workload.</QA>
+<QA q="How does the SPIRE agent know which workload is calling the Workload API?" level="hard">The Workload API is a Unix domain socket. The agent obtains the caller's PID from the socket's peer credentials, then workload attestors inspect that process: UID, binary path, cgroups mapping to a Kubernetes pod whose namespace, service account and labels are fetched from the kubelet. Those selectors are matched against registration entries.</QA>
+<QA q="X.509-SVID versus JWT-SVID?" level="medium">An X.509-SVID is a certificate and key used for mutual TLS, which protects the channel and cannot be replayed. A JWT-SVID is a bearer token carrying the SPIFFE ID with an audience; it works through L7 proxies or with systems expecting JWTs such as cloud IAM, but can be replayed within its lifetime, so it needs short TTLs and specific audiences.</QA>
+<QA q="What happens to workloads if the SPIRE server goes down?" level="medium">Agents keep serving cached SVIDs and bundles to workloads, so traffic continues until SVIDs expire. New workloads may still get identities if their entries were already cached. Running servers in HA with a shared datastore and choosing TTLs that outlast plausible outages avoids impact.</QA>
+<QA q="How could an on-prem service access AWS S3 without AWS access keys using SPIFFE?" level="hard">Publish the trust domain's JWKS with SPIRE's OIDC discovery provider and register it as an OIDC identity provider in AWS IAM with a role trusting the SPIFFE ID as subject. The workload fetches a JWT-SVID with the AWS audience and calls AssumeRoleWithWebIdentity to get temporary credentials. Alternatively use IAM Roles Anywhere with X.509-SVIDs.</QA>
+<QA q="How does SPIFFE relate to Istio?" level="easy">Istio identities are SPIFFE IDs encoded in X.509 certificates, issued by istiod's CA by default. SPIRE can replace that CA as the identity provider, adding stronger node and workload attestation and identities that extend beyond the mesh.</QA>
+</Interview>

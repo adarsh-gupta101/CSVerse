@@ -1,0 +1,256 @@
+---
+title: "Monitoring PostgreSQL"
+description: "What to watch on a production Postgres and how: pg_stat_activity for live sessions and wait events, pg_stat_statements for top queries, pg_stat_user_tables and pg_stat_user_indexes for scans, dead tuples and unused indexes, pg_stat_io and checkpointer stats, replication lag, transaction ID wraparound age, locks, logs with log_min_duration_statement and auto_explain, postgres_exporter with Prometheus and Grafana dashboards, and the alerts worth paging on."
+difficulty: intermediate
+tags: [postgresql, monitoring, observability, prometheus, grafana, pg_stat_statements]
+---
+
+Postgres exposes an unusually rich set of statistics through system views. Good monitoring combines three layers: **live state** (what is running and waiting right now), **cumulative statistics** (which queries and tables consume resources over time), and **logs** (details of slow queries, lock waits, checkpoints and vacuum). This lesson walks through each and then wires them into Prometheus and Grafana.
+
+## Live sessions: pg_stat_activity
+
+```sql
+SELECT pid, usename, application_name, client_addr, state,
+       wait_event_type, wait_event,
+       now() - xact_start  AS xact_age,
+       now() - query_start AS query_age,
+       left(query, 80)     AS query
+FROM pg_stat_activity
+WHERE backend_type = 'client backend' AND state <> 'idle'
+ORDER BY xact_start NULLS LAST;
+```
+
+| state | Meaning |
+|---|---|
+| `active` | Executing a query |
+| `idle` | Waiting for a client command |
+| `idle in transaction` | Inside an open transaction doing nothing: holds locks and the xmin horizon |
+| `idle in transaction (aborted)` | Transaction failed, awaiting ROLLBACK |
+
+`wait_event_type` tells you *why* an active session is not on CPU: `Lock` (heavyweight lock), `LWLock` (internal contention), `IO` (reading or writing data files or WAL), `Client` (waiting on the network), `IPC`. A sampled histogram of wait events is a poor man's profiler and is what tools like pgwatch and pg_wait_sampling produce.
+
+Cancel or kill:
+
+```sql
+SELECT pg_cancel_backend(12345);    -- cancel current query
+SELECT pg_terminate_backend(12345); -- close the connection
+```
+
+### Who blocks whom
+
+```sql
+SELECT a.pid, pg_blocking_pids(a.pid) AS blocked_by,
+       a.wait_event_type, left(a.query, 60) AS query
+FROM pg_stat_activity a
+WHERE cardinality(pg_blocking_pids(a.pid)) > 0;
+```
+
+See [Postgres locking and deadlocks](/sql/postgres-locking-and-deadlocks) for lock modes.
+
+## Top queries: pg_stat_statements
+
+The most important extension for performance work. It normalizes queries (constants replaced with `$1`) and accumulates timing and I/O.
+
+```ini
+shared_preload_libraries = 'pg_stat_statements'
+pg_stat_statements.track = top
+compute_query_id = on
+```
+
+```sql
+CREATE EXTENSION pg_stat_statements;
+
+SELECT queryid, calls,
+       round(total_exec_time::numeric, 0) AS total_ms,
+       round(mean_exec_time::numeric, 2)  AS mean_ms,
+       rows,
+       shared_blks_hit, shared_blks_read, temp_blks_written,
+       left(query, 100) AS query
+FROM pg_stat_statements
+ORDER BY total_exec_time DESC
+LIMIT 20;
+```
+
+Sort by `total_exec_time` to find what consumes the server, by `mean_exec_time` to find individually slow queries, and by `calls` to find chatty N+1 patterns. Reset with `SELECT pg_stat_statements_reset();` after deploys if you want fresh windows, or better, let your monitoring system compute rates from the counters.
+
+## Table and index statistics
+
+```sql
+-- Tables with many sequential scans (missing index candidates) and dead rows
+SELECT relname, seq_scan, seq_tup_read, idx_scan,
+       n_live_tup, n_dead_tup,
+       last_autovacuum, last_autoanalyze
+FROM pg_stat_user_tables
+ORDER BY seq_tup_read DESC LIMIT 20;
+
+-- Unused indexes (check replicas too: stats are per node)
+SELECT schemaname, relname, indexrelname, idx_scan,
+       pg_size_pretty(pg_relation_size(indexrelid)) AS size
+FROM pg_stat_user_indexes
+WHERE idx_scan = 0
+ORDER BY pg_relation_size(indexrelid) DESC;
+```
+
+Cache hit ratio per table comes from `pg_statio_user_tables` (`heap_blks_hit` versus `heap_blks_read`). A database-wide ratio below about 99% on OLTP often means the working set does not fit in memory, though "read" here includes OS cache hits, so it overstates real disk reads.
+
+## I/O, checkpoints and the background writer
+
+- `pg_stat_io` (PostgreSQL 16+) breaks reads, writes, extends and fsyncs down by backend type and context. It answers "are client backends writing dirty buffers themselves?" (bad: it means the background writer and checkpointer cannot keep up).
+- `pg_stat_checkpointer` (17+) or `pg_stat_bgwriter` (older): timed versus requested checkpoints, buffers written.
+- `pg_stat_wal`: WAL records, full-page images and bytes generated.
+
+## Replication
+
+On the primary:
+
+```sql
+SELECT application_name, state, sync_state,
+       pg_wal_lsn_diff(pg_current_wal_lsn(), replay_lsn) AS replay_lag_bytes,
+       write_lag, flush_lag, replay_lag
+FROM pg_stat_replication;
+
+SELECT slot_name, active,
+       pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)) AS retained
+FROM pg_replication_slots;
+```
+
+An **inactive replication slot** retains WAL forever and can fill the disk. Alert on retained WAL size and set `max_slot_wal_keep_size` as a safety net. On a replica, `now() - pg_last_xact_replay_timestamp()` approximates lag (misleading when the primary is idle). See [streaming and logical replication](/sql/streaming-and-logical-replication).
+
+## Transaction ID wraparound
+
+Postgres transaction IDs are 32-bit. If the oldest unfrozen XID in a database approaches about 2 billion, Postgres stops accepting writes to protect data. Monitor:
+
+```sql
+SELECT datname, age(datfrozenxid) AS xid_age,
+       round(100.0 * age(datfrozenxid) / 2000000000, 1) AS pct_to_wraparound
+FROM pg_database ORDER BY xid_age DESC;
+
+SELECT relname, age(relfrozenxid) AS xid_age
+FROM pg_class WHERE relkind = 'r'
+ORDER BY age(relfrozenxid) DESC LIMIT 10;
+```
+
+Alert well before trouble, for example at 40–50% of the limit. Common causes of rising age: long-running transactions, abandoned replication slots, orphaned prepared transactions (`pg_prepared_xacts`), and autovacuum that cannot keep up. Multixact age (`mxid_age(datminmxid)`) deserves the same alert.
+
+## Progress views
+
+Long operations report progress:
+
+- `pg_stat_progress_vacuum`
+- `pg_stat_progress_create_index`
+- `pg_stat_progress_analyze`
+- `pg_stat_progress_cluster`
+- `pg_stat_progress_basebackup`
+- `pg_stat_progress_copy`
+
+## Logs
+
+Logs contain detail statistics cannot: full text and parameters of a slow query, lock-wait diagnostics, checkpoint timing.
+
+```ini
+logging_collector = on
+log_destination = 'stderr'          # or 'jsonlog' (PG 15+) for log shippers
+log_line_prefix = '%m [%p] %q%u@%d app=%a '
+log_min_duration_statement = 250ms
+log_lock_waits = on                 # logs waits longer than deadlock_timeout
+log_temp_files = 0
+log_autovacuum_min_duration = 1s
+log_checkpoints = on
+log_connections = off
+```
+
+**pgBadger** parses Postgres logs into HTML reports of slow queries, lock waits, error rates and checkpoint activity.
+
+### auto_explain
+
+`auto_explain` logs the execution plan of slow queries automatically, so you see what plan production actually used:
+
+```ini
+shared_preload_libraries = 'pg_stat_statements,auto_explain'
+auto_explain.log_min_duration = '1s'
+auto_explain.log_analyze = on
+auto_explain.log_buffers = on
+auto_explain.log_timing = off        # per-node timing adds overhead
+auto_explain.log_nested_statements = on
+auto_explain.sample_rate = 0.1
+```
+
+<Callout type="warning" title="Overhead">
+`log_analyze` instruments every query to measure it, even those that finish fast. Use `log_timing = off` and sampling on busy systems, and test the overhead before enabling broadly.
+</Callout>
+
+## Prometheus and Grafana
+
+The common open-source stack:
+
+<Steps>
+
+1. Create a least-privilege monitoring role: `CREATE ROLE monitoring LOGIN PASSWORD '...'; GRANT pg_monitor TO monitoring;`
+2. Run **postgres_exporter** (prometheus-community) next to each instance with `DATA_SOURCE_NAME="postgresql://monitoring:...@localhost:5432/postgres?sslmode=disable"`. It exposes metrics on port 9187.
+3. Run **node_exporter** for CPU, memory, disk and filesystem space, and **pgbouncer_exporter** if you use PgBouncer.
+4. Scrape them from Prometheus and import a community Postgres dashboard into Grafana, then customize.
+
+</Steps>
+
+```yaml
+# prometheus.yml
+scrape_configs:
+  - job_name: postgres
+    static_configs:
+      - targets: ['db1:9187', 'db2:9187']
+  - job_name: node
+    static_configs:
+      - targets: ['db1:9100', 'db2:9100']
+```
+
+Useful PromQL:
+
+```promql
+# transactions per second
+sum by (datname) (rate(pg_stat_database_xact_commit[5m]) + rate(pg_stat_database_xact_rollback[5m]))
+
+# connections by state
+sum by (state) (pg_stat_activity_count)
+
+# replication lag in seconds
+pg_replication_lag_seconds
+
+# deadlocks
+increase(pg_stat_database_deadlocks[1h])
+```
+
+Other options: **pgwatch** (Postgres-specific, preset dashboards), **Percona Monitoring and Management**, **pganalyze** (commercial, with index advice and EXPLAIN collection), Datadog, New Relic and Instana integrations, and cloud consoles such as RDS Performance Insights / CloudWatch Database Insights.
+
+## Alerts worth paging on
+
+| Alert | Why |
+|---|---|
+| Instance down or not accepting connections | Obvious |
+| Disk space below 15–20% (data and WAL volumes) | A full disk stops Postgres |
+| XID or multixact age above threshold | Wraparound shutdown |
+| Replication lag above SLO, or replica disconnected | Stale reads, failover data loss |
+| Inactive replication slot retaining WAL | Disk fills |
+| Connections near `max_connections` | New clients rejected |
+| Long `idle in transaction` sessions (minutes) | Bloat and blocking |
+| Backup failures or WAL archive failures (`pg_stat_archiver.failed_count`) | Lost recoverability |
+
+Dashboard (but usually do not page) on: TPS, query latency from the application, cache hit ratio, temp files, checkpoints, autovacuum activity, deadlock count, top queries.
+
+<KeyPoints>
+- `pg_stat_activity` shows live sessions, their state and wait events; watch for `idle in transaction`.
+- `pg_stat_statements` is the primary tool for finding the queries that consume the most time.
+- `pg_stat_user_tables` and `pg_stat_user_indexes` reveal sequential-scan hot spots, dead tuples and unused indexes.
+- Monitor replication lag and replication slots; an inactive slot can fill the disk.
+- Track transaction ID and multixact age to avoid wraparound protection shutdowns.
+- Logs with `log_min_duration_statement`, `log_lock_waits` and `auto_explain` give the detail statistics cannot.
+- postgres_exporter plus Prometheus and Grafana is the standard open-source stack; page on disk, wraparound, lag, slots, connections and backups.
+</KeyPoints>
+
+<Interview>
+<QA q="How do you find the queries that use the most database time?" level="easy">Enable pg_stat_statements and order by total_exec_time; that captures frequent cheap queries as well as rare expensive ones. Then EXPLAIN ANALYZE the top offenders.</QA>
+<QA q="What does 'idle in transaction' mean and why is it harmful?" level="medium">A session has an open transaction but is not executing anything. It holds its locks and keeps the xmin horizon back, so VACUUM cannot remove dead rows, causing bloat and blocking DDL. Use idle_in_transaction_session_timeout and fix the application.</QA>
+<QA q="Why might an unused index report idx_scan = 0 on the primary but still be needed?" level="medium">Statistics are per node; the index might be used by queries on read replicas. It may also enforce a unique or primary key constraint. Check all nodes and constraints before dropping.</QA>
+<QA q="What is transaction ID wraparound and how do you monitor it?" level="hard">XIDs are 32-bit, so old rows must be frozen by VACUUM. If age(datfrozenxid) nears about 2 billion, Postgres refuses writes. Monitor age per database and table, alert early, and remove blockers like long transactions, stale slots and prepared transactions.</QA>
+<QA q="How would you capture the actual plan of a query that is only slow occasionally in production?" level="hard">Enable auto_explain with log_min_duration set above normal latency, log_analyze and log_buffers on, timing off and sampling, so the plan is logged when it is slow. Compare with plans from parameters that are fast; often a generic plan or skew is the cause.</QA>
+<QA q="List five alerts you would set on a production Postgres cluster." level="easy">Disk space, replication lag and inactive slots, XID age, connections near max_connections, long idle-in-transaction sessions, backup or WAL archive failures, and instance availability.</QA>
+</Interview>

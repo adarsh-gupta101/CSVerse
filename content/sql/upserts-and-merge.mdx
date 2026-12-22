@@ -1,0 +1,256 @@
+---
+title: "Upserts and MERGE"
+description: "Insert-or-update done safely: why read-then-write races, INSERT ... ON CONFLICT DO UPDATE and DO NOTHING with EXCLUDED, conflict targets and partial indexes, conditional updates, RETURNING and detecting insert versus update with xmax, MERGE in PostgreSQL 15+ with WHEN NOT MATCHED BY SOURCE in 17, MySQL ON DUPLICATE KEY UPDATE, SQL Server MERGE caveats, bulk upserts, idempotency keys, counters, and deadlock and sequence-gap pitfalls."
+difficulty: intermediate
+tags: [sql, upsert, on conflict, merge, idempotency, concurrency, postgresql]
+---
+
+An **upsert** inserts a row if it does not exist and updates it if it does. It sounds trivial, and the naive approach is a race condition. This lesson covers the correct tools in PostgreSQL, MySQL and SQL Server.
+
+## Why check-then-insert is broken
+
+```sql
+-- Transaction A and B run concurrently for the same sku
+SELECT 1 FROM inventory WHERE sku = 'BK-1';   -- both see: no row
+INSERT INTO inventory (sku, qty) VALUES ('BK-1', 5);  -- both insert
+```
+
+Under READ COMMITTED both `SELECT`s see nothing, both `INSERT`s run, and one gets a unique violation (or, without a unique constraint, you get duplicates). Locking the non-existent row is impossible, and the reverse order (update, then insert if zero rows) has the same race. You need an atomic statement backed by a **unique constraint**.
+
+## INSERT ... ON CONFLICT (PostgreSQL 9.5+)
+
+```sql
+CREATE TABLE inventory (
+  sku        text PRIMARY KEY,
+  qty        int  NOT NULL,
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+INSERT INTO inventory (sku, qty)
+VALUES ('BK-1', 5)
+ON CONFLICT (sku)
+DO UPDATE SET qty = EXCLUDED.qty,
+              updated_at = now();
+```
+
+- `ON CONFLICT (sku)` names the **conflict target**: a column list (or expression) that must match a unique index or constraint.
+- `EXCLUDED` is the row that was proposed for insertion.
+- The existing row is referenced by the table name (`inventory.qty`).
+
+### Increment instead of replace
+
+```sql
+INSERT INTO inventory AS i (sku, qty) VALUES ('BK-1', 5)
+ON CONFLICT (sku) DO UPDATE SET qty = i.qty + EXCLUDED.qty;
+```
+
+This is the standard concurrent-safe counter: page view counts, rate-limit buckets, daily aggregates.
+
+### DO NOTHING
+
+```sql
+INSERT INTO processed_events (event_id) VALUES ($1)
+ON CONFLICT DO NOTHING
+RETURNING event_id;
+```
+
+If a row comes back, this is the first time; if not, it was a duplicate. That is an **idempotency check** in one statement. Without a target, `DO NOTHING` handles conflicts on any unique constraint.
+
+### Conditional update
+
+```sql
+-- only apply newer data (out-of-order events)
+INSERT INTO device_state AS d (device_id, state, seen_at)
+VALUES ($1, $2, $3)
+ON CONFLICT (device_id) DO UPDATE
+SET state = EXCLUDED.state, seen_at = EXCLUDED.seen_at
+WHERE d.seen_at < EXCLUDED.seen_at;
+
+-- avoid writing a new row version when nothing changed
+ON CONFLICT (sku) DO UPDATE SET name = EXCLUDED.name, price = EXCLUDED.price
+WHERE (inventory.name, inventory.price) IS DISTINCT FROM (EXCLUDED.name, EXCLUDED.price);
+```
+
+The second form matters: an `UPDATE` that changes nothing still creates a new tuple, WAL and bloat.
+
+### Conflict targets in detail
+
+```sql
+ON CONFLICT (sku)                              -- columns of a unique index
+ON CONFLICT ON CONSTRAINT inventory_pkey       -- named constraint
+ON CONFLICT (lower(email))                     -- expression unique index
+ON CONFLICT (email) WHERE deleted_at IS NULL   -- partial unique index (repeat its predicate)
+```
+
+The target must exactly match an existing unique index (arbiter index). Otherwise: `there is no unique or exclusion constraint matching the ON CONFLICT specification`.
+
+### Detecting insert versus update
+
+```sql
+INSERT INTO inventory (sku, qty) VALUES ('BK-1', 5)
+ON CONFLICT (sku) DO UPDATE SET qty = EXCLUDED.qty
+RETURNING sku, (xmax = 0) AS inserted;
+```
+
+`xmax = 0` for a freshly inserted tuple is an implementation detail, widely used but not a documented API. The `MERGE ... RETURNING merge_action()` form in PostgreSQL 17 is the official way.
+
+### Bulk upserts
+
+```sql
+INSERT INTO inventory (sku, qty)
+SELECT sku, qty FROM staging_inventory
+ON CONFLICT (sku) DO UPDATE SET qty = EXCLUDED.qty;
+```
+
+If the input itself contains the same key twice, PostgreSQL errors: `ON CONFLICT DO UPDATE command cannot affect row a second time`. Deduplicate the source first:
+
+```sql
+INSERT INTO inventory (sku, qty)
+SELECT DISTINCT ON (sku) sku, qty FROM staging_inventory ORDER BY sku, loaded_at DESC
+ON CONFLICT (sku) DO UPDATE SET qty = EXCLUDED.qty;
+```
+
+For very large loads: `COPY` into an unlogged or temp staging table, then one set-based upsert. Sort input by key to reduce deadlock risk between concurrent batches.
+
+<Callout type="info" title="Sequence gaps">
+`ON CONFLICT` evaluates defaults before detecting the conflict, so identity or serial values are consumed even when the row is updated or skipped. Gaps in IDs are normal and harmless; never rely on IDs being contiguous.
+</Callout>
+
+## MERGE (PostgreSQL 15+)
+
+`MERGE` is the SQL-standard statement for synchronising a target with a source, with several actions:
+
+```sql
+MERGE INTO inventory AS t
+USING staging_inventory AS s
+  ON t.sku = s.sku
+WHEN MATCHED AND s.qty = 0 THEN
+  DELETE
+WHEN MATCHED THEN
+  UPDATE SET qty = s.qty, updated_at = now()
+WHEN NOT MATCHED THEN
+  INSERT (sku, qty) VALUES (s.sku, s.qty);
+```
+
+PostgreSQL 17 adds:
+
+```sql
+MERGE INTO inventory t
+USING staging_inventory s ON t.sku = s.sku
+WHEN MATCHED THEN UPDATE SET qty = s.qty
+WHEN NOT MATCHED THEN INSERT (sku, qty) VALUES (s.sku, s.qty)
+WHEN NOT MATCHED BY SOURCE THEN DELETE        -- rows in target missing from source
+RETURNING merge_action(), t.*;
+```
+
+### ON CONFLICT versus MERGE
+
+| | `INSERT ... ON CONFLICT` | `MERGE` |
+|---|---|---|
+| Needs unique index | yes | no (any join condition) |
+| Concurrency | atomic: never raises unique violation for the target conflict | can raise unique violations if concurrent inserts happen; not a race-free upsert |
+| Delete action | no | yes |
+| Multiple conditional branches | one `WHERE` | many `WHEN` clauses |
+| Best for | OLTP single-row or batch upserts | ETL synchronisation, batch jobs |
+
+For concurrent application upserts in PostgreSQL, prefer `ON CONFLICT`.
+
+## MySQL
+
+```sql
+INSERT INTO inventory (sku, qty) VALUES ('BK-1', 5)
+ON DUPLICATE KEY UPDATE qty = qty + VALUES(qty);         -- VALUES() deprecated in 8.0.20
+
+INSERT INTO inventory (sku, qty) VALUES ('BK-1', 5) AS new
+ON DUPLICATE KEY UPDATE qty = inventory.qty + new.qty;   -- 8.0.19+ alias form
+
+INSERT IGNORE INTO processed_events (event_id) VALUES (?);   -- also ignores other errors, careful
+REPLACE INTO inventory (sku, qty) VALUES ('BK-1', 5);        -- DELETE + INSERT: fires delete triggers, cascades
+```
+
+`ON DUPLICATE KEY` reacts to **any** unique key, which can surprise you on tables with several. Affected-rows returns 1 for insert, 2 for update, 0 for no change. MySQL has no `MERGE`.
+
+## SQL Server
+
+```sql
+MERGE INTO dbo.inventory WITH (HOLDLOCK) AS t
+USING (VALUES (@sku, @qty)) AS s(sku, qty)
+  ON t.sku = s.sku
+WHEN MATCHED THEN UPDATE SET qty = s.qty
+WHEN NOT MATCHED THEN INSERT (sku, qty) VALUES (s.sku, s.qty);
+```
+
+SQL Server's `MERGE` is not race-free without `HOLDLOCK` (serializable range locks) and has a history of bugs; many teams use `UPDATE ... ; IF @@ROWCOUNT = 0 INSERT ...` inside a serializable transaction instead.
+
+## Patterns
+
+### Idempotent API requests
+
+```sql
+CREATE TABLE idempotency_keys (
+  key          text PRIMARY KEY,
+  request_hash text NOT NULL,
+  response     jsonb,
+  created_at   timestamptz NOT NULL DEFAULT now()
+);
+
+-- step 1: claim the key
+INSERT INTO idempotency_keys (key, request_hash) VALUES ($1, $2)
+ON CONFLICT (key) DO NOTHING RETURNING key;
+-- row returned: process the request, then UPDATE ... SET response = ...
+-- no row: SELECT response; if NULL the original is still in flight -> 409, else replay it
+```
+
+### Daily rollups
+
+```sql
+INSERT INTO daily_sales AS d (day, sku, units)
+SELECT ordered_at::date, p.sku, sum(oi.quantity)
+FROM order_items oi JOIN orders o ON o.id = oi.order_id JOIN products p ON p.id = oi.product_id
+WHERE o.ordered_at >= current_date
+GROUP BY 1, 2
+ON CONFLICT (day, sku) DO UPDATE SET units = EXCLUDED.units;
+```
+
+Re-running is safe: the job is idempotent.
+
+### Get-or-create returning the id
+
+```sql
+WITH ins AS (
+  INSERT INTO tags (name) VALUES ($1)
+  ON CONFLICT (name) DO NOTHING
+  RETURNING id
+)
+SELECT id FROM ins
+UNION ALL
+SELECT id FROM tags WHERE name = $1
+LIMIT 1;
+```
+
+Under heavy concurrency the second branch can still miss a row inserted by a transaction that has not committed yet; using `DO UPDATE SET name = EXCLUDED.name RETURNING id` always returns the id, at the cost of a row update.
+
+## Concurrency notes
+
+- `ON CONFLICT DO UPDATE` locks the conflicting row; concurrent upserts on the same key serialise.
+- Batches touching overlapping keys in different orders can deadlock; sort keys consistently.
+- Under `REPEATABLE READ` or `SERIALIZABLE`, an upsert that conflicts with a row inserted by a concurrent transaction raises a serialization failure; retry it. See [transactions and isolation in practice](/sql/transactions-and-isolation-in-practice).
+
+<KeyPoints>
+- SELECT-then-INSERT races; upserts need a unique constraint and an atomic statement.
+- `ON CONFLICT (target) DO UPDATE SET col = EXCLUDED.col` is PostgreSQL's race-free upsert.
+- `ON CONFLICT DO NOTHING RETURNING` is a one-statement idempotency check.
+- Add a WHERE to DO UPDATE to skip stale or unchanged rows and avoid needless row versions.
+- Deduplicate batch input; the same key twice in one statement is an error.
+- MERGE (PostgreSQL 15+, 17 adds BY SOURCE and RETURNING) suits ETL but is not race-free for concurrent upserts.
+- MySQL uses ON DUPLICATE KEY UPDATE; SQL Server MERGE needs HOLDLOCK for safety.
+</KeyPoints>
+
+<Interview>
+<QA q="Why is 'SELECT, then INSERT if missing' unsafe?" level="easy">Two concurrent transactions can both see no row and both insert, producing duplicates or a unique violation. The check and the write are not atomic, and you cannot lock a row that does not exist.</QA>
+<QA q="What is EXCLUDED in ON CONFLICT?" level="easy">A pseudo-table holding the row that was proposed for insertion, so DO UPDATE can copy or combine its values with the existing row.</QA>
+<QA q="How would you implement a concurrent-safe counter?" level="medium">INSERT INTO counters (key, n) VALUES ($1, 1) ON CONFLICT (key) DO UPDATE SET n = counters.n + 1. The row lock serialises increments without lost updates. For very hot keys, shard the counter across N rows and sum on read.</QA>
+<QA q="When would you use MERGE instead of ON CONFLICT in PostgreSQL?" level="medium">For batch synchronisation needing several conditional actions, deletes (including WHEN NOT MATCHED BY SOURCE in 17), or matching on a condition without a unique index. For concurrent OLTP upserts, ON CONFLICT is safer because MERGE can still hit unique violations.</QA>
+<QA q="A bulk upsert fails with 'cannot affect row a second time'. Why?" level="medium">The source contains the same conflict key more than once, so one statement would update the same row twice. Deduplicate the input first, e.g. DISTINCT ON (key) ordered by recency.</QA>
+<QA q="What are the dangers of MySQL REPLACE INTO?" level="hard">It deletes the existing row and inserts a new one: delete triggers fire, ON DELETE CASCADE removes children, auto-increment ids change, and unspecified columns reset to defaults.</QA>
+</Interview>

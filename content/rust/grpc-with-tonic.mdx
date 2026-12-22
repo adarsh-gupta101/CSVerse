@@ -1,0 +1,349 @@
+---
+title: "gRPC Services in Rust with Tonic"
+description: "Building gRPC services and clients in Rust with tonic and prost: protobuf definitions, code generation in build.rs, unary and streaming RPCs, status codes and error mapping, interceptors for auth, tower middleware, TLS, health checks and reflection, deadlines, load balancing and testing."
+difficulty: advanced
+tags: [rust, grpc, tonic, protobuf, prost, microservices, tower]
+---
+
+gRPC is the standard RPC framework for service-to-service communication at many large companies: HTTP/2 transport, Protocol Buffers for compact typed messages, code generation for clients and servers, and first-class streaming. In Rust, **tonic** (built on hyper, tower and tokio) is the mature gRPC implementation and **prost** generates Rust types from `.proto` files.
+
+## Project setup
+
+```text
+inventory/
+├── Cargo.toml
+├── build.rs
+├── proto/inventory.proto
+└── src/
+    ├── server.rs
+    └── client.rs
+```
+
+```toml
+[dependencies]
+tonic = "0.12"
+prost = "0.13"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tokio-stream = "0.1"
+tonic-health = "0.12"
+tonic-reflection = "0.12"
+
+[build-dependencies]
+tonic-build = "0.12"
+
+[[bin]]
+name = "server"
+path = "src/server.rs"
+
+[[bin]]
+name = "client"
+path = "src/client.rs"
+```
+
+Tonic and prost release frequently; check current versions and keep tonic, tonic-build and companion crates on matching versions.
+
+## The proto contract
+
+```protobuf
+syntax = "proto3";
+package inventory.v1;
+
+service Inventory {
+  rpc GetItem(GetItemRequest) returns (Item);                    // unary
+  rpc ListItems(ListItemsRequest) returns (stream Item);         // server streaming
+  rpc BulkAdd(stream Item) returns (BulkAddResponse);            // client streaming
+  rpc Watch(stream WatchRequest) returns (stream StockEvent);    // bidirectional
+}
+
+message Item { string sku = 1; string name = 2; int32 quantity = 3; }
+message GetItemRequest { string sku = 1; }
+message ListItemsRequest { int32 page_size = 1; }
+message BulkAddResponse { int32 added = 1; }
+message WatchRequest { string sku = 1; }
+message StockEvent { string sku = 1; int32 quantity = 2; }
+```
+
+Protobuf evolution rules: never reuse or change a field number, add new fields with new numbers, mark removed fields `reserved`. Version packages (`inventory.v1`) for breaking changes. Tools like `buf` lint protos and detect breaking changes in CI.
+
+## Code generation
+
+```rust
+// build.rs
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let out = std::path::PathBuf::from(std::env::var("OUT_DIR")?);
+    tonic_build::configure()
+        .file_descriptor_set_path(out.join("inventory_descriptor.bin")) // for reflection
+        .compile_protos(&["proto/inventory.proto"], &["proto"])?;
+    Ok(())
+}
+```
+
+`tonic-build` needs `protoc` available (install it via your package manager, or use a vendored-protoc crate). Generated code is included with `tonic::include_proto!("inventory.v1")`, producing:
+
+- Rust structs for messages (`Item { sku: String, name: String, quantity: i32 }`), with `Option` for message-typed fields and `Vec` for `repeated`.
+- A server trait `inventory_server::Inventory` and `InventoryServer<T>` wrapper.
+- A client `inventory_client::InventoryClient<Channel>`.
+
+## Implementing the server
+
+```rust
+// src/server.rs
+use std::{collections::HashMap, pin::Pin, sync::Arc};
+use tokio::sync::{broadcast, RwLock};
+use tokio_stream::{wrappers::BroadcastStream, Stream, StreamExt};
+use tonic::{transport::Server, Request, Response, Status, Streaming};
+
+pub mod pb {
+    tonic::include_proto!("inventory.v1");
+    pub const FILE_DESCRIPTOR_SET: &[u8] = tonic::include_file_descriptor_set!("inventory_descriptor");
+}
+use pb::inventory_server::{Inventory, InventoryServer};
+use pb::*;
+
+#[derive(Clone)]
+struct Svc {
+    items: Arc<RwLock<HashMap<String, Item>>>,
+    events: broadcast::Sender<StockEvent>,
+}
+
+type ItemStream = Pin<Box<dyn Stream<Item = Result<Item, Status>> + Send>>;
+type EventStream = Pin<Box<dyn Stream<Item = Result<StockEvent, Status>> + Send>>;
+
+#[tonic::async_trait]
+impl Inventory for Svc {
+    async fn get_item(&self, req: Request<GetItemRequest>) -> Result<Response<Item>, Status> {
+        let sku = req.into_inner().sku;
+        if sku.is_empty() {
+            return Err(Status::invalid_argument("sku is required"));
+        }
+        self.items.read().await.get(&sku).cloned()
+            .map(Response::new)
+            .ok_or_else(|| Status::not_found(format!("item {sku} not found")))
+    }
+
+    type ListItemsStream = ItemStream;
+    async fn list_items(&self, _req: Request<ListItemsRequest>) -> Result<Response<ItemStream>, Status> {
+        let items: Vec<Item> = self.items.read().await.values().cloned().collect();
+        let stream = tokio_stream::iter(items.into_iter().map(Ok));
+        Ok(Response::new(Box::pin(stream)))
+    }
+
+    async fn bulk_add(&self, req: Request<Streaming<Item>>) -> Result<Response<BulkAddResponse>, Status> {
+        let mut stream = req.into_inner();
+        let mut added = 0;
+        while let Some(item) = stream.next().await {
+            let item = item?;                     // transport errors become Status
+            let _ = self.events.send(StockEvent { sku: item.sku.clone(), quantity: item.quantity });
+            self.items.write().await.insert(item.sku.clone(), item);
+            added += 1;
+        }
+        Ok(Response::new(BulkAddResponse { added }))
+    }
+
+    type WatchStream = EventStream;
+    async fn watch(&self, req: Request<Streaming<WatchRequest>>) -> Result<Response<EventStream>, Status> {
+        // Simplified: read the first request to know which SKU to watch
+        let mut inbound = req.into_inner();
+        let first = inbound.message().await?.ok_or_else(|| Status::invalid_argument("empty stream"))?;
+        let sku = first.sku;
+        let out = BroadcastStream::new(self.events.subscribe())
+            .filter_map(move |ev| match ev {
+                Ok(e) if e.sku == sku => Some(Ok(e)),
+                _ => None,                          // skip other SKUs and lagged errors
+            });
+        Ok(Response::new(Box::pin(out)))
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let (events, _) = broadcast::channel(1024);
+    let svc = Svc { items: Default::default(), events };
+
+    let (health_reporter, health_service) = tonic_health::server::health_reporter();
+    health_reporter.set_serving::<InventoryServer<Svc>>().await;
+
+    let reflection = tonic_reflection::server::Builder::configure()
+        .register_encoded_file_descriptor_set(pb::FILE_DESCRIPTOR_SET)
+        .build_v1()?;
+
+    Server::builder()
+        .add_service(health_service)
+        .add_service(reflection)
+        .add_service(InventoryServer::new(svc))
+        .serve_with_shutdown("0.0.0.0:50051".parse()?, async {
+            tokio::signal::ctrl_c().await.ok();
+        })
+        .await?;
+    Ok(())
+}
+```
+
+Health checks follow the standard gRPC health protocol used by Kubernetes gRPC probes and load balancers. Reflection lets tools like `grpcurl` discover services without the proto file:
+
+```bash
+grpcurl -plaintext localhost:50051 list
+grpcurl -plaintext -d '{"sku":"A-1"}' localhost:50051 inventory.v1.Inventory/GetItem
+```
+
+## The client
+
+```rust
+// src/client.rs
+use std::time::Duration;
+use tonic::Request;
+
+pub mod pb { tonic::include_proto!("inventory.v1"); }
+use pb::{inventory_client::InventoryClient, GetItemRequest, Item, ListItemsRequest};
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let channel = tonic::transport::Endpoint::from_static("http://localhost:50051")
+        .connect_timeout(Duration::from_secs(2))
+        .timeout(Duration::from_secs(5))   // default per-request deadline
+        .connect()
+        .await?;
+    let mut client = InventoryClient::new(channel);
+
+    // Client streaming
+    let items = vec![
+        Item { sku: "A-1".into(), name: "bolt".into(), quantity: 100 },
+        Item { sku: "B-2".into(), name: "nut".into(), quantity: 250 },
+    ];
+    let resp = client.bulk_add(tokio_stream::iter(items)).await?;
+    println!("added {}", resp.into_inner().added);
+
+    // Unary with a per-call deadline
+    let mut req = Request::new(GetItemRequest { sku: "A-1".into() });
+    req.set_timeout(Duration::from_millis(300));
+    match client.get_item(req).await {
+        Ok(item) => println!("{:?}", item.into_inner()),
+        Err(status) => eprintln!("{:?}: {}", status.code(), status.message()),
+    }
+
+    // Server streaming
+    let mut stream = client.list_items(ListItemsRequest { page_size: 50 }).await?.into_inner();
+    while let Some(item) = stream.message().await? {
+        println!("{} x{}", item.name, item.quantity);
+    }
+    Ok(())
+}
+```
+
+`Channel` is cheap to clone and multiplexes many concurrent RPCs over HTTP/2; create one per target and share it.
+
+## Status codes and error mapping
+
+| Code | Use for |
+| --- | --- |
+| `InvalidArgument` | Malformed request, failed validation |
+| `NotFound` | Entity doesn't exist |
+| `AlreadyExists` | Create conflict |
+| `FailedPrecondition` | System not in required state |
+| `PermissionDenied` / `Unauthenticated` | Authz / missing or bad credentials |
+| `ResourceExhausted` | Rate limits, quotas |
+| `Unavailable` | Transient; client may retry |
+| `DeadlineExceeded` | Deadline hit |
+| `Internal` | Bugs; don't leak details |
+
+Map domain errors centrally:
+
+```rust
+impl From<DomainError> for tonic::Status {
+    fn from(e: DomainError) -> Self {
+        match e {
+            DomainError::NotFound(sku) => Status::not_found(sku),
+            DomainError::Invalid(msg) => Status::invalid_argument(msg),
+            DomainError::Db(err) => {
+                tracing::error!(?err, "database error");
+                Status::internal("internal error")
+            }
+        }
+    }
+}
+```
+
+## Interceptors and middleware
+
+Simple per-request checks use interceptors:
+
+```rust
+use tonic::{metadata::MetadataValue, Request, Status};
+
+fn check_auth(req: Request<()>) -> Result<Request<()>, Status> {
+    let expected: MetadataValue<_> = "Bearer secret-token".parse().unwrap();
+    match req.metadata().get("authorization") {
+        Some(t) if t == expected => Ok(req),
+        _ => Err(Status::unauthenticated("invalid token")),
+    }
+}
+
+// server: InventoryServer::with_interceptor(svc, check_auth)
+// client: InventoryClient::with_interceptor(channel, |mut req: Request<()>| {
+//     req.metadata_mut().insert("authorization", "Bearer secret-token".parse().unwrap());
+//     Ok(req)
+// })
+```
+
+Because tonic is built on tower, any tower layer works: timeouts, concurrency limits, load shedding, and `tower-http`'s `TraceLayer` for tracing:
+
+```rust
+Server::builder()
+    .layer(tower::ServiceBuilder::new()
+        .layer(tower_http::trace::TraceLayer::new_for_grpc())
+        .concurrency_limit(256)
+        .into_inner())
+```
+
+Propagate OpenTelemetry trace context through metadata to get distributed traces across services.
+
+## TLS, deadlines and load balancing
+
+- TLS: enable tonic's TLS features (rustls) and configure `ServerTlsConfig` / `ClientTlsConfig`; mTLS for service identity, or rely on a service mesh.
+- Deadlines propagate via the `grpc-timeout` header; always set them on clients, and pass remaining budget to downstream calls.
+- Load balancing: HTTP/2 keeps long-lived connections, so L4 load balancers pin all traffic from a client to one backend. Use client-side balancing (`Channel::balance_list`), a service mesh, or an L7 proxy such as Envoy.
+- gRPC-Web for browsers: `tonic-web` layer.
+
+## Testing
+
+Run the server on an ephemeral port inside the test:
+
+```rust
+#[tokio::test]
+async fn get_missing_item_returns_not_found() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (events, _) = tokio::sync::broadcast::channel(16);
+    let svc = Svc { items: Default::default(), events };
+    tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .add_service(InventoryServer::new(svc))
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+            .await
+    });
+
+    let mut client = InventoryClient::connect(format!("http://{addr}")).await.unwrap();
+    let err = client.get_item(GetItemRequest { sku: "nope".into() }).await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::NotFound);
+}
+```
+
+You can also unit-test the trait implementation directly by calling `svc.get_item(Request::new(...))` without a network.
+
+<KeyPoints>
+- gRPC uses HTTP/2 and protobuf; tonic implements it in Rust on hyper, tower and tokio, with prost for messages.
+- Generate code in `build.rs` with tonic-build and include it with `include_proto!`.
+- Four RPC kinds: unary, server streaming, client streaming and bidirectional streaming.
+- Return precise `Status` codes; map domain errors centrally and hide internals.
+- Interceptors handle auth metadata; tower layers add tracing, limits and timeouts.
+- Always set deadlines; HTTP/2 needs L7 or client-side load balancing.
+- Add health checks and reflection; test with an ephemeral-port server or direct trait calls.
+</KeyPoints>
+
+<Interview>
+<QA q="Why might gRPC traffic be unevenly balanced behind an L4 load balancer?" level="hard">HTTP/2 multiplexes all RPCs over a long-lived connection, so an L4 balancer that routes per connection pins one client to one backend. Use L7 proxies, client-side balancing or periodic connection recycling.</QA>
+<QA q="How do you evolve a protobuf message without breaking clients?" level="medium">Add new fields with new numbers, never change or reuse existing numbers or types, reserve removed fields, and create a new package version for breaking changes.</QA>
+<QA q="What are the four gRPC call types?" level="easy">Unary, server streaming, client streaming and bidirectional streaming.</QA>
+<QA q="How would you add authentication to a tonic service?" level="medium">An interceptor that reads the authorization metadata and returns Status::unauthenticated on failure, or a tower layer for more complex logic; mTLS for service-to-service identity.</QA>
+<QA q="What is a deadline in gRPC and why propagate it?" level="medium">An absolute time by which the call must complete, sent as grpc-timeout. Propagating the remaining budget to downstream calls prevents wasted work after the original caller has given up.</QA>
+</Interview>

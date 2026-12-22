@@ -1,0 +1,184 @@
+---
+title: "PostgreSQL Architecture"
+description: "How PostgreSQL is built: the postmaster and process-per-connection model, backend and background processes (checkpointer, background writer, WAL writer, autovacuum, walsender), shared memory and shared_buffers, the OS page cache, WAL and checkpoints, the on-disk data directory layout, 8 KB pages and heap tuples, TOAST, the system catalogs, and the life of a query."
+difficulty: intermediate
+tags: [postgresql, architecture, wal, shared buffers, processes, internals]
+---
+
+Knowing PostgreSQL's architecture explains most of its operational behaviour: why connections are expensive, why VACUUM exists, why checkpoints cause I/O spikes and why `shared_buffers` is not set to 80% of RAM. General storage-engine concepts are in [storage engines](/databases/storage-engines) and [WAL and crash recovery](/databases/write-ahead-logging-and-crash-recovery).
+
+## Process model
+
+PostgreSQL uses **one OS process per connection**, not threads.
+
+```
+postmaster (postgres)
+├── backend  (client 1)
+├── backend  (client 2)
+├── checkpointer
+├── background writer
+├── walwriter
+├── autovacuum launcher ──> autovacuum workers
+├── logical replication launcher
+├── walsender (per replica)       [primary]
+├── walreceiver / startup        [replica]
+└── background workers (parallel query, extensions)
+```
+
+```bash
+ps -ef --forest | grep postgres
+# postgres: 17/main: checkpointer
+# postgres: 17/main: app appdb 10.0.0.5(51234) idle
+```
+
+The **postmaster** listens on port 5432. For each new connection it forks a **backend** process that authenticates the client and then executes all its queries. Consequences:
+
+- Each connection costs a process, several MB of private memory and fork time. Thousands of connections hurt; use a pooler such as [PgBouncer](/sql/connection-pooling-with-pgbouncer).
+- A crash in one backend makes the postmaster restart all backends, because shared memory might be corrupt.
+- Parallel query spawns extra worker processes per query.
+
+## Background processes
+
+| Process | Job |
+|---|---|
+| Checkpointer | Periodically flushes all dirty buffers and writes a checkpoint record |
+| Background writer | Trickles dirty buffers to disk so backends rarely have to |
+| WAL writer | Flushes WAL buffers to disk for async commits |
+| Autovacuum | Launcher schedules workers that VACUUM and ANALYZE tables |
+| WAL sender / receiver | Stream WAL to and from replicas |
+| Archiver | Copies completed WAL segments to an archive (when `archive_mode=on`) |
+| Stats / logger | Collect statistics (in shared memory since PG 15), write logs |
+
+## Memory
+
+**Shared memory** (all processes):
+
+- `shared_buffers`: PostgreSQL's page cache. Typically 25% of RAM.
+- WAL buffers (`wal_buffers`).
+- Lock tables, the proc array (who is running which transaction), CLOG/commit status caches.
+
+**Per-backend memory**:
+
+- `work_mem`: per sort or hash operation, per node; a complex query can use several multiples.
+- `maintenance_work_mem`: VACUUM, CREATE INDEX.
+- `temp_buffers`, catalog caches, plan caches.
+
+PostgreSQL relies on **double buffering**: data lives in `shared_buffers` and also in the OS page cache. That is why `shared_buffers` stays modest and `effective_cache_size` (a planner hint, not an allocation) is set to about 50-75% of RAM. Tuning is covered in [tuning postgresql.conf](/sql/tuning-postgresql-conf).
+
+## Storage: pages and tuples
+
+Everything is stored in **8 KB pages** (blocks). A table is a **heap**: an unordered set of pages in files of up to 1 GB each.
+
+```
+Page (8 KB)
+┌──────────────────────────────┐
+│ page header (24 B)           │
+│ line pointers → → →          │
+│            free space        │
+│      ← ← ← tuples            │
+│ special space (indexes)      │
+└──────────────────────────────┘
+```
+
+Line pointers grow from the front and tuples from the back. A row is addressed by its **ctid** `(page, item)`:
+
+```sql
+SELECT ctid, xmin, xmax, * FROM accounts LIMIT 3;
+--  ctid  | xmin | xmax | id | balance
+-- (0,1)  | 741  |  0   | 1  | 500
+```
+
+Each tuple header (23 bytes) holds `xmin` (inserting transaction), `xmax` (deleting/locking transaction), infomask flags and more. These fields drive [MVCC](/sql/mvcc-in-postgres): an `UPDATE` writes a new tuple version rather than modifying in place, and old versions are later removed by [VACUUM](/sql/vacuum-and-autovacuum).
+
+Each table also has a **free space map** (`_fsm`) and a **visibility map** (`_vm`), which marks pages where all tuples are visible to everyone; it enables index-only scans and lets VACUUM skip pages.
+
+### TOAST
+
+A row must fit in a page. Values larger than about 2 KB are compressed (pglz or lz4) and, if still large, moved to a separate **TOAST** table in chunks. Wide `text`, `jsonb` and `bytea` values are transparently TOASTed. Reading a TOASTed column costs extra I/O, which is why `SELECT *` on wide tables is expensive.
+
+## Write-ahead log
+
+Every change is first written to the **WAL** (in `pg_wal/`, 16 MB segment files), then to the data pages later.
+
+<Steps>
+
+1. A backend modifies a page in shared buffers, marks it dirty, and appends a WAL record describing the change.
+2. On `COMMIT`, the WAL up to the commit record is flushed with `fsync` (unless `synchronous_commit=off`).
+3. The client gets success. The data page may still only be in memory.
+4. Later the background writer or checkpointer writes the dirty page to its data file.
+5. After a crash, recovery replays WAL from the last checkpoint to rebuild any lost page changes.
+
+</Steps>
+
+WAL is sequential, so commits are fast. WAL also powers replication, PITR and logical decoding.
+
+### Checkpoints
+
+A checkpoint flushes all dirty pages and records a position from which recovery can start. Triggered by `checkpoint_timeout` (default 5 min) or WAL volume reaching `max_wal_size`. After a checkpoint, the first modification of each page writes a **full page image** into WAL (to protect against torn pages), so frequent checkpoints inflate WAL. `checkpoint_completion_target` (default 0.9) spreads the writes to avoid I/O spikes.
+
+```sql
+SELECT * FROM pg_stat_checkpointer;   -- PG 17+; earlier: pg_stat_bgwriter
+```
+
+If `num_requested` is high relative to `num_timed`, `max_wal_size` is too small.
+
+## Data directory
+
+```
+$PGDATA/
+├── base/            one subdirectory per database (by OID), files per relation (by relfilenode)
+├── global/          cluster-wide catalogs (pg_database, roles)
+├── pg_wal/          write-ahead log segments
+├── pg_xact/         commit status of transactions (CLOG)
+├── pg_multixact/    shared row lock info
+├── pg_tblspc/       symlinks to tablespaces
+├── postgresql.conf, pg_hba.conf, postgresql.auto.conf
+└── postmaster.pid
+```
+
+```sql
+SELECT pg_relation_filepath('accounts');   -- base/16384/16399
+SHOW data_directory;
+```
+
+A PostgreSQL **cluster** is one data directory served by one postmaster, containing many databases. Databases are isolated: you cannot join across them without `postgres_fdw` or `dblink`. Schemas are namespaces within one database.
+
+## System catalogs
+
+Metadata lives in ordinary tables: `pg_class` (relations), `pg_attribute` (columns), `pg_index`, `pg_namespace`, `pg_proc`, `pg_type`. The `information_schema` views provide a standard but slower interface. psql's `\d` commands query these.
+
+```sql
+SELECT relname, relkind, reltuples, relpages
+FROM pg_class WHERE relnamespace = 'public'::regnamespace;
+```
+
+## Life of a query
+
+| Stage | What happens |
+|---|---|
+| Parse | SQL text to parse tree; syntax checked |
+| Analyze | Names resolved against catalogs; query tree |
+| Rewrite | Views and rules expanded |
+| Plan | Cost-based optimizer picks join order, methods and access paths using statistics |
+| Execute | Volcano-style iterator tree pulls tuples; results streamed to client |
+
+Prepared statements skip parse/analyze and may reuse a **generic plan** after five executions if it is not costlier than custom plans. The planner is the topic of [query planner and statistics](/sql/query-planner-and-statistics).
+
+<KeyPoints>
+- PostgreSQL forks one backend process per connection; connections are expensive, so pool them.
+- Shared buffers cache 8 KB pages; the OS page cache is a second layer, so shared_buffers is usually about 25% of RAM.
+- Tables are heaps of pages; rows are addressed by ctid and carry xmin/xmax for MVCC.
+- Updates create new tuple versions; VACUUM removes dead ones; the visibility map enables index-only scans.
+- Large values are compressed and moved to TOAST tables.
+- WAL is flushed at commit; data pages are written later by the background writer and checkpointer.
+- Checkpoint frequency trades recovery time against write amplification and full-page images.
+</KeyPoints>
+
+<Interview>
+<QA q="Why does PostgreSQL need a connection pooler more than some other databases?" level="medium">Every connection is a forked OS process with its own memory and catalog caches. Thousands of mostly idle connections waste memory and increase contention on shared structures such as the proc array used for snapshots. A pooler multiplexes many clients onto a few backends.</QA>
+<QA q="What happens on COMMIT in PostgreSQL?" level="medium">A commit WAL record is written and the WAL is flushed to durable storage up to that record (with synchronous_commit on), the transaction is marked committed in pg_xact, and locks are released. Data pages are written later.</QA>
+<QA q="What are full page writes and why do they matter?" level="hard">After each checkpoint, the first change to a page logs the whole page image to WAL so recovery can repair torn (partially written) pages. They make WAL volume spike after checkpoints, so very frequent checkpoints increase WAL size.</QA>
+<QA q="What is TOAST?" level="easy">The Oversized-Attribute Storage Technique: large column values are compressed and/or split into chunks stored in a side table so rows fit in an 8 KB page.</QA>
+<QA q="What is the visibility map used for?" level="medium">It marks pages whose tuples are all visible to all transactions (and all-frozen). Index-only scans use it to avoid heap fetches, and VACUUM uses it to skip pages that need no work.</QA>
+<QA q="Difference between a cluster, a database and a schema in PostgreSQL?" level="easy">A cluster is a data directory run by one server instance; it contains multiple isolated databases; each database contains schemas, which are namespaces for tables and other objects.</QA>
+</Interview>

@@ -1,0 +1,239 @@
+---
+title: "ASP.NET Core Internals: Hosting, Kestrel, Middleware and Routing"
+description: "What happens to an HTTP request in ASP.NET Core: the generic host and WebApplication builder, Kestrel's connection pipeline and System.IO.Pipelines, HttpContext and features, how the middleware pipeline is built from delegates, ordering rules, writing middleware and IMiddleware, endpoint routing with matching and metadata, endpoint filters, minimal APIs versus controllers, request lifetime and DI scopes, and graceful shutdown."
+difficulty: advanced
+tags: [csharp, dotnet, aspnet core, kestrel, middleware, routing, hosting, internals]
+---
+
+[ASP.NET Core web APIs](/csharp/aspnet-core-web-apis) covered building endpoints. This lesson follows a request from the socket to your handler and back, and explains how the pieces are assembled at startup. Most configuration mistakes (authentication not running, CORS headers missing, exceptions not handled) are ordering mistakes in this pipeline.
+
+## The host
+
+Every modern .NET app, web or not, runs inside the **generic host** (`IHost`), which provides:
+
+- **Dependency injection** (`IServiceProvider`).
+- **Configuration** from appsettings, environment variables, command line, secrets, key vaults.
+- **Logging**.
+- **Hosted services** (`IHostedService`), started and stopped with the app. The web server itself is one.
+- **Lifetime** management (`IHostApplicationLifetime`), handling `SIGTERM` and Ctrl+C.
+
+```csharp
+var builder = WebApplication.CreateBuilder(args);   // host + config + logging + DI defaults
+
+builder.Services.AddProblemDetails();
+builder.Services.AddAuthentication().AddJwtBearer();
+builder.Services.AddAuthorization();
+builder.Services.AddScoped<IOrderService, OrderService>();
+
+var app = builder.Build();                          // DI container built; services frozen
+
+app.UseExceptionHandler();
+app.UseHttpsRedirection();
+app.UseAuthentication();
+app.UseAuthorization();
+
+app.MapGet("/orders/{id:int}", (int id, IOrderService svc) => svc.Get(id));
+
+app.Run();                                          // starts hosted services incl. Kestrel
+```
+
+`WebApplication` is both the host and the pipeline builder. Everything before `Build()` configures services; everything after configures the request pipeline.
+
+## Kestrel: from bytes to HttpContext
+
+Kestrel is the cross-platform, in-process HTTP server. It can face the internet directly or sit behind a reverse proxy (nginx, YARP, a cloud load balancer, IIS via the ASP.NET Core Module).
+
+```text
+Socket accept
+  -> transport (sockets) reads bytes into pooled buffers
+  -> System.IO.Pipelines PipeReader
+  -> connection middleware (TLS via SslStream, HTTP/2 or HTTP/3 framing)
+  -> HTTP parser: request line, headers (span-based, no string allocation for known headers)
+  -> creates HttpContext from pooled feature objects
+  -> invokes the application's RequestDelegate
+```
+
+**System.IO.Pipelines** is central to Kestrel's performance: data flows through pooled memory segments with backpressure, and parsers work on `ReadOnlySequence<byte>` with `Span<T>` without copying ([memory, GC and Span](/csharp/memory-gc-span-and-performance)).
+
+Kestrel limits protect the server:
+
+```csharp
+builder.WebHost.ConfigureKestrel(k =>
+{
+    k.Limits.MaxRequestBodySize = 10 * 1024 * 1024;
+    k.Limits.RequestHeadersTimeout = TimeSpan.FromSeconds(15);
+    k.Limits.MaxConcurrentConnections = 10_000;
+    k.ListenAnyIP(8080);
+    k.ListenAnyIP(8443, o => o.UseHttps().Protocols = HttpProtocols.Http1AndHttp2AndHttp3);
+});
+```
+
+### HttpContext and features
+
+`HttpContext` is a facade over a collection of **features**, small interfaces such as `IHttpRequestFeature`, `IHttpResponseBodyFeature`, `IHttpConnectionFeature`, `ITlsConnectionFeature`, `IHttpUpgradeFeature`. Servers provide features, and middleware can replace them (for example, response compression swaps the body feature). This is how the same application code runs on Kestrel, IIS, or the in-memory `TestServer`.
+
+## The middleware pipeline
+
+Middleware is a chain of components, each receiving the `HttpContext` and a `next` delegate. Under the hood, the whole pipeline compiles into nested `RequestDelegate` closures:
+
+```csharp
+public delegate Task RequestDelegate(HttpContext context);
+// Use(...) registers Func<RequestDelegate, RequestDelegate>
+```
+
+At `Build()` time, `ApplicationBuilder` walks the registered components **in reverse**, wrapping each around the next, ending with a terminal 404 delegate. The result is a single `RequestDelegate`. A request walks inward through each component's "before" code, then outward through its "after" code:
+
+```text
+request ->  ExceptionHandler -> HttpsRedirection -> Routing -> Authentication -> Authorization -> Endpoint
+response <- ExceptionHandler <- HttpsRedirection <- Routing <- Authentication <- Authorization <- Endpoint
+```
+
+### Writing middleware
+
+Inline:
+
+```csharp
+app.Use(async (context, next) =>
+{
+    var sw = Stopwatch.StartNew();
+    context.Response.OnStarting(() =>
+    {
+        context.Response.Headers["X-Elapsed-Ms"] = sw.ElapsedMilliseconds.ToString();
+        return Task.CompletedTask;
+    });
+    await next(context);
+});
+```
+
+Headers must be set before the response starts; `OnStarting` is the safe hook. Writing headers after `next` returns fails if the body was already flushed.
+
+Convention-based class (a singleton, created once):
+
+```csharp
+public sealed class CorrelationIdMiddleware(RequestDelegate next, ILogger<CorrelationIdMiddleware> log)
+{
+    public async Task InvokeAsync(HttpContext ctx)
+    {
+        var id = ctx.Request.Headers["X-Correlation-Id"].FirstOrDefault() ?? Guid.NewGuid().ToString("n");
+        ctx.Response.Headers["X-Correlation-Id"] = id;
+        using (log.BeginScope(new Dictionary<string, object> { ["CorrelationId"] = id }))
+            await next(ctx);
+    }
+}
+app.UseMiddleware<CorrelationIdMiddleware>();
+```
+
+Because convention middleware is a singleton, inject **scoped** services as `InvokeAsync` parameters, not via the constructor. Alternatively implement `IMiddleware`, which is resolved from DI per request and can take scoped dependencies in its constructor (register it with `AddScoped`).
+
+`Map` and `MapWhen` branch the pipeline; `UseWhen` branches and rejoins; `Run` adds a terminal component.
+
+### Ordering rules
+
+| Order | Middleware | Why there |
+| --- | --- | --- |
+| 1 | `UseExceptionHandler` / `UseDeveloperExceptionPage` | Must wrap everything to catch exceptions |
+| 2 | `UseHsts`, `UseHttpsRedirection` | Early redirect |
+| 3 | `UseStaticFiles` | Serve files cheaply before auth (unless they need auth) |
+| 4 | `UseRouting` | Selects the endpoint (implicit in minimal hosting unless placed explicitly) |
+| 5 | `UseCors` | After routing, before auth, so endpoint CORS metadata applies to preflight |
+| 6 | `UseAuthentication` | Establishes `HttpContext.User` |
+| 7 | `UseAuthorization` | Needs the user and the selected endpoint's policy metadata |
+| 8 | `UseRateLimiter`, `UseOutputCache`, custom | Often need user/endpoint |
+| 9 | Endpoints (`MapControllers`, `MapGet`) | Terminal |
+
+Putting `UseAuthorization` before `UseAuthentication` means every user looks anonymous. Putting exception handling last means it catches nothing.
+
+## Endpoint routing
+
+Routing is split in two:
+
+1. **`UseRouting` (EndpointRoutingMiddleware)** matches the request against all endpoints and sets `HttpContext.GetEndpoint()`, but does not run it.
+2. **`UseEndpoints` (EndpointMiddleware)**, added implicitly at the end, executes the selected endpoint's `RequestDelegate`.
+
+Middleware in between can inspect the chosen endpoint's **metadata** (`[Authorize]`, CORS policy, rate-limit policy, `[AllowAnonymous]`), which is why authorization works per endpoint.
+
+The matcher compiles all route templates into a **DFA** (a tree of literal and parameter segments) at startup, then applies constraints (`{id:int}`, `{slug:regex(...)}`), HTTP method, host, and content-type policies to pick candidates. When several match, the most specific template wins (literal beats parameter beats catch-all); ambiguity throws `AmbiguousMatchException`.
+
+```csharp
+var orders = app.MapGroup("/api/orders")
+    .RequireAuthorization()
+    .WithTags("Orders")
+    .AddEndpointFilter<ValidationFilter>();
+
+orders.MapGet("/{id:int}", GetOrder).WithName("GetOrder");
+orders.MapPost("/", CreateOrder).RequireRateLimiting("writes");
+```
+
+`app.MapGet` and similar register endpoints into an `EndpointDataSource`; controllers contribute theirs through `MapControllers`.
+
+## Minimal APIs and controllers
+
+Both are endpoints in the same routing system.
+
+| | Minimal APIs | MVC controllers |
+| --- | --- | --- |
+| Handler | Lambda or method, parameters bound by inference | Action method on a controller class |
+| Cross-cutting | Endpoint filters, route groups | Action/result/exception filters |
+| Startup / AOT | Request delegate generated at compile time (Request Delegate Generator) and Native AOT friendly | Reflection-heavy, not AOT-compatible |
+| Features | Leaner | Model binding providers, conventions, views |
+| Performance | Slightly faster | Very fast but more layers |
+
+Minimal API parameter binding infers sources: route values, query, headers (`[FromHeader]`), body (complex types, JSON), DI services, `HttpContext`, `CancellationToken`, and `[AsParameters]` for grouping. Return `IResult` or `TypedResults` (`Results<Ok<Order>, NotFound>`) for accurate OpenAPI metadata.
+
+Endpoint filters wrap the handler like middleware but with access to the bound arguments:
+
+```csharp
+public sealed class ValidationFilter : IEndpointFilter
+{
+    public async ValueTask<object?> InvokeAsync(EndpointFilterInvocationContext ctx, EndpointFilterDelegate next)
+    {
+        foreach (var arg in ctx.Arguments)
+            if (arg is IValidatable v && v.Validate() is { Count: > 0 } errors)
+                return TypedResults.ValidationProblem(errors);
+        return await next(ctx);
+    }
+}
+```
+
+.NET 10 adds built-in validation for minimal APIs with `AddValidation()`; check the docs for your version.
+
+## Request lifetime and DI scopes
+
+For each request, the hosting layer creates a DI **scope** (`HttpContext.RequestServices`). Scoped services such as `DbContext` live for the request and are disposed at the end. Common mistakes:
+
+- Capturing a scoped service in a singleton (captive dependency). Enable `ValidateScopes` (on by default in Development) to catch it.
+- Using `HttpContext` after the request ends, for example in a fire-and-forget task. It is pooled and reused; copy what you need first.
+- Ignoring `HttpContext.RequestAborted`: pass the `CancellationToken` to database and HTTP calls so work stops when clients disconnect.
+
+## Graceful shutdown
+
+On `SIGTERM`, the host:
+
+<Steps>
+1. Triggers `ApplicationStopping`.
+2. Stops Kestrel from accepting new connections and lets in-flight requests finish.
+3. Calls `StopAsync` on hosted services in reverse order.
+4. Waits up to `HostOptions.ShutdownTimeout` (30 seconds by default in recent versions), then exits.
+</Steps>
+
+In Kubernetes, make sure the pod's `terminationGracePeriodSeconds` exceeds this timeout, and consider a short delay so the load balancer stops routing traffic before Kestrel stops listening.
+
+<KeyPoints>
+- The generic host provides DI, configuration, logging, hosted services and lifetime; Kestrel runs as a hosted service.
+- Kestrel uses System.IO.Pipelines and span-based parsing to turn bytes into a pooled `HttpContext` made of features.
+- Middleware compiles into nested `RequestDelegate`s; order determines behaviour.
+- Exception handling goes first; authentication before authorization; CORS between routing and auth.
+- Set response headers in `OnStarting`; inject scoped services into `InvokeAsync` or use `IMiddleware`.
+- Endpoint routing selects an endpoint early so middleware can read its metadata, then executes it at the end.
+- Minimal APIs and controllers share routing; minimal APIs support compile-time delegate generation and Native AOT.
+- Each request gets a DI scope; respect `RequestAborted` and configure graceful shutdown timeouts.
+</KeyPoints>
+
+<Interview>
+<QA q="Why does middleware order matter in ASP.NET Core?" level="easy">The pipeline is a chain of nested delegates executed in registration order on the way in and reverse order on the way out. A component only sees effects of components before it; for example, authorization must come after authentication to see the user.</QA>
+<QA q="What is the difference between UseRouting and endpoint execution?" level="medium">UseRouting matches the request to an endpoint and stores it on HttpContext without running it. Middleware afterwards can read endpoint metadata such as authorization or CORS policies. The endpoint middleware at the end then executes the selected endpoint.</QA>
+<QA q="How do you use a scoped service in convention-based middleware?" level="medium">Convention-based middleware is constructed once as a singleton, so scoped services must be injected as parameters of InvokeAsync, which resolves them per request. Alternatively implement IMiddleware and register it as scoped.</QA>
+<QA q="Why can't you set a response header after calling next() in some cases?" level="medium">If downstream code has already started writing the body, headers have been sent to the client and become read-only. Use Response.OnStarting to modify headers just before they are sent.</QA>
+<QA q="What role do features play in HttpContext?" level="hard">HttpContext is a facade over a feature collection of small interfaces supplied by the server, such as request, response body and connection features. Middleware can replace features to change behaviour, and different servers or test hosts can supply their own implementations.</QA>
+<QA q="Why are minimal APIs better suited to Native AOT than controllers?" level="hard">Minimal API request delegates can be generated at compile time by a source generator, avoiding reflection for parameter binding, while MVC relies on runtime reflection and dynamic code generation that trimming and AOT cannot support.</QA>
+</Interview>

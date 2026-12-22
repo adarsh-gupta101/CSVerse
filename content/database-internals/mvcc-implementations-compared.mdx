@@ -1,0 +1,167 @@
+---
+title: "MVCC Implementations Compared: PostgreSQL, InnoDB, Oracle and Others"
+description: "How multi-version concurrency control is actually built: snapshots and visibility rules, version storage schemes (append-only in the heap, time-travel tables, delta records in undo logs), newest-to-oldest versus oldest-to-newest chains, PostgreSQL xmin/xmax, commit log and snapshots, InnoDB read views, roll pointers and purge, Oracle undo segments and ORA-01555, SQL Server's version store, garbage collection strategies, index handling, and transaction ID wraparound."
+difficulty: advanced
+tags: [database internals, mvcc, postgresql, innodb, oracle, concurrency control]
+---
+
+Multi-version concurrency control keeps several versions of each row so that readers see a consistent snapshot without blocking writers and writers do not block readers. Almost every modern database uses MVCC, but implementations differ in where old versions live, how visibility is decided, and how garbage is collected. Those differences explain PostgreSQL's VACUUM, InnoDB's history list length, and Oracle's "snapshot too old". The [databases track](/databases/mvcc-and-postgres-internals) introduces MVCC; here we compare designs.
+
+## The common core
+
+- Each transaction gets a **snapshot**: a definition of which committed transactions it can see (taken at transaction start for REPEATABLE READ/SNAPSHOT, at each statement for READ COMMITTED).
+- Each row version records which transaction **created** it and (if any) which **deleted or replaced** it.
+- A read returns the newest version visible to its snapshot.
+- Old versions invisible to every active snapshot are **garbage** and must be reclaimed.
+
+Wu et al., "An Empirical Evaluation of In-Memory Multi-Version Concurrency Control" (VLDB 2017), classify designs along four axes: concurrency protocol, version storage, garbage collection, and index management. We use those axes below.
+
+## Version storage schemes
+
+| Scheme | Where old versions live | Examples |
+|---|---|---|
+| **Append-only** | New version is a full new tuple in the same table space | PostgreSQL |
+| **Time-travel** | Main table holds newest; old full versions copied to a separate table | SQL Server tempdb version store (similar), SAP HANA |
+| **Delta** | Main table holds newest, updated in place; old values kept as deltas in an undo area | InnoDB, Oracle, MySQL, HyPer |
+
+Version chains can be ordered **oldest-to-newest** (readers of recent data must walk the chain; PostgreSQL heap without HOT chains to follow from index entries) or **newest-to-oldest** (latest is found immediately; indexes must be updated to point at the newest version, or point at a stable record).
+
+## PostgreSQL: append-only in the heap
+
+Every tuple header holds `xmin` (inserting transaction) and `xmax` (deleting/locking transaction, 0 if none). An UPDATE is a DELETE plus INSERT: the old tuple gets `xmax = current xid`, and a new tuple is written with `xmin = current xid`. The old tuple's `t_ctid` points to the new one.
+
+```sql
+CREATE TABLE acct (id int PRIMARY KEY, bal int);
+INSERT INTO acct VALUES (1, 100);
+SELECT xmin, xmax, ctid, * FROM acct;      -- xmin=900 xmax=0 ctid=(0,1)
+UPDATE acct SET bal = 90 WHERE id = 1;
+SELECT xmin, xmax, ctid, * FROM acct;      -- xmin=901 xmax=0 ctid=(0,2)
+-- (0,1) still exists physically with xmax=901 until vacuum
+```
+
+### Snapshots and visibility
+
+A snapshot holds `xmin` (oldest still-running xid; all older are finished), `xmax` (first unassigned xid; all newer are invisible), and `xip[]` (list of in-progress xids in between).
+
+```sql
+SELECT pg_current_snapshot();   -- e.g. 905:910:905,907
+```
+
+A tuple is visible if its `xmin` committed and is visible to the snapshot, and its `xmax` is either 0, aborted, or not visible to the snapshot. Whether a transaction committed is looked up in the **commit log** (`pg_xact`, 2 bits per xid). To avoid repeated lookups, the first reader sets **hint bits** on the tuple (`HEAP_XMIN_COMMITTED`, etc.), which is why a plain SELECT can dirty pages.
+
+### Garbage collection: VACUUM
+
+Dead tuples stay in the heap until **VACUUM** removes them, after confirming no snapshot can see them (older than the global `xmin` horizon). VACUUM also removes the dead index entries, updates the free space map and visibility map, and **freezes** old tuples.
+
+```sql
+SELECT relname, n_live_tup, n_dead_tup, last_autovacuum
+FROM pg_stat_user_tables ORDER BY n_dead_tup DESC LIMIT 5;
+```
+
+A long-running transaction (or an idle-in-transaction session, or a stale replication slot with `hot_standby_feedback`) holds the horizon back, so dead tuples accumulate everywhere: **bloat**.
+
+### Transaction ID wraparound
+
+xids are 32 bits. PostgreSQL compares them modulo 2^32, so each xid sees about 2 billion "past" and 2 billion "future". Tuples older than ~2 billion transactions would suddenly appear to be in the future. **Freezing** marks old tuples as visible to everyone. If freezing falls behind, PostgreSQL warns and eventually refuses new xids to protect data.
+
+```sql
+SELECT datname, age(datfrozenxid) FROM pg_database ORDER BY 2 DESC;
+-- autovacuum_freeze_max_age (default 200M) triggers anti-wraparound vacuum
+```
+
+### Indexes
+
+Index entries point to specific tuple versions (ctids). A non-HOT update adds new entries to **every** index, even those on unchanged columns. This is PostgreSQL's main write amplification and the reason HOT updates and fill factor matter. Uber's 2016 post on moving from PostgreSQL to MySQL cited exactly this.
+
+## InnoDB: in-place update with undo logs
+
+The clustered index row holds the **newest** version, updated in place. Each row has hidden columns:
+
+- `DB_TRX_ID` (6 bytes): last transaction that modified the row.
+- `DB_ROLL_PTR` (7 bytes): pointer to the **undo log record** holding the previous version's changed columns.
+
+An UPDATE writes an undo record (old values of changed columns, plus the previous roll pointer) and then modifies the row in place. Old versions form a **newest-to-oldest chain** through undo records.
+
+### Read views
+
+A consistent read creates a **read view** with:
+
+- `m_low_limit_id`: the next xid to be assigned; rows with trx_id at or above are invisible.
+- `m_up_limit_id`: the smallest active xid; rows below are visible.
+- `m_ids`: the list of transactions active when the view was created.
+- `m_creator_trx_id`: own transaction, always visible.
+
+If the row's `DB_TRX_ID` is not visible, InnoDB follows `DB_ROLL_PTR` and applies undo records to reconstruct older versions until it finds a visible one.
+
+### Purge
+
+Undo records are needed for rollback and for old read views. Once no read view needs them, **purge threads** discard them and physically remove delete-marked rows. The backlog is the **history list length**:
+
+```sql
+SELECT count FROM information_schema.innodb_metrics WHERE name = 'trx_rseg_history_len';
+```
+
+A long-running transaction stops purge; history list length grows into the millions, undo tablespaces bloat, and every reader must walk longer chains: the InnoDB counterpart of PostgreSQL bloat.
+
+### Secondary indexes
+
+Secondary index entries are not versioned. They contain the key and PK, plus a page-level `PAGE_MAX_TRX_ID`. If that is newer than the read view, InnoDB must look up the clustered record to check visibility, which is why covering index scans in InnoDB sometimes still touch the clustered index. Updates to secondary key columns delete-mark the old entry and insert a new one.
+
+## Oracle: undo segments and SCNs
+
+Oracle uses **System Change Numbers (SCNs)** as logical timestamps. Blocks hold the newest data plus an **interested transaction list (ITL)**. Consistent reads reconstruct older block images (**consistent read clones**) by applying undo from **undo segments**, block by block, to the SCN of the query.
+
+If the needed undo has been overwritten (undo retention too short for a long query), the query fails with **ORA-01555: snapshot too old**. Oracle trades bloat in the table for the risk of failing long reads, the opposite of PostgreSQL's choice. `UNDO_RETENTION` and undo tablespace sizing control the trade-off. Oracle's Flashback Query (`AS OF TIMESTAMP`) reuses the same undo.
+
+## SQL Server
+
+SQL Server traditionally used locking. With `READ_COMMITTED_SNAPSHOT` or `SNAPSHOT` isolation enabled, updated rows get a 14-byte versioning tag and old versions are copied to the **version store** in tempdb (time-travel style), chained newest-to-oldest. **Accelerated Database Recovery** (2019+) moves the version store into the user database (persistent version store), enabling instant rollback. Hekaton (in-memory OLTP) uses a separate lock-free, timestamp-based MVCC.
+
+## Comparison
+
+| | PostgreSQL | InnoDB | Oracle | SQL Server (RCSI) |
+|---|---|---|---|---|
+| Newest version location | Anywhere in heap | Clustered index (in place) | Data block (in place) | Data page (in place) |
+| Old versions | Full tuples in heap | Undo log deltas | Undo segments | tempdb or PVS |
+| Chain direction | Old to new (ctid) | New to old | New to old (via undo) | New to old |
+| Cleanup | VACUUM | Purge threads | Undo overwritten after retention | Version store cleanup |
+| Long transaction symptom | Table/index bloat | History list length, undo growth | ORA-01555 | tempdb growth |
+| Index entries per update | Every index (unless HOT) | Only changed indexes | Only changed indexes | Only changed indexes |
+| Rollback cost | Instant (mark aborted) | Apply undo | Apply undo | Apply undo (instant with ADR) |
+
+## MVCC in other engines
+
+- **LSM-based stores** (CockroachDB, TiKV, YugabyteDB): versions are keys with timestamp suffixes (`key@ts`); GC via compaction filters after a configurable TTL (`gc.ttlseconds`).
+- **In-memory engines** (HyPer, Hekaton): delta records with begin/end timestamps; precise epoch-based GC.
+- **Snapshot isolation is not serializable:** all these engines' default snapshot modes permit write skew; see the SSI lesson.
+
+## Garbage collection strategies
+
+- **Tuple-level background vacuum** (PostgreSQL): scan pages for dead tuples.
+- **Cooperative cleaning:** readers prune dead versions they encounter (PostgreSQL HOT pruning does this per page during reads).
+- **Transaction-level / epoch-based:** track versions created by each transaction and free them when its epoch is older than all active transactions (in-memory engines).
+- **Undo truncation:** discard undo older than the oldest read view (InnoDB, Oracle).
+
+<Callout type="warning" title="The universal MVCC failure mode">
+In every design, one forgotten open transaction prevents cleanup globally. Set `idle_in_transaction_session_timeout` in PostgreSQL, monitor `trx_rseg_history_len` and long-running transactions in MySQL (`information_schema.innodb_trx`), and alert on transaction age.
+</Callout>
+
+<KeyPoints>
+- MVCC keeps multiple row versions so readers use snapshots and do not block writers.
+- Version storage is append-only (PostgreSQL), time-travel (SQL Server version store), or delta in undo logs (InnoDB, Oracle).
+- PostgreSQL uses xmin/xmax per tuple, snapshots of in-progress xids, the commit log and hint bits, and VACUUM for cleanup.
+- 32-bit xids require freezing to prevent wraparound.
+- InnoDB updates rows in place, links old versions through undo via roll pointers, uses read views, and purges undo.
+- Oracle reconstructs consistent-read block images from undo; insufficient undo gives ORA-01555.
+- Long-running transactions cause bloat, history list growth, or snapshot-too-old errors depending on design.
+- PostgreSQL non-HOT updates touch every index; delta-based engines update only changed indexes.
+</KeyPoints>
+
+<Interview>
+<QA q="How do PostgreSQL and InnoDB store old row versions differently?" level="medium">PostgreSQL writes a complete new tuple for each update in the heap and marks the old one with xmax, keeping both until VACUUM. InnoDB updates the row in place in the clustered index and writes the old values of changed columns to an undo log, linked by a roll pointer, so old versions are reconstructed by applying undo.</QA>
+<QA q="What makes a tuple visible to a PostgreSQL snapshot?" level="hard">Its xmin must be committed and not in the snapshot's in-progress list or at or above the snapshot's xmax, and its xmax must be zero, belong to an aborted transaction, or belong to a transaction not visible to the snapshot. Commit status comes from hint bits or the commit log.</QA>
+<QA q="What is transaction ID wraparound?" level="medium">PostgreSQL xids are 32-bit and compared circularly, so a tuple older than about 2 billion transactions would appear to be in the future and vanish. VACUUM freezes old tuples to mark them visible to all; if freezing falls behind, PostgreSQL forces anti-wraparound vacuums and eventually stops assigning xids.</QA>
+<QA q="What does ORA-01555 mean?" level="medium">Snapshot too old: a query needed undo to reconstruct a block as of its starting SCN, but that undo had been overwritten. Increase undo retention and undo tablespace size or shorten long queries.</QA>
+<QA q="Why does a long-running transaction hurt an MVCC database?" level="medium">It holds the oldest snapshot, so no version newer than its start can be garbage collected. PostgreSQL accumulates dead tuples and bloat, InnoDB's history list length and undo grow and readers walk longer chains, and Oracle risks snapshot too old for other queries.</QA>
+<QA q="Why do updates cause more index writes in PostgreSQL than in InnoDB?" level="hard">PostgreSQL indexes point to physical tuple versions, so a new version at a new ctid needs entries in every index unless a HOT update applies. InnoDB secondary indexes store the primary key, which does not change on update, so only indexes on modified columns need changes.</QA>
+</Interview>

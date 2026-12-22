@@ -1,0 +1,295 @@
+---
+title: "Spark DataFrames and Spark SQL"
+description: "Working with structured data in Spark: SparkSession, DataFrames versus Datasets, schemas and data types, reading and writing Parquet, CSV, JSON and tables, column expressions, filtering, joins, aggregations and window functions, Spark SQL and temp views, nested data and VARIANT, UDFs versus built-ins and pandas UDFs, the catalog and managed versus external tables, and common pitfalls."
+difficulty: intermediate
+tags: [data engineering, spark, dataframes, spark sql, pyspark, sql]
+---
+
+DataFrames are how almost all Spark code is written today. A DataFrame is a distributed table: rows with named, typed columns. Unlike [RDDs](/data-engineering/spark-architecture-and-rdds), DataFrames tell Spark what the data looks like and what you want to compute, so the [Catalyst optimizer](/data-engineering/catalyst-optimizer-and-tungsten) can rewrite your query and Tungsten can execute it with compact binary memory and generated code. Spark SQL and the DataFrame API are two front ends to the same engine; they compile to identical plans.
+
+## SparkSession and a first DataFrame
+
+```python
+from pyspark.sql import SparkSession, functions as F, types as T
+
+spark = (SparkSession.builder
+         .appName("orders-analysis")
+         .config("spark.sql.shuffle.partitions", "200")
+         .getOrCreate())
+
+orders = spark.read.parquet("s3a://lake/silver/orders/")
+orders.printSchema()
+orders.show(5, truncate=False)
+```
+
+In Scala, a **Dataset[T]** adds compile-time types (`Dataset[Order]`), and a DataFrame is simply `Dataset[Row]`. Python and R only have DataFrames.
+
+## Schemas and data types
+
+Always define schemas explicitly for production reads of CSV and JSON. Inference requires an extra pass over the data and guesses wrong (zip codes become integers, dates stay strings).
+
+```python
+schema = T.StructType([
+    T.StructField("order_id",    T.StringType(),        nullable=False),
+    T.StructField("customer_id", T.StringType(),        nullable=False),
+    T.StructField("amount",      T.DecimalType(14, 2),  nullable=True),
+    T.StructField("currency",    T.StringType(),        nullable=True),
+    T.StructField("created_at",  T.TimestampType(),     nullable=True),
+    T.StructField("items", T.ArrayType(T.StructType([
+        T.StructField("sku", T.StringType()),
+        T.StructField("qty", T.IntegerType()),
+    ]))),
+])
+
+raw = (spark.read
+       .schema(schema)
+       .option("mode", "PERMISSIVE")
+       .option("columnNameOfCorruptRecord", "_corrupt")
+       .json("s3a://lake/raw/orders/dt=2026-12-21/"))
+```
+
+Or with a DDL string: `spark.read.schema("order_id STRING, amount DECIMAL(14,2), created_at TIMESTAMP")`.
+
+Key types: `StringType`, `IntegerType`/`LongType`, `DoubleType` (avoid for money), `DecimalType(p, s)`, `BooleanType`, `DateType`, `TimestampType` (session time zone aware) and `TimestampNTZType` (no time zone), `ArrayType`, `MapType`, `StructType`, and since Spark 4.0 `VariantType` for semi-structured data.
+
+Parse modes for malformed CSV/JSON: `PERMISSIVE` (nulls plus corrupt column), `DROPMALFORMED` and `FAILFAST`. Spark 4 enables **ANSI mode** by default, so invalid casts and arithmetic overflow raise errors instead of silently returning null; use `try_cast` or `try_*` functions where nulls are intended.
+
+## Reading and writing
+
+```python
+# Parquet (default and preferred format)
+df = spark.read.parquet("s3a://lake/silver/events/")
+
+# CSV with header
+csv = spark.read.option("header", True).schema(schema).csv("s3a://landing/vendor/*.csv")
+
+# JDBC with parallel reads split on a numeric column
+pg = (spark.read.format("jdbc")
+      .option("url", "jdbc:postgresql://db.internal:5432/shop")
+      .option("dbtable", "public.orders")
+      .option("user", "reader").option("password", dbutils_or_env_secret)
+      .option("partitionColumn", "id").option("lowerBound", 1)
+      .option("upperBound", 50_000_000).option("numPartitions", 16)
+      .load())
+
+# Write partitioned Parquet, overwriting only touched partitions
+spark.conf.set("spark.sql.sources.partitionOverwriteMode", "dynamic")
+(df.write.mode("overwrite")
+   .partitionBy("event_date")
+   .parquet("s3a://lake/silver/events/"))
+
+# Write to a catalog table (Iceberg or Delta depending on configuration)
+df.writeTo("lake.silver.events").overwritePartitions()
+```
+
+Save modes: `append`, `overwrite`, `ignore`, `errorifexists` (default). See [Parquet, ORC and Avro](/data-engineering/parquet-orc-and-avro) and [open table formats](/data-engineering/open-table-formats-iceberg-delta-hudi).
+
+## Column expressions
+
+Operations take **column expressions**, not Python functions. This is what lets Spark optimize them.
+
+```python
+from pyspark.sql.functions import col, lit, when
+
+clean = (raw
+    .filter(col("order_id").isNotNull())
+    .withColumn("amount_usd",
+                when(col("currency") == "USD", col("amount"))
+                .otherwise(col("amount") * col("fx_rate")))
+    .withColumn("order_date", F.to_date("created_at"))
+    .withColumn("is_large", col("amount_usd") > lit(1000))
+    .select("order_id", "customer_id", "amount_usd", "order_date", "is_large")
+    .dropDuplicates(["order_id"]))
+```
+
+Useful built-ins: `coalesce`, `concat_ws`, `regexp_extract`, `split`, `date_trunc`, `datediff`, `from_json`, `to_json`, `explode`, `array_contains`, `transform` and `filter` (higher-order functions on arrays), `struct`, `sha2`, `xxhash64`.
+
+<Callout type="tip" title="Avoid withColumn in loops">
+Calling `withColumn` hundreds of times in a loop builds a huge, slow-to-analyze plan. Build a list of expressions and use a single `select`, or `withColumns({...})` (Spark 3.3+).
+</Callout>
+
+## Aggregations
+
+```python
+daily = (clean
+    .groupBy("order_date")
+    .agg(F.count("*").alias("orders"),
+         F.countDistinct("customer_id").alias("customers"),
+         F.sum("amount_usd").alias("revenue"),
+         F.expr("percentile_approx(amount_usd, 0.5)").alias("median_order"),
+         F.approx_count_distinct("customer_id", rsd=0.01).alias("approx_customers")))
+```
+
+`countDistinct` is exact and requires shuffling distinct values; `approx_count_distinct` uses HyperLogLog and is far cheaper at scale. `rollup`, `cube` and `GROUPING SETS` produce subtotals.
+
+## Joins
+
+```python
+customers = spark.read.table("lake.gold.dim_customer").filter("is_current")
+
+enriched = clean.join(customers, on="customer_id", how="left")
+
+# Explicit conditions and aliases for non-equi or ambiguous columns
+o, c = clean.alias("o"), customers.alias("c")
+joined = o.join(c, (col("o.customer_id") == col("c.customer_id")) &
+                   (col("o.order_date") >= col("c.valid_from")), "left")
+```
+
+Join types: `inner`, `left`, `right`, `full`, `left_semi` (keep left rows that have a match, like `EXISTS`), `left_anti` (keep left rows without a match, like `NOT EXISTS`), `cross`. Spark picks broadcast hash, sort-merge or shuffle hash joins based on sizes and hints. See [Spark joins and data skew](/data-engineering/spark-joins-and-data-skew).
+
+## Window functions
+
+```python
+from pyspark.sql.window import Window
+
+w = Window.partitionBy("customer_id").orderBy("created_at")
+w_running = w.rowsBetween(Window.unboundedPreceding, Window.currentRow)
+
+with_rank = (clean
+    .withColumn("order_seq", F.row_number().over(w))
+    .withColumn("prev_order_at", F.lag("created_at").over(w))
+    .withColumn("lifetime_value", F.sum("amount_usd").over(w_running)))
+
+# Latest record per key: a very common dedup pattern
+latest = (raw
+    .withColumn("rn", F.row_number().over(
+        Window.partitionBy("order_id").orderBy(col("updated_at").desc())))
+    .filter("rn = 1").drop("rn"))
+```
+
+A window with `partitionBy` shuffles by those keys. A window with no `partitionBy` moves all data to one partition, which is a common accidental bottleneck. See [SQL window functions](/databases/sql-window-functions) for semantics.
+
+## Spark SQL
+
+Any DataFrame can be registered as a view and queried with SQL; catalog tables can be queried directly.
+
+```python
+clean.createOrReplaceTempView("orders_clean")
+
+result = spark.sql("""
+    SELECT c.country,
+           date_trunc('month', o.order_date) AS month,
+           SUM(o.amount_usd)                  AS revenue,
+           COUNT(DISTINCT o.customer_id)      AS buyers
+    FROM orders_clean o
+    JOIN lake.gold.dim_customer c
+      ON o.customer_id = c.customer_id AND c.is_current
+    WHERE o.order_date >= DATE '2026-01-01'
+    GROUP BY 1, 2
+""")
+```
+
+Parameterized queries avoid string formatting (and SQL injection):
+
+```python
+spark.sql("SELECT * FROM orders_clean WHERE order_date = :d", args={"d": "2026-12-21"})
+```
+
+Temp views are session-scoped; `createGlobalTempView` is visible across sessions in the same application under `global_temp`. Choose SQL or the DataFrame API by readability; performance is identical.
+
+## Nested and semi-structured data
+
+```python
+# Explode arrays of structs into rows
+items = clean_raw.select("order_id", F.explode("items").alias("item")) \
+                 .select("order_id", "item.sku", "item.qty")
+
+# Parse a JSON string column
+payload_schema = "user_id STRING, event STRING, props MAP<STRING, STRING>"
+events = raw_events.withColumn("p", F.from_json("payload", payload_schema)).select("p.*")
+```
+
+Spark 4's `VARIANT` type stores semi-structured data in an efficient binary encoding without a fixed schema:
+
+```sql
+SELECT parse_json(payload) AS v FROM raw_events;
+SELECT variant_get(v, '$.user.id', 'string') AS user_id FROM events_variant;
+```
+
+## UDFs: last resort
+
+Python UDFs are opaque to Catalyst and, in classic PySpark, require serializing each row from the JVM to a Python worker and back.
+
+```python
+# Slow: row-at-a-time Python UDF
+@F.udf(returnType=T.StringType())
+def normalize_phone(s):
+    return "".join(ch for ch in s if ch.isdigit()) if s else None
+
+# Better: built-in functions run in the JVM with codegen
+df = df.withColumn("phone", F.regexp_replace("phone", r"[^0-9]", ""))
+
+# When Python is unavoidable: vectorized pandas UDF using Apache Arrow
+import pandas as pd
+@F.pandas_udf(T.DoubleType())
+def score(amount: pd.Series, age_days: pd.Series) -> pd.Series:
+    return amount * (0.9 ** (age_days / 30))
+
+df = df.withColumn("score", score("amount_usd", "age_days"))
+```
+
+| Option | Speed | Notes |
+|---|---|---|
+| Built-in functions | Fastest | Optimized and code-generated |
+| SQL higher-order functions | Fast | `transform`, `aggregate` on arrays |
+| Scala/Java UDF | Fast-ish | Runs in JVM but opaque to the optimizer |
+| Pandas UDF (Arrow) | Moderate | Vectorized batches; good for numeric and ML logic |
+| Arrow-optimized Python UDF | Moderate | `useArrow=True` in Spark 3.5+ |
+| Plain Python UDF | Slowest | Row-by-row serialization |
+
+## Catalog, managed and external tables
+
+```sql
+CREATE TABLE lake.silver.orders (
+  order_id STRING, customer_id STRING, amount DECIMAL(14,2), order_date DATE
+) USING iceberg
+PARTITIONED BY (order_date);
+
+-- External: data lives at a path you control
+CREATE TABLE ext_vendor USING parquet LOCATION 's3a://landing/vendor/';
+```
+
+- **Managed table:** the catalog owns both metadata and data; `DROP TABLE` deletes the files.
+- **External table:** the catalog holds metadata pointing to a location; `DROP TABLE` leaves files intact.
+
+Catalogs can be the Hive Metastore, AWS Glue, Unity Catalog, Polaris or Nessie for Iceberg, configured via `spark.sql.catalog.<name>` settings. See [data catalogs and metadata](/data-engineering/data-catalogs-and-metadata).
+
+## Common pitfalls
+
+- **Calling `count()` or `show()` repeatedly** while developing: each triggers a full job. Cache intermediate results during exploration, or limit input.
+- **`toPandas()` on large DataFrames** collects everything to the driver. Enable Arrow (`spark.sql.execution.arrow.pyspark.enabled`) and only convert small results.
+- **Floating point for money**: use `DecimalType`.
+- **Time zones**: set `spark.sql.session.timeZone` explicitly (usually `UTC`) so timestamps parse and render consistently.
+- **Null semantics**: `col("x") != "a"` excludes nulls; use `eqNullSafe` or `<=>` when needed.
+- **Case-sensitive column collisions** after joins: alias or drop duplicates explicitly.
+
+<KeyPoints>
+- DataFrames are distributed tables with schemas; Spark SQL and the DataFrame API compile to the same optimized plans.
+- Define schemas explicitly for CSV and JSON; use Decimal for money and be aware of ANSI mode in Spark 4.
+- Express logic as column expressions and built-in functions so Catalyst can optimize them.
+- Use dynamic partition overwrite or table-format writes for idempotent outputs.
+- Window functions partitioned by key handle dedup, running totals and sequencing; unpartitioned windows funnel data to one task.
+- Avoid Python UDFs; prefer built-ins, then pandas or Arrow UDFs.
+- Know managed versus external tables and configure a catalog for table formats.
+</KeyPoints>
+
+<Interview>
+<QA q="What is the difference between a DataFrame and an RDD?" level="easy">
+An RDD is a distributed collection of opaque objects transformed by arbitrary functions, so Spark cannot optimize inside them. A DataFrame has a schema and uses declarative column expressions, allowing Catalyst to optimize the query and Tungsten to execute it with compact binary memory and code generation, which is typically much faster, especially from Python.
+</QA>
+<QA q="Why should you avoid Python UDFs in PySpark?" level="medium">
+They are black boxes to the optimizer, preventing predicate pushdown and other rewrites, and classic Python UDFs serialize every row between the JVM and Python worker processes, adding large overhead. Built-in functions run in the JVM with code generation. When Python is needed, pandas UDFs process Arrow batches vectorized.
+</QA>
+<QA q="How do you deduplicate records keeping the latest version per key?" level="medium">
+Use a window partitioned by the key and ordered by an update timestamp descending, assign row_number, and keep rows where it equals one. dropDuplicates on the key alone keeps an arbitrary row, so it is not deterministic when versions differ.
+</QA>
+<QA q="What is the difference between managed and external tables?" level="medium">
+For a managed table the catalog controls both metadata and data location, so dropping the table deletes the data. An external table's metadata points to a user-managed location, and dropping it removes only metadata. External tables suit data shared with other systems or with lifecycle managed outside Spark.
+</QA>
+<QA q="Why should you set an explicit schema when reading JSON or CSV?" level="medium">
+Inference requires an extra pass over the data, which is slow on large inputs, and can infer wrong types or vary between files and runs, causing schema drift and subtle bugs. An explicit schema is faster, deterministic and lets you control handling of malformed records.
+</QA>
+<QA q="A PySpark job using toPandas() on a filtered result crashes the driver. What do you do?" level="hard">
+The result is too large for driver memory. Verify the filter actually reduces data enough and aggregate in Spark first; write large results to storage instead. If conversion is needed, enable Arrow for efficient transfer, increase driver memory and spark.driver.maxResultSize only within reason, or process in chunks with toLocalIterator.
+</QA>
+</Interview>

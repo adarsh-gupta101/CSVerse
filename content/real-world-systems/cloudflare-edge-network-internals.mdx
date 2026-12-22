@@ -1,0 +1,144 @@
+---
+title: "Cloudflare Edge Network Internals"
+description: "How Cloudflare's edge is built according to its public engineering blog: anycast across hundreds of cities, the every-server-runs-every-service design, Unimog L4 load balancing with XDP, the move from NGINX to the Rust-based Pingora proxy, Quicksilver for global config distribution in seconds, Workers isolates, and the layered DDoS pipeline (dosd, flowtrackd, Gatebot) that absorbs multi-terabit attacks."
+difficulty: advanced
+tags: [cloudflare, cdn, anycast, load balancing, ddos, edge, rust]
+---
+
+Cloudflare is an unusually good system to study because it writes about its own internals in detail on blog.cloudflare.com. This lesson pieces together the architecture from those posts. Product configuration (cache rules, WAF, Workers) is covered in the [Cloudflare track](/cloudflare/cloudflare-fundamentals-and-the-global-network); here the focus is how the machine underneath works. Everything below is from public posts unless marked as inference.
+
+## The shape of the network
+
+Cloudflare operates data centers in over 300 cities (check current figures on its network page), connected to thousands of networks through internet exchange points and private interconnects. Three design decisions define it:
+
+1. **Anycast everywhere.** The same IP prefixes are announced via BGP from every location. A user's packets reach whichever data center BGP considers closest. No GeoDNS is needed to pick a site.
+2. **Every server runs every service.** There are no dedicated "DNS boxes" or "WAF boxes". Each server runs the full stack: DNS, TLS termination, HTTP proxy, cache, WAF, Workers, DDoS filters. Capacity for any product is the capacity of the whole fleet.
+3. **Homogeneous commodity hardware.** Generations of servers (Gen X, Gen 11, Gen 12 and so on, documented on the blog) are standardized so any server can take any job.
+
+```
+           BGP anycast: 104.16.0.0/13, 1.1.1.0/24, ...
+User ──▶ nearest PoP
+           │
+           ├─ Router (ECMP across servers)
+           ├─ Unimog (L4 LB, XDP) ── picks a server, keeps connections stable
+           ├─ L4 DDoS filters (XDP/eBPF, dosd, flowtrackd)
+           ├─ TLS termination, HTTP/1-2-3, QUIC
+           ├─ Pingora / FL proxy: WAF, rules, bot score, cache lookup
+           ├─ Workers runtime (V8 isolates)
+           └─ Cache / origin fetch (often via Argo Tiered paths)
+```
+
+Why every-server-runs-everything matters: during a 1 Tbps attack on one customer's DNS, the attack is spread across every server in every PoP that receives it, not concentrated on a small DNS cluster. Anycast spreads it geographically; ECMP and Unimog spread it within a site.
+
+## Anycast and its trade-offs
+
+Anycast gives automatic failover (a PoP withdraws its routes and traffic moves) and natural attack dilution. Its downsides, which Cloudflare discusses publicly:
+
+- **BGP is not latency-aware**, so some users land in a farther PoP. Cloudflare tunes announcements and peering to fix this.
+- **Routes can change mid-connection.** A TCP connection could suddenly hit a different PoP that has no state for it. In practice this is rare because BGP paths are stable over connection lifetimes.
+- **Capacity per PoP** must be managed: Cloudflare has described a system (traffic manager) that shifts load away from an overloaded data center by changing which addresses are announced where, and by forwarding traffic internally.
+
+For anycast fundamentals see [CDNs, anycast and edge networking](/networks/cdns-anycast-and-edge-networking).
+
+## Unimog: L4 load balancing inside a PoP
+
+Routers spread packets across servers using ECMP, which hashes the 5-tuple. ECMP alone breaks connections whenever a server is added or removed, because the hash buckets reshuffle. Cloudflare's 2020 post on **Unimog** describes its fix:
+
+- Unimog runs on **every server** as an XDP (eXpress Data Path) program in the kernel's earliest packet hook.
+- A control plane computes a **forwarding table** mapping hash buckets to servers, weighted by each server's measured load.
+- When a packet arrives at the "wrong" server (because the table changed), Unimog forwards it to the server that owns the connection. Each bucket stores a current and previous owner; if the current owner does not recognize the connection, it is passed to the previous one. This gives connection consistency without per-connection state on a separate LB tier.
+- Packets are forwarded inside the PoP using encapsulation (GUE).
+
+This is the same problem Google's Maglev and Meta's Katran solve, but Cloudflare chose to run it on the same machines that serve traffic rather than a dedicated LB fleet. See [load balancers in depth](/networks/load-balancers-and-reverse-proxies-in-depth).
+
+<Callout type="info" title="Why XDP">
+XDP runs eBPF programs in the network driver before the kernel allocates socket buffers. Dropping or redirecting a packet there costs a few tens of nanoseconds, which is what allows both load balancing and DDoS dropping at millions of packets per second per server.
+</Callout>
+
+## Pingora: replacing NGINX
+
+For most of its history Cloudflare's HTTP proxy was built on NGINX with large amounts of Lua and C modules. In 2022 Cloudflare published "How we built Pingora", describing a new proxy in **Rust** that now handles a large share of its traffic. Publicly stated reasons:
+
+- **NGINX's worker model**: each request is pinned to one worker process, and connection pools are per worker. With many workers, origin connection reuse was poor. Pingora uses a multithreaded model (on Tokio) with a shared connection pool, and the post reports a large improvement in connection reuse and fewer new TLS handshakes to origins.
+- **Extensibility**: complex features were hard to add to NGINX safely.
+- **Memory safety**: Rust removes classes of bugs. Cloudflare had a memory-safety bug in its earlier HTML parser (Cloudbleed, 2017) that leaked memory contents into responses, which is a well-known motivation for safer languages.
+
+Pingora was open-sourced in 2024 as a Rust framework.
+
+```rust
+// Shape of a Pingora proxy (from the open-source examples, simplified)
+#[async_trait]
+impl ProxyHttp for LB {
+    type CTX = ();
+    fn new_ctx(&self) {}
+    async fn upstream_peer(&self, _s: &mut Session, _c: &mut ()) -> Result<Box<HttpPeer>> {
+        let upstream = self.0.select(b"", 256).unwrap();   // round-robin selection
+        Ok(Box::new(HttpPeer::new(upstream, true, "one.one.one.one".into())))
+    }
+}
+```
+
+## Quicksilver: config to every server in seconds
+
+A customer changes a DNS record or a firewall rule, and it must take effect on every server worldwide within seconds. Cloudflare's 2020 post describes **Quicksilver**:
+
+- Replaced an earlier design based on **Kyoto Tycoon** replication that struggled with scale.
+- A central writer produces an ordered log of changes; it is replicated down a fan-out tree to every data center and every server.
+- Each server holds a full local copy in an embedded key-value store (LMDB), so reads are local memory-mapped lookups with no network call.
+- Propagation is reported as typically a few seconds globally, with the system handling many writes per second and billions of reads.
+
+The design principle: the hot read path never depends on a remote service. If the link to the core breaks, a PoP keeps serving the last config it received.
+
+<Callout type="warning" title="Fast global config is also fast global failure">
+Pushing config everywhere in seconds means a bad config also breaks everywhere in seconds. Cloudflare's July 2019 outage came from a WAF rule with a regular expression that caused catastrophic backtracking, pinning CPUs across the fleet. Its 2025 incidents also involved configuration or generated files propagating globally. Staged rollouts and kill switches are the countermeasure. See [famous outages](/real-world-systems/famous-outages-and-what-they-teach).
+</Callout>
+
+## Workers: isolates, not containers
+
+Cloudflare Workers runs customer code at every PoP. Instead of a container or VM per customer, it uses **V8 isolates**: many tenants share one process, each in its own isolate with separate heap. Public posts give the reasons: isolates start in milliseconds or less, use a few megabytes, and allow thousands of tenants per machine, which makes running every customer's code in every city affordable. Security relies on V8 sandboxing plus extra layers (process-level sandboxing, Spectre mitigations such as disallowing precise timers, and moving suspicious tenants to separate processes). Durable Objects add single-instance stateful actors on top. Product usage: [Workers fundamentals](/cloudflare/cloudflare-workers-fundamentals).
+
+## The DDoS pipeline
+
+Cloudflare publishes quarterly DDoS reports and has described record attacks measured in multiple terabits per second and billions of packets per second. The defense is layered and mostly automatic:
+
+| Layer | Component (public names) | What it does |
+|---|---|---|
+| Packets in the kernel | XDP/eBPF programs, `l4drop` | Drop matching packets at line rate |
+| Per-server detection | **dosd** (denial of service daemon) | Samples packets, finds attack fingerprints, generates eBPF drop rules, shares them across the PoP and globally |
+| TCP state tracking | **flowtrackd** | Stateful tracking for Magic Transit customers, works with asymmetric routing |
+| Global | **Gatebot** | Older global system that analyzed traffic across the network and pushed mitigations |
+| HTTP | HTTP DDoS managed rules, bot scores | Fingerprints L7 floods using request features |
+
+Key idea: detection happens **locally on every server**. There is no round trip to a central scrubbing center, which is how attacks are mitigated within seconds and why anycast plus every-server-runs-everything is the foundation. Product configuration: [DDoS protection](/cloudflare/ddos-protection-and-how-cloudflare-absorbs-attacks).
+
+## Moving traffic between PoPs
+
+Not every request is served by the PoP that receives it:
+
+- **Tiered Cache / Argo**: cache misses go to an upper-tier PoP before the origin, raising hit ratios. Argo Smart Routing uses latency measurements across Cloudflare's network to choose paths to origin rather than default BGP.
+- **Plurality and traffic management**: overloaded PoPs can forward work to neighbors.
+- **Backbone**: Cloudflare has described building its own backbone links between major locations.
+
+## What is not public
+
+Exact server counts per site, internal capacity targets, and the full algorithms of the traffic manager are not published. Treat any specific internal number you see elsewhere as unverified.
+
+<KeyPoints>
+- Cloudflare announces the same IPs from every city via anycast, so BGP picks the PoP and attacks are spread geographically.
+- Every server runs every service, so the whole fleet is the capacity for DNS, proxying, WAF and DDoS defense.
+- Unimog is an XDP-based L4 load balancer on every server that keeps connections consistent as the server set changes.
+- Pingora, a Rust proxy, replaced NGINX for much traffic, mainly for shared connection pools, extensibility and memory safety.
+- Quicksilver replicates config to every server in seconds into local LMDB, keeping the read path free of remote calls.
+- Workers use V8 isolates for millisecond startup and dense multi-tenancy.
+- DDoS detection and drop rules are generated locally on each server (dosd, XDP), not in a central scrubbing center.
+- Fast global config is a double-edged sword, as the 2019 regex outage showed.
+</KeyPoints>
+
+<Interview>
+<QA q="Why does Cloudflare run every service on every server instead of dedicated clusters?" level="medium">It makes the full fleet the capacity for any product, so an attack or traffic spike on one product is absorbed by all servers. It also simplifies hardware and operations: any server can be replaced by any other.</QA>
+<QA q="What problem does Unimog solve that plain ECMP does not?" level="hard">ECMP rehashes flows when servers are added or removed, breaking existing TCP connections. Unimog uses a controlled bucket-to-server table and forwards packets for connections the current owner does not know to the previous owner, preserving connections while still balancing by load.</QA>
+<QA q="Why did Cloudflare build Pingora instead of continuing with NGINX?" level="medium">NGINX's per-worker connection pools limited origin connection reuse, its architecture made adding complex features hard, and C modules carry memory-safety risk. Pingora is multithreaded with shared pools and written in Rust.</QA>
+<QA q="How can config changes reach hundreds of cities in seconds while reads stay fast?" level="medium">A central change log is replicated down a fan-out tree to every server, each storing a full local copy in an embedded KV store. Reads are local and never cross the network; replication is asynchronous.</QA>
+<QA q="What is the risk of a global config system, and how do you mitigate it?" level="hard">A bad change propagates everywhere quickly, as in Cloudflare's 2019 regex outage. Mitigations: staged rollouts with canaries, automatic health-based rollback, validation and fuzzing of rules before deploy, resource limits on rule execution, and global kill switches.</QA>
+<QA q="Why use V8 isolates for edge compute instead of containers?" level="medium">Isolates start in milliseconds and use little memory, so thousands of tenants can share a process and code can run in every PoP economically. Containers or VMs would be too slow to cold start and too heavy to run for every customer everywhere.</QA>
+</Interview>

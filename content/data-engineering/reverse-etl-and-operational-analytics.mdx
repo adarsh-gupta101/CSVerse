@@ -1,0 +1,209 @@
+---
+title: "Reverse ETL and Operational Analytics"
+description: "Moving modeled data out of the warehouse into the tools where work happens: what reverse ETL is, how sync engines diff and upsert into CRMs, ad platforms and support tools, Hightouch, Census and open-source options, building a sync yourself with change detection, rate limits, idempotency and error handling, the composable CDP, real-time activation, and governance for data that leaves the warehouse."
+difficulty: intermediate
+tags: [data engineering, reverse etl, operational analytics, hightouch, census, cdp, salesforce]
+---
+
+Traditional pipelines move data **into** the warehouse: from applications, SaaS tools and event streams into modeled tables. Analysts then build dashboards. But a dashboard is a passive output; someone has to look at it and act. **Reverse ETL** closes the loop by syncing modeled warehouse data **back out** into operational tools: the CRM, the support desk, the marketing platform, ad networks, the product database.
+
+The idea is often called **operational analytics** or **data activation**: putting analytical results directly into the systems where sales, support and marketing teams already work.
+
+## Why it exists
+
+Consider a "product-qualified lead" score. The data team computes it in the warehouse from product usage events, billing data and firmographics. Without reverse ETL, the options are:
+
+- A dashboard the sales team must remember to check.
+- A CSV export uploaded to Salesforce weekly by hand.
+- Each SaaS tool's own integration, each computing a slightly different version from its own partial data.
+
+With reverse ETL, the score is a column in `dim_accounts`, and a sync keeps a custom field on every Salesforce Account up to date every 15 minutes. The warehouse becomes the **single source of truth** for customer data, and every tool reflects the same definitions.
+
+Common use cases:
+
+| Destination | Synced data | Purpose |
+|---|---|---|
+| Salesforce, HubSpot | Lead scores, product usage, ARR, health score | Sales prioritization |
+| Zendesk, Intercom | Plan, LTV, recent errors | Support context and routing |
+| Braze, Iterable, Customer.io | Audiences, traits, events | Lifecycle marketing |
+| Google Ads, Meta, TikTok | Audiences, conversion values | Targeting, value-based bidding |
+| Slack, email | Alerts on thresholds | Notify account owners |
+| Production Postgres, Redis | Recommendations, feature flags | Product personalization |
+| Stripe, NetSuite | Usage for billing | Usage-based invoicing |
+
+## How a sync engine works
+
+Every reverse ETL tool implements the same core loop:
+
+<Steps>
+
+1. **Query the model**: run a SQL query or read a dbt model in the warehouse, e.g. one row per account with the fields to sync.
+2. **Diff against the last sync**: compare current results with a snapshot of what was sent last time, keyed by a unique identifier. Produce added, changed and removed rows.
+3. **Map fields**: translate warehouse columns into destination fields and objects.
+4. **Match records**: find the destination record by an external ID or matching key (email, domain, Salesforce ID).
+5. **Write via the destination API**: batch upserts, respecting rate limits and API quotas.
+6. **Record results**: track per-row success and failure, retry transient errors, surface permanent rejections.
+7. **Persist the new snapshot** for the next diff.
+
+</Steps>
+
+Diffing is the critical piece. Sending all 2 million accounts every 15 minutes would blow through API limits; sending only the 3,000 that changed is cheap. Engines store the previous result set (in the warehouse itself, or their own storage) and compute changes with set operations or row hashes.
+
+### Sync modes
+
+| Mode | Behavior |
+|---|---|
+| Upsert | Create new records, update existing ones |
+| Update only | Never create; only enrich existing records |
+| Insert only | Append new records (events, log rows) |
+| Mirror | Upsert plus delete records that left the model |
+| Audience add/remove | Add members entering a segment, remove those leaving |
+
+## Tools
+
+- **Hightouch** and **Census** are the leading commercial reverse ETL platforms, both positioning as composable CDPs with audience builders, identity resolution and many destinations. Census was acquired by Fivetran in 2025, folding reverse ETL into an ELT vendor.
+- **Warehouse-native features**: some warehouses and CDPs offer native activation; Segment, RudderStack and mParticle offer reverse ETL alongside event collection.
+- **Open source**: options like Multiwoven and Grouparoo-style projects exist, but maturity varies; check activity before adopting.
+- **Build it yourself**: viable for one or two destinations with simple objects, using the pattern below.
+
+Check current destination coverage and pricing; vendors price by destination count, rows synced or seats.
+
+## Building a sync yourself
+
+A minimal but correct sync from a warehouse to a CRM-like API. The model:
+
+```sql
+-- models/activation/sync_accounts_to_crm.sql (dbt)
+select
+  a.crm_account_id                       as external_id,
+  a.account_name,
+  u.weekly_active_users,
+  b.arr_usd,
+  s.pql_score,
+  md5(concat_ws('|', a.account_name, u.weekly_active_users,
+                b.arr_usd, s.pql_score))  as row_hash
+from {{ ref('dim_accounts') }} a
+left join {{ ref('fct_account_usage_weekly') }} u using (account_id)
+left join {{ ref('fct_account_billing') }} b using (account_id)
+left join {{ ref('ml_pql_scores') }} s using (account_id)
+where a.crm_account_id is not null
+```
+
+The sync job:
+
+```python
+import time, requests, duckdb
+
+BATCH = 200
+API = "https://api.crm.example.com/v1/accounts/batch_upsert"
+
+def changed_rows(con):
+    # previous state stored in sync_state; compare hashes
+    return con.execute("""
+        select m.*
+        from sync_accounts_to_crm m
+        left join sync_state s on s.external_id = m.external_id
+        where s.row_hash is distinct from m.row_hash
+    """).fetch_df()
+
+def send(batch, token):
+    for attempt in range(6):
+        r = requests.post(API, json={"records": batch, "id_field": "external_id"},
+                          headers={"Authorization": f"Bearer {token}"}, timeout=30)
+        if r.status_code == 429 or r.status_code >= 500:
+            wait = int(r.headers.get("Retry-After", 2 ** attempt))
+            time.sleep(wait)
+            continue
+        r.raise_for_status()
+        return r.json()["results"]   # per-record status
+    raise RuntimeError("exhausted retries")
+
+def run(con, token):
+    df = changed_rows(con)
+    for start in range(0, len(df), BATCH):
+        chunk = df.iloc[start:start + BATCH]
+        records = chunk.drop(columns=["row_hash"]).to_dict("records")
+        results = send(records, token)
+        ok = [r["external_id"] for r in results if r["status"] == "ok"]
+        failed = [r for r in results if r["status"] != "ok"]
+        con.execute("""
+            insert or replace into sync_state
+            select external_id, row_hash, now() from chunk where external_id in ?
+        """, [ok])
+        for f in failed:
+            con.execute("insert into sync_errors values (?, ?, now())",
+                        [f["external_id"], f.get("error")])
+```
+
+The properties that matter:
+
+- **Idempotent writes**: upsert by external ID, so retries and reruns never duplicate records.
+- **State advances only on success**: failed rows remain "changed" and are retried next run.
+- **Backoff honoring `Retry-After`**: destination APIs (Salesforce, HubSpot, ad platforms) enforce daily and per-second limits; exceeding them can lock out other integrations that share the quota.
+- **Per-record error capture**: a bad email on one record shouldn't fail the batch.
+
+<Callout type="warning" title="You are writing to someone else's system of record">
+A buggy model that nulls out a field and syncs in mirror mode can wipe data across thousands of CRM records that sales teams rely on. Add guardrails: refuse to sync if the change set exceeds a threshold (for example more than 10% of rows changed), test the model with the same rigor as a production dashboard, and keep the previous snapshot for rollback.
+</Callout>
+
+## The composable CDP
+
+A **customer data platform (CDP)** collects customer events, resolves identities, builds profiles and audiences, and activates them to marketing tools. Traditional "packaged" CDPs (Segment Personas, mParticle, Tealium, Adobe RT-CDP) store their own copy of customer data.
+
+The **composable CDP** argues the warehouse already has the data and identity logic, so the CDP should be assembled from parts:
+
+| Layer | Packaged CDP | Composable CDP |
+|---|---|---|
+| Event collection | Built in | Segment, RudderStack, Snowplow, or SDKs into the warehouse |
+| Storage | Vendor's database | Your warehouse or lakehouse |
+| Identity resolution | Vendor's | dbt models, warehouse-native identity tools |
+| Audience building | Vendor UI | Reverse ETL tool's audience builder over warehouse tables |
+| Activation | Vendor connectors | Reverse ETL syncs |
+
+Trade-offs: composable gives one source of truth and avoids duplicating data, but requires a capable data team; packaged gives marketers faster time to value and real-time features out of the box.
+
+## Real-time activation
+
+Batch reverse ETL syncs every few minutes to hours, bounded by warehouse query cost and API limits. Some use cases need seconds: abandoned-cart messages, fraud holds, in-session personalization. Options:
+
+- **Streaming pipelines**: compute features in Flink or Kafka Streams and push to destinations directly or via webhook.
+- **Event forwarding**: CDPs forward raw events to destinations in real time and enrich with warehouse traits.
+- **Serving stores**: write warehouse outputs to a low-latency store (Redis, DynamoDB, Postgres) that the product reads directly, which is the pattern for recommendations and feature stores.
+- **Warehouse change streams**: Snowflake streams, BigQuery change history and Iceberg incremental reads can trigger syncs only when data changes.
+
+## Governance for data that leaves
+
+Once data leaves the warehouse, the warehouse's access controls no longer protect it. Treat reverse ETL as a data distribution channel:
+
+- **Approve destinations and fields**: a model synced to an ad platform with hashed emails is a privacy decision. Document lawful basis and consent under GDPR, CCPA and similar.
+- **Respect consent and deletion**: users who opt out or request deletion must be removed from audiences and, where applicable, from destinations. Filter on consent flags in the model itself.
+- **Hash identifiers** where destinations support it (ad platforms accept SHA-256 normalized emails).
+- **Audit syncs**: who created which sync, to where, with which fields. Commercial tools provide this; DIY must log it.
+- **Register syncs in lineage** so a column change shows downstream impact on Salesforce fields too. See [data catalogs](/data-engineering/data-catalogs-and-metadata).
+
+## Operating reverse ETL
+
+- **Monitor sync health**: rows attempted, succeeded, rejected; duration; API quota consumption.
+- **Alert on anomalies**: a sync that normally changes 2,000 rows suddenly changing 400,000 usually means a bug upstream.
+- **Contract the activation models**: other teams' workflows depend on them. Apply [data contracts](/data-engineering/data-contracts) and [quality checks](/data-engineering/data-quality-and-great-expectations).
+- **Control warehouse cost**: frequent syncs re-run queries; materialize activation models incrementally and schedule syncs after the models refresh rather than on fixed short intervals. See [cost optimization](/data-engineering/data-platform-cost-optimization).
+
+<KeyPoints>
+- Reverse ETL syncs modeled warehouse data into operational tools such as CRMs, support desks, marketing and ad platforms.
+- It makes the warehouse the single source of truth so every tool reflects the same definitions.
+- Sync engines query a model, diff against the last snapshot, map and match records, upsert via APIs and record per-row results.
+- Diffing by key and row hash keeps API usage proportional to changes, not table size.
+- DIY syncs need idempotent upserts, state that advances only on success, rate-limit backoff and per-record error handling.
+- Guardrails such as change-volume thresholds prevent a bad model from overwriting thousands of CRM records.
+- The composable CDP builds customer profiles and audiences on the warehouse and activates them with reverse ETL.
+- Data leaving the warehouse needs consent filtering, field approval, hashing and audit trails.
+</KeyPoints>
+
+<Interview>
+<QA q="What is reverse ETL?" level="easy">The process of syncing transformed, modeled data from a warehouse or lakehouse back into operational systems like Salesforce, Zendesk or ad platforms, so business teams can act on analytical results in the tools they already use.</QA>
+<QA q="How does a reverse ETL tool avoid sending the whole table each run?" level="medium">It stores the result of the previous sync and diffs the current query result against it by primary key, typically comparing row hashes, then sends only added, changed and optionally removed records.</QA>
+<QA q="Design a sync of account health scores to Salesforce." level="medium">Build a dbt model with one row per account including the Salesforce account ID, compute a row hash, diff against stored state, batch upsert changed rows via the Bulk or Composite API by external ID, back off on rate limits, update state only for successful rows, log per-record errors, and guard against abnormally large change sets.</QA>
+<QA q="What is a composable CDP and what are its trade-offs?" level="medium">A customer data platform assembled from the warehouse for storage and identity resolution, event collection tools, and reverse ETL for audiences and activation. It avoids duplicate data stores and keeps one source of truth, but requires strong data engineering and is less real-time out of the box than packaged CDPs.</QA>
+<QA q="A model bug set lead_score to null for every account and the sync ran. How do you prevent and recover?" level="hard">Prevent with tests on the activation model, a change-volume circuit breaker that blocks syncs changing an unusual fraction of rows, and update-only mode for critical fields. Recover by fixing the model and resyncing, or by replaying the previous snapshot stored for the sync; audit logs identify affected records.</QA>
+<QA q="How do you handle a GDPR deletion request with reverse ETL in place?" level="hard">Delete or flag the user in the warehouse so activation models exclude them, run syncs that remove them from audiences and destinations where mirror or delete is supported, call destination deletion APIs where needed, and keep an audit trail. Consent flags should be filters in every activation model.</QA>
+</Interview>

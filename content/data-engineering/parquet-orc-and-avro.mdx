@@ -1,0 +1,221 @@
+---
+title: "Parquet, ORC and Avro"
+description: "How analytical file formats work: row versus columnar layout, Parquet internals (row groups, column chunks, pages, footer metadata, statistics, dictionary and RLE encoding, compression codecs, nested data via Dremel repetition and definition levels), ORC stripes and indexes, Avro for row-oriented records and schema evolution, Arrow as the in-memory columnar standard, choosing file sizes, and inspecting files with PyArrow and DuckDB."
+difficulty: intermediate
+tags: [parquet, orc, avro, arrow, columnar storage, file formats, compression, data lake]
+---
+
+The file format decides how fast every query on a data lake can possibly be. A CSV file must be read completely and parsed character by character to answer any question. A Parquet file lets a query engine read only the three columns it needs, skip row groups whose min/max statistics rule them out, and decode compressed, dictionary-encoded values in vectorized batches. On the same data the difference is often 10 to 100 times in bytes read. This lesson explains the three formats that dominate data engineering, Parquet, ORC and Avro, and when to use each. For the database-side view of column stores, see [OLAP, columnar storage and data warehouses](/databases/olap-columnar-storage-and-data-warehouses).
+
+## Row versus columnar layout
+
+Consider a table with columns `(id, country, amount)`:
+
+```text
+Row layout (CSV, Avro, JSON lines):
+  1,DE,10.0 | 2,US,25.0 | 3,DE,7.5 | 4,FR,99.0
+
+Columnar layout (Parquet, ORC):
+  id:      1, 2, 3, 4
+  country: DE, US, DE, FR
+  amount:  10.0, 25.0, 7.5, 99.0
+```
+
+| Property | Row-oriented | Columnar |
+|---|---|---|
+| Read a few columns of many rows | Reads every column | Reads only needed columns |
+| Write or read a full record | Natural, one contiguous record | Must assemble from many columns |
+| Compression | Mixed types interleaved, weaker | Similar values together, much stronger |
+| Append one record at a time | Easy | Requires buffering into batches |
+| Typical use | Streaming, messaging, OLTP logs | Analytics, data lakes, warehouses |
+
+Analytical queries touch a few columns across millions of rows (`SELECT country, SUM(amount) ... GROUP BY country`), so columnar wins. Event pipelines write one record at a time and read full records, so row formats win there.
+
+## Parquet internals
+
+Apache Parquet, created by Twitter and Cloudera in 2013 based on Google's Dremel paper, is the default format for data lakes and the storage layer under Iceberg, Delta Lake and Hudi.
+
+```text
+Parquet file
++--------------------------------------------+
+| Magic "PAR1"                               |
+| Row group 0                                |
+|   Column chunk: id      [page][page]...    |
+|   Column chunk: country [dict page][page]  |
+|   Column chunk: amount  [page][page]...    |
+| Row group 1                                |
+|   ...                                      |
+| Footer (FileMetaData, Thrift-encoded):     |
+|   schema, row groups, column chunk offsets,|
+|   per-chunk statistics (min, max, nulls)   |
+| Footer length (4 bytes) | Magic "PAR1"     |
++--------------------------------------------+
+```
+
+- **Row group**: a horizontal slice of rows, typically 128 MB to 1 GB uncompressed. The unit of parallelism for readers.
+- **Column chunk**: all values of one column within a row group, stored contiguously.
+- **Page**: the unit of encoding and compression within a chunk, around 1 MB by default. Data pages hold values; an optional dictionary page holds the dictionary.
+- **Footer**: written last, containing the schema and the location and statistics of every column chunk. Readers read the last 8 bytes, find the footer length, read the footer, and then seek directly to only the column chunks they need.
+
+Because the footer is written at the end, a Parquet file cannot be appended to; it is written once and is immutable. That immutability is why table formats manage collections of Parquet files rather than modifying them.
+
+### Statistics and skipping
+
+Each column chunk stores min, max and null count. A query `WHERE amount > 1000` can skip any row group whose `max(amount) <= 1000` without decompressing it. This only helps if values are clustered: if data is sorted by `event_time`, a time filter skips almost everything; if it is randomly ordered, every row group spans the full range and nothing is skipped.
+
+Parquet also supports **page indexes** (column index and offset index) for page-level skipping, and optional **bloom filters** per column chunk for equality lookups on high-cardinality columns like `user_id`, where min/max is useless.
+
+### Encodings
+
+Before compression, Parquet encodes values:
+
+- **Dictionary encoding**: build a dictionary of distinct values and store small integer indexes. A `country` column with 200 distinct values across 100 million rows stores each value as a few bits. Writers fall back to plain encoding if the dictionary grows too large.
+- **Run-length encoding (RLE) and bit-packing**: runs of the same value become (value, count); small integers are packed into the minimum number of bits. Used for dictionary indexes and for repetition and definition levels.
+- **Delta encoding**: store differences between consecutive values, good for sorted integers and timestamps.
+- **Byte stream split**: improves compression of floating-point data.
+
+### Compression codecs
+
+Each page is then compressed:
+
+| Codec | Speed | Ratio | Notes |
+|---|---|---|---|
+| Snappy | Very fast | Moderate | Long-time default in Spark |
+| ZSTD | Fast | High | Tunable level; increasingly the default choice |
+| GZIP | Slow | High | Legacy |
+| LZ4 | Very fast | Moderate | |
+| Uncompressed | n/a | 1x | Rarely useful |
+
+ZSTD at a low level usually gives noticeably smaller files than Snappy for similar CPU cost, which reduces object-store bytes and cost.
+
+### Nested data: repetition and definition levels
+
+Parquet stores nested structures (structs, lists, maps) in flat columns using the Dremel encoding. For each leaf value it stores two small integers:
+
+- **Definition level**: how many optional or repeated ancestors in the path are actually defined. This encodes nulls at any nesting depth.
+- **Repetition level**: at which repeated ancestor a new list entry starts. This encodes list boundaries.
+
+For a field `orders.items.sku`, each SKU value gets levels telling the reader whether it starts a new record, a new item in the same record, or represents a null or empty list. The result is that `items.sku` can be read without reading any other field, preserving columnar benefits for nested JSON-like data.
+
+### Logical types
+
+Physical types are few (BOOLEAN, INT32, INT64, FLOAT, DOUBLE, BYTE_ARRAY, FIXED_LEN_BYTE_ARRAY). Logical type annotations layer meaning on top: STRING, DECIMAL(precision, scale), DATE, TIMESTAMP with unit and UTC adjustment, UUID, and others. Mismatched timestamp handling (INT96 legacy timestamps versus INT64 with microseconds) is a classic source of interop bugs between engines.
+
+## Inspecting Parquet files
+
+```python
+import pyarrow.parquet as pq
+
+pf = pq.ParquetFile("orders.parquet")
+print(pf.schema_arrow)
+print(pf.metadata)                  # num rows, row groups, created_by
+rg = pf.metadata.row_group(0)
+col = rg.column(2)
+print(col.path_in_schema, col.compression, col.encodings)
+print(col.statistics)               # min, max, null_count
+
+# Write with explicit options
+import pyarrow as pa
+table = pa.table({"id": [1, 2, 3], "country": ["DE", "US", "DE"]})
+pq.write_table(table, "out.parquet",
+               compression="zstd",
+               row_group_size=1_000_000,
+               use_dictionary=["country"],
+               write_statistics=True)
+```
+
+DuckDB can query metadata directly:
+
+```sql
+SELECT * FROM parquet_metadata('orders.parquet');
+SELECT * FROM parquet_schema('orders.parquet');
+SELECT country, sum(amount) FROM 'orders/*.parquet' GROUP BY country;
+```
+
+## ORC
+
+Apache ORC (Optimized Row Columnar) came out of the Hive project at Hortonworks around the same time as Parquet. Its structure is similar:
+
+- **Stripes** (default 64 MB) correspond to row groups.
+- Each stripe has **index data** (min/max and positions every 10,000 rows by default), **row data** organized by column streams, and a **stripe footer**.
+- A **file footer** and **postscript** hold the schema, stripe locations and file-level statistics.
+
+ORC has lightweight indexes at a finer granularity than Parquet's row groups, built-in bloom filters, and strong type support. It was historically tied to Hive ACID tables (transactional inserts, updates and deletes in Hive 3). Today Parquet has much broader ecosystem support across Spark, Trino, DuckDB, Snowflake, BigQuery, pandas, Polars and every table format, so Parquet is the default choice unless you are in a Hive-centric environment. Both are technically excellent.
+
+## Avro
+
+Apache Avro is a **row-oriented** binary format built around schemas. An Avro container file holds a header with the schema (in JSON) followed by blocks of binary-encoded records, each block optionally compressed, separated by sync markers so files can be split.
+
+```json
+{
+  "type": "record",
+  "name": "Order",
+  "namespace": "com.shop",
+  "fields": [
+    {"name": "order_id", "type": "string"},
+    {"name": "customer_id", "type": "long"},
+    {"name": "amount", "type": {"type": "bytes", "logicalType": "decimal", "precision": 12, "scale": 2}},
+    {"name": "coupon", "type": ["null", "string"], "default": null}
+  ]
+}
+```
+
+Records are encoded compactly with no field names in the data: the schema tells the reader what bytes mean. That makes Avro excellent for:
+
+- **Kafka messages** with a schema registry. Each message carries a small schema ID, and consumers fetch the schema from the registry. See [Kafka as the data pipeline backbone](/data-engineering/kafka-as-the-data-pipeline-backbone).
+- **Landing raw data** where full records are written and read.
+- **Schema evolution**, its defining feature.
+
+### Avro schema evolution
+
+Avro resolves data written with a **writer schema** against a **reader schema**:
+
+- Adding a field with a default is backward compatible: new readers fill the default for old data.
+- Removing a field that had a default is forward compatible: old readers use the default when it is missing.
+- Renaming uses `aliases`.
+- Changing types is allowed only for promotions (int to long, float to double, string to bytes).
+
+Schema registries enforce compatibility modes (BACKWARD, FORWARD, FULL, and transitive variants) so producers cannot publish breaking changes. Iceberg uses Avro for its manifest files for the same reason.
+
+Protobuf is the other common choice for typed messages, especially in gRPC-heavy organizations. It uses numbered fields rather than writer/reader schema resolution.
+
+## Arrow: columnar in memory
+
+Apache Arrow is not a storage format but an in-memory columnar specification: contiguous buffers per column, validity bitmaps for nulls, and offset buffers for variable-length data. Its value is zero-copy interchange: pandas, Polars, DuckDB, Spark (for pandas UDFs), and many databases can hand Arrow data to each other without serialization. Arrow Flight and ADBC transfer Arrow batches over the network for fast database drivers. The relationship is simple: Parquet is how columnar data rests on disk; Arrow is how it lives in memory.
+
+## Choosing a format and file size
+
+| Use case | Format |
+|---|---|
+| Analytical tables in a lake or lakehouse | Parquet (inside Iceberg or Delta) |
+| Hive ACID legacy tables | ORC |
+| Kafka events, CDC records, raw landing with schema evolution | Avro or Protobuf |
+| Interchange with spreadsheets or partners | CSV, ideally with a documented schema |
+| Semi-structured logs during ingestion | JSON lines, then convert to Parquet |
+| In-process data exchange between tools | Arrow |
+
+Target Parquet files of roughly 128 MB to 1 GB. Smaller files multiply metadata and open costs (the small-files problem described in [Spark performance tuning](/data-engineering/spark-performance-tuning)); far larger files reduce parallelism and make rewrites expensive. Sort or cluster data on the columns most used in filters so min/max statistics can skip row groups.
+
+<Callout type="tip" title="CSV is not a schema">
+CSV has no types, no standard escaping, no nested data and no compression-friendly layout. Convert it to Parquet at the first step of the pipeline, with an explicit schema, and never use it as an intermediate format between your own jobs.
+</Callout>
+
+<KeyPoints>
+- Columnar formats read only needed columns and compress far better; row formats suit record-at-a-time writes and reads.
+- Parquet files contain row groups, column chunks and pages, with a footer holding schema, offsets and statistics.
+- Min/max statistics, page indexes and bloom filters enable skipping, but only work well when data is clustered on filter columns.
+- Dictionary, RLE, bit-packing and delta encodings shrink data before Snappy or ZSTD compression.
+- Repetition and definition levels let Parquet store nested data in independent flat columns.
+- ORC is structurally similar with stripes and fine-grained indexes; Parquet has broader ecosystem support.
+- Avro is row-oriented with writer and reader schema resolution, ideal for Kafka and schema evolution.
+- Arrow is the in-memory columnar standard for zero-copy exchange between engines.
+</KeyPoints>
+
+<Interview>
+<QA q="Why is Parquet faster than CSV for analytics?" level="easy">Parquet stores columns separately so queries read only needed columns, compresses similar values together, stores typed binary values with no parsing, and keeps min/max statistics that let readers skip row groups. CSV must be fully read and parsed as text.</QA>
+<QA q="Describe the layout of a Parquet file." level="medium">A magic header, then row groups. Each row group contains one column chunk per column, and each chunk consists of pages, optionally starting with a dictionary page. At the end is a Thrift-encoded footer with the schema, row group and chunk offsets and statistics, followed by the footer length and magic bytes. Readers read the footer first and seek to needed chunks.</QA>
+<QA q="Why do min/max statistics sometimes provide no benefit?" level="medium">If data is not sorted or clustered on the filtered column, every row group contains a wide range of values, so its min and max span the filter and nothing can be skipped. Sorting, Z-ordering or clustering on common filter columns makes statistics effective. For high-cardinality equality lookups, bloom filters help more.</QA>
+<QA q="How does Parquet store nested data in columns?" level="hard">Using the Dremel encoding: each leaf column stores its values plus a repetition level, indicating at which repeated ancestor a new entry begins, and a definition level, indicating how many optional ancestors are defined, which encodes nulls at any depth. Readers reconstruct records from these levels without touching other columns.</QA>
+<QA q="When would you choose Avro over Parquet?" level="medium">For row-at-a-time writes and full-record reads, such as Kafka messages, CDC streams and raw landing zones, and where schema evolution with writer/reader resolution and a schema registry is important. Parquet is for analytical storage and scans.</QA>
+<QA q="What is the relationship between Arrow and Parquet?" level="easy">Parquet is an on-disk columnar format optimized for compression and storage; Arrow is an in-memory columnar format optimized for computation and zero-copy sharing between processes. Engines read Parquet into Arrow buffers for processing.</QA>
+</Interview>

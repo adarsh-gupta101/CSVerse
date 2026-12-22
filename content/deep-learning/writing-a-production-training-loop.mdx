@@ -1,0 +1,269 @@
+---
+title: "Writing a Production Training Loop"
+description: "A complete, production-grade PyTorch training loop: configuration, seeding and reproducibility, device setup, mixed precision with autocast, gradient clipping, accumulation, LR scheduling, evaluation, metrics, checkpointing and resuming, early stopping, torch.compile, experiment tracking with Weights and Biases or TensorBoard, and when to use Lightning or Accelerate."
+difficulty: intermediate
+tags: [pytorch, training loop, checkpointing, mixed precision, torch.compile, wandb]
+---
+
+The four-line loop from the roadmap trains a model. A production loop also has to be reproducible, resumable after a crash, observable, and fast. This lesson builds one piece by piece, then shows how frameworks like Lightning and Hugging Face Accelerate package the same ideas.
+
+## Configuration
+
+Keep every hyperparameter in one place so runs are comparable and logged.
+
+```python
+from dataclasses import dataclass, asdict
+
+@dataclass
+class Config:
+    lr: float = 3e-4
+    weight_decay: float = 0.05
+    batch_size: int = 128
+    accum_steps: int = 1
+    epochs: int = 30
+    warmup_steps: int = 500
+    max_grad_norm: float = 1.0
+    amp_dtype: str = "bf16"        # "bf16", "fp16" or "fp32"
+    compile: bool = True
+    seed: int = 1337
+    out_dir: str = "runs/exp1"
+    patience: int = 5
+
+cfg = Config()
+```
+
+## Seeding and reproducibility
+
+```python
+import os, random, numpy as np, torch
+
+def seed_everything(seed):
+    random.seed(seed); np.random.seed(seed); torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+    os.environ["PYTHONHASHSEED"] = str(seed)
+
+seed_everything(cfg.seed)
+torch.backends.cudnn.benchmark = True     # fast autotuned kernels (nondeterministic)
+# For bitwise determinism (slower):
+# torch.use_deterministic_algorithms(True); torch.backends.cudnn.benchmark = False
+# os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
+```
+
+Full determinism across GPUs and library versions is hard. Aim for statistical reproducibility: report mean and standard deviation over a few seeds.
+
+## Setup
+
+```python
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+torch.backends.cuda.matmul.allow_tf32 = True   # TF32 matmuls on Ampere+
+torch.backends.cudnn.allow_tf32 = True
+
+model = build_model().to(device)
+decay, no_decay = [], []
+for n, p in model.named_parameters():
+    if not p.requires_grad: continue
+    (no_decay if p.ndim < 2 or "norm" in n or n.endswith(".bias") else decay).append(p)
+optimizer = torch.optim.AdamW(
+    [{"params": decay, "weight_decay": cfg.weight_decay},
+     {"params": no_decay, "weight_decay": 0.0}],
+    lr=cfg.lr, betas=(0.9, 0.95), fused=torch.cuda.is_available())
+
+steps_per_epoch = len(train_loader) // cfg.accum_steps
+total_steps = cfg.epochs * steps_per_epoch
+scheduler = torch.optim.lr_scheduler.OneCycleLR(
+    optimizer, max_lr=cfg.lr, total_steps=total_steps,
+    pct_start=cfg.warmup_steps / total_steps, anneal_strategy="cos")
+
+amp_dtype = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}[cfg.amp_dtype]
+scaler = torch.amp.GradScaler("cuda", enabled=cfg.amp_dtype == "fp16")
+train_model = torch.compile(model) if cfg.compile else model
+```
+
+Excluding biases and normalization weights from weight decay is standard practice (see [optimizers](/deep-learning/optimizers-sgd-momentum-adam-adamw)).
+
+## The train step
+
+```python
+import math
+
+def train_one_epoch(epoch, global_step):
+    train_model.train()
+    running = torch.zeros((), device=device)
+    for i, (x, y) in enumerate(train_loader):
+        x, y = x.to(device, non_blocking=True), y.to(device, non_blocking=True)
+        with torch.autocast(device_type="cuda", dtype=amp_dtype, enabled=cfg.amp_dtype != "fp32"):
+            loss = F.cross_entropy(train_model(x), y) / cfg.accum_steps
+        scaler.scale(loss).backward()
+        running += loss.detach()
+
+        if (i + 1) % cfg.accum_steps == 0:
+            scaler.unscale_(optimizer)
+            gnorm = torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
+            scaler.step(optimizer); scaler.update()
+            optimizer.zero_grad(set_to_none=True)
+            scheduler.step()
+            global_step += 1
+            if global_step % 50 == 0:
+                l = running.item() / 50 * cfg.accum_steps   # one sync every 50 steps
+                running.zero_()
+                if not math.isfinite(l):
+                    raise RuntimeError(f"non-finite loss at step {global_step}")
+                log({"train/loss": l, "train/grad_norm": gnorm.item(),
+                     "lr": scheduler.get_last_lr()[0]}, step=global_step)
+    return global_step
+```
+
+Key details:
+
+- **autocast** runs matmuls in bf16 or fp16 while keeping sensitive ops in fp32. See [mixed precision](/deep-learning/mixed-precision-training).
+- **GradScaler** is only needed for fp16; bf16 has enough range.
+- **Unscale before clipping**, otherwise you clip scaled gradients.
+- **Gradient norm** is one of the most useful health signals; spikes precede loss divergence.
+- **Few syncs**: accumulate the loss on device and call `.item()` rarely.
+
+## Evaluation
+
+```python
+@torch.no_grad()
+def evaluate():
+    model.eval()
+    total, correct, loss_sum = 0, 0, 0.0
+    for x, y in val_loader:
+        x, y = x.to(device), y.to(device)
+        with torch.autocast(device_type="cuda", dtype=amp_dtype, enabled=cfg.amp_dtype != "fp32"):
+            logits = model(x)
+        loss_sum += F.cross_entropy(logits.float(), y, reduction="sum").item()
+        correct += (logits.argmax(1) == y).sum().item()
+        total += y.numel()
+    return {"val/loss": loss_sum / total, "val/acc": correct / total}
+```
+
+Use `reduction="sum"` and divide by the total so the last smaller batch is weighted correctly. For richer metrics, `torchmetrics` handles accumulation and distributed reduction.
+
+## Checkpointing and resuming
+
+```python
+from pathlib import Path
+
+def save_checkpoint(path, epoch, global_step, best):
+    tmp = Path(path).with_suffix(".tmp")
+    torch.save({
+        "model": model.state_dict(), "optimizer": optimizer.state_dict(),
+        "scheduler": scheduler.state_dict(), "scaler": scaler.state_dict(),
+        "epoch": epoch, "global_step": global_step, "best": best,
+        "config": asdict(cfg),
+        "rng": {"torch": torch.get_rng_state(), "cuda": torch.cuda.get_rng_state_all(),
+                "numpy": np.random.get_state(), "python": random.getstate()},
+    }, tmp)
+    tmp.replace(path)          # atomic rename: no half-written checkpoints
+
+def load_checkpoint(path):
+    ck = torch.load(path, map_location=device, weights_only=False)
+    model.load_state_dict(ck["model"]); optimizer.load_state_dict(ck["optimizer"])
+    scheduler.load_state_dict(ck["scheduler"]); scaler.load_state_dict(ck["scaler"])
+    torch.set_rng_state(ck["rng"]["torch"]); torch.cuda.set_rng_state_all(ck["rng"]["cuda"])
+    np.random.set_state(ck["rng"]["numpy"]); random.setstate(ck["rng"]["python"])
+    return ck["epoch"] + 1, ck["global_step"], ck["best"]
+```
+
+Save the **optimizer and scheduler state**, not just weights. Resuming Adam with fresh moment estimates causes a loss spike. Save the un-compiled `model`'s state dict; compiled wrappers prefix keys with `_orig_mod.`.
+
+<Callout type="tip" title="Preemptible instances">
+Spot or preemptible GPUs are much cheaper but can disappear. Checkpoint every N minutes to durable storage, catch SIGTERM to save a final checkpoint, and make the script auto-resume from the latest checkpoint on start.
+</Callout>
+
+## The outer loop with early stopping
+
+```python
+Path(cfg.out_dir).mkdir(parents=True, exist_ok=True)
+last = Path(cfg.out_dir) / "last.pt"
+start_epoch, global_step, best = (load_checkpoint(last) if last.exists() else (0, 0, float("inf")))
+bad_epochs = 0
+
+for epoch in range(start_epoch, cfg.epochs):
+    global_step = train_one_epoch(epoch, global_step)
+    metrics = evaluate(); log(metrics, step=global_step)
+    if metrics["val/loss"] < best:
+        best, bad_epochs = metrics["val/loss"], 0
+        torch.save(model.state_dict(), Path(cfg.out_dir) / "best.pt")
+    else:
+        bad_epochs += 1
+    save_checkpoint(last, epoch, global_step, best)
+    if bad_epochs >= cfg.patience:
+        print("early stopping"); break
+```
+
+## Experiment tracking
+
+```python
+import wandb
+run = wandb.init(project="cifar", config=asdict(cfg))
+def log(d, step): wandb.log(d, step=step)
+
+# or TensorBoard
+from torch.utils.tensorboard import SummaryWriter
+writer = SummaryWriter(cfg.out_dir)
+def log(d, step):
+    for k, v in d.items(): writer.add_scalar(k, v, step)
+```
+
+Log config, git commit hash, loss curves, learning rate, gradient norm, throughput (samples/s, tokens/s), GPU memory (`torch.cuda.max_memory_allocated()`), and sample predictions. MLflow is common in enterprises for tracking plus a model registry.
+
+## torch.compile
+
+`torch.compile(model)` captures the model into graphs and generates fused kernels with TorchInductor and Triton, commonly giving 1.3-2x speedups on transformers. Notes:
+
+- First steps are slow while compiling; variable input shapes trigger recompiles (use `dynamic=True` or pad to fixed shapes).
+- Graph breaks (Python side effects, `.item()`, data-dependent control flow) reduce gains; inspect with `TORCH_LOGS=graph_breaks`.
+- `mode="max-autotune"` searches more kernels for extra speed at longer compile time.
+
+## Frameworks that do this for you
+
+| Tool | What it gives you |
+|---|---|
+| PyTorch Lightning | `LightningModule` + `Trainer`: loops, AMP, distributed, checkpointing, logging |
+| Hugging Face Accelerate | Minimal wrapper: same loop runs on CPU, one GPU, multi-GPU, TPU, FSDP, DeepSpeed |
+| Hugging Face Trainer | Full trainer for transformers models with many built-in features |
+| Composer, torchtitan, Megatron | Large-scale training recipes |
+
+```python
+from accelerate import Accelerator
+accelerator = Accelerator(mixed_precision="bf16", gradient_accumulation_steps=4)
+model, optimizer, train_loader, scheduler = accelerator.prepare(model, optimizer, train_loader, scheduler)
+for x, y in train_loader:
+    with accelerator.accumulate(model):
+        loss = F.cross_entropy(model(x), y)
+        accelerator.backward(loss)
+        accelerator.clip_grad_norm_(model.parameters(), 1.0)
+        optimizer.step(); scheduler.step(); optimizer.zero_grad()
+```
+
+Write the loop by hand at least once; then use a framework for real projects so distributed training and checkpointing are battle-tested.
+
+<KeyPoints>
+- Centralize hyperparameters in a config, log it, and seed everything; aim for statistical reproducibility across seeds.
+- Use autocast with bf16 where supported; GradScaler is needed only for fp16, and gradients must be unscaled before clipping.
+- Clip gradient norm and log it; spikes are an early warning of divergence.
+- Minimize host syncs like .item() by accumulating metrics on device.
+- Checkpoint model, optimizer, scheduler, scaler and RNG state atomically so runs resume exactly, especially on spot instances.
+- torch.compile often gives large speedups but watch recompiles and graph breaks.
+- Lightning, Accelerate and the HF Trainer package the same loop with tested distributed support.
+</KeyPoints>
+
+<Interview>
+<QA q="Why must you save the optimizer state in a checkpoint?" level="easy">
+Optimizers like Adam keep per-parameter moment estimates and step counts. Resuming without them resets the adaptive learning rates and bias correction, causing loss spikes and different training dynamics.
+</QA>
+<QA q="Why call scaler.unscale_ before gradient clipping?" level="medium">
+With fp16 loss scaling, gradients are multiplied by a large scale factor. Clipping them before unscaling would compare scaled norms against the threshold, clipping far too aggressively. Unscaling first restores true gradient magnitudes.
+</QA>
+<QA q="How do you make a training job robust to preemption?" level="medium">
+Checkpoint full training state frequently to durable storage with atomic writes, handle SIGTERM to save a final checkpoint, make startup automatically resume from the latest checkpoint, and make data loading resumable, for example by saving sampler position or epoch and step.
+</QA>
+<QA q="Your validation accuracy fluctuates wildly between epochs but training loss is smooth. What might be wrong?" level="medium">
+Common causes are forgetting model.eval() so dropout and BatchNorm batch statistics are active, a tiny or unrepresentative validation set, or a learning rate that is too high causing the model to jump between minima. Check eval mode first.
+</QA>
+<QA q="What causes torch.compile to recompile frequently and how do you fix it?" level="hard">
+Recompiles happen when guards fail, typically on changing input shapes, dtypes or Python values used in control flow. Fix by padding to fixed or bucketed shapes, marking dimensions dynamic, avoiding Python scalars that change each step, and removing data-dependent branching.
+</QA>
+</Interview>

@@ -1,0 +1,191 @@
+---
+title: "The Storage Hierarchy: Disks, SSDs and What Databases Assume"
+description: "Latency numbers from CPU caches to network storage, how spinning disks seek and rotate, how NAND flash SSDs work with pages, erase blocks, the FTL, garbage collection and write amplification, NVMe queues, fsync and O_DIRECT semantics, torn writes, cloud block storage like EBS, and how each property shapes database design."
+difficulty: intermediate
+tags: [database internals, ssd, storage, fsync, io, nvme]
+---
+
+Database design is a response to hardware. B+trees exist because disks read blocks, not bytes. Write-ahead logs exist because sequential writes are cheaper than random ones and because power can fail mid-write. LSM trees became popular partly because of how flash wears out. To understand why engines look the way they do, start with the devices.
+
+## The latency ladder
+
+Approximate orders of magnitude (check current hardware for exact figures):
+
+| Access | Latency | Relative to L1 |
+|---|---|---|
+| L1 cache | ~1 ns | 1x |
+| L3 cache | ~10-40 ns | ~20x |
+| DRAM | ~80-100 ns | ~100x |
+| NVMe SSD random read | ~10-100 µs | ~50,000x |
+| SATA SSD random read | ~100 µs | ~100,000x |
+| Cloud block volume (e.g. EBS gp3) | ~0.5-2 ms | ~1,000,000x |
+| HDD random read | ~5-10 ms | ~10,000,000x |
+| Cross-region network round trip | ~50-150 ms | ~100,000,000x |
+
+Two consequences dominate:
+
+1. **Avoid I/O at almost any CPU cost.** Decompressing a page, binary-searching it, or maintaining a bloom filter costs nanoseconds to microseconds; a disk read costs far more.
+2. **Make I/O large and sequential.** Every device has a per-operation overhead; amortize it.
+
+## Hard disk drives
+
+An HDD has spinning platters and a moving arm. A random read costs:
+
+- **Seek time:** move the arm to the track, ~3-10 ms.
+- **Rotational latency:** wait for the sector, half a rotation on average (~4 ms at 7,200 RPM).
+- **Transfer:** fast once positioned, 150-250 MB/s sequential.
+
+So an HDD does roughly 100-200 random IOPS but streams sequentially at hundreds of MB/s. That gap (often 1000x in throughput) is why classic databases cluster related data, prefer sequential scans for large result sets, and why the B+tree's high fanout (few levels, few seeks) was revolutionary.
+
+## Flash SSDs
+
+NAND flash has different rules:
+
+- Data is read and written in **pages** (typically 4-16 KiB).
+- A page cannot be overwritten in place. It must be **erased** first, and erase happens in **erase blocks** of hundreds of pages (often several MiB).
+- Each block survives a limited number of program/erase cycles (thousands for TLC, fewer for QLC).
+
+The drive's **Flash Translation Layer (FTL)** hides this. It maps logical block addresses to physical pages and writes every update to a fresh page, marking the old one invalid. A **garbage collector** later copies still-valid pages out of a mostly-invalid block and erases it.
+
+### Device-level write amplification
+
+If the host writes 1 GB but GC relocates another 2 GB internally, device write amplification is 3. High WA hurts both throughput and lifetime. It grows when:
+
+- The drive is nearly full (less free space for GC to work with).
+- Writes are small and random (valid and invalid pages are interleaved in every block).
+
+It shrinks with **over-provisioning**, **TRIM/discard** (telling the drive which blocks are free), and **sequential, large writes**, which fill and later invalidate whole blocks together. LSM trees, which write immutable multi-megabyte files and delete them whole, are naturally flash-friendly. Newer interfaces such as **ZNS (Zoned Namespaces)** and **FDP (Flexible Data Placement)** let the host place data explicitly to reduce WA; RocksDB has experimented with zoned storage support.
+
+### SSD performance characteristics
+
+- Random reads are fast and parallel: an NVMe drive can sustain hundreds of thousands to millions of IOPS **if you keep many requests in flight**.
+- Writes may be absorbed by DRAM or SLC caches and then slow sharply when those fill.
+- Latency tails matter: GC can cause occasional multi-millisecond stalls.
+
+The parallelism point changes database design. A single thread issuing one synchronous read at a time sees perhaps 10,000 IOPS; the same drive with queue depth 64 may deliver 50x more. Modern engines use asynchronous I/O (`io_uring` on Linux) and prefetching to keep queues full.
+
+## NVMe and io_uring
+
+NVMe exposes many submission/completion queue pairs (up to 64K), usually one per CPU core, removing the single-queue bottleneck of SATA/AHCI. On Linux, `io_uring` provides shared ring buffers between user space and kernel so applications can submit and reap I/O with few system calls.
+
+```c
+// Sketch: submit a read with liburing
+struct io_uring ring;
+io_uring_queue_init(256, &ring, 0);
+struct io_uring_sqe *sqe = io_uring_get_sqe(&ring);
+io_uring_prep_read(sqe, fd, buf, 8192, page_no * 8192);
+io_uring_submit(&ring);
+struct io_uring_cqe *cqe;
+io_uring_wait_cqe(&ring, &cqe);   // completion
+io_uring_cqe_seen(&ring, cqe);
+```
+
+PostgreSQL 18 introduced an asynchronous I/O subsystem with `io_uring` as one backend; check current release notes for defaults.
+
+## Durability: what fsync really means
+
+Writing with `write()` puts data in the OS page cache. It is not durable until flushed:
+
+| Call | Guarantees |
+|---|---|
+| `write()` | Data in kernel page cache only |
+| `fdatasync(fd)` | File data and metadata needed to read it (e.g. size) on stable storage |
+| `fsync(fd)` | Data plus all metadata (timestamps) on stable storage |
+| `fsync(dirfd)` | A newly created or renamed file's directory entry is durable |
+| `O_DIRECT` | Bypass page cache; still need fsync/fdatasync for device cache unless `O_DSYNC` |
+| `O_DSYNC` | Each write behaves like write plus fdatasync |
+
+Devices also have volatile write caches. `fsync` issues a cache flush (or uses FUA writes). Enterprise SSDs with **power-loss protection** capacitors can safely acknowledge writes from their cache, making fsync much cheaper. Consumer drives cannot, which is why benchmarking a database on a laptop SSD can be misleading in either direction.
+
+<Callout type="warning" title="The fsyncgate lesson">
+In 2018 PostgreSQL developers discovered that on Linux, if `fsync` fails (for example due to an I/O error), the kernel may mark the dirty pages clean and drop them. Retrying `fsync` then "succeeds" even though data was lost. PostgreSQL changed to PANIC on fsync failure and recover from WAL. Lesson: treat fsync failure as fatal, never retry it.
+</Callout>
+
+### Creating files durably
+
+To atomically replace a file (a common pattern for manifests and config):
+
+```python
+import os
+def atomic_write(path, data: bytes):
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())          # file contents durable
+    os.rename(tmp, path)              # atomic on POSIX
+    dfd = os.open(os.path.dirname(path) or ".", os.O_RDONLY)
+    os.fsync(dfd)                     # rename durable
+    os.close(dfd)
+```
+
+RocksDB's MANIFEST/CURRENT files and SQLite's journal handling follow this same discipline.
+
+## Torn writes and atomic write units
+
+Databases use pages of 4, 8 or 16 KiB. Devices historically guarantee atomicity only for one 512-byte or 4 KiB sector. If power fails mid-page, you get a **torn page**: half old, half new. Defences:
+
+- **Full-page writes** (PostgreSQL): the first time a page is modified after a checkpoint, the whole page image goes into the WAL, so recovery can restore it.
+- **Doublewrite buffer** (InnoDB): pages are first written to a doublewrite area, fsynced, then written in place. A torn in-place page is repaired from the doublewrite copy.
+- **Checksums** on every page detect tears and silent corruption.
+- **Atomic write support** on some devices and filesystems (for example 16 KiB atomic writes on certain NVMe drives and recent Linux kernels) can make these unnecessary; check your platform.
+
+## Filesystems and the page cache
+
+Most engines sit on ext4 or XFS. Choices that matter:
+
+- **Double caching:** with buffered I/O, a page may live in both the DB buffer pool and the OS page cache. PostgreSQL relies on the OS cache (shared_buffers is often 25% of RAM); InnoDB typically uses `O_DIRECT` and a large buffer pool (often 50-75% of RAM).
+- **Readahead:** the kernel detects sequential reads and prefetches, helping scans.
+- **Copy-on-write filesystems** (ZFS, btrfs) already provide atomic writes and checksums but can fragment database files; tune record size to match the DB page size.
+
+## Cloud block and object storage
+
+Cloud volumes like AWS EBS, GCP Persistent Disk and Azure Managed Disks are network-attached. Every I/O crosses the network, so latency is higher (sub-millisecond to a few ms) and you pay or provision for IOPS and throughput. Local instance NVMe is far faster but ephemeral: data disappears when the instance stops, so it must be paired with replication.
+
+Object storage (S3, GCS) has high latency (tens of milliseconds), huge throughput with parallelism, and immutable objects. Modern designs exploit it: Snowflake, Neon, Aurora's storage tier and many "disaggregated" or "lakehouse" engines keep durable data in object storage and cache hot pages locally. See [object storage internals](/infra-internals/object-storage-and-s3-internals).
+
+## How hardware shapes engine design
+
+| Hardware fact | Design response |
+|---|---|
+| Block-addressed devices | Fixed-size pages, slotted page layout |
+| Random I/O expensive | High-fanout B+trees, clustering, sequential scans |
+| Sequential writes cheap | WAL, LSM trees, log-structured filesystems |
+| Volatile caches, crashes | fsync discipline, checksums, full-page writes |
+| Flash erase blocks | Immutable files, large writes, TRIM |
+| Deep NVMe queues | Async I/O, prefetching, many concurrent requests |
+| RAM growing cheaper | In-memory engines, larger buffer pools |
+| Network-attached storage | Log shipping to storage (Aurora), compute/storage separation |
+
+## Measuring your device
+
+```bash
+# Random 8 KiB reads, queue depth 32, direct I/O
+fio --name=randread --filename=/data/testfile --size=4G --direct=1 \
+    --rw=randread --bs=8k --iodepth=32 --ioengine=io_uring --runtime=30 --time_based
+
+# fsync latency, which bounds single-threaded commit rate
+fio --name=fsync --filename=/data/wal --size=256M --rw=write --bs=8k \
+    --fsync=1 --ioengine=sync --runtime=30 --time_based
+```
+
+PostgreSQL ships `pg_test_fsync` to compare sync methods. If fsync takes 2 ms, a single session can commit at most about 500 times per second without group commit.
+
+<KeyPoints>
+- DRAM is roughly 1,000x faster than NVMe and 100,000x faster than HDD random reads: databases trade CPU for avoided I/O.
+- HDDs penalize seeks; SSDs penalize small random writes through FTL garbage collection and erase blocks.
+- SSDs need high queue depth to reach rated IOPS, which pushes engines toward async I/O and io_uring.
+- write() is not durable; fsync, fdatasync, directory fsync and O_DIRECT/O_DSYNC each guarantee different things.
+- Treat fsync failure as fatal; retrying can silently lose data.
+- Torn pages are handled by full-page writes (PostgreSQL), the doublewrite buffer (InnoDB) and checksums.
+- Cloud block storage adds network latency; object storage enables compute/storage separation.
+</KeyPoints>
+
+<Interview>
+<QA q="Why are sequential writes faster than random writes on SSDs, which have no moving parts?" level="medium">The FTL writes out of place and must erase whole blocks. Random small writes scatter valid and invalid pages across many blocks, so garbage collection must copy valid pages before erasing, causing device write amplification and slower throughput. Sequential large writes fill and later invalidate whole blocks together, so GC has little to copy.</QA>
+<QA q="What is a torn page and how do PostgreSQL and InnoDB defend against it?" level="medium">A torn page is a database page partially written when power fails, because devices guarantee atomicity only for smaller sectors. PostgreSQL logs a full page image in the WAL on the first modification after a checkpoint so redo can restore it. InnoDB writes pages to a doublewrite buffer first, fsyncs, then writes in place, so a torn in-place page can be repaired.</QA>
+<QA q="Why must you fsync the directory after creating or renaming a file?" level="medium">The file's data being durable does not make its directory entry durable. Without fsyncing the directory, a crash could leave the file missing or with its old name even though its contents were flushed.</QA>
+<QA q="What changed after the 2018 fsyncgate discovery?" level="hard">On Linux, a failed fsync could cause dirty pages to be marked clean and discarded, so a retry would report success despite data loss. PostgreSQL now treats fsync failure as a PANIC and recovers from the WAL rather than retrying, and other systems adopted similar policies.</QA>
+<QA q="How does single-threaded fsync latency limit commit throughput, and how is it overcome?" level="medium">If each commit needs its own fsync of 1-2 ms, one session commits at most 500-1,000 times per second. Group commit batches many transactions' commit records into one fsync, and drives with power-loss protection make fsync much cheaper.</QA>
+<QA q="Why does InnoDB usually use O_DIRECT while PostgreSQL uses buffered I/O?" level="medium">InnoDB manages its own large buffer pool and wants to avoid double caching in the OS page cache. PostgreSQL historically relied on the OS cache and readahead, keeping shared_buffers moderate. PostgreSQL is moving toward direct and asynchronous I/O options in recent releases.</QA>
+</Interview>

@@ -1,0 +1,254 @@
+---
+title: "Ceph Distributed Storage"
+description: "How Ceph provides block, file and object storage from one cluster: RADOS, monitors, managers and OSDs, BlueStore, pools, placement groups and the CRUSH algorithm, replication versus erasure coding, peering and recovery, RBD block devices, CephFS with MDS, RADOS Gateway for S3, deploying with cephadm and Rook on Kubernetes, health states, capacity planning, performance tuning and the failure scenarios operators must handle."
+difficulty: advanced
+tags: [ceph, distributed storage, crush, rook, kubernetes, object storage, block storage]
+---
+
+Ceph is the most widely deployed open-source distributed storage system. One cluster can serve block devices to virtual machines and Kubernetes (RBD), a POSIX filesystem (CephFS), and S3/Swift-compatible object storage (RGW), scaling from three nodes to thousands and exabytes. It backs OpenStack clouds, CERN's physics data, many Kubernetes platforms via Rook, and storage appliances. Ceph is also notoriously complex. This lesson explains its architecture well enough to reason about its behavior and operate it. For object-store concepts see [object storage and S3 internals](/infra-internals/object-storage-and-s3-internals); for a simpler S3-only option see [MinIO](/infra-tools/minio-and-self-hosted-object-storage).
+
+## Architecture: RADOS and its daemons
+
+Everything in Ceph sits on **RADOS** (Reliable Autonomic Distributed Object Store), a cluster of daemons storing objects in pools.
+
+| Daemon | Role |
+|---|---|
+| **MON** (monitor) | maintains the cluster maps (monitor, OSD, PG, CRUSH, MDS maps) using Paxos; odd number, typically 3 or 5 |
+| **MGR** (manager) | metrics, dashboard, orchestrator, balancer, Prometheus module; active/standby |
+| **OSD** (object storage daemon) | one per drive; stores data, replicates, recovers, scrubs, reports peers' health |
+| **MDS** (metadata server) | CephFS metadata (directories, inodes); only needed for CephFS |
+| **RGW** (RADOS gateway) | HTTP S3 and Swift API over RADOS |
+
+Clients do **not** go through a central gateway or metadata service to find data (except CephFS metadata). A client fetches the cluster maps from the monitors, then computes object placement itself with CRUSH and talks directly to the responsible OSDs. This is why Ceph scales: there is no lookup table on the data path.
+
+## Pools, placement groups and CRUSH
+
+Data placement happens in two steps:
+
+1. **Object to placement group**: `pg = hash(object_name) mod pg_num` within a pool. A PG is a shard of a pool; it is the unit of replication and recovery.
+2. **Placement group to OSDs**: the **CRUSH** algorithm maps each PG to an ordered list of OSDs (the acting set), deterministically, using the cluster topology and rules.
+
+Why the indirection? Tracking millions of objects individually would be impossible; tracking a few thousand PGs is cheap. When an OSD fails, its PGs (not objects) are remapped.
+
+### CRUSH
+
+CRUSH (Controlled Replication Under Scalable Hashing) is a pseudo-random placement function over a hierarchy of **buckets**: root, datacenter, room, rack, host, osd. **Rules** say how to pick replicas, for example "choose 3 different hosts" or "choose 3 racks, then one OSD in each". Because every client and OSD runs the same function on the same map, they agree on placement without communication. Adding an OSD moves only a proportional share of PGs to it.
+
+```bash
+ceph osd tree
+ceph osd crush rule create-replicated replicated_rack default rack ssd
+ceph osd pool set rbd crush_rule replicated_rack
+ceph osd crush move node7 rack=rack3
+```
+
+Device classes (`hdd`, `ssd`, `nvme`) let rules target media, for example metadata pools on NVMe and bulk data on HDD.
+
+The **failure domain** in your rule is the most important design decision: with `host` as the failure domain, losing a host loses at most one replica of any PG. With `osd` as failure domain, two replicas might sit on the same host.
+
+### PG count
+
+Too few PGs gives uneven data distribution; too many wastes memory and CPU per OSD. The target is roughly 100 to 200 PGs per OSD summed across pools. The `pg_autoscaler` manager module (on by default) adjusts `pg_num` per pool based on data stored or a `target_size_ratio`, so manual calculation is mostly unnecessary now.
+
+### Replication versus erasure coding
+
+```bash
+ceph osd pool create rbd 128 128 replicated
+ceph osd pool set rbd size 3
+ceph osd pool set rbd min_size 2
+
+ceph osd erasure-code-profile set ec-4-2 k=4 m=2 crush-failure-domain=host
+ceph osd pool create objects-data 256 256 erasure ec-4-2
+ceph osd pool set objects-data allow_ec_overwrites true   # for RBD or CephFS on EC
+```
+
+- **Replicated, size 3, min_size 2**: three copies; I/O continues while at least two are available. Never run `min_size 1` in production: it accepts writes with a single copy, risking data loss.
+- **Erasure coded k=4, m=2**: data in 4 chunks plus 2 parity chunks over 6 failure domains; survives 2 failures at 67% efficiency. Higher CPU and latency, slower recovery, and small writes are expensive. Common for RGW bulk data and archives; replicated pools are preferred for RBD and metadata.
+
+## OSDs and BlueStore
+
+Modern OSDs use **BlueStore**, which writes directly to a raw block device instead of a filesystem:
+
+- object data written straight to the device;
+- metadata in an embedded **RocksDB** (BlueFS beneath it), ideally on a faster device (DB/WAL on NVMe for HDD OSDs);
+- checksums on every read (crc32c), inline compression (snappy, zstd, lz4) optionally per pool;
+- copy-on-write for snapshots and clones.
+
+Rule of thumb: about 4 GB of RAM per OSD (`osd_memory_target`), more for NVMe; a CPU core or more per NVMe OSD. Place DB/WAL on NVMe sized to a few percent of the HDD capacity so RocksDB does not spill onto the slow disk (`BLUEFS_SPILLOVER` warning).
+
+### Write path
+
+For a replicated PG, the client sends the write to the PG's **primary OSD**, which writes locally and forwards to the replicas; it acknowledges the client only after all replicas in the acting set have committed. Ceph is **strongly consistent**: reads go to the primary by default, and an acknowledged write is durable on `size` OSDs (or at least `min_size`).
+
+## Peering, recovery and scrubbing
+
+OSDs heartbeat each other. If an OSD stops responding, peers report it, monitors mark it **down**. After `mon_osd_down_out_interval` (default 10 minutes) it is marked **out**, CRUSH remaps its PGs elsewhere, and **recovery/backfill** copies data to restore full redundancy. The delay avoids massive data movement for a reboot.
+
+PG states you will see:
+
+| State | Meaning |
+|---|---|
+| `active+clean` | healthy |
+| `peering` | replicas agreeing on PG history |
+| `degraded` | fewer copies than size, still serving I/O |
+| `undersized` | fewer OSDs in acting set than size |
+| `recovering`, `backfilling` | copying data to restore redundancy |
+| `remapped` | temporarily mapped to different OSDs |
+| `inactive` / `incomplete` | cannot serve I/O; investigate immediately |
+| `inconsistent` | scrub found mismatching replicas |
+| `stale` | primary has not reported to monitors |
+
+**Scrubbing** compares replicas: light scrubs daily check metadata; deep scrubs weekly read and checksum all data. Inconsistencies are repaired with `ceph pg repair <pgid>` after understanding the cause (often a failing drive).
+
+Recovery competes with client I/O. Ceph's **mClock** scheduler balances them via profiles (`high_client_ops`, `balanced`, `high_recovery_ops`):
+
+```bash
+ceph config set osd osd_mclock_profile high_client_ops
+```
+
+## The three interfaces
+
+### RBD: block storage
+
+RBD images are striped across many RADOS objects (4 MiB by default), giving thin-provisioned block devices with snapshots, clones (copy-on-write, used for fast VM provisioning), and asynchronous mirroring to another cluster.
+
+```bash
+rbd create --size 100G rbd/db01
+rbd map rbd/db01              # kernel client -> /dev/rbd0
+rbd snap create rbd/db01@before-upgrade
+rbd snap protect rbd/db01@before-upgrade
+rbd clone rbd/db01@before-upgrade rbd/db01-test
+rbd mirror pool enable rbd image
+```
+
+QEMU/KVM uses librbd directly; OpenStack Cinder and Nova and Kubernetes (via the Ceph CSI driver) use RBD for volumes. An RBD image should be mapped read-write by one client at a time; exclusive locks prevent corruption.
+
+### CephFS: shared filesystem
+
+CephFS stores file data in a data pool and metadata in a metadata pool, with **MDS** daemons caching and serving metadata. Clients get POSIX semantics with capabilities (leases) coordinating caching between clients. Multiple active MDS daemons split the directory tree for scale; standby MDS daemons take over on failure.
+
+```bash
+ceph fs volume create shared
+ceph fs subvolume create shared team-a --size 1099511627776
+mount -t ceph mon1:6789:/ /mnt/shared -o name=admin,secretfile=/etc/ceph/admin.secret
+```
+
+CephFS supports `ReadWriteMany` volumes in Kubernetes. Metadata-heavy workloads (millions of small files, `ls` on huge directories) stress the MDS; give it ample RAM (`mds_cache_memory_limit`) and put the metadata pool on SSD.
+
+### RGW: object storage
+
+RGW provides the S3 and Swift APIs, with buckets indexed in RADOS omap objects and data in a data pool (often erasure coded). It supports multi-site replication (zones and zonegroups, active-active), lifecycle, versioning, object lock, bucket notifications and STS.
+
+```bash
+ceph orch apply rgw objects --placement="3 node1 node2 node3"
+radosgw-admin user create --uid=app1 --display-name="App 1"
+radosgw-admin bucket stats --bucket=logs
+radosgw-admin bucket reshard --bucket=logs --num-shards=101
+```
+
+Very large buckets need **index sharding** so a single bucket index object does not become a hotspot; dynamic resharding handles this automatically in recent releases.
+
+## Deployment
+
+**cephadm** is the standard deployment tool: it runs every daemon as a container managed by systemd and exposes an orchestrator API.
+
+```bash
+cephadm bootstrap --mon-ip 10.0.0.11
+ceph orch host add node2 10.0.0.12
+ceph orch host add node3 10.0.0.13
+ceph orch apply osd --all-available-devices
+ceph orch apply mds shared --placement=2
+ceph orch upgrade start --ceph-version 19.2.1   # check current release
+```
+
+**Rook** is the Kubernetes operator for Ceph, used widely to provide storage inside Kubernetes clusters:
+
+```yaml
+apiVersion: ceph.rook.io/v1
+kind: CephCluster
+metadata:
+  name: rook-ceph
+  namespace: rook-ceph
+spec:
+  cephVersion:
+    image: quay.io/ceph/ceph:v19   # check current release
+  dataDirHostPath: /var/lib/rook
+  mon:
+    count: 3
+    allowMultiplePerNode: false
+  storage:
+    useAllNodes: true
+    useAllDevices: true
+---
+apiVersion: ceph.rook.io/v1
+kind: CephBlockPool
+metadata:
+  name: replicapool
+  namespace: rook-ceph
+spec:
+  failureDomain: host
+  replicated:
+    size: 3
+```
+
+Rook creates CSI StorageClasses so PVCs are backed by RBD or CephFS, and `CephObjectStore` resources stand up RGW.
+
+## Operating Ceph
+
+```bash
+ceph -s                       # overall status
+ceph health detail
+ceph osd df tree              # utilization per OSD
+ceph df                       # usage per pool
+ceph pg stat
+ceph osd perf                 # commit and apply latency per OSD
+ceph crash ls
+ceph osd set noout            # before planned maintenance
+ceph osd unset noout
+ceph osd out 12 && ceph osd purge 12 --yes-i-really-mean-it   # remove failed OSD
+```
+
+### Capacity: the most dangerous failure
+
+Ceph stops accepting writes when any OSD reaches the **full ratio** (default 95%), warns at `nearfull` (85%) and stops backfilling at `backfillfull` (90%). Because data is spread pseudo-randomly, one OSD fills before the cluster average. Keep the cluster below about 70 to 75% used, so it can absorb a host failure and re-replicate onto remaining OSDs. Enable the **balancer** (`ceph balancer mode upmap`) to even out OSD utilization.
+
+Capacity planning formula: usable = raw x efficiency (1/3 for size 3, k/(k+m) for EC) x target fill (about 0.7), and the cluster must still fit after losing its largest failure domain.
+
+### Common failure scenarios
+
+- **Drive failure**: OSD goes down, then out after the timeout, recovery restores redundancy. Replace the drive and redeploy the OSD.
+- **Host reboot**: set `noout` first to avoid unnecessary rebalancing.
+- **Slow ops** (`SLOW_OPS` warnings): often a single failing disk dragging down PGs; `ceph osd perf` and `ceph daemon osd.N dump_historic_ops` find it.
+- **Clock skew** between monitors: `MON_CLOCK_SKEW`; fix NTP or chrony.
+- **Monitor quorum loss**: with 3 MONs, losing 2 stops the cluster (data is safe, I/O blocks). Spread MONs across failure domains.
+- **Network**: use a separate cluster network for replication traffic if possible, and at least 25 GbE for SSD clusters; network flaps cause "flapping" OSDs.
+
+### Performance notes
+
+- Ceph latency is higher than local disks: every write crosses the network to multiple OSDs. Expect sub-millisecond to a few milliseconds on NVMe clusters, more on HDD.
+- Throughput scales with OSD count and parallelism; a single-threaded client with queue depth 1 sees latency, not throughput.
+- Benchmark with `rados bench`, `rbd bench` and `fio` with `ioengine=rbd`.
+- Disable write caches on drives without power-loss protection; use enterprise SSDs, since consumer SSDs perform terribly on Ceph's sync writes.
+
+<Callout type="warning" title="Ceph is not a small-team default">
+Ceph rewards expertise and punishes improvisation. For a single-purpose need (S3 only, or block volumes in one cloud) a managed service or simpler system is often wiser. Ceph shines when you need unified block, file and object storage at scale on your own hardware and can staff people who understand CRUSH, PGs and recovery.
+</Callout>
+
+<KeyPoints>
+- Ceph builds RBD block, CephFS file and RGW object storage on RADOS, served by MONs, MGRs, OSDs and optional MDS and RGW daemons.
+- Clients compute placement themselves: objects hash to placement groups, CRUSH maps PGs to OSDs by topology and rules.
+- The CRUSH failure domain (host, rack, datacenter) determines what failures can be survived; device classes target media.
+- Replicated pools (size 3, min_size 2) suit block and metadata; erasure-coded pools save space for bulk object data.
+- BlueStore writes to raw devices with RocksDB metadata; place DB/WAL on NVMe for HDD OSDs and budget RAM per OSD.
+- PG states such as degraded, backfilling and inconsistent describe health; scrubbing detects corruption.
+- Keep clusters well below the full ratio so they can recover from host failure; use the upmap balancer and set noout for maintenance.
+- cephadm deploys containerized Ceph; Rook runs Ceph inside Kubernetes with CSI storage classes.
+</KeyPoints>
+
+<Interview>
+<QA q="How does a Ceph client find where an object is stored?" level="medium">It gets the cluster maps from the monitors, hashes the object name to a placement group in the pool, and runs CRUSH with the current OSD map to get the ordered list of OSDs for that PG. It then talks directly to the primary OSD, with no central lookup.</QA>
+<QA q="Why does Ceph use placement groups instead of placing objects directly?" level="medium">Tracking placement, peering and recovery for billions of individual objects would be infeasible. PGs aggregate objects into a manageable number of units, so OSD failures and rebalancing operate on PGs, keeping metadata small while distribution stays even.</QA>
+<QA q="What do size and min_size mean for a replicated pool?" level="easy">`size` is the number of replicas Ceph maintains. `min_size` is the minimum number of available replicas required to keep serving I/O. With size 3 and min_size 2, a PG stays writable with one replica lost but blocks I/O if two are lost, preventing writes with a single copy.</QA>
+<QA q="Your cluster is 80% full. Why is that dangerous?" level="hard">Data is spread pseudo-randomly, so some OSDs are fuller than average, and Ceph blocks writes when any OSD hits the full ratio. If a host fails, its data must re-replicate onto remaining OSDs, which may push them past nearfull or full, halting writes cluster-wide. Clusters should stay around 70% or lower with balancing enabled.</QA>
+<QA q="What happens when an OSD's drive fails?" level="medium">Peers stop receiving heartbeats and report it; monitors mark it down, so PGs become degraded but keep serving from remaining replicas. After the down-out interval it is marked out, CRUSH remaps its PGs and backfill restores full redundancy on other OSDs. The operator replaces the drive and adds a new OSD.</QA>
+<QA q="When would you choose erasure coding over replication in Ceph?" level="hard">For large, mostly write-once or sequential data such as RGW object data, backups and archives, where storage efficiency matters more than latency. Replication is better for RBD volumes, CephFS metadata and small random writes, because EC adds CPU, network fan-out, slower recovery and costly partial overwrites.</QA>
+</Interview>

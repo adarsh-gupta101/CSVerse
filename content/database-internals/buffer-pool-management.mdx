@@ -1,0 +1,171 @@
+---
+title: "Buffer Pool Management"
+description: "How a database caches pages in memory: frames and the page table, pin counts and dirty bits, latches versus locks, the fetch and unpin protocol, write-back and the WAL rule, background writers, steal and force policies, multiple and partitioned buffer pools, prefetching and scan sharing, why databases avoid relying on mmap, and tuning shared_buffers and innodb_buffer_pool_size."
+difficulty: intermediate
+tags: [database internals, buffer pool, caching, memory, latches]
+---
+
+The buffer pool (buffer manager, buffer cache) is the database's own page cache: a large region of memory divided into **frames**, each holding one disk page. Every access method, from B+tree lookups to sequential scans, asks the buffer pool for pages by ID and never touches files directly. A good buffer pool is the difference between a database that serves most reads from memory and one that thrashes the disk.
+
+## Core data structures
+
+```
+ Page table (hash map)             Frames (array in shared memory)
+ page_id -> frame_id               +---------+---------+---------+
+ (t1, 7)  -> 2                     | frame 0 | frame 1 | frame 2 |
+ (t1, 0)  -> 0                     | pg(t1,0)| free    | pg(t1,7)|
+                                   +---------+---------+---------+
+ Frame metadata: page_id, pin_count, dirty, usage/LRU info, latch
+```
+
+- **Page table:** maps page IDs to frames. Usually a hash table, partitioned and latched to allow concurrency. (Do not confuse with the OS page table.)
+- **Frame descriptor:** for each frame, the page ID it holds, a **pin count**, a **dirty** flag, replacement metadata, and a read/write **latch**.
+- **Free list:** frames not holding any page.
+
+## The fetch/unpin protocol
+
+```text
+fetch_page(pid):
+    if pid in page_table:
+        frame = page_table[pid]; frame.pin_count += 1; record access
+        return frame
+    frame = free_list.pop() or choose_victim()   # victim must have pin_count == 0
+    if frame.dirty:
+        ensure WAL flushed up to frame.page_lsn   # WAL rule
+        write frame to disk
+    remove old mapping; read pid from disk into frame
+    frame.pin_count = 1; frame.dirty = False; page_table[pid] = frame
+    return frame
+
+unpin_page(pid, is_dirty):
+    frame.pin_count -= 1
+    if is_dirty: frame.dirty = True
+```
+
+**Pinning** says "I am using this frame; do not evict it." A page with pin count above zero can never be a victim. Forgetting to unpin is the buffer pool equivalent of a memory leak: eventually every frame is pinned and the system stalls. Engines use RAII guards (C++), `defer` (Go), or resource owners (PostgreSQL) to make unpinning automatic.
+
+## Latches versus locks
+
+Two kinds of mutual exclusion coexist in a DBMS, and confusing them is a common interview mistake:
+
+| | Locks | Latches |
+|---|---|---|
+| Protect | Logical database contents (rows, tables, key ranges) | Physical in-memory structures (pages, hash buckets) |
+| Held by | Transactions | Threads |
+| Duration | Until transaction commit/abort | A few microseconds, a critical section |
+| Modes | Shared, exclusive, intention, update... | Read, write |
+| Deadlocks | Detected (waits-for graph) or prevented | Avoided by coding discipline (ordering) |
+| Rollback | Changes undone on abort | Nothing to undo |
+
+A page latch ensures two threads do not modify a page's bytes simultaneously. A row lock ensures two transactions do not logically conflict. A thread holds a page latch only while reading or modifying that page, then releases it, even though its transaction may hold row locks for seconds.
+
+## Writing pages back
+
+Dirty pages must reach disk eventually. Three mechanisms:
+
+1. **Eviction:** when a dirty victim is chosen, it is written synchronously. This puts disk writes on a query's critical path, which is bad.
+2. **Background writer:** a process scans ahead of the replacement clock and writes dirty pages that are likely to be evicted soon, keeping a supply of clean victims. PostgreSQL's `bgwriter`, InnoDB's page cleaner threads.
+3. **Checkpoint:** periodically flush all dirty pages so the log can be truncated (see checkpointing lesson).
+
+### The WAL rule
+
+Before a dirty page is written to disk, all log records describing its changes must be durable. The buffer manager enforces this by comparing the page's `pageLSN` with the log's `flushedLSN` and forcing the log first if needed. This rule is what makes undo possible after a crash.
+
+### Steal and force
+
+Recovery theory classifies buffer policies by two questions:
+
+| Policy | Question | Implication |
+|---|---|---|
+| **Steal** | May a dirty page from an *uncommitted* transaction be written to disk? | If yes, recovery needs **undo** |
+| **Force** | Must all of a transaction's dirty pages be written at commit? | If no, recovery needs **redo** |
+
+Almost every real system uses **steal + no-force**: it maximizes buffer flexibility (big transactions do not need to fit in memory) and commit speed (no random writes at commit), at the cost of needing both undo and redo, which is exactly what ARIES provides. The opposite, no-steal + force, needs no recovery log for atomicity but performs terribly; shadow paging (early System R, LMDB) is a variant.
+
+## Concurrency in the buffer pool
+
+A single global mutex around the page table collapses under many cores. Real implementations:
+
+- **Partitioned page tables:** PostgreSQL splits the buffer mapping table into 128 partitions, each with its own lock (`NUM_BUFFER_PARTITIONS`).
+- **Multiple buffer pool instances:** InnoDB's `innodb_buffer_pool_instances` gives each instance its own LRU, free list and mutex; a page's instance is chosen by hashing its ID.
+- **Atomic pin counts and usage counters** in frame descriptors, avoiding locks for the common hit path.
+- **Optimistic latching:** readers record a version counter, read without latching, and validate the version afterward (used by LeanStore, Umbra and many research engines).
+
+## Scan resistance, prefetching and sharing
+
+- **Prefetching:** sequential scans and index range scans know which pages they will need next and issue reads ahead of time, often asynchronously.
+- **Ring buffers / buffer access strategies:** a large sequential scan in PostgreSQL uses a small ring of 256 KiB instead of flooding shared buffers, so one report does not evict the hot working set. VACUUM and COPY use similar rings.
+- **Midpoint insertion:** InnoDB inserts newly read pages at the 3/8 point of its LRU ("old" sublist) and only promotes them to the young sublist if accessed again after `innodb_old_blocks_time`.
+- **Synchronized scans:** if a second query starts scanning a table already being scanned, it joins the in-progress scan and wraps around to read the beginning later (PostgreSQL `synchronize_seqscans`).
+
+## Why not just use mmap?
+
+Letting the OS manage caching via `mmap` sounds attractive: no buffer pool code, zero-copy reads. Several databases tried it (early MongoDB MMAPv1, LMDB still uses it successfully for read-heavy use). The CIDR 2022 paper "Are You Sure You Want to Use MMAP in Your Database Management System?" summarizes the problems:
+
+- **Transactional safety:** the OS can write a dirty page to disk at any time, violating the WAL rule unless you use copy-on-write tricks.
+- **I/O stalls:** a page fault blocks the thread invisibly; you cannot issue async I/O or know an access will stall.
+- **Error handling:** I/O errors arrive as SIGBUS signals rather than return codes.
+- **Performance:** TLB shootdowns and the kernel's single page-table lock limit scalability with fast NVMe.
+
+The conclusion for most engines: a dedicated buffer pool gives control over eviction, flushing order and I/O scheduling.
+
+## Tuning in practice
+
+PostgreSQL:
+
+```ini
+shared_buffers = 8GB          # often ~25% of RAM; OS cache holds the rest
+effective_cache_size = 24GB   # planner hint: shared_buffers + OS cache
+bgwriter_lru_maxpages = 400
+```
+
+```sql
+CREATE EXTENSION pg_buffercache;
+SELECT c.relname, count(*) AS buffers, sum(b.isdirty::int) AS dirty
+FROM pg_buffercache b JOIN pg_class c ON b.relfilenode = pg_relation_filenode(c.oid)
+GROUP BY c.relname ORDER BY buffers DESC LIMIT 10;
+
+SELECT blks_hit::float / nullif(blks_hit + blks_read, 0) AS hit_ratio
+FROM pg_stat_database WHERE datname = current_database();
+```
+
+MySQL InnoDB:
+
+```ini
+innodb_buffer_pool_size = 48G       # often 50-75% of RAM on a dedicated server
+innodb_buffer_pool_instances = 8
+innodb_buffer_pool_dump_at_shutdown = ON   # warm restart
+innodb_buffer_pool_load_at_startup = ON
+```
+
+```sql
+SHOW ENGINE INNODB STATUS\G   -- BUFFER POOL AND MEMORY section
+```
+
+<Callout type="warning" title="Hit ratio is not everything">
+A 99% hit ratio can still mean thousands of disk reads per second at high QPS. Watch absolute read rates, I/O wait, and query latency percentiles. Also, PostgreSQL's hit ratio counts OS page cache hits as "reads", so the true memory hit ratio is higher than reported.
+</Callout>
+
+## Warm-up and cold starts
+
+After a restart, the buffer pool is empty and the first queries are slow. Mitigations: InnoDB's buffer pool dump/load (saves page IDs, not contents), PostgreSQL's `pg_prewarm` with `autoprewarm`, and keeping replicas warm before failover.
+
+<KeyPoints>
+- The buffer pool caches disk pages in frames; a page table maps page IDs to frames.
+- Pin counts prevent eviction of in-use pages; dirty flags track pages needing write-back.
+- Latches protect in-memory structures for microseconds; locks protect logical data for a transaction's lifetime.
+- The WAL rule forces log records to disk before the corresponding dirty page.
+- Real systems use steal + no-force, which requires both undo and redo during recovery.
+- Partitioned page tables, multiple instances, and optimistic latching keep the hit path scalable.
+- Scan-resistant strategies (ring buffers, midpoint insertion) stop big scans from flushing the working set.
+- Most engines avoid mmap because it breaks control over flushing, stalls, and error handling.
+</KeyPoints>
+
+<Interview>
+<QA q="What is the difference between a lock and a latch?" level="easy">Locks protect logical database objects such as rows or tables on behalf of transactions and are held until commit or abort, with deadlock detection. Latches protect physical in-memory data structures such as buffer pages or hash buckets on behalf of threads, are held for very short critical sections, and avoid deadlock through ordering discipline.</QA>
+<QA q="Explain steal and no-force and why most databases choose them." level="medium">Steal allows dirty pages of uncommitted transactions to be flushed, so large transactions are not limited by memory but undo is needed. No-force means commit does not require flushing data pages, so commits are fast but redo is needed. Together they give the best performance and are supported by ARIES-style logging.</QA>
+<QA q="What happens if a thread forgets to unpin a page?" level="easy">The frame can never be evicted. As more pages leak, the pool runs out of evictable frames and fetches block or fail. Engines use scoped guards or resource owners to unpin automatically.</QA>
+<QA q="Why do many databases avoid mmap for their buffer pool?" level="hard">The OS may flush dirty pages at any time, breaking the WAL rule; page faults cause invisible synchronous stalls with no async I/O; I/O errors appear as signals; and kernel page table locking and TLB shootdowns limit scalability. A custom buffer pool controls eviction, flush ordering, prefetching and error handling.</QA>
+<QA q="How does InnoDB prevent a full table scan from evicting the hot working set?" level="medium">It uses midpoint insertion: newly read pages enter the old sublist about 3/8 from the LRU tail and are only promoted to the young sublist if accessed again after innodb_old_blocks_time. A one-time scan's pages age out of the old sublist without displacing hot pages.</QA>
+<QA q="What does a background writer do?" level="easy">It proactively writes dirty pages that are likely to be evicted soon, so that when a query needs a free frame a clean victim is available and the query does not pay for a synchronous disk write.</QA>
+</Interview>

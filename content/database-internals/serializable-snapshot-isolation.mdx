@@ -1,0 +1,161 @@
+---
+title: "Serializable Snapshot Isolation"
+description: "How databases make snapshot isolation serializable: why SI allows write skew and read-only anomalies, Adya's dependency graph with rw-antidependencies, dangerous structures with two consecutive rw edges, Cahill's SSI algorithm, PostgreSQL's implementation with SIREAD predicate locks, lock granularity promotion, safe snapshots and DEFERRABLE read-only transactions, serialization failures and retry loops, and how CockroachDB and others provide serializability."
+difficulty: advanced
+tags: [database internals, ssi, serializable, snapshot isolation, write skew, postgresql]
+---
+
+Snapshot isolation (SI) gives each transaction a consistent snapshot and aborts one of two transactions that write the same row. It prevents dirty reads, non-repeatable reads, lost updates and most phantoms, yet it is **not serializable**. Serializable Snapshot Isolation (SSI) closes the gap with modest overhead, and PostgreSQL has used it for its SERIALIZABLE level since 9.1. CockroachDB defaults to serializable as well.
+
+## Write skew: SI's anomaly
+
+Two doctors are on call; at least one must remain.
+
+```sql
+-- invariant: count(*) WHERE on_call >= 1
+-- T1 (Alice)                              -- T2 (Bob)
+BEGIN ISOLATION LEVEL REPEATABLE READ;     BEGIN ISOLATION LEVEL REPEATABLE READ;
+SELECT count(*) FROM doctors               SELECT count(*) FROM doctors
+ WHERE on_call;            -- 2             WHERE on_call;            -- 2
+UPDATE doctors SET on_call = false         UPDATE doctors SET on_call = false
+ WHERE name = 'alice';                      WHERE name = 'bob';
+COMMIT;                                    COMMIT;
+-- both succeed; zero doctors on call
+```
+
+They wrote **different** rows, so SI's first-committer-wins rule on write-write conflicts does not fire. Each read a snapshot in which the invariant held. No serial order produces this result. Other examples: double-booking meeting rooms, overdrawing two linked accounts, claiming the same username via a check-then-insert in different tables.
+
+### The read-only anomaly
+
+Fekete, O'Neil and O'Neil showed even a **read-only** transaction can observe a non-serializable state under SI when combined with two concurrent updaters: the reader sees an effect of T2 but not of T1 even though T1 must precede T2 in any serial order consistent with the result.
+
+## Dependency theory
+
+Adya's framework defines edges between committed transactions:
+
+- **wr (read dependency):** T1 writes a version, T2 reads it. T1 → T2.
+- **ww (write dependency):** T1 writes a version, T2 writes the next. T1 → T2.
+- **rw (anti-dependency):** T1 reads a version, T2 writes the next version (T1 did not see T2's write). T1 → T2.
+
+A history is serializable iff the dependency graph is acyclic.
+
+Under SI, wr and ww edges always point from an earlier-committing transaction to a later one, so they cannot form cycles on their own. Cycles require rw edges between **concurrent** transactions.
+
+## The dangerous structure
+
+Fekete et al. (2005) proved: every cycle in an SI history contains **two consecutive rw-antidependency edges** between concurrent transactions:
+
+```
+T_in --rw--> T_pivot --rw--> T_out
+```
+
+where T_pivot is concurrent with both, and T_out commits first among the three. T_pivot is the "pivot". In write skew, T1 and T2 each read what the other writes: T1 →rw T2 →rw T1, a cycle where each is the pivot.
+
+## Cahill's SSI algorithm
+
+Cahill, Röhm and Fekete (SIGMOD 2008) made this practical: track rw-antidependencies at runtime and **abort a transaction when it would become the pivot of a dangerous structure**. This is conservative: it may abort transactions that are not actually in a cycle (false positives), but never misses a real anomaly.
+
+Each transaction keeps two flags or lists: `inConflict` (some concurrent transaction has an rw edge into me) and `outConflict` (I have an rw edge to some concurrent transaction). If both become set, abort.
+
+Detecting rw edges requires knowing **who read what**. SI readers take no locks, so SSI adds **SIREAD locks**: non-blocking markers recording reads.
+
+- When T writes X, check for SIREAD locks on X held by concurrent transactions R: edge R →rw T.
+- When T reads X, check whether X has a newer version (invisible to T) written by concurrent W: edge T →rw W.
+
+## PostgreSQL's implementation
+
+Ports and Grittner (VLDB 2012) describe PostgreSQL's SSI:
+
+- **SIREAD locks** are predicate locks stored in a separate lock table, at tuple, page, or relation granularity. Index scans lock the index pages (gaps) they visited, which catches phantoms: an insert into that index page conflicts.
+- **Granularity promotion:** too many tuple locks on a page are promoted to a page lock; too many page locks promote to a relation lock (`max_pred_locks_per_transaction`, `max_pred_locks_per_relation`, `max_pred_locks_per_page`). Coarser locks mean more false positives.
+- SIREAD locks must outlive the transaction's commit, until all concurrent transactions finish, because a later writer may still form an edge.
+- **Optimizations:** read-only transactions get special treatment; commit order is used to rule out some false positives (an abort only if T_out committed first).
+
+```sql
+SELECT locktype, relation::regclass, page, tuple, mode
+FROM pg_locks WHERE mode = 'SIReadLock';
+```
+
+The write skew example under SERIALIZABLE:
+
+```sql
+BEGIN ISOLATION LEVEL SERIALIZABLE;  -- both sessions
+-- ... same statements ...
+COMMIT;
+-- second committer:
+-- ERROR: could not serialize access due to read/write dependencies among transactions
+-- DETAIL: Reason code: Canceled on identification as a pivot, during commit attempt.
+-- HINT: The transaction might succeed if retried.
+-- SQLSTATE 40001
+```
+
+### Safe snapshots and DEFERRABLE
+
+A read-only transaction can still be a victim (or pivot). PostgreSQL offers `SERIALIZABLE READ ONLY DEFERRABLE`: the transaction waits until it can obtain a **safe snapshot**, one with no concurrent read-write transactions that could create an anomaly, and then runs without any SSI overhead or risk of serialization failure. Ideal for long reports and backups (`pg_dump --serializable-deferrable`).
+
+## Retrying is mandatory
+
+Any serializable system (SSI, 2PL with deadlocks, OCC) can abort transactions. Applications must catch SQLSTATE `40001` (serialization_failure) and `40P01` (deadlock_detected) and retry the **whole transaction**.
+
+```python
+import time
+import psycopg
+from psycopg import errors
+
+def run_serializable(conn, fn, attempts=5):
+    for i in range(attempts):
+        try:
+            with conn.transaction():
+                conn.execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+                return fn(conn)
+        except (errors.SerializationFailure, errors.DeadlockDetected):
+            if i == attempts - 1: raise
+            time.sleep(0.01 * 2 ** i)          # backoff with jitter in practice
+```
+
+Guidelines for low abort rates: keep transactions short, declare read-only transactions as `READ ONLY`, ensure queries use indexes (sequential scans take relation-level SIREAD locks, raising false positives), and avoid unnecessary reads in write transactions.
+
+## Alternatives for preventing write skew
+
+If you stay at REPEATABLE READ / SI:
+
+- **Materialize the conflict:** make the transactions write a common row (e.g. update a `shift` row) so first-committer-wins catches it.
+- **Explicit locks:** `SELECT ... FOR UPDATE` on the rows read (does not cover phantoms of rows that do not exist yet).
+- **Constraints:** unique constraints and exclusion constraints (`EXCLUDE USING gist (room WITH =, during WITH &&)`) enforce some invariants in the engine.
+- **Advisory locks:** `pg_advisory_xact_lock(hash)` to serialize a logical operation.
+
+## Serializability in other systems
+
+| System | Serializable implementation |
+|---|---|
+| PostgreSQL | SSI with SIREAD predicate locks |
+| MySQL InnoDB | 2PL: plain SELECT becomes locking read with next-key locks |
+| SQL Server | 2PL with key-range locks; SNAPSHOT is SI, not serializable |
+| Oracle | "SERIALIZABLE" is actually snapshot isolation (write skew possible) |
+| CockroachDB | Serializable by default: MVCC timestamp ordering, timestamp cache, read refreshes, uncertainty intervals |
+| Spanner | Strict 2PL for read-write transactions plus TrueTime: strict serializability (external consistency) |
+| FoundationDB | Optimistic MVCC with conflict resolution: strict serializable |
+| YugabyteDB | Serializable via read locks in its distributed transaction layer |
+
+<Callout type="warning" title="Isolation level names lie">
+"SERIALIZABLE" in Oracle (and historically in some other systems) means snapshot isolation. "REPEATABLE READ" in PostgreSQL is snapshot isolation, stronger than the SQL standard requires; in MySQL it is snapshot reads plus locking writes, with its own quirks. Always check what a level guarantees in that specific engine; the Jepsen and Hermitage projects document real behaviour.
+</Callout>
+
+<KeyPoints>
+- Snapshot isolation prevents write-write conflicts but allows write skew and a read-only anomaly.
+- Adya's graph uses wr, ww and rw edges; SI cycles always need rw anti-dependencies between concurrent transactions.
+- Every SI anomaly contains a dangerous structure: two consecutive rw edges through a pivot transaction.
+- SSI tracks rw edges with non-blocking SIREAD locks and aborts potential pivots, accepting some false positives.
+- PostgreSQL's SIREAD locks live at tuple, page or relation granularity and promote under pressure; they outlive commit.
+- READ ONLY DEFERRABLE transactions wait for a safe snapshot and then run with no SSI overhead.
+- Applications must retry on SQLSTATE 40001; short transactions and indexed access reduce false positives.
+</KeyPoints>
+
+<Interview>
+<QA q="What is write skew? Give an example." level="medium">Two concurrent transactions read overlapping data, each checks an invariant on its snapshot, and each updates a different row so there is no write-write conflict. Both commit and the invariant breaks. Example: two doctors each see two on call and each removes themselves, leaving none.</QA>
+<QA q="What is an rw-antidependency?" level="medium">An edge from T1 to T2 where T1 read a version of an item and T2 wrote a newer version that T1 did not see. T1 must come before T2 in any equivalent serial order.</QA>
+<QA q="What is the dangerous structure in SSI theory?" level="hard">Two consecutive rw-antidependency edges between concurrent transactions, T_in to T_pivot to T_out, where T_out commits first. Every non-serializable SI history contains one, so aborting the pivot when this pattern appears guarantees serializability.</QA>
+<QA q="Why does PostgreSQL keep SIREAD locks after a transaction commits?" level="hard">An rw edge can be created later by a concurrent transaction that writes data the committed transaction read. To detect that edge, the record of the read must persist until all transactions concurrent with the reader have finished.</QA>
+<QA q="How can you reduce serialization failures in PostgreSQL SERIALIZABLE?" level="medium">Keep transactions short, mark read-only transactions READ ONLY or use DEFERRABLE for long reports, make sure queries use indexes so predicate locks stay fine-grained, increase predicate lock limits to reduce promotion, and avoid reading data you do not need.</QA>
+<QA q="Is Oracle's SERIALIZABLE level truly serializable?" level="medium">No. Oracle's SERIALIZABLE is snapshot isolation, which prevents lost updates via write-write conflict detection but allows write skew.</QA>
+</Interview>

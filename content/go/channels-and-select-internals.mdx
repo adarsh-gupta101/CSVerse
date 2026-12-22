@@ -1,0 +1,221 @@
+---
+title: "Channel and Select Internals in Go"
+description: "How channels work inside the runtime: the hchan struct, ring buffer, sendq and recvq wait queues, direct stack-to-stack handoff, close semantics, how select randomises and locks channels, nil-channel tricks, timeouts and time.After pitfalls, and channel versus mutex performance trade-offs with idiomatic patterns."
+difficulty: advanced
+tags: [go, channels, select, hchan, concurrency, runtime, internals]
+---
+
+Channels are the runtime's most visible concurrency primitive. This lesson opens `runtime/chan.go` and `runtime/select.go` so the behaviour of every channel operation, including the edge cases interviewers love, follows from the data structure. Usage basics are in [goroutines and channels](/go/goroutines-and-channels).
+
+## The hchan struct
+
+`make(chan T, n)` allocates an `hchan` on the heap and returns a pointer to it (a channel value is a pointer, which is why passing channels by value is cheap).
+
+```go
+type hchan struct {
+	qcount   uint           // items in buffer
+	dataqsiz uint           // buffer capacity (n)
+	buf      unsafe.Pointer // ring buffer of n elements
+	elemsize uint16
+	closed   uint32
+	elemtype *_type
+	sendx    uint           // ring send index
+	recvx    uint           // ring receive index
+	recvq    waitq          // blocked receivers (sudog list)
+	sendq    waitq          // blocked senders
+	lock     mutex
+}
+```
+
+A `sudog` represents a goroutine waiting on a channel: it records the `g`, a pointer to the element being sent or the destination for a receive, and which channel (a goroutine in a select has one sudog per case).
+
+## Send: three paths
+
+`ch <- v` locks the channel and then:
+
+1. **A receiver is waiting** (`recvq` non-empty): copy `v` **directly onto the receiver's stack** (into the address in its sudog), mark it runnable (it goes to `runnext`), unlock. The buffer is bypassed even if it exists.
+2. **Buffer has space**: copy `v` into `buf[sendx]`, advance `sendx`, increment `qcount`.
+3. **Otherwise**: create a sudog, enqueue on `sendq`, park the goroutine. It is woken when a receiver takes its value.
+
+Receive mirrors this: take from a waiting sender (for a buffered channel, take the head of the buffer and move the sender's value into the freed slot to preserve FIFO), or from the buffer, or park.
+
+The direct stack write is one of the few places one goroutine writes to another's stack; it is safe because the receiver is parked and the runtime handles the write barrier.
+
+## Close semantics
+
+`close(ch)` sets `closed`, then wakes **all** waiting receivers (they receive the zero value, ok=false) and all waiting senders (they **panic**).
+
+| Operation | nil channel | open channel | closed channel |
+| --- | --- | --- | --- |
+| send | blocks forever | sends or blocks | **panic** |
+| receive | blocks forever | receives or blocks | zero value, ok=false (after buffer drained) |
+| close | **panic** | closes | **panic** |
+| len/cap | 0 | current/capacity | remaining/capacity |
+
+Buffered values are still delivered after close; `ok` becomes false only when the buffer is empty. `for v := range ch` ends after close and drain.
+
+**Who closes?** The sender side, and only when it is the sole sender or coordinates with others (via `sync.WaitGroup` then a single close). Receivers never close. Closing is a broadcast signal, which is why `done` channels use `close` rather than sending.
+
+## Unbuffered versus buffered
+
+An unbuffered channel is a **synchronisation point**: the send completes only when a receiver takes the value, so it establishes a happens-before edge in both directions. A buffered channel decouples producer and consumer up to capacity. Rules of thumb:
+
+- Unbuffered for handoff and signalling with guaranteed delivery.
+- Buffer of 1 for "latest signal" or to avoid a goroutine leak when the receiver may leave (result channels from a goroutine with timeout).
+- Larger buffers only to absorb measured burstiness; a big buffer hides back-pressure problems.
+
+```go
+// Leak-free: buffered so the goroutine can always send and exit
+func fetch(ctx context.Context) (string, error) {
+	ch := make(chan string, 1)
+	go func() { ch <- slowCall() }()
+	select {
+	case v := <-ch:
+		return v, nil
+	case <-ctx.Done():
+		return "", ctx.Err() // goroutine still finishes and exits
+	}
+}
+```
+
+## How select works
+
+`selectgo` implements multi-way select:
+
+<Steps>
+
+### Shuffle
+Generate a random permutation of cases (**pollorder**) so no case is systematically favoured. If several are ready, choice is uniformly random.
+
+### Lock all channels
+In address order (**lockorder**) to avoid deadlock between selects locking the same channels in different orders.
+
+### Pass 1: poll
+Check each case in pollorder; if one can proceed, do it, unlock all and return.
+
+### Default
+If no case is ready and a `default` exists, unlock and run it (non-blocking select).
+
+### Pass 2: enqueue
+Create a sudog for every case and enqueue on every channel, then park.
+
+### Wake and dequeue
+When one channel wakes the goroutine, lock all again, dequeue the sudogs from the other channels, and complete the winning case.
+
+</Steps>
+
+Consequences: select cost grows with the number of cases (all channels are locked), and a select with one case plus default compiles to a cheap non-blocking channel operation. The compiler special-cases single-case selects into plain operations.
+
+## Nil channel tricks
+
+Because operations on a nil channel block forever, setting a channel variable to nil **disables that select case**. This is the idiom for merging until both inputs close:
+
+```go
+func merge(a, b <-chan int) <-chan int {
+	out := make(chan int)
+	go func() {
+		defer close(out)
+		for a != nil || b != nil {
+			select {
+			case v, ok := <-a:
+				if !ok { a = nil; continue }
+				out <- v
+			case v, ok := <-b:
+				if !ok { b = nil; continue }
+				out <- v
+			}
+		}
+	}()
+	return out
+}
+```
+
+## Timers in select
+
+```go
+for {
+	select {
+	case msg := <-in:
+		handle(msg)
+	case <-time.After(5 * time.Second): // new timer every iteration
+		return errIdle
+	}
+}
+```
+
+Before Go 1.23 each `time.After` timer stayed alive until it fired, so a hot loop leaked timers for up to the duration. Since Go 1.23 unreferenced timers are collectable and timer channels are unbuffered (synchronous), so `Reset`/`Stop` no longer leave stale values. Still, for a loop prefer one reusable timer:
+
+```go
+t := time.NewTimer(idle)
+defer t.Stop()
+for {
+	select {
+	case msg := <-in:
+		handle(msg)
+		t.Reset(idle)
+	case <-t.C:
+		return errIdle
+	}
+}
+```
+
+See [time, timers and scheduling](/go/time-timers-and-scheduling-in-go) for details.
+
+## Priority select
+
+Select has no priorities. To prefer one channel (for example, always honour cancellation first), nest:
+
+```go
+for {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	default:
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case job := <-jobs:
+		process(job)
+	}
+}
+```
+
+## Channels versus mutexes
+
+| Concern | Channels | Mutex |
+| --- | --- | --- |
+| Transfer ownership of data | natural | awkward |
+| Protect shared state (counter, map) | heavy | natural |
+| Cost per op uncontended | ~50-100 ns (lock + copy + maybe wake) | ~10-20 ns |
+| Signalling many waiters | `close` broadcast | `sync.Cond` |
+| Timeouts/cancellation | composable with select | not composable |
+
+"Share memory by communicating" is guidance for structure, not a ban on mutexes. A cache map belongs behind a `sync.RWMutex`; a pipeline stage belongs on channels. Channels with large element types copy the element on each operation; send pointers or indices for big values.
+
+## Detecting problems
+
+- **Deadlock detector**: "fatal error: all goroutines are asleep - deadlock!" triggers only when every goroutine is blocked; a single live goroutine (an HTTP server) hides it.
+- **Goroutine profile** (`/debug/pprof/goroutine?debug=2`) shows goroutines stuck in `chan send` or `chan receive` with how many minutes they have waited.
+- **goleak** (`go.uber.org/goleak`) in tests fails when goroutines leak.
+- `testing/synctest` (Go 1.25) runs concurrent code in a bubble with a fake clock and lets tests wait until all goroutines are durably blocked, making timer-based channel code deterministic to test.
+
+<KeyPoints>
+- A channel is a pointer to hchan: a lock, a ring buffer, and send/receive queues of sudogs.
+- Sends hand values directly to waiting receivers' stacks, else buffer, else park.
+- Send on closed panics, close of closed or nil panics, receive on closed yields buffered values then zero with ok=false.
+- select shuffles cases, locks channels in address order, polls, then enqueues on all and parks.
+- Setting a channel to nil disables its select case; use it to merge streams until all close.
+- Use a buffer of 1 for result channels when the receiver may abandon the goroutine.
+- Prefer a reusable timer in loops; Go 1.23 fixed timer leaks and stale values.
+- Use channels for ownership transfer and orchestration, mutexes for shared state.
+</KeyPoints>
+
+<Interview>
+<QA q="What happens when you send on a buffered channel with a waiting receiver?" level="medium">The receiver must be waiting only if the buffer is empty; the runtime copies the value directly to the receiver's stack and readies it, bypassing the buffer.</QA>
+<QA q="How does select choose among multiple ready cases?" level="easy">Uniformly at random, via a shuffled poll order, to prevent starvation.</QA>
+<QA q="Why does select lock channels in address order?" level="hard">Two goroutines selecting on the same set of channels could otherwise lock them in different orders and deadlock. A global ordering by address avoids lock-order inversion.</QA>
+<QA q="How do you disable a select case dynamically?" level="medium">Set the channel variable to nil; sends and receives on nil channels block forever, so the case never fires.</QA>
+<QA q="What happens to blocked senders when a channel is closed?" level="medium">They are woken and panic with send on closed channel. Only senders should close and only when no other sends can happen.</QA>
+<QA q="Implement a timeout around a blocking call without leaking a goroutine." level="hard">Run the call in a goroutine sending to a buffered channel of size 1 and select on it and ctx.Done or a timer. The buffer lets the goroutine complete its send and exit even if the caller has returned.</QA>
+</Interview>

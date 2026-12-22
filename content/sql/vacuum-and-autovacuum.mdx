@@ -1,0 +1,179 @@
+---
+title: "VACUUM and Autovacuum"
+description: "Keeping PostgreSQL healthy with vacuum: what VACUUM, VACUUM FULL, VACUUM FREEZE and ANALYZE do, how autovacuum decides when to run (thresholds and scale factors), per-table tuning for large and hot tables, cost-based throttling, monitoring progress and dead tuples, what blocks vacuum, anti-wraparound vacuums, and alternatives like pg_repack."
+difficulty: advanced
+tags: [postgresql, vacuum, autovacuum, maintenance, bloat, wraparound]
+---
+
+Because of [MVCC](/sql/mvcc-in-postgres), PostgreSQL leaves dead tuples behind on every update and delete. **VACUUM** cleans them up, keeps the visibility map current, refreshes statistics (with ANALYZE) and freezes old tuples to prevent wraparound. Getting vacuum right is the most important part of operating PostgreSQL.
+
+## What VACUUM does
+
+A plain `VACUUM table`:
+
+<Steps>
+
+1. Scans heap pages not marked all-visible in the visibility map, collecting dead tuple IDs.
+2. Removes index entries pointing to those tuples (scanning each index).
+3. Marks the heap line pointers free and records free space in the free space map.
+4. Updates the visibility map (all-visible, all-frozen bits).
+5. Freezes tuples older than `vacuum_freeze_min_age`.
+6. Truncates empty pages at the end of the table, if it can briefly get an exclusive lock.
+
+</Steps>
+
+It does **not** return space to the OS (except trailing pages), and it does **not** block reads or writes; it takes a `SHARE UPDATE EXCLUSIVE` lock that only conflicts with DDL and other vacuums.
+
+| Command | Effect | Locking |
+|---|---|---|
+| `VACUUM` | Remove dead tuples, reuse space | Concurrent |
+| `VACUUM ANALYZE` | Plus refresh statistics | Concurrent |
+| `VACUUM FREEZE` | Aggressively freeze all tuples | Concurrent |
+| `VACUUM FULL` | Rewrite table compactly, return space to OS | ACCESS EXCLUSIVE: blocks everything |
+| `ANALYZE` | Statistics only | Concurrent |
+
+```sql
+VACUUM (VERBOSE, ANALYZE) orders;
+VACUUM (PARALLEL 4) big_table;          -- parallel index vacuuming
+VACUUM (INDEX_CLEANUP OFF) big_table;   -- emergency: skip indexes to finish fast
+```
+
+<Callout type="warning" title="Avoid VACUUM FULL on live systems">
+`VACUUM FULL` rewrites the table under an exclusive lock and needs disk space for the copy. Use `pg_repack` or `pg_squeeze` to compact online, or accept that normal vacuum makes space reusable.
+</Callout>
+
+## Autovacuum
+
+The autovacuum launcher wakes every `autovacuum_naptime` (1 min) and starts up to `autovacuum_max_workers` (3) workers. A table is vacuumed when:
+
+```
+dead tuples > autovacuum_vacuum_threshold + autovacuum_vacuum_scale_factor × reltuples
+              (50)                           (0.2)
+```
+
+and analyzed when changed rows exceed `autovacuum_analyze_threshold (50) + autovacuum_analyze_scale_factor (0.1) × reltuples`. Insert-only tables are vacuumed based on `autovacuum_vacuum_insert_threshold` and scale factor (PG 13+) so they get frozen and visibility-mapped.
+
+The scale factor is the problem for large tables: a 1-billion-row table waits for **200 million** dead tuples before vacuuming. By then vacuum takes hours and the table is badly bloated.
+
+## Per-table tuning
+
+```sql
+ALTER TABLE events SET (
+  autovacuum_vacuum_scale_factor = 0.01,     -- 1%
+  autovacuum_vacuum_threshold = 10000,
+  autovacuum_analyze_scale_factor = 0.02,
+  autovacuum_vacuum_cost_limit = 2000
+);
+```
+
+For very large tables, set the scale factor to 0 and use a fixed threshold (e.g. 1 million dead tuples). For small, very hot tables (a counter or queue table), default thresholds work but `autovacuum_naptime` and cost limits matter.
+
+## Cost-based throttling
+
+Vacuum is throttled to protect foreground I/O. Each page costs points (`vacuum_cost_page_hit` 1, `vacuum_cost_page_miss` 2, `vacuum_cost_page_dirty` 20); after `autovacuum_vacuum_cost_limit` points (defaults to `vacuum_cost_limit` = 200) the worker sleeps `autovacuum_vacuum_cost_delay` (2 ms). The limit is **shared across all workers**.
+
+Defaults are conservative for modern SSDs. Common production settings:
+
+```conf
+autovacuum_max_workers = 6
+autovacuum_vacuum_cost_limit = 2000
+autovacuum_vacuum_cost_delay = 2ms
+maintenance_work_mem = 1GB          # or autovacuum_work_mem
+autovacuum_vacuum_scale_factor = 0.05
+autovacuum_analyze_scale_factor = 0.02
+log_autovacuum_min_duration = '10s'
+```
+
+Raising `max_workers` without raising `cost_limit` makes each worker slower. Since PG 17, vacuum's dead-tuple storage uses a radix tree with far less memory and no 1 GB cap.
+
+## Monitoring
+
+```sql
+-- dead tuples and last vacuum per table
+SELECT relname, n_live_tup, n_dead_tup,
+       round(100.0 * n_dead_tup / nullif(n_live_tup + n_dead_tup, 0), 1) AS dead_pct,
+       last_autovacuum, last_autoanalyze, autovacuum_count
+FROM pg_stat_user_tables ORDER BY n_dead_tup DESC LIMIT 15;
+
+-- running vacuums
+SELECT p.pid, c.relname, p.phase, p.heap_blks_scanned, p.heap_blks_total, p.index_vacuum_count
+FROM pg_stat_progress_vacuum p JOIN pg_class c ON c.oid = p.relid;
+
+-- currently running autovacuum workers
+SELECT pid, now() - xact_start AS runtime, query
+FROM pg_stat_activity WHERE backend_type = 'autovacuum worker';
+```
+
+`index_vacuum_count > 1` means the worker ran out of memory for dead tuple IDs and had to scan indexes multiple times (pre-PG 17): raise `maintenance_work_mem`.
+
+## What stops vacuum from working
+
+Vacuum can run but remove nothing if dead tuples are newer than the **xmin horizon**. The log line shows it:
+
+```
+tuples: 0 removed, 5032011 remain, 4980000 are dead but not yet removable
+removable cutoff: 812345, which was 2300000 XIDs old when operation ended
+```
+
+Check horizon holders: long transactions, idle-in-transaction sessions, replication slots, `hot_standby_feedback` replicas, prepared transactions (listed in [MVCC in Postgres](/sql/mvcc-in-postgres)).
+
+Other blockers:
+
+- Autovacuum on a table is **cancelled** when someone requests a conflicting lock (e.g. `ALTER TABLE`, `LOCK TABLE`). Frequent DDL or `TRUNCATE` on a table can starve it. Anti-wraparound vacuums are not cancelled.
+- Too few workers for too many large tables: workers stuck on one huge table for hours.
+- Throttling too aggressive.
+
+## Anti-wraparound vacuum
+
+When `age(relfrozenxid)` exceeds `autovacuum_freeze_max_age` (200M), autovacuum runs an **aggressive** vacuum that scans all non-frozen pages and cannot be cancelled by lock requests. It appears as `autovacuum: VACUUM public.orders (to prevent wraparound)`. These often surprise teams: suddenly a DDL migration hangs behind a vacuum that will take hours.
+
+Mitigations:
+
+- Let regular vacuums freeze proactively: since PG 16 vacuum freezes pages opportunistically; set `vacuum_freeze_min_age` lower for append-only tables.
+- Schedule manual `VACUUM (FREEZE)` on big tables during quiet periods.
+- If approaching the hard limit (`vacuum_failsafe_age`, 1.6 billion), PostgreSQL enters **failsafe** mode, disabling throttling and skipping index cleanup to finish.
+
+## Manual vacuum scheduling
+
+Autovacuum should do almost all the work. Manual vacuums make sense:
+
+- After bulk deletes or loads: `VACUUM ANALYZE table` so stats and the visibility map are fresh immediately.
+- Nightly `VACUUM (FREEZE, ANALYZE)` on large append-only tables.
+- With `vacuumdb --all --analyze-in-stages` after a [major upgrade](/sql/postgres-upgrades), since statistics are not carried over by pg_upgrade (before PG 18).
+
+## Reclaiming space
+
+| Tool | Online? | Notes |
+|---|---|---|
+| VACUUM | Yes | Space reusable inside table only |
+| VACUUM FULL / CLUSTER | No | Full rewrite with exclusive lock |
+| pg_repack | Mostly | Builds a new copy with triggers, swaps briefly; needs PK and 2x space |
+| pg_squeeze | Mostly | Uses logical decoding; scheduled |
+| REINDEX CONCURRENTLY | Yes | Index bloat only |
+
+Bloat measurement is covered in [table and index bloat](/sql/table-and-index-bloat).
+
+## Design to reduce vacuum load
+
+- Use **partitioning** and drop old partitions instead of `DELETE` (see [partitioning in Postgres](/sql/partitioning-in-postgres)).
+- Avoid updating wide rows frequently; split hot columns into a narrow table.
+- Encourage HOT updates with fillfactor.
+- Batch large deletes and vacuum between batches.
+
+<KeyPoints>
+- VACUUM removes dead tuples, updates the visibility and free space maps, and freezes old tuples without blocking DML.
+- VACUUM FULL returns space to the OS but locks the table; prefer pg_repack.
+- Autovacuum triggers on threshold plus scale factor times table size; lower scale factors for large tables.
+- Cost limits are shared by all workers; modern hardware needs much higher limits than defaults.
+- Vacuum cannot remove tuples newer than the xmin horizon; find and kill horizon holders.
+- Anti-wraparound vacuums are aggressive and cannot be cancelled by DDL.
+- Partition and drop instead of mass DELETE to avoid vacuum work entirely.
+</KeyPoints>
+
+<Interview>
+<QA q="Does VACUUM shrink a table's file?" level="easy">Generally no. It marks space reusable within the table and only truncates empty pages at the end. VACUUM FULL, CLUSTER or pg_repack rewrite the table to return space to the OS.</QA>
+<QA q="Why does autovacuum fall behind on large tables and how do you fix it?" level="medium">The default scale factor of 0.2 waits for 20% of rows to be dead, which is enormous on big tables, so vacuum runs rarely and takes long. Lower the per-table scale factor or use a fixed threshold, raise cost limits and maintenance_work_mem, and add workers.</QA>
+<QA q="Vacuum runs but n_dead_tup stays high. Why?" level="hard">The dead tuples are not yet removable because something holds back the xmin horizon: a long or idle-in-transaction session, a replication slot, a standby with hot_standby_feedback, or a prepared transaction. Find and resolve the holder.</QA>
+<QA q="What is an anti-wraparound vacuum and why can it block a migration?" level="hard">An aggressive vacuum forced when a table's relfrozenxid age exceeds autovacuum_freeze_max_age. Unlike normal autovacuum, it does not yield to conflicting lock requests, so ALTER TABLE waits behind it, and other queries queue behind the ALTER.</QA>
+<QA q="How is autovacuum throttled?" level="medium">Cost-based: page hits, misses and dirtied pages accumulate cost points; after reaching the cost limit, the worker sleeps for the cost delay. The limit is divided across active workers.</QA>
+</Interview>

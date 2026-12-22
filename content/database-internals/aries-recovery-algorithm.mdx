@@ -1,0 +1,205 @@
+---
+title: "ARIES: Crash Recovery Step by Step"
+description: "The ARIES recovery algorithm used by DB2, SQL Server and InnoDB-style engines: its three principles, the transaction table and dirty page table, recLSN and pageLSN, fuzzy checkpoints, the analysis, redo and undo phases with a worked example, compensation log records and undoNextLSN, repeating history, crashes during recovery, nested top actions, and how PostgreSQL's redo-only recovery differs."
+difficulty: advanced
+tags: [database internals, aries, crash recovery, wal, transactions]
+---
+
+ARIES (Algorithms for Recovery and Isolation Exploiting Semantics), published by C. Mohan and colleagues at IBM in 1992, is the reference design for crash recovery in steal/no-force databases. DB2 and SQL Server implement it closely; InnoDB and many others follow its structure. Knowing ARIES lets you reason about what any database does when it restarts after a crash.
+
+## Three principles
+
+1. **Write-ahead logging:** every change is logged before the page reaches disk; commit forces the log.
+2. **Repeating history during redo:** after a crash, redo *all* logged changes, including those of transactions that will be rolled back, restoring the exact state at the moment of the crash.
+3. **Logging changes during undo:** every undo action writes a **compensation log record (CLR)**, so undo work is never repeated if the system crashes again during recovery.
+
+## Data structures
+
+### In the log
+
+Each record: `LSN, prevLSN, txnID, type, pageID, redo info, undo info`.
+
+CLRs additionally hold **undoNextLSN**: the LSN of the next record of that transaction still to be undone (the prevLSN of the record just compensated). CLRs are redo-only; they are never undone.
+
+### In memory (rebuilt during recovery)
+
+**Transaction table (TT):** one entry per active transaction:
+
+| txnID | status | lastLSN |
+|---|---|---|
+| T1 | running | 60 |
+| T2 | committing | 80 |
+
+**Dirty page table (DPT):** one entry per dirty page in the buffer pool:
+
+| pageID | recLSN |
+|---|---|
+| P5 | 20 |
+| P7 | 50 |
+
+**recLSN** is the LSN of the first record that dirtied the page since it was last flushed. Any log record before a page's recLSN is already reflected on disk for that page.
+
+### On each page
+
+**pageLSN:** LSN of the last applied record.
+
+## Fuzzy checkpoints
+
+Stopping all activity to flush everything would be unacceptable. ARIES writes a **fuzzy checkpoint**:
+
+1. Write a `BEGIN_CHECKPOINT` record.
+2. Write an `END_CHECKPOINT` record containing copies of the current TT and DPT. Transactions keep running meanwhile, so the tables are "fuzzy": accurate as of some moment between begin and end.
+3. Record the begin-checkpoint LSN in a well-known place (the **master record**).
+
+No pages need to be flushed at checkpoint time, although a background writer flushes dirty pages continuously so recLSNs advance and recovery has less to redo.
+
+## Phase 1: Analysis
+
+Goal: reconstruct the TT and DPT at the time of the crash, and determine where redo starts.
+
+```text
+start at the BEGIN_CHECKPOINT from the master record; load TT and DPT from END_CHECKPOINT
+scan forward to end of log:
+    for each record of txn T:
+        add T to TT if absent; T.lastLSN = this LSN
+        if COMMIT: T.status = committed
+        if END: remove T from TT
+        if record modifies page P and P not in DPT: add P with recLSN = this LSN
+at the end:
+    transactions in TT with status committed: write END records, remove
+    remaining transactions are losers (to undo)
+redo starts at min(recLSN) over DPT
+```
+
+## Phase 2: Redo (repeating history)
+
+Scan forward from the smallest recLSN, re-applying every update and CLR, **unless** it is provably already on disk:
+
+```text
+for each update or CLR record with LSN L on page P:
+    if P not in DPT: skip                    # page was flushed after the change
+    if L < DPT[P].recLSN: skip               # change predates the page becoming dirty
+    fetch P; if P.pageLSN >= L: skip         # already applied
+    apply redo; set P.pageLSN = L
+```
+
+The first two checks avoid even reading the page. Redo applies changes from losers too: history is repeated exactly, which simplifies reasoning and supports fine-grained (row-level) locking, since undo then operates on a state identical to the one at crash time.
+
+At the end of redo, the database is in the exact state it was at the crash, including uncommitted changes.
+
+## Phase 3: Undo
+
+Roll back all loser transactions, together, in reverse LSN order:
+
+```text
+ToUndo = { lastLSN of each loser }
+while ToUndo not empty:
+    L = max(ToUndo); remove it; rec = log[L]
+    if rec is CLR:
+        if rec.undoNextLSN is null: write END for rec.txn
+        else: add rec.undoNextLSN to ToUndo
+    else (update):
+        undo the change on the page
+        write CLR(undoNextLSN = rec.prevLSN), set pageLSN to CLR's LSN
+        if rec.prevLSN is null: write END for txn
+        else: add rec.prevLSN to ToUndo
+```
+
+Processing the max LSN across all losers means the log is read backward once, sequentially.
+
+## Worked example
+
+Log (LSN: record):
+
+```
+10: T1 update P1
+20: T2 update P2
+30: BEGIN_CHECKPOINT
+40: END_CHECKPOINT  TT={T1:10, T2:20}  DPT={P1:10, P2:20}
+50: T1 update P3
+60: T2 COMMIT
+70: T3 update P1
+80: T2 END
+90: T1 update P2
+-- crash --
+```
+
+**Analysis** from LSN 30: start with `TT = {T1:10, T2:20}`, `DPT = {P1:10, P2:20}`.
+
+- 50: T1.lastLSN = 50; P3 added with recLSN 50.
+- 60: T2 committed.
+- 70: T3 added, lastLSN 70; P1 already in DPT.
+- 80: T2 removed.
+- 90: T1.lastLSN = 90; P2 in DPT.
+
+Result: losers T1 (lastLSN 90) and T3 (lastLSN 70). `DPT = {P1:10, P2:20, P3:50}`. Redo starts at 10.
+
+**Redo** from 10: consider 10, 20, 50, 70, 90. For each, compare with DPT recLSN and pageLSN on disk; apply those not yet reflected.
+
+**Undo:** `ToUndo = {90, 70}`.
+
+- 90 (T1 update P2): undo, write CLR 100 (undoNext = 50). `ToUndo = {70, 50}`.
+- 70 (T3 update P1): undo, write CLR 110 (undoNext = null), END T3. `ToUndo = {50}`.
+- 50 (T1 update P3): undo, write CLR 120 (undoNext = 10). `ToUndo = {10}`.
+- 10 (T1 update P1): undo, write CLR 130 (undoNext = null), END T1.
+
+## Crash during recovery
+
+Suppose the system crashes after CLR 110. On restart:
+
+- Analysis finds T1's lastLSN = 100 (a CLR) and T3 ended.
+- Redo repeats history including CLRs 100 and 110: the undo of LSN 90 is redone, not undone.
+- Undo for T1 starts at CLR 100, follows undoNextLSN to 50, and continues.
+
+LSN 90 is never undone twice. CLRs bound the work: undo never does more than the original log length, even with repeated crashes.
+
+## Logical undo and nested top actions
+
+Redo is physiological (page-specific), but undo can be **logical**. If T1 inserted a key into a B+tree leaf, and another transaction later caused that leaf to split, the key may now live on a different page. Physically undoing on the original page would be wrong; ARIES allows logical undo ("delete key K from index I"), which re-traverses the tree.
+
+Structural changes like page splits should not be undone even if the transaction that triggered them aborts, because other transactions may already depend on the new structure. ARIES uses **nested top actions**: the split's records are followed by a dummy CLR whose undoNextLSN skips over them, so undo never reverses the split. InnoDB's mini-transactions serve a similar purpose.
+
+## How real systems compare
+
+| System | Recovery approach |
+|---|---|
+| DB2, SQL Server | ARIES closely (SQL Server adds Accelerated Database Recovery with a persistent version store for instant undo) |
+| InnoDB | Redo from checkpoint LSN using redo log (physiological, applied per page, in parallel); undo of uncommitted transactions using undo logs, done in the background after the server is open |
+| PostgreSQL | **Redo only.** No undo phase: MVCC means aborted transactions' tuples are simply invisible (their xid is marked aborted in the commit log, `pg_xact`) and VACUUM removes them later |
+| SQLite (rollback journal) | Copy original pages to a journal before modifying; on recovery, copy them back (physical undo) |
+| SQLite (WAL mode) | Redo-ish: committed frames in the WAL file are the newest versions; uncommitted frames are ignored |
+
+PostgreSQL's design shows the deep connection between recovery and concurrency control: storing old and new versions side by side in the heap eliminates the need for undo logging at the cost of vacuum.
+
+## Recovery time
+
+Recovery time is dominated by redo, which is bounded by how much log exists since the oldest recLSN. Levers:
+
+- More frequent checkpoints (PostgreSQL `checkpoint_timeout`, `max_wal_size`; InnoDB checkpoint age relative to `innodb_redo_log_capacity`): faster recovery, more I/O and full-page writes during normal running.
+- Aggressive background flushing.
+- Parallel redo (InnoDB and SQL Server partition redo by page).
+- Opening the database before undo completes (InnoDB rolls back losers in the background; SQL Server ADR makes undo nearly instantaneous).
+
+<Callout type="tip" title="See it yourself">
+Kill PostgreSQL with `pg_ctl stop -m immediate` during a write-heavy pgbench run, then restart and read the log: `database system was interrupted; last known up at ...`, `redo starts at 16/B3000028`, `redo done at ...`. The time between those lines is your redo time.
+</Callout>
+
+<KeyPoints>
+- ARIES rests on WAL, repeating history during redo, and logging undo actions as CLRs.
+- The transaction table tracks active transactions and lastLSN; the dirty page table tracks recLSN per dirty page.
+- Fuzzy checkpoints record the TT and DPT without stopping activity or flushing pages.
+- Analysis rebuilds TT and DPT and finds losers; redo starts at the minimum recLSN.
+- Redo reapplies every change not provably on disk, including losers' changes, using DPT and pageLSN checks.
+- Undo processes losers in reverse LSN order, writing CLRs with undoNextLSN so work is never repeated.
+- Nested top actions keep structural changes like page splits from being undone.
+- PostgreSQL needs no undo phase because MVCC keeps aborted versions invisible until vacuum.
+</KeyPoints>
+
+<Interview>
+<QA q="Name and describe the three phases of ARIES." level="medium">Analysis scans forward from the last checkpoint to rebuild the transaction table and dirty page table and identify loser transactions. Redo scans forward from the smallest recLSN and reapplies all changes not already on disk, repeating history. Undo rolls back loser transactions in reverse LSN order, writing compensation log records.</QA>
+<QA q="Why does ARIES redo the changes of transactions that will be undone?" level="hard">Repeating history restores the exact pre-crash state, which keeps redo simple and page-oriented, and allows undo to work correctly with fine-grained locking and logical undo, because the state on which undo operates matches the state the log describes.</QA>
+<QA q="What is a compensation log record and why is it needed?" level="medium">A CLR is written for each undo action and records the change made by undoing, plus undoNextLSN pointing to the next record to undo. CLRs are redo-only, so if the system crashes during recovery, redo reapplies the completed undos and undo resumes from undoNextLSN, never undoing an action twice.</QA>
+<QA q="What is recLSN and how does it speed up redo?" level="medium">recLSN is the LSN of the first log record that dirtied a page since it was last written to disk. Redo can skip any record for a page whose LSN is below the page's recLSN, or for pages not in the dirty page table, without reading the page from disk.</QA>
+<QA q="Why does PostgreSQL not need an undo phase?" level="medium">PostgreSQL's MVCC writes new tuple versions rather than overwriting old ones. An aborted transaction's tuples remain in the heap but are invisible because its transaction ID is marked aborted in the commit log. VACUUM later removes them, so recovery only redoes.</QA>
+<QA q="What is a fuzzy checkpoint?" level="medium">A checkpoint that records the transaction table and dirty page table between begin and end checkpoint records while transactions continue running, without forcing dirty pages to disk. Recovery starts analysis from the begin checkpoint record.</QA>
+</Interview>

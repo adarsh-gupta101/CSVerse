@@ -1,0 +1,165 @@
+---
+title: "Scaling Memcache at Facebook (NSDI 2013)"
+description: "The NSDI 2013 Facebook memcache paper explained: look-aside caching with delete-on-write, reducing latency with parallel requests, UDP gets and sliding windows, leases to fix stale sets and thundering herds, memcache pools, gutter servers, regional pools and cold cluster warmup, mcsqueal invalidation from MySQL commit logs, cross-region consistency with remote markers, and single-server improvements."
+difficulty: intermediate
+tags: [memcache, caching, facebook, cache invalidation, leases, papers]
+---
+
+"Scaling Memcache at Facebook" by Rajesh Nishtala and colleagues (NSDI 2013) describes how Facebook turned memcached, a simple single-machine cache, into a distributed key-value system handling **billions of requests per second** across thousands of servers and multiple regions. It is the best single paper on **caching at scale** and on the subtle consistency problems caches introduce.
+
+General caching patterns are in [Distributed Caching and Cache Consistency](/distributed-systems/distributed-caching-and-cache-consistency); this lesson follows the paper's progression from one cluster to many regions.
+
+## Workload and design choices
+
+Facebook's workload: reads vastly outnumber writes (by about two orders of magnitude), a single page load can fetch hundreds of items, data comes from many sources (MySQL, HDFS, backend services), and users tolerate slightly stale data but not wildly inconsistent data.
+
+Two design principles:
+
+1. **Only optimize what affects users or operations**: any change must improve user-facing latency or reliability.
+2. **Treat stale data as a parameter to tune**: briefly stale reads are acceptable if they keep the backend safe.
+
+## Look-aside caching
+
+Memcache is a **demand-filled look-aside cache**:
+
+```python
+def read(key):
+    v = memcache.get(key)
+    if v is None:
+        v = db.query(key)
+        memcache.set(key, v)
+    return v
+
+def write(key, value):
+    db.update(key, value)
+    memcache.delete(key)      # delete, not set
+```
+
+Why **delete** instead of updating the cache on write? Deletes are **idempotent**. If two writers update the database and then set the cache, they can race and leave the older value cached indefinitely. A delete just forces the next read to fetch fresh data.
+
+The paper uses "memcached" for the server software and "memcache" for the distributed system built around it.
+
+## In a cluster: latency
+
+A single web request might fetch hundreds of keys from many memcached servers (keys are spread by consistent hashing), creating **all-to-all** communication.
+
+Techniques:
+
+- **Dependency DAG and parallel requests**: the web server builds a DAG of data dependencies and fetches as many keys as possible in parallel and batched (an average of 24 keys per request in their measurements).
+- **mcrouter**: a proxy that presents the memcached interface and routes requests, handling serialization, compression and routing logic.
+- **UDP for gets**: get requests use UDP directly to memcached, avoiding TCP connection overhead; dropped or out-of-order packets are treated as cache misses (the client doesn't then set the value, to avoid extra load). About 0.25% of gets were discarded. Sets and deletes use TCP through mcrouter for reliability.
+- **Incast congestion control**: clients use a **sliding window** limiting outstanding requests, growing on success and shrinking on timeouts, like TCP congestion control. Too small a window adds latency; too large causes incast congestion at switches.
+
+## In a cluster: load and leases
+
+Two problems with look-aside caches:
+
+**Stale sets.** Client A misses, reads value v1 from the DB. Meanwhile, the value is updated to v2 and the key is deleted from cache. Then A sets v1. The cache now holds stale v1 indefinitely.
+
+**Thundering herds.** A hot key is deleted (because it was updated). Thousands of clients miss simultaneously and all hit the database.
+
+**Leases** solve both:
+
+- On a miss, memcached gives the client a **64-bit lease token** bound to the key.
+- The client must present the token when setting the value. If the key was **deleted** since the token was issued, memcached invalidates the token and **rejects the set**. Stale sets are prevented.
+- memcached issues a token for a key at most **once every 10 seconds**. Other clients that miss within that window are told to **wait briefly and retry**; by then the lease holder has usually filled the cache. Thundering herds are prevented.
+
+The paper reports that leases reduced peak database query rates for hot keys from 17K/s to 1.3K/s.
+
+```text
+client A: get(k) -> miss, lease=L1
+client B: get(k) -> miss, "hot miss, retry in a few ms"
+client A: db read v1
+writer:   db update v2; delete(k)       -> L1 invalidated
+client A: set(k, v1, L1)                 -> rejected (stale)
+client B: get(k) -> miss, lease=L2 ... reads v2, sets v2
+```
+
+A related trick: when a key is deleted, memcached can keep the old value briefly and hand it to clients that accept **slightly stale** data, instead of making them wait.
+
+## Memcache pools and replication
+
+Not all keys are alike. Facebook partitioned memcached servers into **pools**: a small pool for frequently accessed keys with cheap misses, a large pool for infrequently accessed keys with expensive misses, so churn from one doesn't evict the other.
+
+Within a pool, some keys are **replicated** across servers rather than partitioned, when a single server can't handle the request rate and the keys are fetched together.
+
+## Handling failures: gutter
+
+When a memcached server goes down (a small number of hosts in a cluster at any time), its keys would all fall through to the database, possibly causing cascading failure. Rehashing keys onto other servers is dangerous too: a hot key could overload its new home.
+
+Instead, failed requests go to a small pool of idle **gutter** servers (about 1% of the cluster). Gutter entries expire quickly. Gutter absorbs the load until the failed server is replaced, converting most failures into hits. The paper reports that gutter reduced client-visible failure rates by 99% and converted 10 to 25% of failures into hits daily.
+
+## In a region: replication across clusters
+
+A **region** contains multiple front-end clusters (web servers plus memcached) sharing a storage cluster (MySQL). Scaling one cluster further would worsen incast and hot keys, so they replicate data across clusters.
+
+**Invalidations from the database.** Each MySQL server runs **mcsqueal**, a daemon that tails the commit log, extracts deletes from committed transactions (SQL statements are annotated with memcache keys to invalidate), and broadcasts them to memcached in every front-end cluster in the region. Batching deletes through mcrouter instances reduced packet rates significantly.
+
+```text
+web server writes MySQL (statement annotated with keys to invalidate)
+        │
+MySQL commit log ──► mcsqueal ──► mcrouters in each cluster ──► memcached deletes
+```
+
+This is change data capture used for cache invalidation, a pattern now common with Debezium and Kafka.
+
+**Regional pools.** Infrequently accessed, large items are kept in a single **regional pool** shared by all clusters, avoiding replicating them in every cluster.
+
+**Cold cluster warmup.** A new cluster with an empty cache would hammer the database. Instead, it reads misses from a **warm** cluster's memcache. To avoid a race where a key is deleted in the warm cluster after the cold cluster read it, deletes in the cold cluster use a **two-second hold-off**: adds of a recently deleted key are rejected during that time.
+
+## Across regions: consistency
+
+Facebook ran a **master region** holding MySQL masters and **replica regions** with read-only MySQL replicas fed by MySQL replication. Writes from replica regions go to the master region.
+
+Problem: a user in a replica region writes, then reads. MySQL replication to their region lags, and the cache delete happened, so the read misses and fetches the **old** value from the local replica database.
+
+Solution: **remote markers**.
+
+1. Before writing, the web server sets a remote marker `r_k` in the regional pool.
+2. It performs the write in the master region, embedding `k` and `r_k` to be invalidated.
+3. It deletes `k` locally.
+4. On a later miss, if `r_k` exists, the read is redirected to the master region; otherwise the local replica is used.
+5. When replication delivers the write, mcsqueal deletes `r_k` in the replica region.
+
+This trades extra latency on recent writers' reads for read-your-writes consistency.
+
+## Single-server improvements
+
+- Automatic hash table expansion, multi-threading with a global lock replaced by fine-grained locks, and per-thread UDP ports.
+- **Adaptive slab allocator**: rebalancing memory across slab classes based on eviction age.
+- **Transient item cache**: a circular buffer of short-lived keys that expire proactively instead of waiting for LRU eviction.
+- **Software upgrades without cache loss**: cache data in System V shared memory so a restart keeps the cache warm.
+
+## Lessons
+
+1. Separate caching and persistent storage so each scales independently.
+2. Monitoring, debugging and operational efficiency matter as much as performance.
+3. Stateless components (mcrouter, web servers) are easier to manage than stateful ones.
+4. Gradually roll out and roll back features.
+5. Simplicity is vital.
+
+## What came after
+
+- **TAO** replaced much of the look-aside caching for the social graph with a write-through graph cache. See [TAO](/systems-papers/tao-paper).
+- **mcrouter** was open-sourced in 2014.
+- **CacheLib** (OSDI 2020) unified Facebook's caching engines into a library.
+- The lease mechanism is widely copied; it's a standard answer to "how do you prevent a cache stampede?"
+
+<KeyPoints>
+- Memcache at Facebook is a look-aside cache: read through on miss, delete (not update) on write.
+- Parallel batched gets, UDP for reads, and sliding windows reduce latency and incast.
+- Leases prevent stale sets and thundering herds by validating sets and rate-limiting fills.
+- Pools separate keys with different access patterns; gutter servers absorb failed servers' traffic.
+- mcsqueal tails MySQL commit logs to broadcast invalidations to all clusters in a region.
+- Cold clusters warm from warm clusters with a hold-off to avoid races.
+- Remote markers provide read-your-writes across regions with lagging database replicas.
+</KeyPoints>
+
+<Interview>
+<QA q="Why does Facebook delete cache entries on write instead of updating them?" level="easy">Deletes are idempotent and avoid races where concurrent writers set values in a different order than their database writes, leaving a stale value cached indefinitely.</QA>
+<QA q="How do memcache leases prevent stale sets?" level="medium">A miss returns a lease token. A set must include it, and memcached rejects the set if the key was deleted after the token was issued, meaning the client's read may be stale.</QA>
+<QA q="How do leases prevent thundering herds?" level="medium">memcached issues at most one lease per key every few seconds. Other clients that miss are told to wait and retry, by which time the lease holder has filled the cache, so only one client queries the database.</QA>
+<QA q="What is a gutter pool?" level="medium">A small set of spare memcached servers that take over requests for failed servers temporarily, with short expirations. This avoids both overwhelming the database and rehashing hot keys onto healthy servers.</QA>
+<QA q="How did Facebook keep caches consistent across clusters?" level="medium">mcsqueal daemons tail the MySQL commit log, extract annotated cache keys from committed transactions, and send deletes to memcached in every cluster through mcrouter, so invalidation happens only after commit.</QA>
+<QA q="How do remote markers provide read-your-writes across regions?" level="hard">A user in a replica region sets a marker before writing to the master region. Subsequent cache misses check the marker: if present, the read goes to the master region since the local replica may lag. The marker is removed when replication catches up.</QA>
+</Interview>

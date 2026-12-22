@@ -1,0 +1,192 @@
+---
+title: "Mobile System Design: A Chat App like WhatsApp"
+description: "A complete mobile system design walkthrough for a messaging app: requirements, client architecture, local schema for conversations and messages, the send path with optimistic UI, client IDs and delivery states, WebSocket lifecycle versus push, message sync with per-conversation sequence numbers, ordering, media messages, end-to-end encryption at a high level, typing indicators and read receipts, pagination of history and performance."
+difficulty: advanced
+tags: [mobile, system design, chat, websocket, offline-first, interviews]
+---
+
+"Design a chat app" is the most common mobile system design question. It touches every hard client problem: real-time transport, offline sends, ordering, sync, media, push and battery. This walkthrough follows the [framework](/mobile/mobile-system-design-framework). The backend perspective is in [design a chat system](/system-design/design-chat-system).
+
+## Requirements
+
+**Functional (scoped):**
+
+- 1:1 and group chats (up to a few hundred members).
+- Send and receive text and images; messages appear in real time while the app is open.
+- Delivery states: sending, sent, delivered, read.
+- Conversation list with last message and unread count.
+- Works offline: read history, compose and queue messages.
+- Push notifications when the app is backgrounded.
+
+**Out of scope (state it):** voice/video calls, stories, payments, multi-device key management details.
+
+**Non-functional:** messages must never be lost or duplicated; order within a conversation must be consistent across participants; low battery and data usage; instant app start into the conversation list; support large histories (100k+ messages).
+
+## High-level architecture
+
+```text
+ Conversation list / Chat screen (UI)
+          |   observe
+   ChatViewModel / ConversationsViewModel
+          |
+   MessageRepository ---- ConversationRepository
+     |        |                 |
+ Local DB   Outbox          Sync engine
+ (SQLite)   worker            |      \
+     \        \               |       \
+      +--- Realtime client (WebSocket) +--- REST API (history, media upload)
+                 ^
+   Push handler (APNs/FCM) -> triggers sync, shows notification
+```
+
+The **local database is the source of truth**. The UI never renders directly from a socket event: socket events write to the database, which updates the UI.
+
+## Local schema
+
+```sql
+CREATE TABLE conversation (
+  id TEXT PRIMARY KEY,
+  title TEXT, avatar_url TEXT, type TEXT,          -- direct | group
+  last_message_id TEXT, last_activity_at INTEGER,
+  unread_count INTEGER NOT NULL DEFAULT 0,
+  last_read_seq INTEGER NOT NULL DEFAULT 0,
+  synced_seq INTEGER NOT NULL DEFAULT 0            -- highest server seq stored locally
+);
+
+CREATE TABLE message (
+  client_id TEXT PRIMARY KEY,                      -- UUID generated on device
+  server_id TEXT UNIQUE,
+  conversation_id TEXT NOT NULL,
+  seq INTEGER,                                     -- server-assigned per conversation, NULL while pending
+  sender_id TEXT NOT NULL,
+  type TEXT NOT NULL,                              -- text | image
+  body TEXT, media_json TEXT,
+  created_at_local INTEGER NOT NULL,
+  status TEXT NOT NULL                             -- pending | sent | delivered | read | failed
+);
+CREATE INDEX idx_msg_conv_seq ON message(conversation_id, seq);
+```
+
+Sorting: by `seq` for confirmed messages, with pending messages (no seq yet) appended at the end in local creation order.
+
+## The send path
+
+1. User taps send. In one transaction: insert message with new `client_id`, `status = pending`; update conversation preview; insert into outbox.
+2. The UI shows it immediately with a clock icon (optimistic UI).
+3. The outbox worker sends over the WebSocket if connected, otherwise via REST, including `client_id`.
+4. The server persists, assigns `server_id` and the next per-conversation `seq`, and acks with both. Duplicate `client_id` returns the original ack (idempotency).
+5. Client updates the row: `seq`, `server_id`, `status = sent`, removes the outbox entry.
+6. Later events update status to `delivered` and `read`.
+
+If no ack arrives within a timeout, retry with backoff. If the app is killed, the outbox resumes on next launch (or via a background task). After N failures or a permanent error, mark `failed` with a tap-to-retry.
+
+```kotlin
+suspend fun send(conversationId: String, text: String) {
+    val msg = MessageEntity(
+        clientId = UUID.randomUUID().toString(),
+        conversationId = conversationId, senderId = me, type = "text",
+        body = text, createdAtLocal = clock.millis(), status = "pending",
+    )
+    db.withTransaction {
+        messageDao.insert(msg)
+        conversationDao.updatePreview(conversationId, msg.clientId, msg.createdAtLocal)
+        outboxDao.enqueue(OutboxEntry(msg.clientId, conversationId))
+    }
+    outboxWorker.kick()
+}
+```
+
+## Real-time transport and lifecycle
+
+- **Foreground:** maintain one **WebSocket** for the whole app (not one per chat). It carries new messages, acks, receipts and typing events. Heartbeats (ping every ~30 s) detect dead connections; reconnect with backoff and jitter.
+- **Background:** close the socket shortly after backgrounding. The OS will suspend the app anyway; a lingering socket only wastes battery.
+- **While closed:** the server sends **push notifications** for new messages. Tapping opens the app, which reconnects and syncs.
+- **On reconnect:** always run a sync to catch messages missed during the gap. The socket is an accelerator, not the source of completeness.
+
+Alternatives to mention: MQTT (used by Facebook Messenger historically) for low overhead; SSE for server-to-client only; long polling as a fallback through restrictive networks.
+
+## Sync and ordering
+
+Each conversation has a server-assigned, gapless, increasing `seq`. The client stores `synced_seq` per conversation.
+
+- On receiving a message with `seq = synced_seq + 1`, store it and advance.
+- On receiving `seq > synced_seq + 1`, there is a **gap**: fetch the missing range via REST (`GET /conversations/42/messages?after_seq=118&limit=100`).
+- On reconnect, call a global endpoint: "conversations changed since my global cursor", then fetch per-conversation deltas.
+
+This gives every participant the same order (the server's order), independent of device clocks. Display timestamps come from the server.
+
+## Conversation list and unread counts
+
+- Server tracks `last_read_seq` per member; unread = latest seq minus last_read_seq (capped for display).
+- The client updates unread counts locally for immediate feedback when opening a chat and sends a read receipt `{conversation_id, seq}` (only the highest seq; receipts are cumulative).
+- The list query reads conversations ordered by `last_activity_at` from the local DB.
+
+## Receipts and typing indicators
+
+- **Delivered:** recipient's device acks on storing the message; server forwards to sender. In groups, aggregate ("delivered to 12 of 15") and fetch details on demand.
+- **Read:** cumulative receipts by seq, throttled.
+- **Typing:** ephemeral, fire-and-forget over the socket, throttled to one event every few seconds, expiring client-side after ~5 s without refresh. Never persisted or pushed.
+
+## Media messages
+
+1. Pick image, copy to app storage, generate a thumbnail and BlurHash locally.
+2. Insert message as pending with local file path; show it immediately with a progress indicator.
+3. Request a presigned upload URL, upload (resumable, in a background-capable transfer), then send the message with the media key, dimensions and BlurHash.
+4. Recipients see the blurred preview instantly and download the full image on view (auto-download policy configurable by network type).
+
+See [image pipelines](/mobile/image-loading-and-media-pipelines).
+
+## History pagination
+
+Open a chat at the bottom; load the latest 50 messages from the DB. Scrolling up queries older messages from the DB; when the DB runs out, fetch older pages from the server by `before_seq` and insert. Use a reversed list (`reverse: true` in Flutter's ListView, `inverted` in FlatList) so new messages anchor at the bottom without scroll jumps.
+
+## End-to-end encryption (high level)
+
+With E2EE (Signal protocol style), the server stores only ciphertext. Each device has identity and prekeys; sessions use the Double Ratchet for forward secrecy; groups use sender keys. Client implications: keys stored in Keychain/Keystore, decryption in a notification service extension to show previews, backups must be encrypted separately, and search is local-only. Mention it, then move on unless the interviewer digs in.
+
+## Performance and battery
+
+- Index `(conversation_id, seq)`; page queries; avoid loading entire histories.
+- Batch DB writes for bursts of incoming messages.
+- Coalesce UI updates when many messages arrive at once.
+- Reuse one socket; close it in background; use push for wake-ups.
+- Precompute conversation previews instead of joining on every list render.
+
+## Failure scenarios to discuss
+
+| Scenario | Handling |
+|---|---|
+| Ack lost after server stored message | Retry with same client_id; server dedups |
+| App killed mid-send | Outbox persists; resume on launch or background task |
+| Socket silently dead (NAT timeout) | Heartbeat timeout triggers reconnect and sync |
+| Push dropped | Sync on next foreground catches up |
+| Message arrives out of order | Seq gap triggers range fetch |
+| Clock skew on device | Server timestamps and seq for ordering |
+
+<KeyPoints>
+- The local database is the source of truth; socket and push events write to it.
+- Sends are optimistic with client-generated IDs, an outbox, idempotent acks and explicit delivery states.
+- One WebSocket in foreground with heartbeats; close it in background and rely on push.
+- Server-assigned per-conversation sequence numbers give consistent ordering and gap detection.
+- Always sync after reconnect; the socket is not a completeness guarantee.
+- Receipts are cumulative and throttled; typing indicators are ephemeral.
+- Media uses local previews, presigned resumable uploads and BlurHash placeholders.
+</KeyPoints>
+
+<Interview>
+<QA q="How do you guarantee a message is not sent twice?" level="medium">
+Each message has a client-generated ID stored before sending and reused for every retry. The server keeps a unique constraint on it and returns the original acknowledgement for duplicates, so retries after lost acks are harmless.
+</QA>
+<QA q="Why not order messages by device timestamps?" level="medium">
+Device clocks drift and can be set manually, so different participants would see different orders. A server-assigned per-conversation sequence gives one total order everyone agrees on and allows gap detection.
+</QA>
+<QA q="Should the app keep the WebSocket open in the background?" level="medium">
+No. The OS suspends backgrounded apps, so the socket dies anyway, and keeping it alive wastes battery. Close it after backgrounding, rely on push notifications, and reconnect plus sync on foreground.
+</QA>
+<QA q="How do you detect and fill missed messages?" level="hard">
+Track the highest contiguous seq stored per conversation. A received message with a larger seq than expected reveals a gap, which triggers a range fetch. On reconnect or app start, query changed conversations since a global cursor and fetch deltas, so messages missed during disconnection are filled even without live events.
+</QA>
+<QA q="How would read receipts work in a 200-person group without flooding the network?" level="hard">
+Receipts are cumulative (highest read seq) and throttled per member. The server aggregates counts per message and pushes only summary updates to the sender, with per-member details fetched on demand. Typing and read events in large groups can be sampled or disabled above a size threshold.
+</QA>
+</Interview>

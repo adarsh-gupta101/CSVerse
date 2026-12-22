@@ -1,0 +1,300 @@
+---
+title: "Project: A Replicated Key-Value Store in Go with Raft"
+description: "Build a small distributed key-value store in Go: an in-memory storage engine with a write-ahead log and snapshots, an HTTP API, replication and leader election with hashicorp/raft, linearizable reads, cluster membership, failure testing, and the design trade-offs that mirror etcd and Consul."
+difficulty: advanced
+tags: [go, project, raft, distributed systems, key-value store, consensus, replication, etcd]
+---
+
+etcd, Consul, CockroachDB and many internal control planes are Go programs built around Raft consensus. This project builds a miniature version: a key-value store that survives node failures. It ties together concurrency, persistence, HTTP services and distributed systems theory. Raft itself is explained in the distributed systems track; here the focus is the Go implementation.
+
+## What we are building
+
+- `PUT /kv/{key}`, `GET /kv/{key}`, `DELETE /kv/{key}` over HTTP.
+- Three nodes; writes go through the Raft leader and are committed when a majority persists them.
+- Reads are linearizable by default (optional stale reads from any node).
+- Nodes restart from disk; snapshots bound log growth.
+- Join API to add nodes.
+
+```
+kvstore/
+  cmd/kvd/main.go
+  internal/store/fsm.go        state machine applied by raft
+  internal/store/store.go      raft setup, Apply wrappers
+  internal/httpapi/api.go
+  go.mod
+```
+
+## Step 1: the state machine
+
+Raft replicates a **log of commands**; every node applies committed commands, in order, to a deterministic **finite state machine (FSM)**. Our FSM is a map.
+
+```go
+package store
+
+type opType uint8
+const (
+	opSet opType = iota + 1
+	opDelete
+)
+
+type command struct {
+	Op    opType `json:"op"`
+	Key   string `json:"key"`
+	Value []byte `json:"value,omitempty"`
+}
+
+type fsm struct {
+	mu   sync.RWMutex
+	data map[string][]byte
+}
+
+// Apply is called by raft once a log entry is committed. Must be deterministic.
+func (f *fsm) Apply(l *raft.Log) any {
+	var c command
+	if err := json.Unmarshal(l.Data, &c); err != nil {
+		return fmt.Errorf("decode command: %w", err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	switch c.Op {
+	case opSet:
+		f.data[c.Key] = c.Value
+	case opDelete:
+		delete(f.data, c.Key)
+	default:
+		return fmt.Errorf("unknown op %d", c.Op)
+	}
+	return nil
+}
+
+func (f *fsm) get(key string) ([]byte, bool) {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	v, ok := f.data[key]
+	return v, ok
+}
+```
+
+Determinism matters: no `time.Now()`, random numbers or map iteration order inside Apply, or replicas diverge. Put timestamps into the command on the leader instead.
+
+## Step 2: snapshots
+
+Without snapshots the log grows forever and restarts replay everything.
+
+```go
+func (f *fsm) Snapshot() (raft.FSMSnapshot, error) {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	clone := make(map[string][]byte, len(f.data))
+	for k, v := range f.data { clone[k] = v } // values are never mutated in place
+	return &snapshot{data: clone}, nil
+}
+
+func (f *fsm) Restore(rc io.ReadCloser) error {
+	defer rc.Close()
+	data := make(map[string][]byte)
+	if err := json.NewDecoder(rc).Decode(&data); err != nil { return err }
+	f.mu.Lock()
+	f.data = data
+	f.mu.Unlock()
+	return nil
+}
+
+type snapshot struct{ data map[string][]byte }
+
+func (s *snapshot) Persist(sink raft.SnapshotSink) error {
+	if err := json.NewEncoder(sink).Encode(s.data); err != nil {
+		sink.Cancel()
+		return err
+	}
+	return sink.Close()
+}
+func (s *snapshot) Release() {}
+```
+
+`Snapshot` must be fast (it blocks Apply); the expensive `Persist` runs concurrently with new writes. Copying the map is fine for a small store; production systems use copy-on-write structures or snapshot their storage engine (etcd's bbolt, Badger, Pebble).
+
+## Step 3: wiring raft
+
+```go
+type Store struct {
+	raft *raft.Raft
+	fsm  *fsm
+}
+
+func Open(nodeID, raftAddr, dir string, bootstrap bool) (*Store, error) {
+	cfg := raft.DefaultConfig()
+	cfg.LocalID = raft.ServerID(nodeID)
+	cfg.SnapshotThreshold = 8192 // entries before snapshot
+
+	addr, err := net.ResolveTCPAddr("tcp", raftAddr)
+	if err != nil { return nil, err }
+	transport, err := raft.NewTCPTransport(raftAddr, addr, 3, 10*time.Second, os.Stderr)
+	if err != nil { return nil, err }
+
+	snaps, err := raft.NewFileSnapshotStore(dir, 2, os.Stderr)
+	if err != nil { return nil, err }
+	boltDB, err := raftboltdb.NewBoltStore(filepath.Join(dir, "raft.db")) // log + stable store
+	if err != nil { return nil, err }
+
+	f := &fsm{data: map[string][]byte{}}
+	r, err := raft.NewRaft(cfg, f, boltDB, boltDB, snaps, transport)
+	if err != nil { return nil, err }
+
+	if bootstrap {
+		r.BootstrapCluster(raft.Configuration{Servers: []raft.Server{
+			{ID: cfg.LocalID, Address: transport.LocalAddr()},
+		}})
+	}
+	return &Store{raft: r, fsm: f}, nil
+}
+```
+
+Components: the **log store** (durable entries), **stable store** (current term, vote), **snapshot store**, **transport** (RPCs between nodes). `raft-boltdb` persists to bbolt; `raft-wal` is a faster alternative.
+
+## Step 4: writes
+
+```go
+var ErrNotLeader = errors.New("not leader")
+
+func (s *Store) Set(key string, value []byte) error {
+	return s.apply(command{Op: opSet, Key: key, Value: value})
+}
+
+func (s *Store) Delete(key string) error {
+	return s.apply(command{Op: opDelete, Key: key})
+}
+
+func (s *Store) apply(c command) error {
+	if s.raft.State() != raft.Leader { return ErrNotLeader }
+	b, err := json.Marshal(c)
+	if err != nil { return err }
+	f := s.raft.Apply(b, 5*time.Second) // replicate; wait for commit + local apply
+	if err := f.Error(); err != nil { return err }
+	if resp, ok := f.Response().(error); ok && resp != nil { return resp }
+	return nil
+}
+```
+
+`Apply` returns once a majority has persisted the entry **and** the leader's FSM applied it. If the leader loses leadership mid-way, the future errors (`raft.ErrLeadershipLost`); the command may or may not have committed, so clients must retry idempotently (setting a key is naturally idempotent; increments are not, which is why real systems add request IDs).
+
+## Step 5: reads and consistency
+
+| Read mode | How | Guarantee |
+| --- | --- | --- |
+| Stale | read local FSM on any node | may be behind; fast |
+| Leader-local | read on leader without check | can be stale if a partitioned old leader still believes it leads |
+| Linearizable | leader confirms leadership with a quorum (`VerifyLeader`) or ReadIndex, then reads | always sees latest committed write |
+
+```go
+func (s *Store) Get(key string, linearizable bool) ([]byte, bool, error) {
+	if linearizable {
+		if s.raft.State() != raft.Leader { return nil, false, ErrNotLeader }
+		if err := s.raft.VerifyLeader().Error(); err != nil { return nil, false, err }
+		// Ensure FSM has applied everything committed up to now
+		if err := s.raft.Barrier(2 * time.Second).Error(); err != nil { return nil, false, err }
+	}
+	v, ok := s.fsm.get(key)
+	return v, ok, nil
+}
+```
+
+`Barrier` per read is expensive; production systems use the ReadIndex optimisation (etcd) or leader leases with bounded clock drift.
+
+## Step 6: HTTP API with leader forwarding
+
+```go
+func (a *API) routes() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /kv/{key}", a.get)
+	mux.HandleFunc("PUT /kv/{key}", a.put)
+	mux.HandleFunc("DELETE /kv/{key}", a.del)
+	mux.HandleFunc("POST /join", a.join)
+	return mux
+}
+
+func (a *API) put(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+	if err != nil { http.Error(w, err.Error(), http.StatusBadRequest); return }
+	err = a.store.Set(r.PathValue("key"), body)
+	if errors.Is(err, store.ErrNotLeader) {
+		a.redirectToLeader(w, r)
+		return
+	}
+	if err != nil { http.Error(w, err.Error(), http.StatusServiceUnavailable); return }
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (a *API) redirectToLeader(w http.ResponseWriter, r *http.Request) {
+	leaderHTTP := a.peers.HTTPAddrFor(a.store.LeaderID()) // map raft ID -> HTTP address
+	if leaderHTTP == "" { http.Error(w, "no leader", http.StatusServiceUnavailable); return }
+	http.Redirect(w, r, "http://"+leaderHTTP+r.URL.RequestURI(), http.StatusTemporaryRedirect) // 307 keeps method+body
+}
+```
+
+## Step 7: membership
+
+```go
+func (s *Store) Join(nodeID, raftAddr string) error {
+	if s.raft.State() != raft.Leader { return ErrNotLeader }
+	return s.raft.AddVoter(raft.ServerID(nodeID), raft.ServerAddress(raftAddr), 0, 0).Error()
+}
+```
+
+Start node 1 with `-bootstrap`, then nodes 2 and 3 call `POST /join` on node 1. Membership changes are themselves log entries. Remove dead nodes with `RemoveServer`, otherwise they count toward the quorum size.
+
+## Step 8: run and break it
+
+```bash
+go run ./cmd/kvd -id n1 -http :8001 -raft :9001 -dir data/n1 -bootstrap
+go run ./cmd/kvd -id n2 -http :8002 -raft :9002 -dir data/n2 -join :8001
+go run ./cmd/kvd -id n3 -http :8003 -raft :9003 -dir data/n3 -join :8001
+
+curl -L -X PUT localhost:8002/kv/color -d blue   # redirected to leader
+curl localhost:8003/kv/color
+# kill the leader (Ctrl-C); within ~1-2s a new leader is elected
+curl -L -X PUT localhost:8002/kv/color -d green  # still works with 2 of 3
+# kill another: writes fail (no quorum), stale reads still possible
+```
+
+Experiments to run:
+
+| Experiment | Expected |
+| --- | --- |
+| Kill leader | new election after heartbeat timeout; writes resume |
+| Kill 2 of 3 | no quorum; writes time out |
+| Restart a node | it replays snapshot plus log and catches up |
+| Partition the leader (iptables or a proxy like toxiproxy) | old leader cannot commit; new leader on majority side |
+| Write 100k keys | snapshots created; log truncated |
+
+For rigorous testing, Jepsen-style tools (or the Porcupine linearizability checker in Go) record histories of concurrent operations and verify linearizability.
+
+## Design notes and extensions
+
+- **Storage engine**: replace the map with Pebble or bbolt for data larger than memory; snapshots become engine checkpoints.
+- **Watch API**: stream changes (like etcd watches) by publishing applied entries to subscribers with revision numbers.
+- **Leases and TTLs**: keys that expire, decided by the leader and replicated as commands.
+- **Batching**: group many client writes into one log entry to raise throughput.
+- **Sharding**: one Raft group per key range (multi-Raft, as in CockroachDB and TiKV).
+- **Learner/non-voter** nodes for read scaling without affecting quorum.
+- **Security**: TLS for the raft transport and the API.
+
+<KeyPoints>
+- Raft replicates a command log; every node applies committed entries to a deterministic state machine.
+- Never use time, randomness or map iteration order inside FSM Apply.
+- Snapshot must be quick; Persist runs concurrently and lets raft truncate the log.
+- hashicorp/raft needs a log store, stable store, snapshot store and transport.
+- Writes succeed only on the leader after majority persistence; followers redirect or forward.
+- Linearizable reads require confirming leadership (VerifyLeader, ReadIndex or leases); stale reads are cheaper.
+- Membership changes are log entries; remove dead nodes so quorum stays achievable.
+- Test with failures, partitions and linearizability checkers, not just happy paths.
+</KeyPoints>
+
+<Interview>
+<QA q="Why must the FSM Apply function be deterministic?" level="medium">Every replica applies the same log independently; any nondeterminism such as wall-clock time, randomness or map iteration order makes replicas diverge and breaks consistency.</QA>
+<QA q="How many node failures can a 5-node Raft cluster tolerate?" level="easy">Two. It needs a majority of three to elect a leader and commit entries.</QA>
+<QA q="Why can a leader serve stale reads without extra checks?" level="hard">A partitioned old leader may not yet know a new leader was elected on the majority side and that new writes were committed there. Confirming leadership with a quorum or using ReadIndex prevents that.</QA>
+<QA q="What happens to a write if the leader crashes after replicating to a majority but before replying?" level="medium">The entry is committed and the new leader will have it, but the client sees an error or timeout. Clients must retry, which requires idempotent operations or request IDs to avoid applying twice.</QA>
+<QA q="Why are snapshots needed?" level="easy">To bound log size and restart time; the state at an index replaces all earlier log entries, and lagging followers can be sent a snapshot instead of the whole log.</QA>
+<QA q="How would you scale writes beyond a single Raft group?" level="hard">Shard the keyspace into ranges, each its own Raft group with its own leader spread across nodes (multi-Raft), plus a placement service to split, merge and rebalance ranges.</QA>
+</Interview>

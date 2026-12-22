@@ -1,0 +1,178 @@
+---
+title: "PostgreSQL Locking and Deadlocks"
+description: "PostgreSQL locks in production: the eight table-level lock modes and their conflicts, which statements take which lock, row-level locks and how they are stored, the lock queue and why a waiting ALTER TABLE blocks everyone, lock_timeout for safe migrations, diagnosing blocking with pg_locks and pg_blocking_pids, deadlock detection and prevention, and advisory locks."
+difficulty: advanced
+tags: [postgresql, locking, deadlocks, migrations, concurrency, pg_locks]
+---
+
+MVCC means readers do not block writers, but PostgreSQL still uses many locks: table locks for DDL and DML, row locks for updates, and lightweight internal locks. Most production lock incidents come from one pattern, the **lock queue**, which this lesson explains in detail. Concepts are in [locking and deadlocks](/databases/locking-and-deadlocks).
+
+## Table-level lock modes
+
+| Mode | Taken by | Conflicts with |
+|---|---|---|
+| ACCESS SHARE | `SELECT` | ACCESS EXCLUSIVE |
+| ROW SHARE | `SELECT FOR UPDATE/SHARE` | EXCLUSIVE, ACCESS EXCLUSIVE |
+| ROW EXCLUSIVE | `INSERT`, `UPDATE`, `DELETE`, `MERGE` | SHARE, SHARE ROW EXCLUSIVE, EXCLUSIVE, ACCESS EXCLUSIVE |
+| SHARE UPDATE EXCLUSIVE | `VACUUM`, `ANALYZE`, `CREATE INDEX CONCURRENTLY`, some `ALTER TABLE` | itself and stronger |
+| SHARE | `CREATE INDEX` (non-concurrent) | ROW EXCLUSIVE and stronger writes |
+| SHARE ROW EXCLUSIVE | `CREATE TRIGGER`, some `ALTER TABLE` | ROW EXCLUSIVE and above, itself |
+| EXCLUSIVE | `REFRESH MATERIALIZED VIEW CONCURRENTLY` | all but ACCESS SHARE |
+| ACCESS EXCLUSIVE | `DROP`, `TRUNCATE`, most `ALTER TABLE`, `VACUUM FULL`, `REFRESH MATERIALIZED VIEW` | everything |
+
+The names are historical: "ROW EXCLUSIVE" is a table lock. Key facts:
+
+- Normal DML never blocks other DML at the table level.
+- `CREATE INDEX` blocks writes; `CREATE INDEX CONCURRENTLY` does not.
+- `ACCESS EXCLUSIVE` blocks even `SELECT`.
+
+Locks are held until the **end of the transaction**, not the statement.
+
+## Which ALTER TABLE operations are dangerous
+
+| Operation | Lock | Rewrite? |
+|---|---|---|
+| `ADD COLUMN` (nullable or with constant default, PG 11+) | ACCESS EXCLUSIVE, brief | No |
+| `ADD COLUMN ... DEFAULT now()` volatile | ACCESS EXCLUSIVE | Yes |
+| `ALTER COLUMN TYPE` (most) | ACCESS EXCLUSIVE | Yes |
+| `SET NOT NULL` | ACCESS EXCLUSIVE | Full scan (skipped if a valid CHECK proves it) |
+| `ADD CONSTRAINT ... FOREIGN KEY` | SHARE ROW EXCLUSIVE | Scans; use `NOT VALID` then `VALIDATE` |
+| `VALIDATE CONSTRAINT` | SHARE UPDATE EXCLUSIVE | Scans, concurrent with writes |
+| `DROP COLUMN` | ACCESS EXCLUSIVE, brief | No |
+
+Even "brief" ACCESS EXCLUSIVE locks are dangerous because of the queue.
+
+## The lock queue problem
+
+Locks are granted in queue order. Imagine:
+
+1. A long analytics `SELECT` on `orders` holds ACCESS SHARE (runs 10 minutes).
+2. A migration runs `ALTER TABLE orders ADD COLUMN note text`. It needs ACCESS EXCLUSIVE, conflicts with step 1, and **waits**.
+3. Every new `SELECT`, `INSERT` and `UPDATE` on `orders` now needs a lock that conflicts with the **waiting** ACCESS EXCLUSIVE request, so they queue behind it.
+
+The application is down for 10 minutes even though the ALTER itself would take milliseconds.
+
+The fix is always a lock timeout with retries:
+
+```sql
+SET lock_timeout = '3s';
+ALTER TABLE orders ADD COLUMN note text;
+-- If it times out, nothing changed; retry later with backoff.
+```
+
+Migration tools such as those in [schema migration tooling](/sql/schema-migration-tooling) can set this automatically. Also set `statement_timeout` so migrations cannot run unbounded.
+
+## Row-level locks
+
+Row locks are not stored in shared memory lock tables (there could be billions). They are recorded **in the tuple's xmax** plus infomask bits; multiple lockers use a MultiXact. A transaction waiting for a row lock actually waits on the holder's **transaction ID lock**, which is why `pg_locks` shows `transactionid` waits.
+
+Modes (weakest to strongest): `FOR KEY SHARE`, `FOR SHARE`, `FOR NO KEY UPDATE`, `FOR UPDATE`. An `UPDATE` that does not change key columns takes `FOR NO KEY UPDATE`, so it does not block foreign key checks (`FOR KEY SHARE`) from child inserts. Details in [transactions and isolation in practice](/sql/transactions-and-isolation-in-practice).
+
+## Diagnosing blocking
+
+```sql
+SELECT a.pid,
+       pg_blocking_pids(a.pid) AS blocked_by,
+       a.wait_event_type, a.wait_event,
+       now() - a.query_start AS waiting_for,
+       left(a.query, 80) AS query
+FROM pg_stat_activity a
+WHERE cardinality(pg_blocking_pids(a.pid)) > 0;
+```
+
+Then look at the blocker:
+
+```sql
+SELECT pid, state, now() - xact_start AS xact_age, left(query, 80)
+FROM pg_stat_activity WHERE pid = ANY('{12345}');
+```
+
+A blocker in state `idle in transaction` is the classic culprit: an application opened a transaction, took locks and is not doing anything.
+
+```sql
+SELECT pg_cancel_backend(12345);     -- cancel current query
+SELECT pg_terminate_backend(12345);  -- kill the session (rolls back)
+```
+
+Full lock detail:
+
+```sql
+SELECT l.locktype, l.relation::regclass, l.mode, l.granted, l.pid, a.query
+FROM pg_locks l JOIN pg_stat_activity a USING (pid)
+WHERE l.relation = 'orders'::regclass ORDER BY l.granted DESC;
+```
+
+Enable `log_lock_waits = on` so any wait longer than `deadlock_timeout` (1 s) is logged with the holders.
+
+## Deadlocks
+
+```
+T1: UPDATE accounts SET ... WHERE id = 1;   -- locks row 1
+T2: UPDATE accounts SET ... WHERE id = 2;   -- locks row 2
+T1: UPDATE accounts SET ... WHERE id = 2;   -- waits for T2
+T2: UPDATE accounts SET ... WHERE id = 1;   -- waits for T1 → cycle
+```
+
+After waiting `deadlock_timeout`, the waiting backend checks for a cycle in the wait-for graph. If found, one transaction is aborted:
+
+```
+ERROR:  deadlock detected
+DETAIL: Process 812 waits for ShareLock on transaction 1043; blocked by process 815.
+        Process 815 waits for ShareLock on transaction 1042; blocked by process 812.
+HINT:  See server log for query details.
+```
+
+### Preventing deadlocks
+
+| Technique | Example |
+|---|---|
+| Consistent lock order | Always update accounts in ascending id order |
+| Lock everything upfront | `SELECT ... WHERE id IN (1,2) ORDER BY id FOR UPDATE` |
+| Fewer statements per transaction | Single-statement updates |
+| Index foreign keys | Avoid broad scans that lock many child rows |
+| Retry | Treat SQLSTATE 40P01 like a serialization failure |
+
+```sql
+-- transfer with ordered locking
+SELECT id FROM accounts WHERE id IN ($1, $2) ORDER BY id FOR UPDATE;
+UPDATE accounts SET balance = balance - $3 WHERE id = $1;
+UPDATE accounts SET balance = balance + $3 WHERE id = $2;
+```
+
+Bulk `UPDATE ... WHERE id IN (...)` from concurrent workers can deadlock because rows are locked in scan order. Sort keys and lock with `ORDER BY ... FOR UPDATE` first.
+
+## Advisory locks
+
+Application-defined locks keyed by a 64-bit integer or two 32-bit integers:
+
+```sql
+SELECT pg_advisory_lock(42);              -- session-level, blocks
+SELECT pg_try_advisory_lock(42);          -- returns false instead of waiting
+SELECT pg_advisory_unlock(42);
+SELECT pg_advisory_xact_lock(hashtext('import:customer:7'));  -- released at commit
+```
+
+Uses: single-runner cron jobs, migration locks (most migration tools use one), per-entity serialization. Session-level advisory locks are unsafe with PgBouncer in transaction mode because the session may change between statements.
+
+## Lightweight locks and wait events
+
+`wait_event_type = 'LWLock'` indicates contention on internal structures: `BufferMapping`, `WALWrite`, `LockManager` (too many relations/partitions locked per query), `SubtransSLRU` (subtransaction overflow). These point to architectural issues more than application locking. See [monitoring Postgres](/sql/monitoring-postgres).
+
+<KeyPoints>
+- Eight table lock modes exist; normal DML only conflicts with DDL-type locks.
+- Locks are held until transaction end, so long transactions hold locks long.
+- A waiting ACCESS EXCLUSIVE request blocks all later queries: always use lock_timeout for DDL and retry.
+- Row locks live in tuple headers; waiting on a row means waiting on the holder's transaction ID.
+- Use pg_blocking_pids and pg_stat_activity to find blockers, often idle-in-transaction sessions.
+- Deadlocks are detected after deadlock_timeout; prevent them with consistent lock ordering and retry on 40P01.
+- Advisory locks give application-level mutexes; prefer transaction-scoped ones with poolers.
+</KeyPoints>
+
+<Interview>
+<QA q="Why can a fast ALTER TABLE take down an application?" level="hard">It needs ACCESS EXCLUSIVE. If any transaction holds a conflicting lock, the ALTER waits in the queue, and all subsequent queries on the table queue behind it because they conflict with the pending ACCESS EXCLUSIVE. Use lock_timeout and retries.</QA>
+<QA q="Does SELECT ever block in PostgreSQL?" level="easy">Plain SELECT takes ACCESS SHARE, which conflicts only with ACCESS EXCLUSIVE, so it blocks only behind DDL like DROP, TRUNCATE, most ALTER TABLE, VACUUM FULL, or a queued request for those.</QA>
+<QA q="How does PostgreSQL detect deadlocks?" level="medium">A backend that waits longer than deadlock_timeout builds the wait-for graph and checks for a cycle; if one exists, it aborts one transaction with a deadlock error. Before the timeout, waits are assumed to be normal blocking.</QA>
+<QA q="Where are row locks stored?" level="medium">In the tuple header's xmax and infomask bits, or a MultiXact when several transactions share the lock. They are not in the shared lock table, which is why PostgreSQL can lock millions of rows without memory issues.</QA>
+<QA q="How do you add a foreign key to a large table without blocking?" level="medium">ALTER TABLE ... ADD CONSTRAINT ... FOREIGN KEY ... NOT VALID (brief lock, no scan), then ALTER TABLE ... VALIDATE CONSTRAINT, which scans with a weaker lock allowing writes. Index the referencing column too.</QA>
+<QA q="How would you prevent deadlocks in a money transfer?" level="medium">Lock both account rows in a deterministic order (by id) with SELECT ... ORDER BY id FOR UPDATE before updating, keep transactions short, and retry on deadlock errors.</QA>
+</Interview>

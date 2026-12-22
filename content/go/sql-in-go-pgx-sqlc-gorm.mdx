@@ -1,0 +1,237 @@
+---
+title: "Databases in Go: database/sql Internals, pgx, sqlc, GORM and Migrations"
+description: "How database/sql manages its connection pool and how to size it, pgx native features (batching, COPY, LISTEN/NOTIFY), sqlc type-safe code generation, GORM and ent trade-offs, transactions with retry and isolation levels, null handling, N+1 avoidance, migrations with goose or Atlas, and integration testing with testcontainers."
+difficulty: intermediate
+tags: [go, database/sql, pgx, sqlc, gorm, ent, postgres, migrations, transactions, testcontainers]
+---
+
+Most Go services are database front ends. This lesson covers the choices and mechanics beyond [databases, gRPC and service architecture](/go/go-databases-grpc-and-service-architecture). SQL itself and storage engines are covered in the SQL and database internals tracks.
+
+## database/sql: a pool, not a connection
+
+`sql.Open` validates arguments and returns a `*sql.DB`, a concurrency-safe **connection pool**. No connection is made until first use; call `PingContext` at startup to fail fast.
+
+```go
+db, err := sql.Open("pgx", os.Getenv("DATABASE_URL")) // driver: github.com/jackc/pgx/v5/stdlib
+if err != nil { return err }
+db.SetMaxOpenConns(25)                  // hard cap on connections
+db.SetMaxIdleConns(25)                  // keep warm (default 2!)
+db.SetConnMaxLifetime(30 * time.Minute) // rotate behind load balancers/failover
+db.SetConnMaxIdleTime(5 * time.Minute)
+if err := db.PingContext(ctx); err != nil { return err }
+```
+
+How a query gets a connection: take a free idle one; else if under `MaxOpenConns`, dial; else **wait in a queue** (respecting ctx). `db.Stats()` exposes `WaitCount` and `WaitDuration`: export them; growing waits mean the pool is too small or queries too slow.
+
+### Sizing
+
+Postgres has a per-connection process and a `max_connections` limit. Total connections = replicas x MaxOpenConns. 20 pods x 25 = 500 connections can overwhelm the database; use PgBouncer (transaction pooling) or smaller pools. A good starting point is a small pool (roughly CPU cores of the DB times 2-4, divided among instances) rather than "as many as possible": more connections than the database can execute concurrently only adds contention.
+
+### Leaks
+
+```go
+rows, err := db.QueryContext(ctx, `SELECT id, name FROM users WHERE org_id = $1`, orgID)
+if err != nil { return err }
+defer rows.Close() // without this the connection never returns to the pool
+for rows.Next() {
+	var u User
+	if err := rows.Scan(&u.ID, &u.Name); err != nil { return err }
+	users = append(users, u)
+}
+return rows.Err() // errors during iteration surface here
+```
+
+`QueryRowContext(...).Scan` closes automatically and returns `sql.ErrNoRows` when empty. Use `ExecContext` for statements without results; never `Query` and ignore rows.
+
+### NULLs
+
+`sql.NullString`, `sql.NullInt64`, generic `sql.Null[T]` (Go 1.22), or pointer fields (`*string`). Use `COALESCE` in SQL when a default is acceptable.
+
+## pgx native
+
+`pgx` can act as a `database/sql` driver or be used directly via `pgxpool`, which is faster and exposes Postgres features:
+
+```go
+pool, err := pgxpool.New(ctx, dsn)
+
+// Scan directly into structs
+rows, _ := pool.Query(ctx, `SELECT id, email FROM users WHERE active`)
+users, err := pgx.CollectRows(rows, pgx.RowToStructByName[User])
+
+// Batch: many statements in one round trip
+b := &pgx.Batch{}
+for _, it := range items {
+	b.Queue(`INSERT INTO items (order_id, sku, qty) VALUES ($1, $2, $3)`, orderID, it.SKU, it.Qty)
+}
+err = pool.SendBatch(ctx, b).Close()
+
+// COPY for bulk loads (orders of magnitude faster than INSERTs)
+_, err = pool.CopyFrom(ctx, pgx.Identifier{"events"}, []string{"ts", "kind", "payload"},
+	pgx.CopyFromSlice(len(evs), func(i int) ([]any, error) {
+		return []any{evs[i].TS, evs[i].Kind, evs[i].Payload}, nil
+	}))
+```
+
+pgx also supports `LISTEN/NOTIFY`, arrays, JSONB, custom types and automatic prepared statement caching. Caution: statement caching conflicts with PgBouncer in transaction mode on older versions; set the query exec mode accordingly.
+
+## sqlc: write SQL, get Go
+
+```sql
+-- query.sql
+-- name: GetUser :one
+SELECT id, email, created_at FROM users WHERE id = $1;
+
+-- name: ListUsersByOrg :many
+SELECT id, email, created_at FROM users WHERE org_id = $1 ORDER BY id LIMIT $2;
+
+-- name: CreateUser :one
+INSERT INTO users (org_id, email) VALUES ($1, $2) RETURNING *;
+```
+
+```yaml
+# sqlc.yaml
+version: "2"
+sql:
+  - engine: postgresql
+    queries: query.sql
+    schema: migrations/
+    gen:
+      go:
+        package: db
+        out: internal/db
+        sql_package: pgx/v5
+        emit_json_tags: true
+```
+
+```go
+q := db.New(pool)
+u, err := q.CreateUser(ctx, db.CreateUserParams{OrgID: org, Email: email})
+users, err := q.ListUsersByOrg(ctx, db.ListUsersByOrgParams{OrgID: org, Limit: 50})
+```
+
+sqlc parses your schema and queries at build time and fails on typos or type mismatches. You keep full SQL power (CTEs, window functions) with typed results. Dynamic queries (optional filters) are the weak spot: use `sqlc.narg` with `COALESCE`/`IS NULL` tricks, or a query builder like `squirrel` for those cases.
+
+## ORMs: GORM and ent
+
+```go
+type User struct {
+	ID        uint `gorm:"primaryKey"`
+	Email     string `gorm:"uniqueIndex"`
+	Orders    []Order
+	CreatedAt time.Time
+}
+
+var u User
+db.WithContext(ctx).Preload("Orders").First(&u, "email = ?", email) // Preload avoids N+1
+db.WithContext(ctx).Model(&u).Update("email", newEmail)
+```
+
+| Tool | Approach | Strengths | Watch out |
+| --- | --- | --- | --- |
+| database/sql + pgx | raw SQL | control, performance | boilerplate scanning |
+| sqlc | SQL to generated code | type safety, no runtime magic | dynamic queries |
+| GORM | reflection ORM | fast CRUD, associations, hooks | hidden queries, zero-value update gotchas, reflection cost, `AutoMigrate` in prod |
+| ent | schema-as-code, generated graph API | typed queries, edges, migrations via Atlas | codegen learning curve |
+| Bun, sqlx | thin helpers | struct scanning with SQL | less validation |
+
+GORM gotchas: `Updates(struct)` skips zero-value fields (use a map or `Select`), forgetting `WithContext` loses cancellation, and missing `Preload` causes N+1 queries. Enable the logger in development to see generated SQL.
+
+## Transactions
+
+```go
+func (s *Store) Transfer(ctx context.Context, from, to string, amount int64) error {
+	return pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{IsoLevel: pgx.Serializable}, func(tx pgx.Tx) error {
+		var bal int64
+		if err := tx.QueryRow(ctx, `SELECT balance FROM accounts WHERE id=$1 FOR UPDATE`, from).Scan(&bal); err != nil {
+			return err
+		}
+		if bal < amount { return ErrInsufficientFunds }
+		if _, err := tx.Exec(ctx, `UPDATE accounts SET balance = balance - $1 WHERE id=$2`, amount, from); err != nil { return err }
+		_, err := tx.Exec(ctx, `UPDATE accounts SET balance = balance + $1 WHERE id=$2`, amount, to)
+		return err
+	})
+}
+```
+
+- A transaction pins **one connection**; every statement must use `tx`, not the pool (using the pool inside deadlocks when the pool is exhausted).
+- `defer tx.Rollback(ctx)` after Begin is safe; rollback after commit is a no-op.
+- Under `SERIALIZABLE` or with deadlocks, Postgres returns SQLSTATE `40001`/`40P01`: **retry the whole transaction** with backoff.
+
+```go
+var pgErr *pgconn.PgError
+if errors.As(err, &pgErr) && (pgErr.Code == "40001" || pgErr.Code == "40P01") { retry() }
+if errors.As(err, &pgErr) && pgErr.Code == "23505" { return ErrAlreadyExists } // unique violation
+```
+
+- Keep transactions short; never call external services inside one.
+- Pass transactions through the repository with a `DBTX` interface (sqlc generates one) so the same query code works with pool or tx.
+
+## Avoiding N+1
+
+```go
+// N+1: one query per order
+for _, o := range orders { items, _ := q.ItemsForOrder(ctx, o.ID) }
+
+// One query with ANY
+items, _ := q.ItemsForOrders(ctx, orderIDs) // WHERE order_id = ANY($1::bigint[])
+```
+
+Group in Go with a map. For GraphQL-style APIs, use a dataloader to batch per request.
+
+## Migrations
+
+| Tool | Style |
+| --- | --- |
+| goose | SQL or Go migrations, up/down, embeddable |
+| golang-migrate | SQL files, CLI and library |
+| Atlas | declarative schema diffing, linting of risky changes |
+
+```go
+//go:embed migrations/*.sql
+var migrations embed.FS
+
+goose.SetBaseFS(migrations)
+goose.SetDialect("postgres")
+goose.UpContext(ctx, sqlDB, "migrations")
+```
+
+Run migrations as a separate deploy step or job, not concurrently from every replica on startup (or take an advisory lock). Make changes backward compatible (expand, migrate, contract): add nullable column, deploy code writing both, backfill, then enforce and drop old.
+
+## Integration testing
+
+```go
+func TestStore(t *testing.T) {
+	ctx := context.Background()
+	pg, err := postgres.Run(ctx, "postgres:17-alpine",
+		postgres.WithDatabase("test"), postgres.WithUsername("u"), postgres.WithPassword("p"),
+		postgres.BasicWaitStrategies())
+	if err != nil { t.Fatal(err) }
+	t.Cleanup(func() { pg.Terminate(ctx) })
+	dsn, _ := pg.ConnectionString(ctx, "sslmode=disable")
+	pool, _ := pgxpool.New(ctx, dsn)
+	runMigrations(t, dsn)
+	// tests against a real Postgres
+}
+```
+
+testcontainers-go starts a real database per package. Speed tricks: one container per package via `TestMain`, a transaction per test rolled back at the end, or template databases. Mocks of SQL (sqlmock) test strings, not behaviour; prefer real databases for repository code.
+
+<KeyPoints>
+- sql.DB is a pool; set MaxOpenConns, MaxIdleConns and lifetimes, and monitor WaitCount/WaitDuration.
+- Total connections scale with replicas; protect Postgres with small pools or PgBouncer.
+- Always close rows and check rows.Err; leaked rows hold connections.
+- pgxpool adds batching, COPY, LISTEN/NOTIFY and struct scanning for Postgres.
+- sqlc generates type-safe Go from SQL at build time; GORM trades control for convenience and hidden queries.
+- Transactions pin one connection; retry serialization failures and deadlocks, map unique violations to domain errors.
+- Avoid N+1 with ANY arrays or preloading; run backward-compatible migrations as a separate step.
+- Integration-test repositories against real Postgres with testcontainers.
+</KeyPoints>
+
+<Interview>
+<QA q="What does sql.Open actually do?" level="easy">It creates a lazily initialised connection pool and validates the driver name; it does not connect. Use PingContext to verify connectivity.</QA>
+<QA q="Your service hangs under load waiting on the database, but the DB is idle. Why?" level="hard">Connections are leaked or exhausted in the pool: unclosed rows, transactions not committed/rolled back, or code using the pool inside a transaction while all connections are held. Check db.Stats WaitCount, InUse, and goroutine dumps.</QA>
+<QA q="Why might more DB connections make performance worse?" level="medium">The database can only execute roughly as many queries as it has cores; extra connections add memory, context switching and lock contention, and Postgres uses a process per connection.</QA>
+<QA q="When would you choose sqlc over GORM?" level="medium">When you want explicit SQL, compile-time checking and no reflection overhead, especially for complex queries. GORM suits rapid CRUD with associations if you accept hidden queries and runtime behaviour.</QA>
+<QA q="How do you handle serialization failures?" level="medium">Detect SQLSTATE 40001 (or 40P01 deadlock) and retry the entire transaction with backoff, since the database aborted it to preserve isolation.</QA>
+<QA q="How do you run schema migrations safely with many replicas?" level="medium">Run them once as a separate job or with an advisory lock, and use expand-and-contract so old and new code versions both work during rollout.</QA>
+</Interview>

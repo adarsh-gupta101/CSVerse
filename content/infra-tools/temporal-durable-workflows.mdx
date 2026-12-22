@@ -1,0 +1,329 @@
+---
+title: "Temporal in Practice: Durable Workflows"
+description: "Building and operating Temporal applications: workflows, activities, workers and task queues, writing workflows in Go, TypeScript and Python, retry policies and timeouts, signals, queries and updates, child workflows, continue-as-new, sagas and compensation, versioning with patching and worker versioning, testing with the time-skipping test server, the Temporal service internals (frontend, history, matching shards), persistence choices, visibility, and production operations."
+difficulty: advanced
+tags: [temporal, workflows, durable execution, sagas, orchestration, go, typescript, python]
+---
+
+The conceptual case for durable execution (code that survives crashes by recording every step in an event history and replaying it) is covered in [Temporal and durable execution](/distributed-systems/temporal-and-durable-execution). This lesson is about **using and running Temporal**: writing real workflows, choosing timeouts, evolving code safely, testing, and understanding the server well enough to operate it. Temporal is a fork of Uber's Cadence; both share the model, and the examples here use the Temporal SDKs.
+
+## The pieces you write
+
+| Piece | What it is | Rules |
+|---|---|---|
+| **Workflow** | A function that orchestrates. Its state is reconstructed from history by replay | Must be deterministic: no direct I/O, clock, random, threads |
+| **Activity** | A normal function that does side effects (HTTP calls, DB writes, sending email) | Should be idempotent; may be retried |
+| **Worker** | Your process that polls task queues and runs workflow and activity code | Stateless; scale horizontally |
+| **Task queue** | A named queue on the server that routes tasks to workers | Lightweight, created on first use |
+| **Client** | Starts workflows, sends signals, runs queries | Used from your API servers |
+
+The Temporal server never runs your code. It stores histories, holds timers and dispatches tasks; your workers do all the work and can be deployed like any service.
+
+## A workflow in Go
+
+An order workflow: reserve inventory, charge, ship, with compensation if a later step fails.
+
+```go
+package order
+
+import (
+    "time"
+    "go.temporal.io/sdk/temporal"
+    "go.temporal.io/sdk/workflow"
+)
+
+type Order struct {
+    ID     string
+    SKU    string
+    Qty    int
+    Amount int64
+}
+
+func OrderWorkflow(ctx workflow.Context, o Order) (string, error) {
+    ao := workflow.ActivityOptions{
+        StartToCloseTimeout: 30 * time.Second,
+        RetryPolicy: &temporal.RetryPolicy{
+            InitialInterval:        time.Second,
+            BackoffCoefficient:     2.0,
+            MaximumInterval:        time.Minute,
+            MaximumAttempts:        10,
+            NonRetryableErrorTypes: []string{"CardDeclined", "OutOfStock"},
+        },
+    }
+    ctx = workflow.WithActivityOptions(ctx, ao)
+    var a *Activities // activity struct; methods referenced by name
+
+    var compensations []func(workflow.Context) error
+
+    if err := workflow.ExecuteActivity(ctx, a.Reserve, o).Get(ctx, nil); err != nil {
+        return "", err
+    }
+    compensations = append(compensations, func(c workflow.Context) error {
+        return workflow.ExecuteActivity(c, a.Release, o).Get(c, nil)
+    })
+
+    var chargeID string
+    if err := workflow.ExecuteActivity(ctx, a.Charge, o).Get(ctx, &chargeID); err != nil {
+        return "", compensate(ctx, compensations, err)
+    }
+    compensations = append(compensations, func(c workflow.Context) error {
+        return workflow.ExecuteActivity(c, a.Refund, chargeID).Get(c, nil)
+    })
+
+    // Wait up to 7 days for a warehouse signal, a durable timer the whole time
+    var shipped bool
+    sig := workflow.GetSignalChannel(ctx, "shipped")
+    sel := workflow.NewSelector(ctx)
+    sel.AddReceive(sig, func(ch workflow.ReceiveChannel, _ bool) { ch.Receive(ctx, &shipped) })
+    sel.AddFuture(workflow.NewTimer(ctx, 7*24*time.Hour), func(workflow.Future) {})
+    sel.Select(ctx)
+
+    if !shipped {
+        return "", compensate(ctx, compensations, temporal.NewApplicationError("not shipped in time", "ShipTimeout"))
+    }
+    return chargeID, nil
+}
+
+func compensate(ctx workflow.Context, comps []func(workflow.Context) error, cause error) error {
+    dctx, _ := workflow.NewDisconnectedContext(ctx) // run even if the workflow was cancelled
+    for i := len(comps) - 1; i >= 0; i-- {
+        _ = comps[i](dctx)
+    }
+    return cause
+}
+```
+
+That seven-day wait costs nothing: no thread or process sleeps. The server stores a timer; when it fires or the signal arrives, a worker replays history and continues from that point. This is the [saga pattern](/architecture/sagas-and-workflow-orchestration) without a hand-built state machine: completed steps are undone in reverse order.
+
+Worker and starter:
+
+```go
+func main() {
+    c, _ := client.Dial(client.Options{HostPort: "temporal-frontend:7233", Namespace: "shop"})
+    defer c.Close()
+
+    w := worker.New(c, "orders", worker.Options{MaxConcurrentActivityExecutionSize: 200})
+    w.RegisterWorkflow(order.OrderWorkflow)
+    w.RegisterActivity(&order.Activities{DB: db, Stripe: stripe})
+    log.Fatal(w.Run(worker.InterruptCh()))
+}
+
+// In an API handler:
+run, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
+    ID:        "order-" + o.ID,          // business ID: starting twice is rejected
+    TaskQueue: "orders",
+}, order.OrderWorkflow, o)
+```
+
+Using a **business key as the workflow ID** gives deduplication for free: a retried HTTP request cannot start a second order workflow while the first is running (controlled by the ID reuse and conflict policies).
+
+## TypeScript and Python
+
+TypeScript runs workflow code in an isolated V8 context that replaces `Date` and `Math.random` with deterministic versions, which catches many mistakes automatically.
+
+```ts
+// workflows.ts
+import { proxyActivities, defineSignal, setHandler, condition, defineQuery } from '@temporalio/workflow';
+import type * as acts from './activities';
+
+const { sendEmail, chargeCard } = proxyActivities<typeof acts>({
+  startToCloseTimeout: '1 minute',
+  retry: { maximumAttempts: 5 },
+});
+
+export const approve = defineSignal<[string]>('approve');
+export const status = defineQuery<string>('status');
+
+export async function expenseWorkflow(id: string, amount: number): Promise<string> {
+  let state = 'PENDING';
+  let approver: string | undefined;
+  setHandler(approve, (who) => { approver = who; });
+  setHandler(status, () => state);
+
+  const approved = await condition(() => approver !== undefined, '3 days');
+  if (!approved) { state = 'EXPIRED'; return state; }
+
+  await chargeCard(id, amount);
+  await sendEmail(id, `Approved by ${approver}`);
+  state = 'PAID';
+  return state;
+}
+```
+
+Python uses decorators and asyncio, with a sandbox that restricts non-deterministic imports in workflow code:
+
+```python
+from datetime import timedelta
+from temporalio import workflow, activity
+from temporalio.common import RetryPolicy
+
+@activity.defn
+async def fetch_report(day: str) -> str:
+    ...  # real I/O allowed here
+
+@workflow.defn
+class DailyReport:
+    @workflow.run
+    async def run(self, day: str) -> str:
+        data = await workflow.execute_activity(
+            fetch_report, day,
+            start_to_close_timeout=timedelta(minutes=5),
+            retry_policy=RetryPolicy(maximum_attempts=3),
+        )
+        await workflow.sleep(timedelta(hours=1))
+        return data
+```
+
+Java and .NET SDKs follow the same concepts, and Temporal also supports PHP and Ruby.
+
+## Timeouts, precisely
+
+Getting timeouts right is the most common source of confusion.
+
+| Timeout | Measures | Typical use |
+|---|---|---|
+| **Schedule-To-Start** | Time an activity task waits in the queue before a worker picks it up | Detect no workers; rarely set |
+| **Start-To-Close** | One attempt's execution time | Always set; slightly above max expected duration |
+| **Schedule-To-Close** | Total time including all retries | Cap the whole operation |
+| **Heartbeat** | Max gap between heartbeats from a long activity | Detect dead workers fast in long activities |
+| Workflow Execution / Run | Whole workflow (including continue-as-new) / one run | Usually leave unset; prefer timers in code |
+
+A long activity (a 2-hour file processing job) should heartbeat with progress so a crashed worker is detected in seconds, and the retry can resume:
+
+```go
+func (a *Activities) ProcessFile(ctx context.Context, path string) error {
+    start := 0
+    if activity.HasHeartbeatDetails(ctx) {
+        _ = activity.GetHeartbeatDetails(ctx, &start) // resume point from last attempt
+    }
+    for i := start; i < totalChunks; i++ {
+        processChunk(i)
+        activity.RecordHeartbeat(ctx, i+1)
+    }
+    return nil
+}
+```
+
+Errors: activities are retried by default forever with backoff unless limited. Mark business failures as **non-retryable** application errors. Workflow code failing with a panic or non-determinism error does not fail the workflow; the workflow task is retried until you deploy a fix, which is deliberate.
+
+## Signals, queries and updates
+
+- **Signal**: asynchronous message into a running workflow (approve, cancel item, add to cart). Durable and recorded in history.
+- **Query**: synchronous read of workflow state; not recorded; must not mutate.
+- **Update**: synchronous, recorded request that can change state and return a result, with an optional validator to reject bad input before it is written to history. Use it for request/response interactions such as "add item and return the new total".
+- **Signal-with-start**: deliver a signal, starting the workflow if it is not running. Ideal for entity workflows (one per user or cart).
+
+```bash
+temporal workflow signal --workflow-id order-123 --name shipped --input true
+temporal workflow query  --workflow-id exp-9 --type status
+```
+
+## Long-running workflows: continue-as-new
+
+Histories have limits (on the order of 50K events or 50 MB; check current limits) and replay cost grows with history size. An "entity" workflow that lives forever, such as a subscription billing loop, periodically calls **continue-as-new**, which atomically completes the current run and starts a fresh one with the same workflow ID and carried-over state:
+
+```go
+for i := 0; i < 500; i++ {
+    workflow.Sleep(ctx, 30*24*time.Hour)
+    workflow.ExecuteActivity(ctx, a.BillMonthly, sub).Get(ctx, nil)
+}
+return workflow.NewContinueAsNewError(ctx, SubscriptionWorkflow, sub)
+```
+
+SDKs expose a suggestion flag (`GetInfo(ctx).GetContinueAsNewSuggested()`) when history grows large.
+
+**Child workflows** partition large work (one child per file of a batch) and have their own histories. **Schedules** replace cron: `temporal schedule create --schedule-id nightly --cron "0 2 * * *" --workflow-type DailyReport --task-queue reports`, with pause, backfill and overlap policies.
+
+## Versioning: changing code with running workflows
+
+Because replay re-executes workflow code against the recorded history, changing the sequence of commands breaks running workflows with a **non-determinism error**. Options:
+
+1. **Patching** (`workflow.GetVersion` in Go, `patched()` in TypeScript and Python): branch on a marker recorded in history.
+
+```go
+v := workflow.GetVersion(ctx, "add-fraud-check", workflow.DefaultVersion, 1)
+if v == 1 {
+    if err := workflow.ExecuteActivity(ctx, a.FraudCheck, o).Get(ctx, nil); err != nil {
+        return "", err
+    }
+}
+```
+
+Old executions replay through the default branch; new ones record version 1. Once no old executions remain, remove the old branch.
+
+2. **Worker Versioning**: tag worker deployments with build IDs so existing workflows stay pinned to the code they started on, while new ones go to the new build. This avoids patches for short-lived workflows. Check the current SDK documentation; this API has evolved.
+
+3. **Replay tests** in CI: download real histories and replay them against new code.
+
+```go
+replayer := worker.NewWorkflowReplayer()
+replayer.RegisterWorkflow(order.OrderWorkflow)
+err := replayer.ReplayWorkflowHistoryFromJSONFile(nil, "testdata/order-123.json")
+```
+
+## Testing
+
+The SDK test environments mock activities and **skip time**, so a workflow waiting seven days runs in milliseconds:
+
+```go
+func TestOrderTimesOut(t *testing.T) {
+    var s testsuite.WorkflowTestSuite
+    env := s.NewTestWorkflowEnvironment()
+    var a *Activities
+    env.OnActivity(a.Reserve, mock.Anything, mock.Anything).Return(nil)
+    env.OnActivity(a.Charge, mock.Anything, mock.Anything).Return("ch_1", nil)
+    env.OnActivity(a.Refund, mock.Anything, "ch_1").Return(nil).Once()
+    env.OnActivity(a.Release, mock.Anything, mock.Anything).Return(nil).Once()
+
+    env.ExecuteWorkflow(OrderWorkflow, Order{ID: "1"})
+    require.True(t, env.IsWorkflowCompleted())
+    require.Error(t, env.GetWorkflowError())
+    env.AssertExpectations(t)
+}
+```
+
+Locally, `temporal server start-dev` runs a single-binary server with SQLite and a web UI on port 8233.
+
+## Inside the Temporal service
+
+| Service | Role |
+|---|---|
+| **Frontend** | gRPC API gateway, rate limiting, auth, routing |
+| **History** | Owns workflow state. Executions are hashed to a fixed number of **history shards**; each shard is owned by one history host, which serializes all updates to its workflows |
+| **Matching** | Hosts task queues (partitioned); matches tasks to polling workers, with sync match when a poller is waiting |
+| **Worker (internal)** | System workflows: archival, replication, schedules |
+
+Persistence is **Cassandra**, **PostgreSQL** or **MySQL** for core state, plus a visibility store (Elasticsearch/OpenSearch or SQL) for listing and searching workflows by custom **search attributes**. Every state change writes history events and transfer/timer tasks to the shard's rows in one transaction, which is how Temporal achieves consistency without distributed transactions.
+
+<Callout type="warning" title="Choose numHistoryShards carefully">
+The number of history shards is set at cluster creation and **cannot be changed**. It bounds parallelism. Small clusters use 512 or so; very large ones use 4K to 16K. Pick for expected peak, not today.
+</Callout>
+
+Self-hosting via the Helm chart is common; **Temporal Cloud** removes the operational burden and is priced per action (check current pricing). Key metrics: `schedule_to_start_latency` for activity and workflow tasks (workers too few), `persistence_latency`, `service_errors_resource_exhausted`, shard lock contention, and worker slot availability. **Multi-cluster replication** and namespace failover provide disaster recovery.
+
+## Anti-patterns
+
+- Putting large payloads in history: pass references (S3 keys), not megabytes. Use a payload codec for encryption and compression.
+- Calling the database directly from workflow code, or using `time.Now()` instead of `workflow.Now(ctx)`.
+- One giant workflow handling millions of items instead of child workflows or batches.
+- Unbounded activity retries against a permanently broken dependency without alerting.
+- Using Temporal as a high-throughput message queue for tiny stateless jobs; [Celery](/infra-tools/celery-in-depth) or [BullMQ](/infra-tools/sidekiq-and-bullmq-job-queues) are simpler there.
+
+<KeyPoints>
+- You write workflows (deterministic orchestration), activities (side effects) and workers; the Temporal server stores history, timers and task queues but never runs your code.
+- Durable timers and signals let workflows wait days or months with no resources consumed; workflow IDs based on business keys deduplicate starts.
+- Always set Start-To-Close on activities, add heartbeats for long ones, and mark business errors non-retryable.
+- Signals are async and durable, queries are read-only, and updates are synchronous recorded mutations with validation.
+- Continue-as-new keeps long-lived workflows' histories bounded; child workflows and schedules structure larger systems.
+- Evolve code with patching or worker versioning, and run replay tests in CI to catch non-determinism.
+- The server consists of frontend, history (sharded, fixed shard count), matching and internal worker services over Cassandra or SQL plus a visibility store.
+</KeyPoints>
+
+<Interview>
+<QA q="Why must Temporal workflow code be deterministic?" level="medium">Workflow state is rebuilt by replaying the recorded event history through the code. Replay must produce the same sequence of commands as the original execution; if code uses the system clock, randomness, or direct I/O, replay diverges and Temporal raises a non-determinism error. Side effects belong in activities, and SDK-provided time, sleep and random functions are recorded.</QA>
+<QA q="Explain Start-To-Close versus Schedule-To-Close timeouts." level="medium">Start-To-Close limits a single activity attempt once a worker starts it; when exceeded, the attempt fails and may be retried. Schedule-To-Close limits the total time from first scheduling through all retries. Typically set Start-To-Close slightly above the expected max run time and optionally Schedule-To-Close to bound the overall operation.</QA>
+<QA q="How do you deploy a change that adds a step to a workflow with thousands of running executions?" level="hard">Use a version marker: GetVersion or patched. Existing executions replay through the old path because their history lacks the marker; new ones record the marker and execute the new step. Alternatively pin running workflows to old builds with worker versioning. Validate with replay tests against production histories, and remove old branches once old executions finish.</QA>
+<QA q="When would you use continue-as-new?" level="medium">For long-lived or looping workflows whose history would otherwise grow without bound, such as an entity workflow per customer or a polling loop. It completes the current run and starts a new run with the same ID and carried state, keeping replay fast and under history limits.</QA>
+<QA q="How does Temporal implement a saga?" level="medium">The workflow records compensating actions after each successful step. On failure, it executes the compensations in reverse order, often in a disconnected context so they run even when the workflow is cancelled. Because the workflow is durable, compensation is guaranteed to complete even across worker crashes.</QA>
+<QA q="What do history shards do and why does their count matter?" level="hard">Each workflow execution maps to one of a fixed number of history shards, and each shard is owned by one history host that serializes updates for its executions, giving consistency. The shard count bounds parallelism and cannot be changed after the cluster is created, so it must be sized for future peak load.</QA>
+</Interview>

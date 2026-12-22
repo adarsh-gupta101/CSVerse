@@ -1,0 +1,262 @@
+---
+title: "sync Primitives Deep Dive: Mutex Internals, RWMutex, Once, Cond, Pool, sync.Map and x/sync"
+description: "How sync.Mutex works internally (fast path CAS, spinning, normal and starvation modes), RWMutex writer preference and recursive read-lock deadlocks, Once and OnceFunc/OnceValue, WaitGroup.Go, Cond for broadcast, Pool behaviour across GC, sync.Map internals, and the x/sync packages errgroup, semaphore and singleflight, with contention diagnosis."
+difficulty: advanced
+tags: [go, sync, mutex, rwmutex, sync.pool, sync.map, singleflight, semaphore, errgroup, concurrency]
+---
+
+The `sync` package is small but each type has sharp semantics. Introductory use is in [sync and context](/go/sync-and-context); patterns in [Go concurrency patterns](/go/go-concurrency-patterns); memory ordering in [memory model and atomics](/go/go-memory-model-and-atomics). This lesson focuses on internals and the mistakes they explain.
+
+## sync.Mutex internals
+
+A `Mutex` is two int32 fields: `state` and `sema`. `state` packs a locked bit, a woken bit, a starving bit, and a waiter count.
+
+<Steps>
+
+### Fast path
+`Lock` does a single compare-and-swap from 0 to locked. Uncontended lock and unlock cost roughly 10-20ns and are inlined.
+
+### Spinning
+If locked, and the machine is multicore, GOMAXPROCS is above 1, and at least one other P is running, the goroutine spins briefly (a few iterations of PAUSE), betting the holder will release soon. This avoids an expensive park/unpark.
+
+### Park
+Otherwise it increments the waiter count and sleeps on the runtime semaphore (`runtime_SemacquireMutex`), parked like a channel waiter.
+
+### Normal mode
+Woken waiters compete with newly arriving goroutines, which are already on a CPU and usually win. Great throughput, but a waiter can lose repeatedly.
+
+### Starvation mode
+If a waiter has waited more than **1ms**, the mutex switches to starvation mode: ownership is handed **directly** to the head waiter (FIFO), new arrivals do not spin or try to grab it. It returns to normal mode when a waiter gets the lock having waited less than 1ms or is the last waiter.
+
+</Steps>
+
+Rules that follow:
+
+- A Mutex must not be copied after first use (`go vet` copylocks catches it). Embed it in a struct passed by pointer.
+- Go mutexes are **not reentrant**: locking twice in the same goroutine deadlocks.
+- Unlocking from a different goroutine is allowed but a code smell.
+- `TryLock` exists (Go 1.18) but is almost always a design problem.
+
+```go
+type Counter struct {
+	mu sync.Mutex
+	n  map[string]int
+}
+
+func (c *Counter) Inc(k string) {
+	c.mu.Lock()
+	defer c.mu.Unlock() // defer is nearly free since Go 1.14 (open-coded)
+	c.n[k]++
+}
+```
+
+Keep critical sections short: never do I/O, channel sends to unknown receivers, or callbacks while holding a lock.
+
+## RWMutex
+
+Many readers or one writer. Internals: a writer first takes an internal Mutex (serialising writers), then subtracts a large constant from `readerCount`, which makes **new readers block**, then waits for active readers to drain.
+
+That **writer preference** creates a classic deadlock with recursive read locks:
+
+```go
+func (s *Store) Get(k string) V {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.getLocked(k) // fine
+}
+
+func (s *Store) Both(a, b string) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	_ = s.Get(a) // RLock again: if a writer arrives between the two RLocks, deadlock
+}
+```
+
+The writer waits for the first read lock; the second RLock waits behind the writer. Never re-acquire a read lock you already hold.
+
+When to use RWMutex: reads vastly outnumber writes **and** critical sections are non-trivial. For tiny sections the extra atomic work makes it slower than Mutex, and the shared `readerCount` cache line becomes contended on many cores. Benchmark.
+
+## Once, OnceFunc, OnceValue
+
+```go
+var (
+	cfgOnce sync.Once
+	cfg     *Config
+)
+func Get() *Config {
+	cfgOnce.Do(func() { cfg = load() })
+	return cfg
+}
+
+// Go 1.21: cleaner and propagates panics on every call
+var getConfig = sync.OnceValue(load)            // func() *Config
+var getDB = sync.OnceValues(func() (*sql.DB, error) { return sql.Open("pgx", dsn) })
+```
+
+`Once.Do` uses an atomic fast path (`done` flag) plus a mutex for the slow path. If `f` panics, Once considers it done and subsequent calls do nothing (with OnceFunc/OnceValue they re-panic with the same value). Calling `Do` recursively on the same Once deadlocks.
+
+## WaitGroup
+
+```go
+var wg sync.WaitGroup
+for _, u := range urls {
+	wg.Go(func() { fetch(u) }) // Go 1.25: Add(1) + go + Done
+}
+wg.Wait()
+```
+
+Before Go 1.25: call `wg.Add(1)` **before** the `go` statement (never inside the goroutine, which races with Wait), and `defer wg.Done()` inside. A WaitGroup can be reused only after Wait returns.
+
+## Cond
+
+`sync.Cond` lets goroutines wait for a condition on shared state guarded by a lock.
+
+```go
+type Queue struct {
+	mu    sync.Mutex
+	cond  *sync.Cond
+	items []int
+}
+
+func NewQueue() *Queue {
+	q := &Queue{}
+	q.cond = sync.NewCond(&q.mu)
+	return q
+}
+
+func (q *Queue) Put(v int) {
+	q.mu.Lock()
+	q.items = append(q.items, v)
+	q.mu.Unlock()
+	q.cond.Signal() // wake one waiter
+}
+
+func (q *Queue) Get() int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for len(q.items) == 0 { // always loop: spurious and stolen wakeups
+		q.cond.Wait() // atomically unlocks, sleeps, relocks
+	}
+	v := q.items[0]
+	q.items = q.items[1:]
+	return v
+}
+```
+
+Cond cannot be combined with select or context cancellation, so channels are usually preferred. Cond is useful for broadcasting state changes repeatedly to many waiters (closing a channel broadcasts only once).
+
+## sync.Pool
+
+A Pool caches allocated objects for reuse to reduce GC pressure.
+
+```go
+var bufPool = sync.Pool{New: func() any { return new(bytes.Buffer) }}
+
+func render(w io.Writer, data any) error {
+	buf := bufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	defer bufPool.Put(buf)
+	if err := tmpl.Execute(buf, data); err != nil { return err }
+	_, err := buf.WriteTo(w)
+	return err
+}
+```
+
+Internals: each P has a private slot and a lock-free shared chain; Get tries the local P first, then steals. On each GC, pooled objects move to a **victim cache**, and are dropped on the next GC. So objects survive at most about two cycles: a Pool is not a connection pool or a free list with guarantees.
+
+Pitfalls:
+
+- Store pointers (`*bytes.Buffer`), not values; putting a slice value boxes it (staticcheck SA6002).
+- Do not return huge buffers to the pool; one 10 MB request inflates every future buffer. Drop objects above a size cap.
+- Always reset state before reuse to avoid leaking data across requests.
+
+## sync.Map
+
+Optimised for two cases: keys written once and read many times, and goroutines touching disjoint keys. Historically it used a read-only map accessed atomically plus a dirty map behind a mutex, promoting dirty to read after enough misses. **Since Go 1.24** it is built on a concurrent hash-trie, improving performance for mixed workloads and reducing the old pathologies.
+
+```go
+var m sync.Map
+m.Store("a", 1)
+v, ok := m.Load("a")
+actual, loaded := m.LoadOrStore("b", 2)
+m.Range(func(k, v any) bool { fmt.Println(k, v); return true })
+m.CompareAndSwap("a", 1, 10)
+m.Clear() // Go 1.23
+```
+
+It is untyped (`any`), so wrap it in a small generic type if used widely. For general-purpose shared maps, a Mutex plus map or a sharded map is clearer and often faster.
+
+## golang.org/x/sync
+
+### errgroup
+
+```go
+g, ctx := errgroup.WithContext(ctx)
+g.SetLimit(8) // at most 8 concurrent
+for _, id := range ids {
+	g.Go(func() error { return process(ctx, id) })
+}
+if err := g.Wait(); err != nil { return err } // first error; ctx cancelled for the rest
+```
+
+### semaphore
+
+Weighted semaphore, useful when tasks have different costs (memory-heavy jobs weight 4, light ones weight 1):
+
+```go
+sem := semaphore.NewWeighted(16)
+if err := sem.Acquire(ctx, cost); err != nil { return err }
+defer sem.Release(cost)
+```
+
+A buffered channel `make(chan struct{}, n)` is the simple unweighted semaphore.
+
+### singleflight
+
+Deduplicates concurrent calls for the same key, preventing cache stampedes:
+
+```go
+var g singleflight.Group
+
+func GetUser(ctx context.Context, id string) (*User, error) {
+	if u, ok := cache.Get(id); ok { return u, nil }
+	v, err, _ := g.Do(id, func() (any, error) {
+		u, err := db.LoadUser(context.WithoutCancel(ctx), id)
+		if err == nil { cache.Set(id, u) }
+		return u, err
+	})
+	if err != nil { return nil, err }
+	return v.(*User), nil
+}
+```
+
+Caveat: all callers share the leader's result and its failure; if the leader's context is cancelled, everyone fails. Detach the context (as above) or use `DoChan` with per-caller timeouts. Use `Forget` to stop deduplicating a key.
+
+## Diagnosing contention
+
+```go
+runtime.SetMutexProfileFraction(5) // sample 1 in 5 contention events
+runtime.SetBlockProfileRate(int(time.Millisecond))
+```
+
+Then `go tool pprof http://host/debug/pprof/mutex` shows where goroutines waited for locks (attributed to the **unlocking** call site, the holder that made others wait). Fixes: shorten critical sections, shard locks, replace with atomics for counters, copy-on-write for read-heavy config, or restructure ownership into a single goroutine.
+
+<KeyPoints>
+- Mutex has a CAS fast path, brief spinning, then parking; after 1ms of waiting it enters FIFO starvation mode.
+- Mutexes are not reentrant and must not be copied; go vet's copylocks check helps.
+- RWMutex prefers writers, so recursive RLock can deadlock; it only wins for read-heavy, non-trivial sections.
+- Use sync.OnceValue/OnceValues for lazy init and WaitGroup.Go (Go 1.25) to avoid Add/Done mistakes.
+- sync.Pool objects are dropped after about two GCs; store pointers and cap object sizes.
+- sync.Map is for write-once/read-many or disjoint keys; Go 1.24 rebuilt it on a hash-trie.
+- errgroup, weighted semaphores and singleflight from x/sync cover bounded fan-out and stampede protection.
+- Use the mutex and block profiles to find contention, attributed to the code holding the lock.
+</KeyPoints>
+
+<Interview>
+<QA q="Explain starvation mode in sync.Mutex." level="hard">If a waiter fails to get the lock for over 1ms the mutex switches to starvation mode: unlocking hands ownership directly to the waiter at the head of the queue and newcomers queue at the tail instead of spinning. It switches back when the queue drains or a waiter waited under 1ms. This bounds tail latency at some throughput cost.</QA>
+<QA q="How can RWMutex deadlock with only readers in your code?" level="medium">A goroutine holding a read lock takes it again; if a writer called Lock in between, the second RLock blocks behind the writer, which waits for the first read lock to be released: deadlock.</QA>
+<QA q="Why is sync.Pool not suitable as a connection pool?" level="medium">The runtime may drop pooled objects at any GC (after the victim cache cycle), without calling any close hook, so resources would leak and the pool gives no size guarantees.</QA>
+<QA q="What problem does singleflight solve and what is its caveat?" level="medium">It collapses concurrent requests for the same key into one execution, preventing thundering-herd cache misses. All waiters share the leader's result and error, including cancellation of the leader's context.</QA>
+<QA q="Where should wg.Add be called?" level="easy">Before starting the goroutine, in the parent; calling it inside the goroutine races with Wait. Go 1.25's WaitGroup.Go handles it.</QA>
+<QA q="When would you use sync.Cond over channels?" level="hard">When many goroutines must repeatedly wait for changes to shared state under a lock and be broadcast to multiple times, which channels can only do once via close. Cond does not compose with select or context, so it is rarely preferred.</QA>
+</Interview>

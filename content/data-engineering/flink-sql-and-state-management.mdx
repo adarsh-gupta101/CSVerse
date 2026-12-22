@@ -1,0 +1,301 @@
+---
+title: "Flink SQL and State Management"
+description: "Building streaming pipelines with Flink SQL and running stateful jobs reliably: dynamic tables and changelogs, DDL with connectors and watermarks, continuous queries, window aggregations, regular, interval, temporal and lookup joins, deduplication and Top-N, upsert sinks, the SQL Gateway and catalogs, then state backends (HashMap, RocksDB, ForSt), incremental checkpoints, state TTL, sizing and tuning RocksDB, and Flink 2.0 disaggregated state."
+difficulty: advanced
+tags: [flink sql, flink, state management, rocksdb, streaming sql, checkpoints]
+---
+
+Most new Flink pipelines are written in **SQL**, not Java. Flink SQL lets you declare a continuous query over Kafka topics and CDC streams and get a fault-tolerant, exactly-once streaming job without writing operators by hand. But SQL hides **state**, and state is what makes or breaks a production streaming job: an innocent-looking join can quietly accumulate terabytes. This lesson covers both: how to write streaming SQL, and how Flink stores, checkpoints and bounds state.
+
+It builds on [Apache Flink in depth](/data-engineering/apache-flink-in-depth). For a gentler comparison of ksqlDB and Flink SQL from the Kafka side, see [ksqlDB and Flink SQL for streaming](/messaging/ksqldb-and-flink-sql-for-streaming); this lesson goes deeper into Flink's semantics and operations.
+
+## Dynamic tables and changelogs
+
+Flink SQL rests on one idea: a stream is a **dynamic table** that changes over time, and a continuous query over dynamic tables produces another dynamic table.
+
+```text
+Kafka topic (append stream)  ──►  dynamic table "clicks"
+                                    │  SELECT user, COUNT(*) FROM clicks GROUP BY user
+                                    ▼
+                             dynamic table "click_counts" (updates over time)
+                                    │
+                                    ▼  encoded as a changelog stream
+              +I(alice,1)  +I(bob,1)  -U(alice,1) +U(alice,2) ...
+```
+
+Every row in Flink's internal stream carries a **RowKind**:
+
+| Kind | Meaning |
+|---|---|
+| `+I` | Insert |
+| `-U` | Update-before (retract old value) |
+| `+U` | Update-after (new value) |
+| `-D` | Delete |
+
+Queries are **append-only** (filters, projections, window aggregations that emit final results) or **updating** (unbounded group-bys, regular joins, Top-N). This determines which sinks you can use: an append-only Kafka sink cannot accept updates, but an `upsert-kafka` sink or a JDBC sink with a primary key can.
+
+## Getting started
+
+```bash
+./bin/start-cluster.sh
+./bin/sql-client.sh
+```
+
+Or the **SQL Gateway** (REST and HiveServer2-compatible endpoints) for submitting SQL from tools and services. In production, SQL jobs are usually packaged as a file of statements run in application mode, or submitted through a managed service (Confluent Cloud for Flink, AWS Managed Flink Studio, Ververica).
+
+### Defining tables
+
+```sql
+CREATE TABLE orders (
+  order_id     STRING,
+  customer_id  STRING,
+  product_id   STRING,
+  amount       DECIMAL(10, 2),
+  currency     STRING,
+  order_time   TIMESTAMP_LTZ(3),
+  proc_time AS PROCTIME(),
+  WATERMARK FOR order_time AS order_time - INTERVAL '5' SECOND
+) WITH (
+  'connector' = 'kafka',
+  'topic' = 'orders',
+  'properties.bootstrap.servers' = 'kafka:9092',
+  'properties.group.id' = 'flink-orders',
+  'scan.startup.mode' = 'group-offsets',
+  'properties.auto.offset.reset' = 'earliest',
+  'format' = 'avro-confluent',
+  'avro-confluent.url' = 'http://schema-registry:8081'
+);
+
+-- CDC source: a MySQL table as a changelog (Flink CDC connector)
+CREATE TABLE customers (
+  customer_id STRING,
+  name        STRING,
+  tier        STRING,
+  updated_at  TIMESTAMP(3),
+  PRIMARY KEY (customer_id) NOT ENFORCED
+) WITH (
+  'connector' = 'mysql-cdc',
+  'hostname' = 'mysql', 'port' = '3306',
+  'username' = 'flink', 'password' = '${MYSQL_PASSWORD}',
+  'database-name' = 'shop', 'table-name' = 'customers'
+);
+
+-- Upsert sink keyed by primary key
+CREATE TABLE customer_revenue (
+  customer_id STRING,
+  revenue     DECIMAL(18, 2),
+  orders      BIGINT,
+  PRIMARY KEY (customer_id) NOT ENFORCED
+) WITH (
+  'connector' = 'upsert-kafka',
+  'topic' = 'customer_revenue',
+  'properties.bootstrap.servers' = 'kafka:9092',
+  'key.format' = 'json',
+  'value.format' = 'json'
+);
+```
+
+Primary keys in Flink are `NOT ENFORCED`: Flink trusts you and uses them to choose upsert behavior and optimize state.
+
+**Catalogs** persist table definitions so you do not repeat DDL: Hive Metastore catalog, JDBC catalog, Iceberg and Paimon catalogs, or Confluent's Schema Registry-backed catalog where topics appear automatically as tables.
+
+## Continuous queries
+
+### Window aggregations (append-only)
+
+```sql
+INSERT INTO revenue_per_minute
+SELECT window_start, window_end, currency, SUM(amount) AS revenue, COUNT(*) AS orders
+FROM TABLE(TUMBLE(TABLE orders, DESCRIPTOR(order_time), INTERVAL '1' MINUTE))
+GROUP BY window_start, window_end, currency;
+```
+
+Because the window closes when the watermark passes, each result row is final: an append stream, cheap state that is freed per window. Windowing concepts are covered in [windowing, watermarks and late data](/data-engineering/windowing-watermarks-and-late-data).
+
+### Unbounded aggregations (updating)
+
+```sql
+INSERT INTO customer_revenue
+SELECT customer_id, SUM(amount), COUNT(*)
+FROM orders
+GROUP BY customer_id;
+```
+
+This keeps one state entry per customer forever and emits updates on every order. Fine for millions of keys; dangerous for unbounded key spaces (session IDs, request IDs) without TTL.
+
+### Joins
+
+| Join | Syntax | State |
+|---|---|---|
+| Regular join | `a JOIN b ON a.k = b.k` | Both sides kept forever (bound with TTL) |
+| Interval join | `... AND b.ts BETWEEN a.ts AND a.ts + INTERVAL '1' HOUR` | Bounded by interval and watermarks |
+| Temporal join | `JOIN rates FOR SYSTEM_TIME AS OF o.order_time` | Versioned history of the right side |
+| Lookup join | `JOIN dim FOR SYSTEM_TIME AS OF o.proc_time` | None (queries external DB, optional cache) |
+| Window join | Join two windowed TVF results on window bounds | Per window |
+
+```sql
+-- Interval join: shipments within 7 days of order
+SELECT o.order_id, s.shipped_at
+FROM orders o
+JOIN shipments s
+  ON o.order_id = s.order_id
+ AND s.ship_time BETWEEN o.order_time AND o.order_time + INTERVAL '7' DAY;
+
+-- Event-time temporal join: currency rate valid at order time
+-- (currency_rates is a versioned table: primary key + watermark, e.g. from upsert-kafka or CDC)
+SELECT o.order_id, o.amount * r.rate_to_usd AS amount_usd
+FROM orders AS o
+JOIN currency_rates FOR SYSTEM_TIME AS OF o.order_time AS r
+  ON o.currency = r.currency;
+
+-- Lookup join: enrich from a JDBC table, cached
+SELECT o.order_id, p.category
+FROM orders AS o
+JOIN products FOR SYSTEM_TIME AS OF o.proc_time AS p
+  ON o.product_id = p.product_id;
+-- products WITH ('connector'='jdbc', ..., 'lookup.cache'='PARTIAL',
+--                'lookup.partial-cache.max-rows'='100000', 'lookup.partial-cache.expire-after-write'='10min')
+```
+
+Temporal joins give correct historical results (the rate at the time of the order, even on replay). Lookup joins are simpler but see the dimension's current value at processing time, so replays are not reproducible.
+
+### Deduplication and Top-N
+
+Flink recognizes these `ROW_NUMBER` patterns and executes them with specialized operators:
+
+```sql
+-- Keep the first event per event_id (dedupe producer retries)
+SELECT order_id, customer_id, amount, order_time
+FROM (
+  SELECT *, ROW_NUMBER() OVER (PARTITION BY order_id ORDER BY proc_time ASC) AS rn
+  FROM orders
+) WHERE rn = 1;
+
+-- Top 3 products by revenue per category, continuously updated
+SELECT category, product_id, revenue
+FROM (
+  SELECT *, ROW_NUMBER() OVER (PARTITION BY category ORDER BY revenue DESC) AS rn
+  FROM product_revenue
+) WHERE rn <= 3;
+```
+
+Deduplication ordered by processing time ascending (keep first) produces an append stream; keeping the last row produces updates. Both keep state per key, so set TTL.
+
+### Reading the plan
+
+```sql
+EXPLAIN CHANGELOG_MODE
+SELECT customer_id, COUNT(*) FROM orders GROUP BY customer_id;
+```
+
+`EXPLAIN` shows the physical plan with the changelog mode of each operator (`[I]`, `[I,UB,UA]`, `[I,UA,D]`), which tells you whether the result is append-only or updating, and where state lives.
+
+### Key configuration for SQL jobs
+
+```sql
+SET 'execution.checkpointing.interval' = '60s';
+SET 'table.exec.state.ttl' = '36 h';                       -- default TTL for all stateful SQL operators
+SET 'table.exec.mini-batch.enabled' = 'true';               -- buffer to reduce state access
+SET 'table.exec.mini-batch.allow-latency' = '2 s';
+SET 'table.exec.mini-batch.size' = '5000';
+SET 'table.optimizer.agg-phase-strategy' = 'TWO_PHASE';     -- local-global aggregation against skew
+SET 'table.exec.sink.upsert-materialize' = 'AUTO';
+```
+
+Mini-batch aggregation plus two-phase (local-global) aggregation dramatically reduces state accesses and hot-key skew for group-bys. Per-operator TTL via `STATE_TTL` hints is also available in recent versions:
+
+```sql
+SELECT /*+ STATE_TTL('o' = '1d', 'c' = '30d') */ ...
+FROM orders o JOIN customers c ON o.customer_id = c.customer_id;
+```
+
+## State management
+
+### What state exists
+
+| Kind | Owner | Examples |
+|---|---|---|
+| Keyed state | One per key per operator | Window contents, aggregates, join buffers, dedupe sets |
+| Operator state | Per parallel instance | Kafka source offsets, sink transaction handles |
+| Broadcast state | Replicated to all instances | Rules, config |
+| Timers | Per key | Window and TTL cleanup timers |
+
+### State backends
+
+| Backend | Where working state lives | Pros | Cons |
+|---|---|---|---|
+| HashMapStateBackend | Java objects on the JVM heap | Fastest access | Limited by heap; GC pressure; full snapshots |
+| EmbeddedRocksDBStateBackend | RocksDB on local disk, off-heap memory cache | Scales to TB per job, incremental checkpoints | Serialization on every access, slower per operation |
+| ForSt (Flink 2.0, disaggregated) | Remote object storage with local cache | Small local disks, fast rescaling and recovery | Newer; check maturity for your workload |
+
+```yaml
+state.backend.type: rocksdb
+state.backend.incremental: true
+execution.checkpointing.dir: s3://flink-state/job/checkpoints
+state.backend.rocksdb.memory.managed: true
+taskmanager.memory.managed.fraction: 0.4
+```
+
+Rule of thumb: HashMap for small state and lowest latency; RocksDB for anything large or growing.
+
+### Incremental checkpoints
+
+With RocksDB, a checkpoint uploads only new SST files since the last checkpoint (RocksDB files are immutable), not the whole state. A job with 2 TB of state might upload a few GB per checkpoint. Recovery still needs to download the full state, which is why recovery time for huge state can be long; **local recovery** (`state.backend.local-recovery: true`) keeps a local copy to restore from on the same machine, and Flink 2.0's disaggregated state targets this problem directly.
+
+### State TTL
+
+State that is never cleared grows forever. TTL expires entries not accessed or written within a duration:
+
+```java
+StateTtlConfig ttl = StateTtlConfig.newBuilder(Duration.ofDays(1))
+    .setUpdateType(StateTtlConfig.UpdateType.OnCreateAndWrite)
+    .setStateVisibility(StateTtlConfig.StateVisibility.NeverReturnExpired)
+    .cleanupInRocksdbCompactFilter(1000)
+    .build();
+descriptor.enableTimeToLive(ttl);
+```
+
+TTL is based on processing time, and cleanup happens lazily on access, during full snapshots, or in RocksDB compaction filters. In SQL, `table.exec.state.ttl` applies TTL to all stateful operators. The trade-off: after TTL, a late event for that key behaves as if the key were new (an aggregate restarts from zero; a join misses its match). Choose TTL from business semantics, not just to save space.
+
+### Sizing state
+
+Estimate per operator: number of active keys times bytes per key (serialized), times overhead (RocksDB with compression is often close to serialized size; heap state can be several times larger due to object overhead). For a dedupe on 50 million IDs per day with 1-day TTL and roughly 50 bytes per entry, expect about 2.5 GB plus overhead, spread across parallel instances. Watch:
+
+- Checkpoint size and duration trends (steady growth means missing TTL or unbounded keys).
+- RocksDB metrics: block cache hit rate, memtable flushes, compaction pending, read amplification.
+- Local disk usage on TaskManagers.
+
+### Tuning RocksDB
+
+- Use **managed memory** so RocksDB's block cache and memtables are bounded by Flink's memory budget; increase `taskmanager.memory.managed.fraction` for state-heavy jobs.
+- Use fast local SSDs (NVMe); network disks hurt latency badly.
+- Predefined options (`SPINNING_DISK_OPTIMIZED_HIGH_MEM`, `FLASH_SSD_OPTIMIZED`) are reasonable starting points.
+- Prefer `MapState` over a `ValueState<Map>` for large per-key maps: RocksDB stores each map entry separately, so updates do not reserialize the entire map.
+- Reduce state by storing compact types, pre-aggregating, and avoiding storing full events when only a few fields are needed.
+
+<Callout type="warning" title="The classic state explosion">
+A regular join between two Kafka streams in Flink SQL, with no time bound and no TTL, keeps every row of both sides forever. It works in testing and fails weeks later when checkpoints take longer than the timeout and TaskManager disks fill. Use interval, temporal or window joins, or set a TTL justified by how late a match can realistically arrive.
+</Callout>
+
+## Flink SQL and the lakehouse
+
+Flink SQL writes directly to **Apache Paimon** (a streaming-first lake format born from Flink Table Store), **Iceberg**, **Hudi** and **Delta**, committing on each checkpoint. Paimon in particular supports primary-key tables with changelog production, so a Flink SQL pipeline can maintain continuously updated lake tables readable by Spark, Trino and StarRocks, the "streaming lakehouse" pattern. See [open table formats](/data-engineering/open-table-formats-iceberg-delta-hudi).
+
+<KeyPoints>
+- Flink SQL treats streams as dynamic tables; continuous queries emit changelogs with insert, update-before, update-after and delete rows.
+- Append-only queries (filters, window aggregates) need append sinks; updating queries (group-bys, regular joins, Top-N) need upsert-capable sinks with primary keys.
+- Choose joins by state cost: interval, temporal and window joins are bounded; regular joins grow forever without TTL; lookup joins hold no state but are not replay-deterministic.
+- ROW_NUMBER patterns compile to efficient deduplication and Top-N operators; EXPLAIN CHANGELOG_MODE shows update behavior.
+- Mini-batch and two-phase aggregation reduce state access and skew; table.exec.state.ttl or STATE_TTL hints bound state.
+- RocksDB enables terabyte-scale state with incremental checkpoints; HashMap is fastest for small state; Flink 2.0's ForSt disaggregates state to object storage.
+- Size state from keys times bytes, monitor checkpoint growth, give RocksDB managed memory and local SSDs, and set TTL from business semantics.
+</KeyPoints>
+
+<Interview>
+<QA q="What is a dynamic table in Flink SQL?" level="easy">A table whose contents change over time, representing a stream. Continuous queries over dynamic tables produce result tables that update as input arrives; these results are encoded as changelog streams of inserts, updates and deletes that can be written to sinks.</QA>
+<QA q="Why can't you write SELECT user_id, COUNT(*) FROM clicks GROUP BY user_id to a plain Kafka append sink?" level="medium">The unbounded aggregation is an updating query: each new click changes a previously emitted count, producing update-before and update-after rows. An append-only sink cannot represent updates. Use an upsert-kafka sink with user_id as primary key, a database with upsert, or rewrite as a windowed aggregation that emits final append-only results.</QA>
+<QA q="Compare temporal joins and lookup joins." level="hard">A temporal join keeps a versioned history of the dimension (from a changelog with primary key and watermark) in state and joins each event with the version valid at the event's time, giving correct and replayable results. A lookup join queries an external system at processing time (optionally cached), holding no Flink state but returning the current value, so results depend on when the job runs and replays may differ.</QA>
+<QA q="When would you choose RocksDB over the HashMap state backend?" level="medium">When state is large or growing beyond comfortable JVM heap sizes, when you want incremental checkpoints to keep checkpoint uploads small, or when GC pauses from many heap objects hurt. HashMap is faster per access and suitable for small state with strict latency needs.</QA>
+<QA q="A Flink SQL job's checkpoints grow every day until they time out. How do you diagnose and fix it?" level="hard">Inspect per-operator checkpoint sizes in the UI to find the growing operator, typically a regular join, unbounded group-by on a growing key space, or deduplication without TTL. Fix by switching to interval, temporal or window joins, setting table.exec.state.ttl or per-operator STATE_TTL based on business lateness, reducing stored columns, and enabling incremental RocksDB checkpoints with adequate managed memory and unaligned checkpoints if backpressure contributes.</QA>
+<QA q="What does state TTL change about results?" level="medium">After a key's state expires, it is as if the key was never seen: aggregates restart from zero, deduplication may let a duplicate through, and joins may miss matches for late events. TTL must reflect how long state is semantically needed, not only storage limits.</QA>
+</Interview>

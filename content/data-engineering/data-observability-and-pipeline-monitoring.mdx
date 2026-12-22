@@ -1,0 +1,243 @@
+---
+title: "Data Observability and Pipeline Monitoring"
+description: "Knowing when data is broken before users do: the five pillars of data observability (freshness, volume, schema, distribution, lineage), monitoring pipelines versus monitoring data, SLAs, SLOs and freshness budgets, instrumenting Airflow, dbt, Spark and Kafka with metrics and OpenLineage, Elementary and commercial tools, anomaly detection, alert routing, and running data incidents like production outages."
+difficulty: intermediate
+tags: [data engineering, data observability, monitoring, slo, airflow, dbt, elementary, incidents]
+---
+
+Software teams learned long ago that tests are not enough; production needs monitoring. Data teams are learning the same lesson. A pipeline can pass every test, finish successfully, and still produce a table that is stale, half empty or subtly wrong, because the data that flowed through it changed.
+
+**Data observability** is the practice of continuously monitoring the health of data and pipelines in production so problems are detected, triaged and resolved quickly. It complements [data quality testing](/data-engineering/data-quality-and-great-expectations): tests check known expectations at build time, observability watches for anything abnormal all the time.
+
+## Two layers: pipelines and data
+
+| Layer | Questions | Signals |
+|---|---|---|
+| Pipeline (infrastructure) | Did the job run? Did it succeed? How long did it take? | Task state, duration, retries, resource usage, consumer lag |
+| Data (content) | Is the output fresh, complete and plausible? | Freshness, row counts, null rates, distributions, schema |
+
+A green DAG is a pipeline-layer signal. It says nothing about whether the source sent zero rows today. You need both layers.
+
+## The five pillars
+
+The common framing (popularized by Monte Carlo) groups data health signals into five pillars:
+
+1. **Freshness**: when was the table last updated, and how recent is the newest record? Late data is the most common incident.
+2. **Volume**: how many rows arrived, compared with expectations? Sudden drops mean missing data; spikes mean duplicates.
+3. **Schema**: did columns appear, disappear or change type? Upstream schema changes break downstream logic.
+4. **Distribution**: are values within normal ranges? Null rate jumps, a category vanishing, mean shifting by 100x (cents versus dollars).
+5. **Lineage**: what is upstream and downstream of this table? Needed to find root causes and assess impact.
+
+### Measuring them with SQL
+
+You can compute most signals cheaply from metadata and simple queries:
+
+```sql
+-- Freshness and volume per day for a fact table
+SELECT
+  MAX(updated_at)                                          AS last_update,
+  TIMESTAMPDIFF(MINUTE, MAX(updated_at), CURRENT_TIMESTAMP) AS minutes_stale,
+  COUNT_IF(event_date = CURRENT_DATE - 1)                  AS rows_yesterday
+FROM analytics.fct_events;
+
+-- Null rate and distinct count drift per column
+SELECT
+  event_date,
+  AVG(CASE WHEN country IS NULL THEN 1 ELSE 0 END) AS null_rate_country,
+  COUNT(DISTINCT platform)                          AS distinct_platforms,
+  AVG(revenue)                                      AS avg_revenue
+FROM analytics.fct_events
+WHERE event_date >= CURRENT_DATE - 28
+GROUP BY 1 ORDER BY 1;
+```
+
+Warehouse metadata views (Snowflake `INFORMATION_SCHEMA.TABLES.LAST_ALTERED` and `ROW_COUNT`, BigQuery `__TABLES__` and `INFORMATION_SCHEMA.TABLE_STORAGE`, Iceberg `snapshots` and `files` metadata tables) give freshness and volume without scanning data.
+
+```sql
+-- Iceberg: commits and rows added per snapshot (Spark SQL)
+SELECT committed_at, operation,
+       summary['added-records']   AS added,
+       summary['deleted-records'] AS deleted
+FROM prod.analytics.fct_events.snapshots
+ORDER BY committed_at DESC
+LIMIT 20;
+```
+
+## SLAs, SLOs and freshness budgets
+
+Borrow the vocabulary from [site reliability engineering](/sre/slos-and-slas-in-depth):
+
+- **SLI**: a measurable indicator, e.g. "minutes between now and the latest partition landing".
+- **SLO**: an internal target, e.g. "`fct_orders` is updated by 06:00 UTC on 99% of days".
+- **SLA**: an external commitment with consequences, e.g. to a customer-facing feature or a regulator.
+
+Write SLOs per data product, not per pipeline. Consumers care that the revenue dashboard is right by 07:00, not which of the twelve upstream tasks was slow. Track the **error budget**: if the SLO is 99% monthly, one late day a month is acceptable; three means reliability work takes priority over new pipelines.
+
+| Data product | Freshness SLO | Completeness SLO | Owner |
+|---|---|---|---|
+| Executive revenue dashboard | By 06:00 UTC, 99% of days | Reconciles with billing within 0.5% | Finance data |
+| Fraud features (streaming) | p99 lag under 60 s | No gap over 5 min | Risk platform |
+| Marketing attribution | By 10:00 UTC, 95% of days | Row count within anomaly band | Growth data |
+
+## Instrumenting the stack
+
+### Orchestrator
+
+Airflow exposes task duration, success and failure metrics via StatsD or OpenTelemetry, and supports per-task SLAs and callbacks:
+
+```python
+from airflow.decorators import dag, task
+from datetime import datetime, timedelta
+
+def alert_owner(context):
+    ti = context["task_instance"]
+    send_to_pagerduty(  # your integration
+        summary=f"{ti.dag_id}.{ti.task_id} failed",
+        severity="error",
+        links=[ti.log_url],
+    )
+
+@dag(schedule="0 4 * * *", start_date=datetime(2026, 1, 1), catchup=False,
+     default_args={"on_failure_callback": alert_owner, "retries": 2,
+                   "retry_delay": timedelta(minutes=10)})
+def orders_pipeline():
+    @task(execution_timeout=timedelta(hours=1))
+    def build_orders(): ...
+    build_orders()
+
+orders_pipeline()
+```
+
+Airflow 3 replaced the legacy SLA miss mechanism with deadline-based alerts; check your version's docs. Dagster offers freshness policies and asset checks natively, which tie monitoring to data assets rather than tasks. See [Airflow in production](/data-engineering/airflow-in-production) and [Dagster and Prefect](/data-engineering/dagster-and-prefect).
+
+### dbt
+
+dbt source freshness checks declare expectations on raw inputs:
+
+```yaml
+sources:
+  - name: shop
+    loaded_at_field: _ingested_at
+    freshness:
+      warn_after: { count: 2, period: hour }
+      error_after: { count: 6, period: hour }
+    tables:
+      - name: orders
+```
+
+```bash
+dbt source freshness
+```
+
+**Elementary** is an open-source dbt package plus CLI that collects dbt run results and test outcomes into warehouse tables, adds anomaly tests (volume, freshness, column anomalies, schema changes), and generates a report and Slack alerts:
+
+```yaml
+models:
+  - name: fct_orders
+    data_tests:
+      - elementary.volume_anomalies:
+          timestamp_column: created_at
+          time_bucket: { period: day, count: 1 }
+      - elementary.freshness_anomalies:
+          timestamp_column: created_at
+      - elementary.schema_changes
+    columns:
+      - name: amount
+        data_tests:
+          - elementary.column_anomalies:
+              column_anomalies: [null_count, average, zero_count]
+```
+
+### Spark and streaming
+
+- Spark: job and stage durations, spill, shuffle bytes from the Spark UI and history server, exported via metrics sinks to Prometheus.
+- Kafka: **consumer lag** per group and partition is the freshness SLI for every streaming consumer. Export with Burrow, kafka-lag-exporter or the broker's metrics.
+- Flink: checkpoint duration and failures, backpressure, records lag, watermark progress. A stalled watermark means windows never close.
+
+These metrics go into the same Prometheus and Grafana stack the rest of engineering uses. See [Kafka monitoring](/messaging/kafka-monitoring-and-observability).
+
+### Lineage
+
+Root-cause analysis and impact assessment require lineage. Emit OpenLineage events from Airflow, Spark and dbt into a lineage backend, so when `fct_orders` is late you can see that `stg_payments` was late because the Stripe ingestion failed. See [data catalogs](/data-engineering/data-catalogs-and-metadata).
+
+## Anomaly detection
+
+Fixed thresholds break on seasonal data: a row count of 800,000 may be normal on Monday and catastrophic on Black Friday. Anomaly detectors model expected values from history:
+
+- **Simple**: compare to the same weekday over the last N weeks, flag beyond k standard deviations or outside percentiles.
+- **Seasonal decomposition**: model trend plus weekly and daily seasonality (STL, Prophet-style).
+- **ML-based**: commercial tools train per-metric models and learn from user feedback on alerts.
+
+```python
+import pandas as pd
+
+def volume_anomaly(history: pd.Series, today: float, k: float = 3.0) -> bool:
+    # history: daily row counts indexed by date, last 8 weeks
+    same_weekday = history[history.index.dayofweek == pd.Timestamp.today().dayofweek]
+    mean, std = same_weekday.mean(), same_weekday.std()
+    return abs(today - mean) > k * max(std, 0.05 * mean)
+```
+
+The floor on standard deviation (`0.05 * mean`) prevents alerts on tiny absolute changes for very stable series.
+
+## Tools landscape
+
+| Tool | Type | Notes |
+|---|---|---|
+| Elementary | OSS dbt-native + cloud | Anomaly tests, run history, alerts |
+| Soda | OSS core + cloud | SodaCL checks, anomaly detection |
+| Great Expectations / GX Cloud | OSS + cloud | Validation-focused |
+| Monte Carlo | Commercial | Automated monitors across warehouses, lineage, incident workflow |
+| Bigeye, Anomalo, Metaplane, Sifflet | Commercial | Varied focus on anomaly detection and coverage |
+| Warehouse-native | Snowflake data metric functions, Databricks Lakehouse Monitoring, Dataplex data quality | Built into the platform |
+| Prometheus + Grafana | OSS | Pipeline and streaming metrics |
+
+Check current features and pricing; consolidation is common in this market.
+
+## Alerting that people respond to
+
+- **Route by ownership**: alerts go to the team that owns the table, via the catalog's owner field. A shared `#data-alerts` channel becomes noise.
+- **Severity tiers**: page only for SLO breaches on critical data products; everything else goes to a ticket queue or channel.
+- **Group related alerts**: one upstream failure causing 40 downstream freshness alerts should be one incident, which lineage-aware tools do.
+- **Include context**: table, check, expected versus actual, last good run, upstream status, runbook link.
+- **Tune or delete noisy monitors** weekly.
+
+## Running data incidents
+
+Treat data incidents like production outages, because for the business they are.
+
+<Steps>
+
+1. **Detect**: a monitor fires or a user reports. Open an incident with severity based on impacted data products.
+2. **Communicate impact**: use lineage to list affected dashboards, models and reverse ETL syncs; notify their consumers. Mark affected assets as degraded in the catalog.
+3. **Contain**: pause downstream jobs and syncs (circuit breaker) so bad data stops spreading, especially to external systems.
+4. **Diagnose**: walk lineage upstream; check recent deploys, schema changes and source system issues.
+5. **Fix and backfill**: correct code or data, then rerun affected partitions. Idempotent pipelines make this safe.
+6. **Verify**: run quality checks and reconcile with sources before unpausing.
+7. **Postmortem**: blameless write-up, and add a test or monitor that would have caught it earlier. See [incident management](/sre/incident-management-roles-and-severity).
+
+</Steps>
+
+<Callout type="tip" title="Measure detection time">
+Track time to detection and time to resolution for data incidents, and especially the share detected by monitors versus by users. The goal of observability is that users almost never find problems first.
+</Callout>
+
+<KeyPoints>
+- Data observability monitors data and pipelines continuously; tests alone miss problems caused by changing data.
+- Monitor both the pipeline layer (runs, durations, lag) and the data layer (freshness, volume, schema, distribution).
+- The five pillars are freshness, volume, schema, distribution and lineage.
+- Define SLIs, SLOs and error budgets per data product, not per task.
+- dbt source freshness, Elementary, Airflow callbacks, Dagster asset checks, Kafka lag and Flink watermarks are core signals.
+- Seasonal anomaly detection beats fixed thresholds for volume and distribution metrics.
+- Route alerts to owners with severity tiers and context, and group cascading alerts using lineage.
+- Run data incidents like outages: contain, communicate impact, fix, backfill, verify and write postmortems.
+</KeyPoints>
+
+<Interview>
+<QA q="What is data observability?" level="easy">The practice of continuously monitoring data and pipelines in production, tracking freshness, volume, schema, distributions and lineage, so problems are detected and resolved before consumers are affected.</QA>
+<QA q="Your Airflow DAG succeeded but the dashboard is empty. How can that happen?" level="medium">The pipeline layer succeeded but the data layer failed: the source delivered zero rows, a filter or join dropped everything, a partition was written to the wrong date, or the dashboard reads a different table. Volume and freshness monitors on outputs catch this.</QA>
+<QA q="How would you define an SLO for a daily revenue table?" level="medium">Pick an SLI such as the time the day's partition is complete and reconciled, then set a target like available and passing checks by 06:00 UTC on 99 percent of days in a rolling 30-day window, owned by a named team, with an error budget guiding reliability work.</QA>
+<QA q="Why do fixed row-count thresholds produce bad alerts?" level="medium">Data volume has trends and weekly or holiday seasonality, so a single threshold is either too loose to catch real drops or too tight and fires on normal variation. Comparing to the same weekday history or seasonal models adapts expectations.</QA>
+<QA q="One upstream failure triggered 50 alerts. How do you improve this?" level="hard">Use lineage to group downstream alerts under the root-cause incident, suppress dependent freshness alerts when an upstream monitor is already firing, route the single incident to the upstream owner, and notify downstream owners of impact rather than paging them.</QA>
+<QA q="Walk through handling a data incident where wrong revenue figures reached Salesforce." level="hard">Open an incident, pause reverse ETL syncs and downstream jobs, identify impacted assets via lineage and notify stakeholders, find the root cause upstream, fix and backfill affected partitions idempotently, run checks and reconcile against billing, resync corrected values, then hold a blameless postmortem and add monitors.</QA>
+</Interview>

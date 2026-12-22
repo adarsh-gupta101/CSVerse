@@ -1,0 +1,239 @@
+---
+title: "SQLAlchemy 2.0 in Depth: ORM, Sessions, Relationships and Performance"
+description: "Production SQLAlchemy 2.0: engines and connection pooling, Core vs ORM, typed declarative models with Mapped and mapped_column, the Session and unit of work, identity map and object states, relationships and loading strategies (selectinload, joinedload, raiseload), solving N+1 queries, transactions and savepoints, bulk operations, async engines and sessions, Alembic migrations, and common pitfalls in web apps."
+difficulty: advanced
+tags: [python, sqlalchemy, orm, databases, postgres, alembic, performance]
+---
+
+SQLAlchemy is the standard Python database toolkit, used directly and underneath FastAPI apps, Airflow, Superset and countless services. Version 2.0 unified its APIs around `select()` and typed models. [Databases from Python](/python/databases-from-python-sqlite-and-sqlalchemy) gives a first look; this lesson covers what you need to run it in production.
+
+## Layers
+
+| Layer | What it is |
+|---|---|
+| Engine | connection factory plus pool, configured from a URL |
+| Core | SQL expression language: `Table`, `select`, `insert`, executed on a `Connection` |
+| ORM | maps classes to tables; `Session` tracks objects and flushes changes |
+
+```python
+from sqlalchemy import create_engine
+
+engine = create_engine(
+    "postgresql+psycopg://app:secret@db/leafline",
+    pool_size=10,          # persistent connections
+    max_overflow=20,       # extra connections under burst
+    pool_pre_ping=True,    # detect dead connections before use
+    pool_recycle=1800,     # recycle before server/LB idle timeouts
+    echo=False,
+)
+```
+
+Sizing: total connections = processes x (pool_size + max_overflow) must stay below the database's `max_connections`. With many workers, put PgBouncer in front and consider `NullPool` in the app.
+
+## Typed models
+
+```python
+from datetime import datetime
+from decimal import Decimal
+from sqlalchemy import ForeignKey, String, Numeric, func, Index
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+
+class Base(DeclarativeBase):
+    pass
+
+class Customer(Base):
+    __tablename__ = "customers"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    email: Mapped[str] = mapped_column(String(255), unique=True)
+    name: Mapped[str | None]                         # nullable inferred from Optional
+    orders: Mapped[list["Order"]] = relationship(back_populates="customer",
+                                                 cascade="all, delete-orphan")
+
+class Order(Base):
+    __tablename__ = "orders"
+    __table_args__ = (Index("ix_orders_customer_created", "customer_id", "created_at"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    customer_id: Mapped[int] = mapped_column(ForeignKey("customers.id"))
+    total: Mapped[Decimal] = mapped_column(Numeric(10, 2))
+    status: Mapped[str] = mapped_column(String(20), default="new")
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+    customer: Mapped[Customer] = relationship(back_populates="orders")
+```
+
+`Mapped[...]` annotations give type checkers real types for attributes and query results.
+
+## Querying with select()
+
+```python
+from sqlalchemy import select, func
+
+stmt = (
+    select(Customer.email, func.count(Order.id).label("n"), func.sum(Order.total))
+    .join(Order)
+    .where(Order.created_at >= cutoff)
+    .group_by(Customer.email)
+    .having(func.count(Order.id) > 3)
+    .order_by(func.sum(Order.total).desc())
+    .limit(10)
+)
+for email, n, total in session.execute(stmt):
+    ...
+
+customer = session.scalars(select(Customer).where(Customer.email == e)).one_or_none()
+cust = session.get(Customer, 42)            # identity-map lookup first, then SELECT by PK
+```
+
+`session.execute` returns rows; `session.scalars` returns the first column; `.one()`, `.one_or_none()`, `.first()`, `.all()` finish the result. Print `str(stmt.compile(engine))` to see generated SQL. Subqueries use `.subquery()`, CTEs `.cte()`, window functions `func.row_number().over(partition_by=..., order_by=...)`.
+
+## The Session: unit of work and identity map
+
+```python
+from sqlalchemy.orm import sessionmaker
+
+SessionLocal = sessionmaker(engine, expire_on_commit=False)
+
+with SessionLocal.begin() as session:          # commits on success, rolls back on error
+    c = Customer(email="a@leafline.io")
+    c.orders.append(Order(total=Decimal("19.99")))
+    session.add(c)
+    # no SQL yet; flush happens before queries and at commit
+```
+
+Concepts:
+
+- **Unit of work**: the session collects new, dirty and deleted objects and **flushes** them as ordered INSERT/UPDATE/DELETE statements, respecting foreign key dependencies.
+- **Identity map**: within one session, each primary key maps to exactly one Python object; `session.get` can return without querying.
+- **Object states**: transient (new, not added), pending (added, not flushed), persistent (in session with identity), detached (session closed), deleted.
+- **Expiration**: by default commit expires all attributes so the next access reloads them. In web apps returning objects after commit, `expire_on_commit=False` avoids surprise lazy loads on detached objects.
+- **Autoflush**: queries flush pending changes first so you read your own writes.
+
+**Session per request** is the standard pattern: create at the start of a request, commit or roll back at the end, close it. Never share a session across threads or concurrent tasks.
+
+## Relationships and loading strategies
+
+The default `lazy="select"` loads a relationship on first attribute access, which causes the **N+1 problem**:
+
+```python
+for c in session.scalars(select(Customer)):     # 1 query
+    print(len(c.orders))                        # +1 query per customer
+```
+
+Fix by choosing a loader per query:
+
+| Strategy | SQL | Best for |
+|---|---|---|
+| `selectinload` | second query `WHERE customer_id IN (...)` | one-to-many collections (default choice) |
+| `joinedload` | LEFT OUTER JOIN in the same query | many-to-one / single objects |
+| `subqueryload` | legacy; prefer selectinload | |
+| `raiseload` | raises on access | forbid accidental lazy loads |
+| `lazy="write_only"` | never loads; query explicitly | huge collections |
+
+```python
+from sqlalchemy.orm import selectinload, joinedload, raiseload
+
+stmt = (select(Customer)
+        .options(selectinload(Customer.orders).joinedload(Order.items),
+                 raiseload("*")))
+```
+
+Setting `lazy="raise"` on relationships in models and loading explicitly in each query is a strong discipline for APIs: N+1 becomes an exception in tests rather than a latency bug in production.
+
+## Transactions, savepoints and locking
+
+```python
+with SessionLocal.begin() as s:
+    order = s.scalars(select(Order).where(Order.id == oid).with_for_update()).one()
+    order.status = "paid"
+    try:
+        with s.begin_nested():                   # SAVEPOINT
+            s.add(AuditLog(order_id=oid))
+    except IntegrityError:
+        pass                                     # only the savepoint rolls back
+```
+
+`with_for_update(skip_locked=True)` implements job queues on Postgres. Set isolation per engine or connection: `create_engine(url, isolation_level="REPEATABLE READ")`. Optimistic locking: `__mapper_args__ = {"version_id_col": version}` makes concurrent updates fail with `StaleDataError`.
+
+## Bulk and upserts
+
+The ORM per-object path is slow for large batches. Use bulk statements:
+
+```python
+from sqlalchemy import insert, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+session.execute(insert(Order), [{"customer_id": 1, "total": 10}, ...])   # executemany, batched
+session.execute(update(Order).where(Order.status == "new").values(status="expired"))
+
+stmt = pg_insert(Customer).values(rows)
+stmt = stmt.on_conflict_do_update(index_elements=["email"],
+                                  set_={"name": stmt.excluded.name})
+session.execute(stmt)
+```
+
+For millions of rows, Postgres `COPY` via psycopg's `cursor.copy()` beats any INSERT.
+
+## Async
+
+```python
+from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncSession
+
+engine = create_async_engine("postgresql+asyncpg://app@db/leafline", pool_size=10)
+AsyncSessionLocal = async_sessionmaker(engine, expire_on_commit=False)
+
+async def get_customer(cid: int) -> Customer | None:
+    async with AsyncSessionLocal() as s:
+        return await s.scalar(select(Customer).options(selectinload(Customer.orders))
+                              .where(Customer.id == cid))
+```
+
+Lazy loading cannot happen implicitly under asyncio (it would need an `await` inside attribute access), so eager loading or `AsyncAttrs` with `await obj.awaitable_attrs.orders` is required. In FastAPI, provide the session through a dependency with `yield`.
+
+## Migrations with Alembic
+
+```bash
+alembic init migrations
+alembic revision --autogenerate -m "add orders.status"
+alembic upgrade head
+alembic downgrade -1
+```
+
+Point `target_metadata = Base.metadata` in `env.py`. Autogenerate is a draft: review it (renames appear as drop plus add; server defaults and some constraint types are missed). For zero-downtime deploys use expand/contract: add nullable column, backfill, deploy code using it, then add constraints and drop old columns in later releases. Create Postgres indexes with `postgresql_concurrently=True` inside an autocommit block.
+
+## Pitfalls checklist
+
+- `DetachedInstanceError`: accessing unloaded attributes after the session closed. Eager load or keep the session open for the request.
+- Connection pool exhaustion: sessions not closed, or long transactions holding connections; look for `QueuePool limit ... overflow ... reached`.
+- Forked processes sharing pooled connections: call `engine.dispose(close=False)` in the child after fork.
+- Mixing ORM objects across sessions: use `session.merge()` or reload by primary key.
+- Logging SQL in development: `echo=True` or the `sqlalchemy.engine` logger at INFO; add query counting in tests to catch N+1 regressions.
+
+<KeyPoints>
+- The Engine owns a connection pool; size pools against database limits and use pre-ping and recycle in production.
+- SQLAlchemy 2.0 uses select() everywhere and typed models with Mapped and mapped_column.
+- The Session is a unit of work with an identity map; changes flush in dependency order, and one session per request is the standard pattern.
+- Lazy loading causes N+1 queries; choose selectinload for collections, joinedload for many-to-one, and raiseload to forbid surprises.
+- Use with_for_update, savepoints, isolation levels and version columns for concurrency control.
+- Bulk insert/update statements, Postgres upserts and COPY are far faster than per-object ORM writes.
+- Async sessions require explicit eager loading; Alembic autogenerate drafts migrations that must be reviewed and deployed with expand/contract.
+</KeyPoints>
+
+<Interview>
+<QA q="What is the N+1 query problem and how do you fix it in SQLAlchemy?" level="medium">
+Loading N parent rows and then lazily loading a relationship per row issues N extra queries. Fix by adding a loader option like selectinload (one extra IN query) or joinedload (a join) to the query, and use raiseload in tests or models to catch accidental lazy loads.
+</QA>
+<QA q="What is the identity map?" level="medium">
+A per-session mapping from primary key to the single Python object representing that row, guaranteeing one object per row within the session and letting session.get return cached objects without querying.
+</QA>
+<QA q="What does flush do versus commit?" level="easy">
+flush sends pending INSERT, UPDATE and DELETE statements to the database within the current transaction; commit flushes and then commits the transaction, making changes durable and visible to others.
+</QA>
+<QA q="Why does expire_on_commit matter in web applications?" level="medium">
+By default commit expires attributes, so accessing them later triggers a reload; if the session is closed the object is detached and access raises DetachedInstanceError. Setting expire_on_commit=False keeps loaded values usable after commit, for example when serialising a response.
+</QA>
+<QA q="How do you size a SQLAlchemy connection pool?" level="hard">
+Multiply worker processes by pool_size plus max_overflow and keep it below the database's connection limit with headroom for admin and migrations; base pool size on concurrent queries per process, not request rate, and add PgBouncer when many processes or serverless instances connect.
+</QA>
+<QA q="How would you implement a job queue on Postgres with SQLAlchemy?" level="hard">
+Select pending jobs with with_for_update(skip_locked=True) and a limit inside a transaction, mark them as running, commit, and process; concurrent workers skip rows locked by others, so each job is claimed once.
+</QA>
+</Interview>

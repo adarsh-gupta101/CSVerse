@@ -1,0 +1,247 @@
+---
+title: "Grafana Loki and LogQL"
+description: "How Grafana Loki stores logs cheaply by indexing only labels: streams, chunks, the TSDB index and object storage, architecture (distributor, ingester, querier, query frontend, compactor) and deployment modes, label design and cardinality, structured metadata, shipping logs with Grafana Alloy, Promtail's end of life, LogQL log queries with filters and parsers, metric queries, alerting with the ruler, retention, and performance tuning."
+difficulty: intermediate
+tags: [loki, logql, logging, grafana, alloy]
+---
+
+Grafana Loki (2018) is a log aggregation system described as "like Prometheus, but for logs". Its central design decision is to **not index log content**. Only a small set of labels per stream is indexed; the log lines are compressed into chunks in object storage and scanned in parallel at query time. That makes ingestion and storage far cheaper than full-text indexing systems, at the cost of requiring good label selectors to keep queries fast.
+
+## Data model
+
+A **stream** is a unique set of labels, like a Prometheus series:
+
+```text
+{cluster="prod-eu", namespace="shop", app="checkout", container="app"}
+  2026-12-22T10:15:02.113Z {"level":"error","event":"payment_failed","provider":"stripe"}
+  2026-12-22T10:15:02.410Z {"level":"info","event":"order_created","order_id":"o_123"}
+```
+
+Each stream's entries are appended to chunks, compressed (snappy or gzip), and flushed to object storage. The index maps label sets and time ranges to chunk references.
+
+**Structured metadata** (Loki 3.x) attaches key-value pairs to individual log lines without making them labels: ideal for `trace_id`, `pod` or `user_id`. They are stored with the line and queryable, but do not create streams.
+
+## Architecture
+
+```text
+Alloy / OTel Collector / Fluent Bit ──push──▶ Distributor ──hash ring──▶ Ingesters (RF=3)
+                                                                         │ flush chunks + TSDB index
+                                                                         ▼
+                                                                  Object storage
+Grafana ─▶ Query frontend ─▶ Query scheduler ─▶ Queriers ─┬─▶ Ingesters (recent)
+                                                           └─▶ Object storage (via index gateway)
+                                       Compactor (retention, deletes), Ruler (alerts, recording)
+```
+
+The components mirror Mimir's. Deployment modes:
+
+- **Monolithic:** single binary (`-target=all`), suitable for small volumes (tens of GB/day).
+- **Simple scalable:** separate read, write and backend targets; check current docs, as Grafana has been steering larger users toward microservices mode.
+- **Microservices:** every component scaled separately, via the `loki` Helm chart.
+
+The index is stored as **TSDB** index files (the same format as Prometheus) in object storage; older BoltDB-shipper setups should migrate.
+
+## Label design: the most important decision
+
+Labels define streams. Too many unique label combinations (high cardinality) creates millions of tiny streams and chunks, which hurts ingestion, indexing and queries. Guidelines:
+
+- Good labels: `cluster`, `namespace`, `app` or `service_name`, `container`, `env`, `level` (bounded).
+- Bad labels: `pod` (high churn; ok in moderation but often better as structured metadata), `user_id`, `trace_id`, `request_id`, `path`, `status_code` (use filters instead).
+- Aim for streams with steady volume; a stream receiving one line per hour wastes overhead.
+- Rough target: thousands to low hundreds of thousands of active streams, not millions.
+
+Loki adds `service_name` automatically from common labels (`service_name`, `app`, `k8s` labels) when not provided.
+
+## Shipping logs: Alloy
+
+**Grafana Alloy** is Grafana's OpenTelemetry Collector distribution and the recommended agent. **Promtail** is deprecated and reached end of life in early 2026; migrate with `alloy convert --source-format=promtail`. Alloy configuration uses its own declarative syntax (formerly River):
+
+```alloy
+discovery.kubernetes "pods" {
+  role = "pod"
+}
+
+discovery.relabel "pods" {
+  targets = discovery.kubernetes.pods.targets
+  rule {
+    source_labels = ["__meta_kubernetes_namespace"]
+    target_label  = "namespace"
+  }
+  rule {
+    source_labels = ["__meta_kubernetes_pod_label_app"]
+    target_label  = "app"
+  }
+  rule {
+    source_labels = ["__meta_kubernetes_pod_container_name"]
+    target_label  = "container"
+  }
+}
+
+loki.source.kubernetes "pods" {
+  targets    = discovery.relabel.pods.output
+  forward_to = [loki.process.default.receiver]
+}
+
+loki.process "default" {
+  stage.json {
+    expressions = { level = "level", trace_id = "trace_id" }
+  }
+  stage.labels {
+    values = { level = "" }
+  }
+  stage.structured_metadata {
+    values = { trace_id = "" }
+  }
+  stage.drop {
+    expression = ".*GET /healthz.*"
+  }
+  forward_to = [loki.write.default.receiver]
+}
+
+loki.write "default" {
+  endpoint {
+    url = "http://loki-gateway/loki/api/v1/push"
+  }
+}
+```
+
+Loki also accepts OTLP logs natively at `/otlp/v1/logs`, so the OpenTelemetry Collector or SDKs can send directly; resource attributes become labels per a configurable default list, the rest structured metadata. Fluent Bit and Vector have Loki outputs too.
+
+## LogQL: log queries
+
+A query starts with a **stream selector**, then a pipeline:
+
+```logql
+{namespace="shop", app="checkout"}
+```
+
+Line filters (fast, applied first):
+
+```logql
+{app="checkout"} |= "error"                 # contains
+{app="checkout"} != "healthz"               # does not contain
+{app="checkout"} |~ "timeout|deadline"      # regex
+{app="checkout"} !~ "debug"
+{app="checkout"} |= ip("10.0.0.0/8")
+```
+
+Parsers extract fields into labels for filtering:
+
+```logql
+{app="checkout"} | json | level="error" and latency_ms > 500
+{app="nginx"} | logfmt | status >= 500
+{app="nginx"} | pattern `<ip> - - [<_>] "<method> <path> <_>" <status> <size>` | status = "502"
+{app="legacy"} | regexp `user=(?P<user>\w+) action=(?P<action>\w+)`
+{app="checkout"} | json | line_format "{{.level}} {{.event}} {{.provider}}"
+{app="checkout"} | json | label_format svc=app | drop pod, filename
+```
+
+<Callout type="tip" title="Order the pipeline from cheapest to most expensive">
+Use the most selective stream selector, then line filters (`|=`) before parsers (`| json`), then label filters. A line filter discards most lines before any parsing happens.
+</Callout>
+
+## LogQL: metric queries
+
+Wrap a log query in a range aggregation to produce time series, then aggregate like PromQL:
+
+```logql
+# error lines per second by app
+sum by (app) (rate({namespace="shop"} |= "error" [5m]))
+
+# payment failures per provider over 1h
+sum by (provider) (count_over_time({app="checkout"} | json | event="payment_failed" [1h]))
+
+# p99 latency extracted from logs
+quantile_over_time(0.99,
+  {app="nginx"} | logfmt | unwrap request_time [5m]) by (path)
+
+# bytes ingested per namespace
+sum by (namespace) (bytes_over_time({cluster="prod-eu"}[1h]))
+
+# top 5 noisiest apps
+topk(5, sum by (app) (rate({cluster="prod-eu"}[5m])))
+```
+
+`unwrap` turns an extracted field into the sample value, enabling `sum_over_time`, `avg_over_time`, `quantile_over_time`, `max_over_time` and so on. Unwrapped metrics from logs are useful but costly at scale; if you query them often, emit real metrics instead.
+
+## Alerting and recording rules
+
+The Loki **ruler** evaluates LogQL rules in Prometheus format and sends alerts to Alertmanager; recording rules can remote-write results to Prometheus/Mimir:
+
+```yaml
+groups:
+  - name: checkout-logs
+    rules:
+      - alert: PaymentFailuresSpike
+        expr: sum(rate({app="checkout"} | json | event="payment_failed" [5m])) > 2
+        for: 10m
+        labels: { severity: page, team: payments }
+        annotations:
+          summary: "Payment failures above 2/s"
+      - record: app:log_errors:rate5m
+        expr: sum by (app) (rate({namespace="shop"} |= "level=error" [5m]))
+```
+
+## Retention and deletes
+
+The compactor applies retention globally or per stream selector and tenant:
+
+```yaml
+limits_config:
+  retention_period: 30d
+  retention_stream:
+    - selector: '{namespace="debug"}'
+      priority: 1
+      period: 3d
+compactor:
+  retention_enabled: true
+  delete_request_store: s3
+```
+
+Deletes for compliance (for example removing a user's data) go through the delete API and are applied by the compactor.
+
+## Performance and limits
+
+- Queries are parallelized by time (split by interval) and by shard; the query frontend caches results.
+- **Bloom filters** (Loki 3.x, experimental) accelerate "needle in a haystack" searches on structured metadata like `trace_id`.
+- Per-tenant limits protect the cluster: `ingestion_rate_mb`, `max_streams_per_user`, `max_query_series`, `max_entries_limit_per_query`, `max_query_length`.
+- Monitor `loki_distributor_bytes_received_total`, `loki_ingester_memory_streams`, request latency and rejected samples (`loki_discarded_samples_total` with a `reason` label).
+
+LogCLI is the command-line client:
+
+```bash
+logcli query '{app="checkout"} |= "payment_failed"' --since=1h --limit=50
+logcli series '{namespace="shop"}' --analyze-labels   # find high-cardinality labels
+```
+
+## Loki versus Elasticsearch
+
+| | Loki | Elasticsearch/OpenSearch |
+|---|---|---|
+| Index | Labels only | Full-text inverted index |
+| Ingest cost | Low | High (CPU for indexing) |
+| Storage | Object storage, compressed chunks | Local or tiered disks, larger |
+| Arbitrary text search | Scans; needs selective labels and time range | Fast |
+| Aggregations over fields | At query time with parsers | Fast on indexed fields |
+| Operations | Simpler, stateless queriers | Shard and cluster management |
+
+Loki suits operational logs where you know roughly where to look; Elasticsearch suits heavy search and analytics, security (SIEM) and long-tail ad hoc queries. See [Elastic Stack](/observability/elastic-stack-elk).
+
+<KeyPoints>
+- Loki indexes only stream labels and stores compressed log chunks in object storage, making ingestion and storage cheap.
+- Streams are unique label sets; keep labels low-cardinality and use structured metadata for IDs like trace_id.
+- Grafana Alloy is the recommended agent; Promtail is end of life, and Loki also accepts OTLP logs natively.
+- LogQL starts with a stream selector, then line filters, parsers such as json, logfmt and pattern, and label filters.
+- Metric queries like rate, count_over_time and unwrap-based quantiles turn logs into time series.
+- The ruler evaluates LogQL alerting and recording rules; the compactor handles retention and deletes.
+- Order pipelines from cheapest to most expensive and monitor per-tenant limits and discarded samples.
+</KeyPoints>
+
+<Interview>
+<QA q="Why is Loki cheaper than Elasticsearch?" level="easy">It does not build a full-text index of log content; it only indexes a few labels and stores compressed chunks in object storage, so ingestion needs little CPU and storage is small.</QA>
+<QA q="Why should trace_id not be a Loki label?" level="medium">Each unique value would create a new stream with its own chunks and index entries, exploding stream count. It should be structured metadata or parsed from the line at query time.</QA>
+<QA q="Write a LogQL query for 5xx rate by path from nginx logfmt logs." level="medium">`sum by (path) (rate({app="nginx"} | logfmt | status >= 500 [5m]))`.</QA>
+<QA q="What does unwrap do?" level="medium">It uses an extracted numeric field as the sample value in a range aggregation, enabling functions like quantile_over_time or sum_over_time over values from log lines.</QA>
+<QA q="How do you make a Loki query faster?" level="medium">Narrow the stream selector with specific labels, shorten the time range, put line filters before parsers, avoid regex where a substring works, and rely on query frontend splitting and caching.</QA>
+<QA q="What replaced Promtail?" level="easy">Grafana Alloy, an OpenTelemetry Collector distribution with Loki, Prometheus and OTLP pipelines; it can convert Promtail configs automatically.</QA>
+</Interview>

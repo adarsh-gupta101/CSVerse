@@ -1,0 +1,213 @@
+---
+title: "LSM Tree Architecture: Memtables, SSTables and the Write Path"
+description: "How log-structured merge trees work: the write path through WAL and memtable, skip list memtables, immutable memtables and flushing, SSTable format with data blocks, index blocks, filters and footers, levels and sorted runs, the read path, tombstones and range deletes, sequence numbers and snapshots, and the systems that use LSM trees from LevelDB and RocksDB to Cassandra and TiKV."
+difficulty: advanced
+tags: [database internals, lsm tree, sstable, memtable, storage engine]
+---
+
+The **log-structured merge tree** (O'Neil et al., 1996) turns random writes into sequential ones. Instead of updating pages in place like a B+tree, it buffers writes in memory, writes them out as sorted immutable files, and merges those files in the background. Google's Bigtable (2006) and LevelDB (2011) popularized the design; today it underpins RocksDB, Cassandra, ScyllaDB, HBase, CockroachDB's Pebble, TiKV, YugabyteDB, InfluxDB's earlier TSM engine, and many more.
+
+## The big idea
+
+A B+tree insert finds the right leaf and rewrites an 8-16 KiB page to change perhaps 100 bytes, at a random location. An LSM insert:
+
+1. Appends the record to a write-ahead log (sequential).
+2. Inserts it into an in-memory sorted structure (no I/O).
+3. Later, writes the entire sorted buffer as a file in one sequential write.
+
+Writes are fast and sequential, files are immutable (no in-place updates, no torn pages, easy to compress, flash-friendly). The cost moves to reads, which may consult several files, and to background **compaction**, which merges files to keep reads bounded.
+
+## Components
+
+```
+            write
+              |
+     +--------v--------+        +------------------+
+     |  WAL (append)   |        |  Memtable (RAM)  |  <- active, mutable
+     +-----------------+        +------------------+
+                                | Immutable memtable| <- being flushed
+                                +---------+--------+
+                                          | flush
+   Disk  L0:  [SST][SST][SST]   (overlapping key ranges)
+         L1:  [SST|SST|SST|SST]           (non-overlapping)
+         L2:  [SST|SST|SST|SST|SST|SST|...]   ~10x larger
+         ...
+```
+
+### Memtable
+
+A sorted in-memory structure, usually a **skip list** (LevelDB, RocksDB default) because it supports concurrent inserts with lock-free techniques and ordered iteration. Alternatives: B-trees, hash-skiplists for prefix workloads, or vectors for bulk loads.
+
+Each entry is `(user_key, sequence_number, type, value)`. The **sequence number** is a global monotonically increasing counter that orders all writes; **type** is Put, Delete, Merge, etc. Entries are ordered by user key ascending, then sequence number descending, so the newest version of a key comes first.
+
+When the memtable reaches its size limit (RocksDB `write_buffer_size`, default 64 MiB), it becomes **immutable**, a new empty memtable takes writes, and a background thread **flushes** the immutable one to an SSTable. The WAL segment covering it can then be deleted.
+
+### SSTable (Sorted String Table)
+
+An immutable file of key-value pairs sorted by key. RocksDB's block-based table format:
+
+```
+[data block 1][data block 2]...[data block N]
+[filter block (bloom/ribbon)]
+[index block: last key of each data block -> offset]
+[meta-index block][properties block]
+[footer: offsets of index and meta-index, magic number]
+```
+
+- **Data blocks** (default 4 KiB) hold sorted entries with **prefix compression**: each key stores only the bytes that differ from the previous key, with **restart points** every 16 keys allowing binary search within the block. Blocks are compressed (LZ4, Snappy, ZSTD).
+- **Index block** maps block boundaries to offsets, so finding a key is one binary search in the index plus one block read.
+- **Filter block** holds a bloom (or ribbon) filter per file or partition, answering "is this key definitely not here?"
+- **Footer** is read first to locate everything else.
+
+### Levels and sorted runs
+
+Flushed files land in **L0**. L0 files may overlap each other in key range, because each is a snapshot of a memtable. Compaction merges L0 files into **L1**, where files are non-overlapping and together form one **sorted run**. Each subsequent level is about 10 times larger (`max_bytes_for_level_multiplier`). With 7 levels and a 10x ratio, about 90% of data lives in the last level.
+
+## The write path in detail
+
+```text
+put(key, value):
+    seq = next_sequence()
+    append (seq, PUT, key, value) to WAL        # group commit, optional fsync
+    memtable.insert(key, seq, PUT, value)
+    if memtable.size > limit: rotate memtable, schedule flush
+```
+
+Deletes are writes too: `delete(key)` inserts a **tombstone** `(seq, DELETE, key)`. Nothing is removed in place.
+
+**Write stalls:** if flushes or compactions cannot keep up (too many L0 files, too many immutable memtables, too much pending compaction bytes), RocksDB slows down or stops writes. This back-pressure is a key operational concern.
+
+## The read path
+
+```text
+get(key, snapshot_seq):
+    for table in [active memtable, immutable memtables]:
+        if found entry with seq <= snapshot_seq: return it (or NotFound if tombstone)
+    for file in L0 (newest first):            # all may overlap
+        if bloom says maybe and key in range: search file
+    for level in L1..Lmax:
+        file = binary search level by key range  # at most one file per level
+        if bloom says maybe: search file
+    return NotFound
+```
+
+The first match found is the newest version, so the search stops there. Worst case (key absent) checks every L0 file plus one file per level, which is why bloom filters are essential.
+
+**Range scans** create a **merging iterator** over the memtables, all L0 files, and one iterator per level, heap-merging by key and skipping older versions and deleted keys. Range scans are more expensive than in a B+tree because many iterators are active.
+
+## Tombstones and their costs
+
+A tombstone shadows older values in lower levels. It can be dropped only when compaction reaches the **bottommost level** containing that key (or proves no older version exists below), and no snapshot needs the older version.
+
+Problems:
+
+- **Tombstone accumulation:** queue-like workloads (insert, then delete soon after) leave many tombstones that range scans must skip. Scans slow dramatically. Cassandra warns about this explicitly (`tombstone_warn_threshold`).
+- **Range deletes:** deleting a key range with point tombstones would write one per key. RocksDB's `DeleteRange` writes a single range tombstone, stored in a separate block and applied during reads and compaction.
+- **SingleDelete:** for keys written exactly once, a cheaper tombstone that cancels with the put and both vanish.
+
+## Snapshots and MVCC for free
+
+Because every entry carries a sequence number and old versions are kept until compaction drops them, a snapshot is just a sequence number. Reads with snapshot `s` ignore entries with sequence greater than `s`. Compaction must keep the newest version visible to each live snapshot. This is why distributed databases built on RocksDB/Pebble (CockroachDB, TiKV) can implement MVCC cheaply, often by putting a timestamp suffix into the key itself.
+
+## Merge operators
+
+Read-modify-write (increment a counter) normally requires reading the old value. RocksDB's **merge operator** lets you write a delta (`+5`); deltas are combined lazily during reads and compaction. Useful for counters, append-to-list, and similar.
+
+```cpp
+class CounterMerge : public rocksdb::AssociativeMergeOperator {
+ public:
+  bool Merge(const Slice& key, const Slice* existing, const Slice& value,
+             std::string* new_value, Logger*) const override {
+    uint64_t base = existing ? DecodeFixed64(existing->data()) : 0;
+    PutFixed64(new_value, base + DecodeFixed64(value.data()));
+    return true;
+  }
+  const char* Name() const override { return "CounterMerge"; }
+};
+```
+
+## A tiny LSM in Python
+
+```python
+import bisect, json, os
+
+class TinyLSM:
+    def __init__(self, path, limit=1000):
+        self.path, self.limit = path, limit
+        os.makedirs(path, exist_ok=True)
+        self.mem = {}                       # dict + sort on flush (skip list in real life)
+        self.ssts = sorted(f for f in os.listdir(path) if f.endswith(".sst"))
+        self.wal = open(os.path.join(path, "wal.log"), "a")
+
+    def put(self, k, v):
+        self.wal.write(json.dumps([k, v]) + "\n"); self.wal.flush()
+        self.mem[k] = v
+        if len(self.mem) >= self.limit: self.flush()
+
+    def delete(self, k): self.put(k, None)   # None = tombstone
+
+    def flush(self):
+        name = f"{len(self.ssts):08d}.sst"
+        with open(os.path.join(self.path, name), "w") as f:
+            for k in sorted(self.mem): f.write(json.dumps([k, self.mem[k]]) + "\n")
+        self.ssts.append(name); self.mem = {}
+        self.wal.close(); open(os.path.join(self.path, "wal.log"), "w").close()
+        self.wal = open(os.path.join(self.path, "wal.log"), "a")
+
+    def get(self, k):
+        if k in self.mem: return self.mem[k]
+        for name in reversed(self.ssts):     # newest first
+            with open(os.path.join(self.path, name)) as f:
+                rows = [json.loads(l) for l in f]
+            keys = [r[0] for r in rows]
+            i = bisect.bisect_left(keys, k)
+            if i < len(keys) and keys[i] == k: return rows[i][1]
+        return None
+```
+
+It lacks WAL replay, an index, bloom filters and compaction, all added in the [build an LSM key-value store](/database-internals/build-an-lsm-key-value-store) project.
+
+## Who uses LSM trees
+
+| System | Engine | Notes |
+|---|---|---|
+| RocksDB | LSM (fork of LevelDB) | Embedded; basis for many others |
+| CockroachDB | Pebble (Go, RocksDB-compatible format) | MVCC timestamps in keys |
+| TiKV / TiDB | RocksDB (two instances: raft log and data) | Titan for large values |
+| MyRocks | RocksDB under MySQL | Meta's UDB, space savings vs InnoDB |
+| Cassandra, ScyllaDB | Own LSM | Per-table compaction strategies |
+| HBase | LSM over HDFS | Bigtable clone |
+| Kafka Streams, Flink | RocksDB for state | Local state stores |
+| ClickHouse MergeTree | LSM-like parts merged in background | Columnar, not key-value |
+
+## B+tree versus LSM summary
+
+| | B+tree | LSM |
+|---|---|---|
+| Writes | Random in-place page writes | Sequential appends and flushes |
+| Point reads | One path | Memtable plus several files (bloom-filtered) |
+| Range reads | Linked leaves | Merging iterator over runs |
+| Space | Fragmentation, fill factor | Obsolete versions until compaction |
+| Compression | Page-level, harder | Excellent: immutable, sorted blocks |
+| Background work | Vacuum/page cleaning | Compaction (can stall writes) |
+| Latency predictability | Good | Compaction can cause spikes |
+
+<KeyPoints>
+- LSM trees buffer writes in a memtable, log them in a WAL, and flush sorted immutable SSTables.
+- Memtables are typically skip lists ordered by key then descending sequence number.
+- SSTables contain compressed, prefix-encoded data blocks, an index block, a filter block and a footer.
+- L0 files overlap; L1 and below each form one non-overlapping sorted run, with levels about 10x larger.
+- Reads search memtables, then L0 newest-first, then one file per level; bloom filters skip most files.
+- Deletes are tombstones, dropped only at the bottommost level; tombstone buildup slows scans.
+- Sequence numbers give snapshots and MVCC almost for free.
+- Write stalls occur when flushes and compactions fall behind.
+</KeyPoints>
+
+<Interview>
+<QA q="Describe the write path of an LSM tree." level="easy">The write gets a sequence number, is appended to the WAL for durability, and is inserted into the in-memory memtable. When the memtable fills, it becomes immutable and a background thread flushes it to disk as a sorted SSTable, after which the corresponding WAL can be discarded. Compaction later merges SSTables.</QA>
+<QA q="Why can L0 files overlap but L1 files cannot?" level="medium">Each L0 file is a direct flush of a memtable, which may contain keys from anywhere in the key space, so L0 files overlap. Compaction merges L0 files with overlapping L1 files and writes non-overlapping output, so each level from L1 down is a single sorted run partitioned into files.</QA>
+<QA q="How is a delete implemented in an LSM tree and when is the data actually removed?" level="medium">A delete writes a tombstone with a higher sequence number that shadows older values. The tombstone and the shadowed values are removed during compaction when the tombstone reaches the bottommost level for that key range and no snapshot still needs the older versions.</QA>
+<QA q="Why are range scans slower in LSM trees than B+trees?" level="medium">A range scan must merge iterators from the memtables, every overlapping L0 file and each level, skipping obsolete versions and tombstones. Bloom filters do not help range scans unless they are prefix filters. A B+tree scan is one descent plus a sequential walk of leaves.</QA>
+<QA q="What causes write stalls in RocksDB?" level="hard">Writes are throttled or stopped when background work falls behind: too many L0 files, too many immutable memtables waiting to flush, or pending compaction bytes exceeding limits. Causes include insufficient compaction threads, slow disks, or a write rate above sustainable compaction throughput.</QA>
+<QA q="How do LSM engines provide snapshots?" level="medium">Every entry carries a sequence number. A snapshot records the current sequence number, and reads ignore entries with higher numbers. Compaction retains the newest version visible to each live snapshot, so no copying is needed.</QA>
+</Interview>

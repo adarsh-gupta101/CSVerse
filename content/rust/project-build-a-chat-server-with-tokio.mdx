@@ -1,0 +1,401 @@
+---
+title: "Project: Build a Chat Server with Tokio"
+description: "A hands-on async networking project: a multi-room TCP chat server with Tokio using framed line codecs, broadcast and mpsc channels, a per-connection task model, shared state with an actor, backpressure, graceful shutdown, tracing, and integration tests, then extensions to WebSockets with axum."
+difficulty: advanced
+tags: [rust, project, tokio, async, networking, channels, actors]
+---
+
+This project ties together async Rust, channels, shared state and error handling into a real network service: a TCP chat server where users pick a name, join rooms, and broadcast messages. You can connect with `nc` or `telnet`. Along the way you'll make the design decisions every async server faces: where state lives, how tasks communicate, how to handle slow clients, and how to shut down cleanly.
+
+## Features
+
+- `nc localhost 8080`, enter a nickname.
+- Commands: `/join <room>`, `/rooms`, `/who`, `/nick <name>`, `/quit`.
+- Messages broadcast to everyone in the current room.
+- Slow clients don't stall the server.
+- Ctrl-C shuts down gracefully, telling users.
+
+## Architecture
+
+```text
+             ┌──────────────┐
+  client ──▶ │ conn task    │──commands──▶ ┌───────────────┐
+             │ (reader +    │              │  hub actor    │
+  client ◀── │  writer)     │◀─messages─── │ (owns rooms,  │
+             └──────────────┘   (mpsc per  │  users)       │
+                  ... N            client) └───────────────┘
+```
+
+Two common designs for shared state:
+
+| Design | How | Pros / cons |
+| --- | --- | --- |
+| `Arc<Mutex<State>>` | Every connection locks shared maps | Simple; lock contention and care needed not to hold locks across awaits |
+| Actor | One task owns state; others send it messages over a channel | No locks, sequential logic, easy invariants; extra hop per message |
+
+We'll use the **actor** design, a pattern found throughout production Rust (and in Erlang/Akka systems).
+
+## Setup
+
+```toml
+[package]
+name = "chat"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["codec"] }
+futures = "0.3"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+```
+
+## Messages between tasks
+
+```rust
+// src/hub.rs
+use std::collections::{HashMap, HashSet};
+use tokio::sync::{mpsc, oneshot};
+
+pub type ClientId = u64;
+
+/// Messages sent from connections to the hub
+pub enum Command {
+    Connect { id: ClientId, nick: String, tx: mpsc::Sender<String>, reply: oneshot::Sender<Result<(), String>> },
+    Disconnect { id: ClientId },
+    Join { id: ClientId, room: String },
+    Say { id: ClientId, text: String },
+    Rooms { reply: oneshot::Sender<Vec<(String, usize)>> },
+    Who { id: ClientId, reply: oneshot::Sender<Vec<String>> },
+    Rename { id: ClientId, nick: String, reply: oneshot::Sender<Result<(), String>> },
+}
+
+struct Client { nick: String, room: String, tx: mpsc::Sender<String> }
+
+pub struct Hub {
+    clients: HashMap<ClientId, Client>,
+    rooms: HashMap<String, HashSet<ClientId>>,
+}
+```
+
+The request/response pattern uses a `oneshot` channel embedded in the command: the hub replies on it, and the connection awaits the reply.
+
+## The hub actor
+
+```rust
+impl Hub {
+    pub fn new() -> Self { Hub { clients: HashMap::new(), rooms: HashMap::new() } }
+
+    pub async fn run(mut self, mut rx: mpsc::Receiver<Command>) {
+        while let Some(cmd) = rx.recv().await {
+            self.handle(cmd);
+        }
+        // All senders dropped: server is shutting down
+        self.broadcast_all("* server shutting down");
+    }
+
+    fn handle(&mut self, cmd: Command) {
+        match cmd {
+            Command::Connect { id, nick, tx, reply } => {
+                if self.nick_taken(&nick) {
+                    let _ = reply.send(Err(format!("nickname {nick} is taken")));
+                    return;
+                }
+                self.clients.insert(id, Client { nick: nick.clone(), room: "lobby".into(), tx });
+                self.rooms.entry("lobby".into()).or_default().insert(id);
+                let _ = reply.send(Ok(()));
+                self.broadcast_room("lobby", &format!("* {nick} joined lobby"), None);
+            }
+            Command::Disconnect { id } => {
+                if let Some(c) = self.clients.remove(&id) {
+                    self.leave_room(id, &c.room);
+                    self.broadcast_room(&c.room, &format!("* {} left", c.nick), None);
+                }
+            }
+            Command::Join { id, room } => {
+                let Some(c) = self.clients.get_mut(&id) else { return };
+                let old = std::mem::replace(&mut c.room, room.clone());
+                let nick = c.nick.clone();
+                self.leave_room(id, &old);
+                self.rooms.entry(room.clone()).or_default().insert(id);
+                self.broadcast_room(&old, &format!("* {nick} left for {room}"), None);
+                self.broadcast_room(&room, &format!("* {nick} joined {room}"), None);
+            }
+            Command::Say { id, text } => {
+                if let Some(c) = self.clients.get(&id) {
+                    let line = format!("[{}] {}: {}", c.room, c.nick, text);
+                    let room = c.room.clone();
+                    self.broadcast_room(&room, &line, Some(id));
+                }
+            }
+            Command::Rooms { reply } => {
+                let mut v: Vec<_> = self.rooms.iter().map(|(r, m)| (r.clone(), m.len())).collect();
+                v.sort();
+                let _ = reply.send(v);
+            }
+            Command::Who { id, reply } => {
+                let room = self.clients.get(&id).map(|c| c.room.clone()).unwrap_or_default();
+                let names = self.rooms.get(&room).into_iter().flatten()
+                    .filter_map(|cid| self.clients.get(cid).map(|c| c.nick.clone()))
+                    .collect();
+                let _ = reply.send(names);
+            }
+            Command::Rename { id, nick, reply } => {
+                if self.nick_taken(&nick) {
+                    let _ = reply.send(Err("taken".into()));
+                } else if let Some(c) = self.clients.get_mut(&id) {
+                    let old = std::mem::replace(&mut c.nick, nick.clone());
+                    let room = c.room.clone();
+                    let _ = reply.send(Ok(()));
+                    self.broadcast_room(&room, &format!("* {old} is now {nick}"), None);
+                }
+            }
+        }
+    }
+
+    fn nick_taken(&self, nick: &str) -> bool { self.clients.values().any(|c| c.nick == nick) }
+
+    fn leave_room(&mut self, id: ClientId, room: &str) {
+        if let Some(members) = self.rooms.get_mut(room) {
+            members.remove(&id);
+            if members.is_empty() && room != "lobby" { self.rooms.remove(room); }
+        }
+    }
+
+    fn broadcast_room(&self, room: &str, line: &str, except: Option<ClientId>) {
+        let Some(members) = self.rooms.get(room) else { return };
+        for id in members {
+            if Some(*id) == except { continue; }
+            if let Some(c) = self.clients.get(id) {
+                // try_send: never let one slow client block the hub
+                if c.tx.try_send(line.to_string()).is_err() {
+                    tracing::warn!(client = id, "outbox full, dropping message");
+                }
+            }
+        }
+    }
+
+    fn broadcast_all(&self, line: &str) {
+        for c in self.clients.values() { let _ = c.tx.try_send(line.to_string()); }
+    }
+}
+```
+
+Key decision: **backpressure**. Each client has a bounded outbox (`mpsc::channel(64)`). The hub uses `try_send`, so a client that stops reading only loses its own messages; it can't stall the hub or other users. Alternatives: disconnect clients whose outbox is full (what many production systems do), or use `tokio::sync::broadcast` per room, which drops the oldest messages for lagging receivers and reports `RecvError::Lagged`.
+
+## The connection task
+
+```rust
+// src/conn.rs
+use crate::hub::{ClientId, Command};
+use futures::{SinkExt, StreamExt};
+use tokio::net::TcpStream;
+use tokio::sync::{mpsc, oneshot};
+use tokio_util::codec::{Framed, LinesCodec};
+
+pub async fn handle(stream: TcpStream, id: ClientId, hub: mpsc::Sender<Command>) -> anyhow::Result<()> {
+    // LinesCodec splits the byte stream into lines; max length prevents memory abuse
+    let mut lines = Framed::new(stream, LinesCodec::new_with_max_length(1024));
+
+    // 1. Handshake: ask for a nickname until accepted
+    let (tx, mut outbox) = mpsc::channel::<String>(64);
+    loop {
+        lines.send("Enter nickname:").await?;
+        let Some(nick) = lines.next().await.transpose()? else { return Ok(()) };
+        let nick = nick.trim().to_string();
+        if nick.is_empty() || nick.len() > 32 { continue; }
+        let (reply_tx, reply_rx) = oneshot::channel();
+        hub.send(Command::Connect { id, nick, tx: tx.clone(), reply: reply_tx }).await?;
+        match reply_rx.await? {
+            Ok(()) => break,
+            Err(e) => lines.send(e).await?,
+        }
+    }
+    lines.send("Welcome! Commands: /join /rooms /who /nick /quit").await?;
+
+    // 2. Main loop: read from socket and outbox concurrently
+    let result = loop {
+        tokio::select! {
+            incoming = lines.next() => match incoming {
+                Some(Ok(line)) => {
+                    if !dispatch(&line, id, &hub, &mut lines).await? { break Ok(()); }
+                }
+                Some(Err(e)) => break Err(e.into()),   // e.g. line too long, I/O error
+                None => break Ok(()),                    // client closed connection
+            },
+            Some(msg) = outbox.recv() => {
+                lines.send(msg).await?;
+            }
+        }
+    };
+
+    // 3. Always unregister, whatever the exit path
+    let _ = hub.send(Command::Disconnect { id }).await;
+    result
+}
+
+/// Returns false when the client asked to quit
+async fn dispatch(
+    line: &str,
+    id: ClientId,
+    hub: &mpsc::Sender<Command>,
+    lines: &mut Framed<TcpStream, LinesCodec>,
+) -> anyhow::Result<bool> {
+    let line = line.trim();
+    let (cmd, arg) = line.split_once(' ').unwrap_or((line, ""));
+    match cmd {
+        "/quit" => return Ok(false),
+        "/join" if !arg.is_empty() => hub.send(Command::Join { id, room: arg.to_string() }).await?,
+        "/rooms" => {
+            let (tx, rx) = oneshot::channel();
+            hub.send(Command::Rooms { reply: tx }).await?;
+            for (room, n) in rx.await? { lines.send(format!("  {room} ({n})")).await?; }
+        }
+        "/who" => {
+            let (tx, rx) = oneshot::channel();
+            hub.send(Command::Who { id, reply: tx }).await?;
+            lines.send(format!("  here: {}", rx.await?.join(", "))).await?;
+        }
+        "/nick" if !arg.is_empty() => {
+            let (tx, rx) = oneshot::channel();
+            hub.send(Command::Rename { id, nick: arg.to_string(), reply: tx }).await?;
+            if let Err(e) = rx.await? { lines.send(format!("nick {e}")).await?; }
+        }
+        c if c.starts_with('/') => lines.send("unknown command").await?,
+        "" => {}
+        _ => hub.send(Command::Say { id, text: line.to_string() }).await?,
+    }
+    Ok(true)
+}
+```
+
+`tokio::select!` waits on both the socket and the outbox; whichever is ready first runs. Both `lines.next()` and `outbox.recv()` are cancel-safe, which matters because the losing branch's future is dropped each iteration.
+
+## main: accept loop and graceful shutdown
+
+```rust
+// src/main.rs
+mod conn;
+mod hub;
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use tokio::net::TcpListener;
+use tokio::sync::mpsc;
+use tokio::task::JoinSet;
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt().with_env_filter("info").init();
+
+    let listener = TcpListener::bind("0.0.0.0:8080").await?;
+    tracing::info!("listening on {}", listener.local_addr()?);
+
+    let (hub_tx, hub_rx) = mpsc::channel(1024);
+    let hub_task = tokio::spawn(hub::Hub::new().run(hub_rx));
+
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    let mut conns = JoinSet::new();
+
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => {
+                let (stream, addr) = accepted?;
+                let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+                let hub = hub_tx.clone();
+                conns.spawn(async move {
+                    tracing::info!(%addr, id, "connected");
+                    if let Err(e) = conn::handle(stream, id, hub).await {
+                        tracing::warn!(id, error = %e, "connection error");
+                    }
+                    tracing::info!(id, "disconnected");
+                });
+            }
+            _ = tokio::signal::ctrl_c() => {
+                tracing::info!("shutdown requested");
+                break;
+            }
+        }
+    }
+
+    drop(listener);                 // stop accepting
+    conns.abort_all();              // cancel connection tasks (they drop their hub senders)
+    while conns.join_next().await.is_some() {}
+    drop(hub_tx);                   // last sender gone -> hub loop ends
+    hub_task.await?;
+    Ok(())
+}
+```
+
+Shutdown relies on channel semantics: when every `Sender` is dropped, `recv()` returns `None` and the actor exits. For a gentler shutdown, use `tokio_util::sync::CancellationToken` so connection tasks can send a goodbye before closing instead of being aborted. Note that the hub's final "server shutting down" broadcast only reaches clients still registered; with `abort_all` they've already gone, which is why production servers broadcast first, wait a grace period, then cancel.
+
+## Testing
+
+```rust
+// tests/chat.rs
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
+
+async fn client(addr: &str, nick: &str) -> (BufReader<tokio::net::tcp::OwnedReadHalf>, tokio::net::tcp::OwnedWriteHalf) {
+    let s = TcpStream::connect(addr).await.unwrap();
+    let (r, mut w) = s.into_split();
+    let mut r = BufReader::new(r);
+    let mut line = String::new();
+    r.read_line(&mut line).await.unwrap();               // "Enter nickname:"
+    w.write_all(format!("{nick}\n").as_bytes()).await.unwrap();
+    line.clear();
+    r.read_line(&mut line).await.unwrap();               // "Welcome!..."
+    (r, w)
+}
+
+#[tokio::test]
+async fn messages_reach_room_members() {
+    // Start the server on an ephemeral port (refactor main into `chat::serve(listener)`)
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    tokio::spawn(chat::serve(listener));
+
+    let (mut ra, mut wa) = client(&addr, "ana").await;
+    let (_rb, mut wb) = client(&addr, "bo").await;
+    wb.write_all(b"hello\n").await.unwrap();
+
+    let mut line = String::new();
+    loop {
+        line.clear();
+        ra.read_line(&mut line).await.unwrap();
+        if line.contains("bo: hello") { break; }        // skip join notices
+    }
+    wa.write_all(b"/quit\n").await.unwrap();
+}
+```
+
+To make the server testable, move the accept loop into a library function `pub async fn serve(listener: TcpListener)` and call it from `main`. Wrap reads in `tokio::time::timeout` so a bug fails the test instead of hanging it.
+
+## Extensions
+
+1. **WebSockets**: add an axum route with `WebSocketUpgrade`; the connection task's shape stays the same, only the framing changes, and the hub is reused unchanged.
+2. **Persistence**: store recent room history in SQLite with sqlx and replay the last 20 messages on join.
+3. **Rate limiting**: a token bucket per connection to stop flooding.
+4. **Horizontal scaling**: run multiple servers and fan out messages via Redis pub/sub or NATS; the hub becomes a bridge.
+5. **TLS**: wrap streams with `tokio-rustls`.
+6. **Metrics**: active connections gauge, messages/sec counter, dropped-messages counter.
+7. **Protocol**: replace lines with length-prefixed JSON frames (`LengthDelimitedCodec` + serde) for structured clients.
+
+<KeyPoints>
+- One task per connection plus a single actor owning shared state avoids locks entirely.
+- Commands carry a `oneshot::Sender` for request/response with the actor.
+- Bounded per-client outboxes with `try_send` provide backpressure isolation from slow clients.
+- `Framed` + `LinesCodec` with a max length turns a byte stream into safe, bounded messages.
+- `select!` multiplexes socket reads and outbox writes; use cancel-safe operations in it.
+- Always unregister on every exit path; shutdown follows from dropping senders and cancelling tasks.
+- Factor the server into a `serve(listener)` function so tests can run it on an ephemeral port.
+</KeyPoints>
+
+<Interview>
+<QA q="Why use an actor instead of Arc&lt;Mutex&lt;State&gt;&gt; for the chat hub?" level="medium">A single task owns the state and processes commands sequentially, so there are no locks, no risk of holding a guard across await, and invariants are easy to maintain. The cost is a channel hop per operation and a potential bottleneck at very high load.</QA>
+<QA q="How do you stop a slow client from slowing everyone down?" level="medium">Give each client a bounded outbox and use try_send from the broadcaster, dropping messages or disconnecting the client when it's full, rather than awaiting send.</QA>
+<QA q="What does cancel safety mean in a select! loop?" level="hard">Each iteration drops the futures of branches that didn't complete. If a branch's future had partially done work, like reading half a frame, that data would be lost. Operations like mpsc recv and Framed::next are cancel safe.</QA>
+<QA q="How does graceful shutdown work in this design?" level="medium">Stop accepting, signal or abort connection tasks, wait for them via JoinSet, then drop the last hub sender so the actor's recv returns None and it finishes.</QA>
+<QA q="How would you scale the chat server to multiple machines?" level="hard">Make each server's hub publish room messages to a shared pub/sub system (Redis, NATS, Kafka) and subscribe to rooms that have local members; use sticky load balancing for connections and a shared store for presence.</QA>
+</Interview>

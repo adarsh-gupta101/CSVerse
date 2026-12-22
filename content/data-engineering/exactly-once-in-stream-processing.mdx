@@ -1,0 +1,190 @@
+---
+title: "Exactly-Once in Stream Processing"
+description: "What exactly-once really means in streaming systems and how engines achieve it end to end: failure scenarios, effectively-once versus exactly-once delivery, Chandy-Lamport distributed snapshots and Flink's checkpoint barriers, aligned and unaligned checkpoints, replayable sources, two-phase-commit transactional sinks, idempotent sinks and upserts, Spark's offset log and idempotent sinks, Kafka Streams' transactions, and the pitfalls that silently break the guarantee."
+difficulty: advanced
+tags: [exactly-once, stream processing, flink, checkpoints, two-phase commit, fault tolerance]
+---
+
+"Exactly-once" is the most misunderstood phrase in streaming. Read literally, "each message is delivered exactly once" is impossible over unreliable networks: a sender that gets no acknowledgement cannot know whether the message arrived. What stream processors actually guarantee is narrower and more useful: **the effect** of each input event on state and outputs appears exactly once, even though internally events may be processed more than once after failures. This is sometimes called **effectively-once**.
+
+This lesson explains how engines achieve it across a whole pipeline. For the Kafka broker mechanisms (idempotent producers, transactions, `read_committed`), see [Kafka delivery semantics and exactly-once](/messaging/kafka-delivery-semantics-and-exactly-once); here the focus is the processing engine and the end-to-end chain.
+
+## What can go wrong
+
+Consider a job: read payments from Kafka, keep a running total per merchant, write totals to a sink.
+
+| Failure | Without protection |
+|---|---|
+| Worker crashes after updating state, before committing the input offset | On restart, events are reprocessed: totals double-counted |
+| Worker commits offset, then crashes before updating state | Events skipped: totals too low |
+| Sink write succeeds, ack lost, retry | Duplicate output rows |
+| Job restarts from a checkpoint taken before some outputs were written | Outputs written again |
+
+To be exactly-once, three things must move together atomically: **input position**, **internal state**, and **external output**.
+
+## The three requirements
+
+End-to-end exactly-once requires:
+
+1. **Replayable source**: you can rewind to a recorded position and re-read the same data in the same order per partition. Kafka, Kinesis, Pulsar and files qualify; a plain HTTP webhook or UDP stream does not.
+2. **Consistent state snapshots**: the engine can capture operator state and source positions as one consistent cut.
+3. **Transactional or idempotent sink**: writes either commit atomically with the snapshot, or repeating them has no additional effect.
+
+Miss any one and you are back to at-least-once.
+
+## Consistent snapshots: Chandy-Lamport and barriers
+
+Pausing an entire distributed job to snapshot it would kill throughput. Flink uses a variant of the **Chandy-Lamport** distributed snapshot algorithm (the Asynchronous Barrier Snapshotting paper, Carbone et al., 2015).
+
+<Steps>
+
+1. The **JobManager**'s checkpoint coordinator tells all sources to start checkpoint `n`.
+2. Each source records its current offsets as part of checkpoint `n` and injects a **checkpoint barrier** `n` into its output stream, in line with the records.
+3. When an operator receives barrier `n` on an input, everything before it belongs to checkpoint `n`'s "past". Once the barrier has arrived on **all** inputs (alignment), the operator snapshots its state and forwards the barrier downstream.
+4. State snapshots are written asynchronously to durable storage (S3, HDFS, GCS); processing continues meanwhile.
+5. When all sinks have acknowledged barrier `n`, the coordinator marks checkpoint `n` **complete**.
+
+</Steps>
+
+```text
+source ─[r5][r4]|B7|[r3][r2]─► map ─► keyBy ─► sum ─► sink
+                  ↑ barrier: records to the right are in checkpoint 7, to the left are after it
+```
+
+On failure, Flink stops all tasks, reloads state from the latest completed checkpoint, rewinds every source to that checkpoint's offsets, and resumes. Every record after the checkpoint is reprocessed, but since state was rolled back to exactly the point before those records, the effect on state is exactly once.
+
+### Aligned versus unaligned checkpoints
+
+Alignment means an operator with two inputs must buffer records from the input whose barrier arrived first until the other barrier arrives. Under backpressure, barriers move slowly through full buffers and checkpoints can take minutes or time out.
+
+**Unaligned checkpoints** (Flink 1.11+) let barriers overtake buffered in-flight records; those in-flight records are stored as part of the checkpoint. Checkpoint time no longer depends on backpressure, at the cost of larger checkpoints. Enable when backpressure causes checkpoint timeouts:
+
+```java
+env.enableCheckpointing(60_000, CheckpointingMode.EXACTLY_ONCE);
+CheckpointConfig cc = env.getCheckpointConfig();
+cc.enableUnalignedCheckpoints();
+cc.setAlignedCheckpointTimeout(Duration.ofSeconds(30));   // start aligned, switch if slow
+cc.setMinPauseBetweenCheckpoints(30_000);
+cc.setCheckpointTimeout(10 * 60_000);
+cc.setTolerableCheckpointFailureNumber(3);
+```
+
+`CheckpointingMode.AT_LEAST_ONCE` skips alignment entirely (operators snapshot when the first barrier arrives), giving lower latency but possible duplicates in state after recovery.
+
+### Checkpoints versus savepoints
+
+| | Checkpoint | Savepoint |
+|---|---|---|
+| Triggered by | Engine, periodically | User (`flink savepoint <jobId>`, or stop-with-savepoint) |
+| Purpose | Automatic failure recovery | Upgrades, rescaling, migrations, A/B versions |
+| Format | Can be incremental, backend-specific | Portable, canonical format (or native for speed) |
+| Lifecycle | Managed and expired automatically | Owned by the user |
+
+## Exactly-once sinks
+
+Rolling back internal state is not enough if outputs already left the system. Two approaches:
+
+### Transactional sinks: two-phase commit
+
+Flink's `TwoPhaseCommitSinkFunction` (and the newer Sink V2 committer API) ties external transactions to checkpoints:
+
+```text
+between checkpoints:  sink writes records inside an open external transaction (pre-commit)
+on barrier n:         sink flushes and pre-commits transaction T_n, records its id in state
+checkpoint n complete: coordinator notifies → sink commits T_n
+on failure before commit: restore checkpoint n-1, abort T_n (or recommit if T_n was in the restored state)
+```
+
+The **Kafka sink** with `DeliveryGuarantee.EXACTLY_ONCE` uses Kafka transactions this way:
+
+```java
+KafkaSink<String> sink = KafkaSink.<String>builder()
+    .setBootstrapServers("kafka:9092")
+    .setRecordSerializer(KafkaRecordSerializationSchema.builder()
+        .setTopic("merchant_totals")
+        .setValueSerializationSchema(new SimpleStringSchema())
+        .build())
+    .setDeliveryGuarantee(DeliveryGuarantee.EXACTLY_ONCE)
+    .setTransactionalIdPrefix("merchant-totals-job")
+    .setProperty("transaction.timeout.ms", "900000")
+    .build();
+```
+
+Important consequences:
+
+- **Consumers must read with `isolation.level=read_committed`**, or they see uncommitted (possibly aborted) data.
+- **Output visibility latency equals the checkpoint interval**: data becomes visible only when the transaction commits. A 60-second checkpoint means downstream readers see results in 60-second steps.
+- **Transaction timeout** on the broker (`transaction.max.timeout.ms`, 15 minutes by default) must exceed the maximum time between checkpoint start and commit, including recovery time, or the broker aborts transactions and data is lost.
+- The `transactionalIdPrefix` must be unique per job; reusing it across jobs causes fencing conflicts.
+
+The **FileSink** achieves exactly-once differently: it writes in-progress part files, moves them to pending on checkpoint, and renames them to finished on checkpoint completion. Table-format sinks (Iceberg, Delta, Paimon, Hudi) commit a new snapshot on each checkpoint, which is atomic by design.
+
+### Idempotent sinks
+
+If writing the same record twice has the same effect as writing it once, replays are harmless:
+
+- **Upserts with deterministic keys**: `INSERT ... ON CONFLICT (merchant_id, window_start) DO UPDATE SET total = EXCLUDED.total` in PostgreSQL, Cassandra writes by primary key, Elasticsearch document IDs, Redis `SET`.
+- **Deterministic output**: replay must produce the same key and value. Using `now()`, random IDs or processing-time windows breaks idempotency.
+
+Idempotent sinks give exactly-once **final state** with lower latency (no waiting for checkpoints), but consumers may transiently observe older values being rewritten during replay. For a database table of current totals, that is usually fine. For an append-only log of events consumed downstream, it is not.
+
+| Sink type | Mechanism | Latency | Notes |
+|---|---|---|---|
+| Kafka (transactional) | 2PC with Kafka transactions | Checkpoint interval | Consumers need read_committed |
+| Files / object storage | Pending files renamed on commit | Checkpoint interval | Small files if checkpoints are frequent |
+| Iceberg / Delta / Paimon | Snapshot commit per checkpoint | Checkpoint interval | Compaction needed |
+| JDBC upsert | Idempotent writes | Low | Needs deterministic keys |
+| JDBC XA | 2PC with XA transactions | Checkpoint interval | Database must support XA; operationally fragile |
+| Elasticsearch, Cassandra | Idempotent by document/primary key | Low | Replays rewrite same keys |
+| HTTP APIs, email | Neither, unless the API accepts idempotency keys | n/a | At-least-once at best |
+
+## How other engines do it
+
+### Spark Structured Streaming
+
+Spark records, for each micro-batch, the offset range it will process in a **write-ahead offset log** in the checkpoint directory **before** processing, and records completion in a **commit log** after the sink write. State is stored in versioned state store files per batch. On restart, Spark re-runs any batch that was planned but not committed, with exactly the same offsets. End-to-end exactly-once therefore requires an **idempotent or transactional sink keyed by batch**: the file sink and Delta/Iceberg sinks record batch IDs in their metadata and skip already-committed batches; `foreachBatch` users must make writes idempotent themselves, for example with `MERGE` or by recording `batch_id`. See [Spark Structured Streaming](/data-engineering/spark-structured-streaming).
+
+### Kafka Streams
+
+With `processing.guarantee=exactly_once_v2`, Kafka Streams wraps each processing step in a Kafka transaction that atomically includes output records, state store changelog writes and consumer offset commits. Because everything (input, state changelog, output) is in Kafka, one transaction covers it all. It is exactly-once only for Kafka-to-Kafka; writing to an external database from a processor is not covered. See [Kafka Streams](/messaging/kafka-streams-and-stream-processing).
+
+### Google Dataflow
+
+Dataflow deduplicates by record IDs and checkpoints state per key in its backend, providing exactly-once processing within the pipeline; sinks still need idempotency or transactional support.
+
+## Pitfalls that silently break exactly-once
+
+<Callout type="warning" title="Common ways to lose the guarantee">
+Side effects inside operators (calling an external API, sending an email, writing to a database directly from a map function) are re-executed on replay. Non-deterministic logic (random, wall-clock time, iteration order of hash maps, processing-time windows) produces different output on replay, so idempotent upserts no longer converge. Consumers reading transactional topics with read_uncommitted see aborted data. Restarting from an old savepoint or with a new consumer group skips or replays data. A source without replay, such as a non-persistent HTTP ingest, cannot be exactly-once.
+</Callout>
+
+Practical patterns:
+
+- **Async I/O enrichment** in Flink (`AsyncDataStream`) for lookups; lookups are fine to repeat because they are reads.
+- For external **side effects**, emit an event to Kafka transactionally and let a separate consumer perform the side effect with an **idempotency key** and dedupe table (the outbox/inbox pattern).
+- **Deduplicate** at ingestion with a keyed state of recently seen event IDs and a TTL, when producers may send duplicates; exactly-once in the engine does not fix duplicates already in the source.
+- Monitor checkpoint duration, size and failures; failed checkpoints mean growing replay windows and, with Kafka sinks, delayed output.
+
+## Cost of exactly-once
+
+Exactly-once is not free: alignment adds latency under skew, transactional sinks delay visibility by the checkpoint interval, Kafka transactions add overhead per commit, and large state makes checkpoints expensive. Many pipelines rightly choose **at-least-once processing with idempotent sinks**, getting correct final results with lower latency. Choose exactly-once transactional output when downstream consumers cannot tolerate duplicates or rewrites, such as financial ledgers and billing.
+
+<KeyPoints>
+- Exactly-once means each event's effect on state and output occurs once; events may still be reprocessed internally after failures.
+- End-to-end exactly-once needs a replayable source, consistent snapshots of state plus offsets, and a transactional or idempotent sink.
+- Flink uses Chandy-Lamport-style checkpoint barriers; aligned checkpoints buffer under backpressure, unaligned checkpoints store in-flight data instead.
+- Transactional sinks use two-phase commit tied to checkpoint completion; output becomes visible only when a checkpoint commits.
+- Kafka exactly-once sinks require read_committed consumers, unique transactional ID prefixes and transaction timeouts longer than checkpoint plus recovery time.
+- Idempotent upsert sinks with deterministic keys give exactly-once final state with lower latency but allow transient rewrites.
+- Side effects in operators, non-determinism and non-replayable sources silently break the guarantee.
+</KeyPoints>
+
+<Interview>
+<QA q="Is exactly-once delivery possible?" level="medium">Exactly-once delivery over an unreliable network is impossible in the strict sense, because a sender cannot distinguish a lost message from a lost acknowledgement. Systems instead provide exactly-once processing semantics (effectively-once): retries happen, but deduplication, transactions and state rollback ensure each event's effect is applied once.</QA>
+<QA q="How do Flink checkpoint barriers produce a consistent snapshot without stopping the job?" level="hard">Sources inject barriers into their streams after recording offsets. Barriers flow with records; when an operator has received the barrier on all inputs, it snapshots its state (asynchronously) and forwards the barrier. Because every operator snapshots at the point where exactly the pre-barrier records were processed, the set of snapshots plus source offsets forms a consistent cut of the distributed computation, while processing continues.</QA>
+<QA q="Why does a Flink job with an exactly-once Kafka sink show output in bursts?" level="medium">The sink writes into Kafka transactions that commit only when a checkpoint completes. Consumers with read_committed see records only after commit, so output appears once per checkpoint interval. Reducing the checkpoint interval reduces latency at the cost of more overhead.</QA>
+<QA q="When are unaligned checkpoints useful and what do they cost?" level="hard">Under backpressure, aligned checkpoints are slow because barriers wait behind full network buffers and operators must block inputs while aligning, causing timeouts. Unaligned checkpoints let barriers overtake buffered records and persist those in-flight records with the checkpoint, so checkpoint time is independent of backpressure. The cost is larger checkpoints, more I/O and some restrictions, for example on certain rescaling operations in older versions.</QA>
+<QA q="Compare transactional and idempotent sinks." level="medium">Transactional sinks commit output atomically with checkpoints, so consumers never see duplicates or uncommitted data, but output latency equals the checkpoint interval and the sink must support transactions. Idempotent sinks write immediately with deterministic keys so replays overwrite the same records; final state is exactly-once with low latency, but consumers may transiently see rewritten values and logic must be deterministic.</QA>
+<QA q="A Flink job calls a payment API in a map function. What goes wrong on failure and how do you fix it?" level="hard">On recovery, records since the last checkpoint are reprocessed and the API is called again, potentially charging twice. Fix by removing side effects from processing: emit payment commands to a Kafka topic with an exactly-once sink, and have a consumer call the API with a deterministic idempotency key (and a dedupe table) so retries do not double charge, or use the API's idempotency support directly.</QA>
+<QA q="What does Spark Structured Streaming need from a sink to be exactly-once?" level="medium">Spark guarantees each micro-batch has deterministic offsets and may re-execute a batch after failure. The sink must be idempotent per batch, for example tracking committed batch IDs (file, Delta and Iceberg sinks do this) or using MERGE keyed on deterministic keys in foreachBatch, so re-running a batch does not duplicate output.</QA>
+</Interview>

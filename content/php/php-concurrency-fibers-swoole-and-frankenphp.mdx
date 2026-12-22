@@ -1,0 +1,193 @@
+---
+title: "Concurrency in PHP: Fibers, Async, Swoole and FrankenPHP"
+description: "How PHP handles concurrency beyond one-request-per-worker: parallel HTTP with curl_multi and Guzzle promises, fibers and event loops (Revolt, AMPHP, ReactPHP), long-running application servers (Swoole, RoadRunner, FrankenPHP worker mode, Laravel Octane), state leakage pitfalls, process-level parallelism with pcntl and the parallel extension, and when to use queues instead."
+difficulty: advanced
+tags: [php, concurrency, async, fibers, swoole, frankenphp, octane]
+---
+
+Classic PHP is synchronous: one FPM worker, one request, blocking I/O. That is simple and scales horizontally, but there are cases where you want concurrency inside a request or want to avoid per-request bootstrap. PHP now has several options.
+
+## Concurrency inside a request: parallel I/O
+
+The most common need is calling several APIs at once. You do not need fibers for this.
+
+### Guzzle promises (curl_multi underneath)
+
+```php
+use GuzzleHttp\Client;
+use GuzzleHttp\Promise\Utils;
+
+$client = new Client(['timeout' => 5]);
+
+$promises = [
+    'user'    => $client->getAsync('https://api.example.com/user/1'),
+    'orders'  => $client->getAsync('https://api.example.com/orders?user=1'),
+    'billing' => $client->getAsync('https://billing.example.com/1'),
+];
+
+$results = Utils::settle($promises)->wait();   // runs concurrently
+foreach ($results as $key => $r) {
+    if ($r['state'] === 'fulfilled') {
+        $data[$key] = json_decode((string) $r['value']->getBody(), true);
+    }
+}
+```
+
+Total time is roughly the slowest call, not the sum. Laravel wraps this as `Http::pool()`:
+
+```php
+$responses = Http::pool(fn (Pool $pool) => [
+    $pool->as('user')->get('https://api.example.com/user/1'),
+    $pool->as('orders')->get('https://api.example.com/orders'),
+]);
+```
+
+Laravel 11+ also has `Concurrency::run([...closures])`, which runs closures in separate child PHP processes by default.
+
+## Fibers (PHP 8.1)
+
+A fiber is a function with its own call stack that can suspend itself and be resumed later:
+
+```php
+$fiber = new Fiber(function (string $x): string {
+    $y = Fiber::suspend($x . ' suspended');   // pause, hand value out
+    return "resumed with $y";
+});
+
+echo $fiber->start('job');      // "job suspended"
+$fiber->resume('data');
+echo $fiber->getReturn();       // "resumed with data"
+```
+
+Unlike generators, fibers can suspend from deep inside nested calls without every function being a generator. This lets async libraries offer code that **looks synchronous**:
+
+```php
+// AMPHP v3 (built on the Revolt event loop)
+use function Amp\async;
+use function Amp\Future\await;
+use Amp\Http\Client\HttpClientBuilder;
+use Amp\Http\Client\Request;
+
+$http = HttpClientBuilder::buildDefault();
+$futures = [
+    async(fn() => $http->request(new Request('https://a.example'))->getBody()->buffer()),
+    async(fn() => $http->request(new Request('https://b.example'))->getBody()->buffer()),
+];
+[$a, $b] = await($futures);
+```
+
+Fibers are cooperative: a blocking call (`PDO`, `sleep`, `file_get_contents`) blocks everything. Async libraries supply non-blocking drivers for MySQL, Postgres, Redis and HTTP.
+
+| Library | Model |
+|---|---|
+| Revolt | shared event loop used by AMPHP and ReactPHP 3 |
+| AMPHP | fiber-based async: HTTP server/client, SQL, Redis, parallel |
+| ReactPHP | event-driven, promises; used for long-running daemons, websockets |
+
+## Long-running application servers
+
+The other kind of concurrency problem is throughput: booting Laravel on every request costs several milliseconds and memory. Application servers boot once and handle many requests in a loop.
+
+| Server | Language of core | Model |
+|---|---|---|
+| Swoole / OpenSwoole | C extension | event loop, coroutines, hooks that make PDO/Redis non-blocking |
+| RoadRunner | Go | Go server, PHP worker processes over pipes |
+| FrankenPHP | Go (Caddy) | embedded PHP; classic mode or worker mode; HTTP/3, early hints |
+
+### FrankenPHP worker mode
+
+```php
+<?php
+// worker.php
+require __DIR__ . '/vendor/autoload.php';
+$app = bootstrapApp();   // once
+
+$handler = static function () use ($app) {
+    $app->handle($_SERVER, $_GET, $_POST);   // per request
+};
+
+while (frankenphp_handle_request($handler)) {
+    $app->resetState();
+    gc_collect_cycles();
+}
+```
+
+```bash
+docker run -v $PWD:/app -p 443:443 dunglas/frankenphp
+# or: frankenphp php-server --worker public/worker.php
+```
+
+### Laravel Octane
+
+Octane runs Laravel on Swoole, RoadRunner or FrankenPHP:
+
+```bash
+composer require laravel/octane
+php artisan octane:install --server=frankenphp
+php artisan octane:start --workers=8 --max-requests=500
+```
+
+Octane resets the framework's request-specific services between requests, but **your** code must cooperate.
+
+<Callout type="warning" title="State leaks in long-running workers">
+In FPM, a static array that grows during a request is harmless. In Octane it grows forever and can leak one user's data to the next request. Avoid static caches and mutable singletons holding request data, never store the request or the authenticated user in a singleton's constructor, and resolve request-scoped services per request.
+</Callout>
+
+```php
+// Dangerous under Octane
+class CurrentTenant {
+    public static ?Tenant $tenant = null;   // survives into the next request
+}
+
+// Bad: singleton captures the first request forever
+$this->app->singleton(Reporter::class, fn ($app) => new Reporter($app['request']));
+
+// Better: resolve per call, or use scoped bindings (reset per request)
+$this->app->scoped(Reporter::class, fn ($app) => new Reporter($app['request']));
+```
+
+Other gotchas: database connections may time out between requests (frameworks reconnect), file handles accumulate, and `pm.max_requests`-style recycling (`--max-requests`) is a safety net.
+
+## Process parallelism
+
+For CPU-bound work, use multiple processes:
+
+```php
+// pcntl (CLI only)
+$pids = [];
+foreach (array_chunk($ids, 1000) as $chunk) {
+    $pid = pcntl_fork();
+    if ($pid === 0) { processChunk($chunk); exit(0); }
+    $pids[] = $pid;
+}
+foreach ($pids as $pid) pcntl_waitpid($pid, $status);
+```
+
+The `parallel` extension provides threads with isolated runtimes (requires ZTS PHP). Libraries like `spatie/fork` wrap pcntl. Do not fork inside FPM.
+
+## When to use a queue instead
+
+Most "make it concurrent" needs in web apps are better served by **queues**: return a response quickly and process the work in background workers ([Laravel queues](/php/laravel-queues-jobs-and-horizon)). Use:
+
+- parallel HTTP (pool) when a response needs data from several services,
+- queues for anything slow that the user does not need to wait for,
+- Octane/FrankenPHP worker mode when bootstrap overhead dominates and the code is state-safe,
+- ReactPHP/AMPHP/Swoole for websockets, proxies and long-lived connection servers (Laravel Reverb uses ReactPHP).
+
+<KeyPoints>
+- Parallel HTTP calls via Guzzle promises or `Http::pool` need no fibers.
+- Fibers let async libraries suspend deep in the call stack with synchronous-looking code.
+- Fibers are cooperative: any blocking call blocks the whole loop.
+- Swoole, RoadRunner and FrankenPHP keep the app booted across requests.
+- Long-running workers leak state through statics and singletons; use scoped bindings.
+- Use processes (pcntl, spatie/fork) for CPU-bound parallelism in CLI.
+- Queues are usually the right tool for slow work in web apps.
+</KeyPoints>
+
+<Interview>
+<QA q="Is PHP single-threaded?" level="medium">Each request typically runs in a single thread within one FPM worker process; concurrency comes from many worker processes. Within a request, PHP can do concurrent I/O with curl_multi or async event loops, and ZTS builds support threads via the parallel extension.</QA>
+<QA q="How are fibers different from generators?" level="medium">A generator can only yield from its own function body, so every function in the chain must be a generator. A fiber has its own stack and can suspend from any depth of nested calls, enabling transparent async libraries.</QA>
+<QA q="What problems does Laravel Octane introduce?" level="hard">Since the app persists between requests, static properties, singletons and global state survive across requests, causing memory leaks and data leaking between users. Services capturing the request or config at construction become stale. Code must use scoped bindings and avoid mutable static state.</QA>
+<QA q="How would you call three slow APIs in one request?" level="medium">Issue them concurrently with Guzzle async requests or Laravel's Http::pool, which use curl_multi, so total latency approximates the slowest call. If the user does not need the results immediately, dispatch a queued job instead.</QA>
+<QA q="What is FrankenPHP worker mode?" level="medium">FrankenPHP embeds PHP in a Go/Caddy server. In worker mode a PHP script boots the app once and loops over frankenphp_handle_request, handling many requests in the same process, removing per-request bootstrap cost.</QA>
+</Interview>

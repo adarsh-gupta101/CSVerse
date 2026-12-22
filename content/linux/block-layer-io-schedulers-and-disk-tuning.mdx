@@ -1,0 +1,216 @@
+---
+title: "The Block Layer, I/O Schedulers and Disk Tuning"
+description: "How a write travels from an application to a disk on Linux: page cache and writeback, the bio and request structures, blk-mq multi-queue design, I/O schedulers (none, mq-deadline, BFQ, Kyber) and how to pick one, queue depth and read-ahead tuning, dirty page thresholds, NVMe specifics, measuring with iostat, biolatency and blktrace, cgroup I/O limits, and fixing common latency problems on databases and cloud volumes."
+difficulty: advanced
+tags: [linux, storage, block layer, io scheduler, nvme, performance, iostat]
+---
+
+When a database is slow and `top` shows high `wa`, the problem lives in the I/O path. This lesson follows a write from `write()` to the device, explains each tunable along the way, and shows the tools that tell you where time is spent. It complements [storage, LVM and filesystems](/linux/storage-lvm-and-filesystems), [performance troubleshooting](/linux/performance-troubleshooting) and the OS view in [I/O systems and disks](/os/io-systems-and-disks).
+
+## The path of a write
+
+```
+application  write(fd, buf)
+   │
+VFS ──► filesystem (ext4/XFS) ──► page cache (dirty pages)
+   │                                   │ writeback (flusher threads) or fsync
+   ▼                                   ▼
+            block layer: bio ─► (merge/schedule) ─► request ─► blk-mq hardware queue
+                                                                │
+                                                       device driver (nvme, virtio-blk, scsi)
+                                                                │
+                                                             device
+```
+
+- **Buffered I/O:** `write()` copies into the page cache and returns. Data reaches the disk later, unless the app calls `fsync`/`fdatasync`, or opens with `O_SYNC`/`O_DSYNC`.
+- **Direct I/O (`O_DIRECT`):** bypasses the page cache; used by databases with their own buffer pools (MySQL InnoDB, Oracle, ScyllaDB). PostgreSQL traditionally uses buffered I/O, with direct/async I/O work landing in recent versions (check your version).
+- **mmap:** page faults bring data in; dirty pages are written back like buffered writes. See [mmap and the page cache](/os/mmap-page-cache-and-file-io).
+
+## bios, requests and blk-mq
+
+The filesystem submits **bios** (block I/O descriptors: device, sector, list of memory pages, direction). The block layer may **merge** adjacent bios into one **request** and order them.
+
+Older Linux had a single request queue per device protected by one lock, designed for spinning disks doing hundreds of IOPS. NVMe SSDs do hundreds of thousands to millions of IOPS with many hardware queues, and that lock became the bottleneck. **blk-mq** (multi-queue, default for all devices since 5.0) introduced:
+
+- **Per-CPU software queues** where bios are staged without global locks.
+- **Hardware dispatch queues** mapped to the device's submission queues (NVMe supports up to 64K queues; typically one per CPU).
+- **Tags** to track in-flight requests per hardware queue, bounding queue depth.
+
+```bash
+ls /sys/block/nvme0n1/mq/            # one directory per hardware queue
+cat /sys/block/nvme0n1/queue/nr_requests
+cat /sys/block/nvme0n1/queue/rotational   # 0 = SSD
+```
+
+## I/O schedulers
+
+The scheduler sits between software queues and hardware queues. Options under blk-mq:
+
+| Scheduler | Design | Best for |
+|---|---|---|
+| `none` | No reordering, FIFO dispatch | Fast NVMe, devices with internal scheduling, cloud volumes |
+| `mq-deadline` | Sorts by sector, enforces read/write deadlines (reads 500 ms, writes 5 s default), prefers reads | SATA SSDs, HDDs, general servers; RHEL default for non-NVMe |
+| `bfq` | Budget Fair Queueing: proportional share per process/cgroup, low latency for interactive tasks | Desktops, slow devices, fairness between workloads |
+| `kyber` | Token-based, targets read and write latency goals with two queues | Fast multi-queue devices needing latency control |
+
+```bash
+cat /sys/block/sda/queue/scheduler          # [mq-deadline] kyber bfq none
+echo none | sudo tee /sys/block/nvme0n1/queue/scheduler
+```
+
+Persist with a udev rule:
+
+```conf
+# /etc/udev/rules.d/60-iosched.rules
+ACTION=="add|change", KERNEL=="nvme[0-9]*n[0-9]*", ATTR{queue/scheduler}="none"
+ACTION=="add|change", KERNEL=="sd[a-z]", ATTR{queue/rotational}=="1", ATTR{queue/scheduler}="mq-deadline"
+```
+
+Rule of thumb: NVMe and cloud block devices with `none`; HDDs with `mq-deadline`; use `bfq` when you need per-cgroup proportional fairness and can afford its CPU overhead.
+
+## Read-ahead
+
+For sequential reads, the kernel prefetches upcoming pages. Default is often 128 KiB.
+
+```bash
+blockdev --getra /dev/nvme0n1          # in 512-byte sectors
+sudo blockdev --setra 4096 /dev/nvme0n1   # 2 MiB, for sequential scans (Kafka, analytics)
+cat /sys/block/nvme0n1/queue/read_ahead_kb
+```
+
+Large read-ahead helps streaming workloads and hurts random-read workloads (MongoDB/WiredTiger and many databases recommend small read-ahead such as 8-32 KiB) because it wastes bandwidth and evicts useful cache.
+
+## Writeback and dirty page thresholds
+
+Dirty pages are flushed by per-device writeback threads when any of these trigger:
+
+| sysctl | Meaning | Typical default |
+|---|---|---|
+| `vm.dirty_background_ratio` / `_bytes` | Start background writeback above this much dirty memory | 10% |
+| `vm.dirty_ratio` / `_bytes` | Writing processes are **throttled** (blocked) above this | 20% |
+| `vm.dirty_expire_centisecs` | Dirty data older than this gets written | 3000 (30 s) |
+| `vm.dirty_writeback_centisecs` | How often flushers wake | 500 (5 s) |
+
+On a machine with 256 GiB of RAM, 20% is ~51 GiB of dirty data. When writeback finally kicks in, the disk is flooded, `fsync` on any file in that filesystem can stall for seconds, and applications freeze at `dirty_ratio`. Use byte-based limits on large-memory servers:
+
+```bash
+sudo sysctl -w vm.dirty_background_bytes=268435456   # 256 MiB
+sudo sysctl -w vm.dirty_bytes=1073741824             # 1 GiB
+```
+
+The kernel's **writeback throttling** (`wbt`, `/sys/block/*/queue/wbt_lat_usec`) also limits background writes when reads see high latency.
+
+## Queue depth and parallelism
+
+Modern SSDs need many concurrent requests to reach peak throughput: internal parallelism across flash channels. A single-threaded synchronous reader at queue depth 1 sees per-I/O latency (say 80 µs → 12K IOPS) no matter how fast the device is rated. Cloud volumes are similar: their published IOPS assume enough outstanding I/O.
+
+Little's Law relates them: **throughput = queue depth / latency**. To get 50K IOPS at 200 µs you need about 10 requests in flight. Applications achieve this with threads, `io_uring`/libaio (see [io_uring](/os/io-multiplexing-select-epoll-and-io-uring)), or database settings (e.g. PostgreSQL `effective_io_concurrency`).
+
+## Measuring
+
+### iostat
+
+```bash
+iostat -xz 1
+Device  r/s    w/s   rkB/s   wkB/s  r_await w_await aqu-sz  %util
+nvme0n1 1200   3400  48000  210000   0.21    2.80    9.8    96.0
+```
+
+| Column | Read it as |
+|---|---|
+| `r/s`, `w/s` | IOPS |
+| `r_await`, `w_await` | Average ms per I/O including queueing |
+| `aqu-sz` | Average queue length (outstanding requests) |
+| `rareq-sz`, `wareq-sz` | Average request size; small = random |
+| `%util` | Time with at least one I/O in flight; **misleading for SSDs/NVMe**, which can be 100% "utilized" yet far from saturated |
+
+Saturation shows as rising `await` with flat throughput, not as `%util`.
+
+### Latency distributions with eBPF
+
+Averages hide tails. BCC/bpftrace tools:
+
+```bash
+sudo biolatency -D 10 1       # histogram of block I/O latency per disk
+sudo biosnoop                 # each I/O: process, sector, size, latency
+sudo biotop                   # top processes by disk I/O
+sudo ext4slower 10            # ext4 operations slower than 10 ms (also xfsslower)
+```
+
+`biolatency` showing a bimodal distribution (most I/Os at 100 µs, some at 50 ms) often means writeback bursts or device garbage collection.
+
+### blktrace
+
+For full detail of each request's lifecycle (queued, merged, dispatched, completed):
+
+```bash
+sudo blktrace -d /dev/nvme0n1 -o - | blkparse -i -
+sudo btt -i trace.bin         # time split between queueing (Q2D) and device (D2C)
+```
+
+If **D2C** (dispatch to completion) dominates, the device is slow. If **Q2D** dominates, requests wait in the OS: scheduler, throttling or queue depth limits.
+
+## NVMe specifics
+
+```bash
+sudo nvme list
+sudo nvme smart-log /dev/nvme0    # temperature, percentage_used, media errors
+sudo nvme id-ctrl /dev/nvme0 | grep -i -E 'sqes|cqes|nn'
+cat /sys/block/nvme0n1/queue/write_cache   # "write back" vs "write through"
+```
+
+- Consumer SSDs can stall writes when their SLC cache fills or during garbage collection; enterprise drives keep steadier latency. Watch `percentage_used` for wear.
+- `fstrim.timer` (weekly TRIM) keeps write performance steady.
+- **Polling** (`io_poll`, `hipri` with io_uring) trades CPU for lower latency at very high IOPS.
+- Drives with **power-loss protection** can safely acknowledge writes from cache, making `fsync` cheap; consumer drives cannot, so `fsync` is slow (or worse, lies).
+
+## Cloud block storage
+
+EBS, Azure Managed Disks and GCP Persistent Disk are network storage:
+
+- Performance is **provisioned**: IOPS and throughput caps per volume (and per instance). Hitting a cap looks like rising `await` at a suspiciously round IOPS number.
+- **Burst credits** on some volume types (e.g. AWS gp2, st1) drain under sustained load, then performance drops sharply. Check current volume types and limits in provider docs.
+- Latency per I/O is higher than local NVMe (often sub-ms to a few ms), so queue depth matters more.
+- Instance store / local NVMe gives far better latency but is ephemeral.
+
+## I/O control with cgroups
+
+cgroup v2 `io` controller limits or prioritizes I/O per service or container:
+
+```bash
+# Limit a systemd service to 50 MB/s writes and 2000 read IOPS on /dev/nvme0n1 (major:minor 259:0)
+sudo systemctl set-property backup.service "IOWriteBandwidthMax=/dev/nvme0n1 50M" "IOReadIOPSMax=/dev/nvme0n1 2000"
+cat /sys/fs/cgroup/system.slice/backup.service/io.max
+```
+
+`io.latency` and `io.cost` (used at Meta) protect latency-sensitive workloads from noisy neighbours by throttling others when a target latency is breached. Note that buffered writes are attributed to cgroups via writeback, which works in cgroup v2 but not v1.
+
+## Common problems and fixes
+
+| Symptom | Likely cause | Fix |
+|---|---|---|
+| Periodic multi-second stalls, `fsync` slow | Huge dirty page backlog | Byte-based dirty limits; spread writes |
+| High `await`, IOPS flat at a round number | Cloud volume or instance cap | Provision more IOPS, bigger instance, stripe volumes |
+| NVMe at "100% util" but app slow | Low queue depth, sync single-threaded I/O | More concurrency, io_uring, async I/O |
+| Random-read DB slow, disk reading lots | Read-ahead too large | Lower read-ahead |
+| Backup job kills DB latency | No isolation | cgroup io.max / io.latency, ionice with BFQ |
+| Write latency degrades over weeks | No TRIM, SSD full | Enable fstrim.timer, keep free space |
+
+<KeyPoints>
+- Buffered writes land in the page cache and reach disk via writeback or fsync; databases often use O_DIRECT.
+- blk-mq gives per-CPU software queues and multiple hardware queues, removing the single-queue lock bottleneck.
+- Use none for NVMe and cloud volumes, mq-deadline for HDDs, BFQ for fairness; persist choices with udev rules.
+- Tune read-ahead to the workload: large for sequential scans, small for random-access databases.
+- On large-memory servers use byte-based dirty limits to avoid writeback storms and fsync stalls.
+- Throughput equals queue depth divided by latency; SSDs and cloud volumes need concurrency to reach rated IOPS.
+- Diagnose with iostat await and queue size (not %util on SSDs), biolatency histograms and blktrace Q2D versus D2C.
+</KeyPoints>
+
+<Interview>
+<QA q="Why is %util misleading on NVMe devices?" level="medium">It measures the fraction of time at least one request is in flight. NVMe devices process many requests in parallel, so they can be 100% busy by this measure while having lots of spare capacity. Look at await, queue size and throughput trends instead.</QA>
+<QA q="What problem did blk-mq solve?" level="medium">The legacy block layer used a single request queue per device with one lock, which could not scale to millions of IOPS on many-core systems. blk-mq uses per-CPU software queues mapped to multiple hardware queues, avoiding global contention.</QA>
+<QA q="Which I/O scheduler would you choose for NVMe and why?" level="easy">Usually none. NVMe devices have deep internal parallelism and scheduling, and reordering in the kernel adds CPU overhead and latency without benefit. Choose mq-deadline or kyber only if you need to prioritize reads or latency targets.</QA>
+<QA q="A server with 512 GB RAM has periodic 10 second fsync stalls. What do you check?" level="hard">Dirty page settings: percentage-based dirty_ratio allows tens of gigabytes of dirty data, which then floods the disk at writeback time and blocks fsync. Check /proc/meminfo Dirty and Writeback, then set dirty_background_bytes and dirty_bytes to modest absolute values.</QA>
+<QA q="How do you tell whether latency comes from the device or the OS?" level="hard">Use blktrace and btt: Q2D measures time from queueing to dispatch (OS scheduling, throttling, tag starvation), and D2C measures time on the device. biolatency per stage and iostat await versus device service time also help.</QA>
+<QA q="Why might a single-threaded benchmark show only 10K IOPS on an SSD rated for 500K?" level="medium">At queue depth one, throughput equals one divided by per-I/O latency. With about 100 µs latency you get about 10K IOPS. Rated IOPS assume many outstanding requests, so you need concurrency via threads or asynchronous I/O.</QA>
+</Interview>

@@ -1,0 +1,249 @@
+---
+title: "Elasticsearch and OpenSearch Cluster Operations"
+description: "Running Elasticsearch and OpenSearch clusters in production: node roles, master quorum and discovery settings, cluster health and the _cat APIs, shard sizing and allocation, diagnosing unassigned shards, JVM heap and circuit breakers, disk watermarks, hot-warm-cold tiers with ILM and ISM, snapshots and restore, rolling upgrades, security basics, monitoring and the incidents that page on-call engineers."
+difficulty: advanced
+tags: [elasticsearch, opensearch, operations, sre, ilm, snapshots]
+---
+
+An Elasticsearch cluster is easy to start and surprisingly easy to break. Clusters fail in recognizable ways: red health from unassigned shards, nodes dropping out under GC pressure, disks hitting watermarks and indices flipping read-only, a master overwhelmed by 50,000 shards. This lesson is the operator's view. For the internals of Lucene, shards and the consensus layer, see [Elasticsearch internals](/infra-internals/elasticsearch-internals).
+
+Elasticsearch (Elastic, licensed under AGPL/SSPL/Elastic License options since 2024) and **OpenSearch** (Linux Foundation fork of 7.10) diverged in plugins, security and some APIs, but cluster mechanics are near identical. Where commands differ, both are shown.
+
+## Node roles
+
+Each node declares roles in `elasticsearch.yml` (or `opensearch.yml`):
+
+| Role | Purpose | Sizing notes |
+|---|---|---|
+| `master` | Cluster state, shard allocation, index creation | 3 dedicated small nodes in production |
+| `data_hot` / `data_content` | Recent, actively written and queried data | Fast NVMe, more CPU |
+| `data_warm` / `data_cold` | Older, read-mostly data | Larger, cheaper disks |
+| `data_frozen` | Searchable snapshots on object storage (Elastic) | Small local cache |
+| `ingest` | Runs ingest pipelines | CPU heavy |
+| `coordinating` (no roles) | Scatter-gather, reduces aggregations | Useful at high query fan-out |
+| `ml`, `transform` | Elastic ML jobs and transforms | Separate to isolate load |
+
+```yaml
+# elasticsearch.yml for a dedicated master
+cluster.name: prod-search
+node.name: es-master-1
+node.roles: [ master ]
+network.host: 0.0.0.0
+discovery.seed_hosts: ["es-master-1", "es-master-2", "es-master-3"]
+cluster.initial_master_nodes: ["es-master-1", "es-master-2", "es-master-3"]  # first bootstrap only
+path.data: /var/lib/elasticsearch
+```
+
+```yaml
+# a hot data node
+node.name: es-hot-07
+node.roles: [ data_hot, data_content, ingest ]
+node.attr.zone: us-east-1b
+cluster.routing.allocation.awareness.attributes: zone
+```
+
+<Callout type="warning" title="cluster.initial_master_nodes is for bootstrap only">
+Remove `cluster.initial_master_nodes` after the cluster first forms. Leaving it on nodes that restart later risks bootstrapping a second, separate cluster in edge cases. Since 7.x, voting configuration is managed automatically; there is no `minimum_master_nodes` to tune, but you still need an odd number (3 or 5) of master-eligible nodes across failure zones.
+</Callout>
+
+## The first five commands
+
+```bash
+curl -s localhost:9200/_cluster/health?pretty
+curl -s 'localhost:9200/_cat/nodes?v&h=name,node.role,heap.percent,ram.percent,cpu,load_1m,disk.used_percent,master'
+curl -s 'localhost:9200/_cat/indices?v&s=store.size:desc' | head -20
+curl -s 'localhost:9200/_cat/shards?v&h=index,shard,prirep,state,unassigned.reason,node' | grep -v STARTED
+curl -s 'localhost:9200/_cat/allocation?v'
+```
+
+Health colors: **green** (all shards assigned), **yellow** (all primaries assigned, some replicas not; single-node clusters are always yellow with replicas set), **red** (at least one primary unassigned; that data is unavailable for search and writes to it fail).
+
+## Diagnosing unassigned shards
+
+The allocation explain API tells you exactly why:
+
+```bash
+curl -s -X GET localhost:9200/_cluster/allocation/explain?pretty -H 'Content-Type: application/json' -d '{
+  "index": "logs-app-2026.12.20", "shard": 0, "primary": true
+}'
+```
+
+Common reasons and fixes:
+
+| Reason in explain output | Fix |
+|---|---|
+| Disk watermark exceeded on all candidate nodes | Free disk, add nodes, delete old indices |
+| `same_shard` decider (replica cannot sit with its primary) | Add a node, or reduce replicas |
+| Awareness or filter rules unsatisfiable | Fix `node.attr` or allocation filters |
+| Too many allocation retries (`max_retry` exceeded) | Fix cause, then `POST _cluster/reroute?retry_failed=true` |
+| No valid shard copy (all copies lost) | Restore from snapshot; last resort `allocate_stale_primary` or `allocate_empty_primary` (data loss) |
+
+## Shard sizing and count
+
+The most common cause of a slow, unstable cluster is **too many shards**. Each shard is a Lucene index with its own heap overhead, file handles and cluster-state entries.
+
+- Target roughly 10-50 GB per shard (smaller for search-heavy content, larger for logs).
+- Keep shards per node well under what heap supports; Elastic's older rule of thumb was 20 shards per GB of heap; newer versions have reduced per-shard overhead, but thousands of tiny daily indices remain an antipattern.
+- Use rollover by size and age, not one index per day per service.
+- Fix existing oversharding with `_shrink` (to a factor of the original count) or reindex; split with `_split`.
+
+```bash
+curl -s 'localhost:9200/_cat/shards?v&h=index,shard,prirep,store&s=store:asc' | head
+curl -s localhost:9200/_cluster/stats?filter_path=indices.shards.total
+```
+
+## JVM heap, GC and circuit breakers
+
+Elasticsearch auto-sizes heap from container memory in recent versions; when set manually:
+
+```bash
+# jvm.options.d/heap.options
+-Xms16g
+-Xmx16g
+```
+
+Rules: min equals max; no more than about half the machine's RAM (the rest is OS page cache, which Lucene relies on heavily); stay under ~31 GB to keep compressed object pointers. Disable swap (`bootstrap.memory_lock: true` or `vm.swappiness=1`) and set `vm.max_map_count=262144`.
+
+**Circuit breakers** reject requests that would exhaust heap, returning `circuit_breaking_exception` (HTTP 429). The parent breaker defaults to 95% of heap with real-memory tracking. Hitting it usually means a large aggregation, huge bulk request or fielddata on a text field.
+
+```bash
+curl -s 'localhost:9200/_nodes/stats/breaker?pretty' | jq '.nodes[] | {name, parent: .breakers.parent}'
+curl -s 'localhost:9200/_cat/thread_pool/write,search?v&h=node_name,name,active,queue,rejected'
+```
+
+Rising `rejected` counts on the `write` pool mean clients should back off; on the `search` pool it means you are under-provisioned or have expensive queries.
+
+## Disk watermarks
+
+| Setting | Default | Effect |
+|---|---|---|
+| `cluster.routing.allocation.disk.watermark.low` | 85% | No new shards allocated to the node |
+| `...watermark.high` | 90% | Shards relocated away |
+| `...watermark.flood_stage` | 95% | Indices with a shard on the node get `index.blocks.read_only_allow_delete` |
+
+When flood stage hits, writes fail with `cluster_block_exception`. Since 7.4 the block is removed automatically once disk drops below high; on older versions:
+
+```bash
+curl -X PUT localhost:9200/_all/_settings -H 'Content-Type: application/json' \
+  -d '{"index.blocks.read_only_allow_delete": null}'
+```
+
+Alert at 75-80% disk, not when the cluster is already blocked.
+
+## Data tiers with ILM and ISM
+
+Index Lifecycle Management (Elastic) automates rollover and tier movement:
+
+```json
+PUT _ilm/policy/logs-policy
+{
+  "policy": {
+    "phases": {
+      "hot":    { "actions": { "rollover": { "max_primary_shard_size": "50gb", "max_age": "1d" },
+                               "set_priority": { "priority": 100 } } },
+      "warm":   { "min_age": "3d",  "actions": { "shrink": { "number_of_shards": 1 },
+                                                  "forcemerge": { "max_num_segments": 1 },
+                                                  "allocate": { "number_of_replicas": 1 } } },
+      "cold":   { "min_age": "14d", "actions": { "searchable_snapshot": { "snapshot_repository": "s3-repo" } } },
+      "delete": { "min_age": "90d", "actions": { "delete": {} } }
+    }
+  }
+}
+```
+
+Check progress with `GET logs-app-*/_ilm/explain`. OpenSearch uses **Index State Management** (`_plugins/_ism/policies/...`) with states and transitions instead of phases, and offers UltraWarm and cold storage on AWS. Searchable snapshots and frozen tiers keep months of logs queryable at object-storage cost, with slower queries.
+
+## Snapshots and restore
+
+Replicas protect against node loss, not against `DELETE /important-index`, bad mappings or ransomware. Snapshots are incremental at the segment level and go to a repository (S3, GCS, Azure, shared filesystem).
+
+```bash
+# Register repository (keystore holds S3 credentials, or use IAM roles)
+curl -X PUT localhost:9200/_snapshot/s3-repo -H 'Content-Type: application/json' -d '{
+  "type": "s3", "settings": { "bucket": "prod-es-snapshots", "base_path": "prod-search" }
+}'
+
+# Snapshot lifecycle policy: nightly, keep 30 days
+curl -X PUT localhost:9200/_slm/policy/nightly -H 'Content-Type: application/json' -d '{
+  "schedule": "0 30 1 * * ?",
+  "name": "<nightly-{now/d}>",
+  "repository": "s3-repo",
+  "config": { "indices": ["*"], "include_global_state": true },
+  "retention": { "expire_after": "30d", "min_count": 5, "max_count": 50 }
+}'
+
+# Restore one index under a new name
+curl -X POST localhost:9200/_snapshot/s3-repo/nightly-2026.12.21/_restore -H 'Content-Type: application/json' -d '{
+  "indices": "orders", "rename_pattern": "(.+)", "rename_replacement": "restored-$1"
+}'
+```
+
+OpenSearch uses ISM snapshot management or the `_plugins/_sm` API instead of SLM. Test restores regularly; an untested snapshot is a hope, not a backup. Cross-cluster replication (licensed in Elastic, plugin in OpenSearch) provides warm standby across regions.
+
+## Rolling upgrades and restarts
+
+```bash
+# 1. Stop replica reallocation while a node is down
+curl -X PUT localhost:9200/_cluster/settings -H 'Content-Type: application/json' \
+  -d '{"persistent":{"cluster.routing.allocation.enable":"primaries"}}'
+# 2. Optional: flush to speed recovery
+curl -X POST localhost:9200/_flush
+# 3. Stop node, upgrade package or image, start node, wait for it to join
+# 4. Re-enable allocation and wait for green before the next node
+curl -X PUT localhost:9200/_cluster/settings -H 'Content-Type: application/json' \
+  -d '{"persistent":{"cluster.routing.allocation.enable":null}}'
+curl -s 'localhost:9200/_cluster/health?wait_for_status=green&timeout=30m'
+```
+
+Upgrade data nodes before master nodes (new-version masters can manage old data nodes but not vice versa during mixed operation; follow the version-specific guide). Major-version jumps require going through the last minor of the previous major and running the Upgrade Assistant. On Kubernetes, the **ECK** operator (Elastic) or the **OpenSearch Kubernetes Operator** automate this choreography.
+
+## Security baseline
+
+- Elasticsearch 8+ enables TLS and authentication by default; never disable it on networked clusters. Exposed unauthenticated clusters remain one of the most common sources of data leaks.
+- Use role-based access, API keys per service, and document- or field-level security for multi-tenant data.
+- OpenSearch's Security plugin provides the equivalent (roles, tenants, audit logging).
+- Put the cluster on a private network; expose only via a proxy or the application tier.
+
+## Monitoring
+
+Key signals to dashboard and alert on:
+
+- Cluster status not green for more than N minutes; number of unassigned shards.
+- Heap usage sustained above 75-85%, old-GC frequency and duration.
+- Disk usage per node; distance to watermarks.
+- Thread pool queue and rejected counts (write, search).
+- Indexing rate, search rate, search latency p99, refresh and merge times.
+- Pending cluster tasks (`GET _cluster/pending_tasks`) growing means master overload.
+
+Use Stack Monitoring/Metricbeat, OpenSearch's Performance Analyzer, or the Prometheus `elasticsearch_exporter` with Grafana (see the [APM lesson](/infra-tools/apm-with-instana-datadog-and-new-relic) for vendor options). `GET _nodes/hot_threads` shows what busy nodes are doing right now.
+
+## Classic incidents
+
+| Symptom | Likely cause | Response |
+|---|---|---|
+| Nodes leave and rejoin repeatedly | Long GC pauses from heap pressure | Reduce shard count, kill expensive queries, add heap/nodes |
+| Writes rejected with 429 | Write pool saturated or breaker tripped | Clients back off with retry; scale ingest |
+| Indices read-only | Flood stage watermark | Free disk; verify block removed |
+| Master unresponsive, pending tasks pile up | Oversharding, mapping explosion, too many index creations | Consolidate indices, strict mappings |
+| Search latency spike | One heavy query or aggregation | Slow log, `_tasks?actions=*search*` and `_tasks/_cancel` |
+
+<KeyPoints>
+- Run three dedicated master-eligible nodes across zones and separate data tiers by role; remove `cluster.initial_master_nodes` after bootstrap.
+- Start every investigation with `_cluster/health` and the `_cat` APIs; use `_cluster/allocation/explain` for unassigned shards.
+- Oversharding is the most common cause of instability; target tens of GB per shard and roll over by size.
+- Keep heap at or below half of RAM and under ~31 GB; watch circuit breakers and thread-pool rejections.
+- Alert on disk well before the 85/90/95% watermarks, which progressively block allocation and writes.
+- Automate rollover, tier movement and deletion with ILM (Elastic) or ISM (OpenSearch).
+- Replicas are not backups; schedule snapshots to object storage and practice restores.
+- Do rolling restarts with allocation set to primaries and wait for green between nodes.
+</KeyPoints>
+
+<Interview>
+<QA q="What do yellow and red cluster health mean?" level="easy">Yellow means all primary shards are assigned but some replicas are not, so data is available but redundancy is reduced. Red means at least one primary is unassigned, so part of the data cannot be searched or written.</QA>
+<QA q="A shard is unassigned. How do you find out why?" level="easy">Call the cluster allocation explain API for that index and shard. It reports each allocation decider's verdict per node, such as disk watermark, same-shard or awareness rules, or exhausted retries.</QA>
+<QA q="Why should JVM heap be at most half of RAM?" level="medium">Lucene relies on the OS page cache to keep segment files in memory for fast reads. Giving everything to heap starves the page cache. Staying under about 31 GB also keeps compressed oops, which use memory more efficiently.</QA>
+<QA q="Why do too many shards hurt a cluster?" level="medium">Every shard carries heap, file handle and thread overhead, and each appears in the cluster state that the master must maintain and publish. Thousands of small shards slow the master, lengthen recovery and waste resources while queries fan out to more shards.</QA>
+<QA q="What happens at the flood-stage disk watermark?" level="medium">Indices with shards on that node get a read_only_allow_delete block, so writes fail. Recent versions lift it automatically when usage drops below the high watermark; older ones require manually clearing the setting.</QA>
+<QA q="How do you perform a rolling restart safely?" level="hard">Set cluster.routing.allocation.enable to primaries so replicas are not rebuilt while a node is briefly gone, optionally flush, restart or upgrade one node, wait for it to rejoin, re-enable allocation, wait for green, then repeat. Upgrade data nodes before masters per the version guide.</QA>
+<QA q="Design log retention for 90 days at low cost while keeping logs searchable." level="hard">Write to a data stream with ILM: hot tier on fast disks with rollover at ~50 GB per primary or 1 day; warm after a few days with shrink and force merge; cold or frozen using searchable snapshots on S3 after two weeks; delete at 90 days. Snapshots via SLM provide backups.</QA>
+</Interview>

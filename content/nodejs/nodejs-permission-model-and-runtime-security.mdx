@@ -1,0 +1,237 @@
+---
+title: "Node.js Permission Model and Runtime Security"
+description: "Hardening a Node.js process at runtime: the threat model for dependencies, the --permission flag with filesystem, child process, worker, addon and WASI restrictions, what it does and does not protect, policy and integrity checks, prototype pollution, ReDoS, unsafe deserialization, safe child process usage, running as non-root in containers, and how Deno's model compares."
+difficulty: advanced
+tags: [nodejs, security, permission model, sandbox, supply chain, prototype pollution, redos, containers, least privilege]
+---
+
+Application security covers authentication, input validation and secrets ([auth and security](/nodejs/nodejs-authentication-and-security)). Supply chain hygiene covers which packages you install ([npm supply chain](/nodejs/npm-packages-and-supply-chain-security)). This lesson is about the **runtime**: what a Node process is allowed to do once it is running, and the classes of JavaScript-specific vulnerabilities that turn a bug into a compromise.
+
+## The threat model
+
+By default, every line of JavaScript in a Node process, including the code of every transitive dependency, runs with the full rights of the OS user: read any file the user can read (SSH keys, `.env`, cloud credentials in `~/.aws`), open sockets anywhere, spawn shells, load native code. A compromised dependency deep in the tree, or a remote code execution bug in your own code, inherits all of that.
+
+Defence in depth has three layers:
+
+1. **OS and container**: non-root user, read-only filesystem, minimal image, seccomp, network policies.
+2. **Runtime**: Node's permission model restricting what JavaScript can do.
+3. **Code**: avoiding vulnerability classes like prototype pollution, injection and ReDoS.
+
+## The Node.js permission model
+
+Node introduced an experimental permission model in v20 and marked it stable in later releases (check your version's docs for exact status). Enabling it switches the process to **deny by default** for a set of capabilities.
+
+```bash
+node --permission app.js
+```
+
+With `--permission` alone, the process cannot read or write the filesystem (beyond loading its entry point and modules as allowed), spawn child processes, create worker threads, load native addons or use WASI. Grant what is needed:
+
+```bash
+node --permission \
+  --allow-fs-read=/app \
+  --allow-fs-write=/app/tmp \
+  --allow-child-process \
+  app.js
+```
+
+| Flag | Grants |
+|---|---|
+| `--allow-fs-read=<paths>` | read access to listed files and directories (wildcards and `*` supported) |
+| `--allow-fs-write=<paths>` | write access |
+| `--allow-child-process` | `child_process` spawn and exec |
+| `--allow-worker` | `worker_threads` |
+| `--allow-addons` | native addons |
+| `--allow-wasi` | WASI instances |
+
+Network access restrictions have been added in more recent releases (for example an `--allow-net` style flag); confirm availability in your Node version before relying on it. Environment variable access is not restricted in the same way.
+
+### Checking permissions at runtime
+
+```javascript
+if (process.permission?.has('fs.write', '/app/tmp')) {
+  await fs.promises.writeFile('/app/tmp/cache.json', data);
+}
+```
+
+Attempting a denied operation throws `ERR_ACCESS_DENIED` with the permission and resource:
+
+```text
+Error: Access to this API has been restricted
+  code: 'ERR_ACCESS_DENIED',
+  permission: 'FileSystemRead',
+  resource: '/home/app/.ssh/id_rsa'
+```
+
+### What it does and does not protect
+
+The Node documentation is explicit that the permission model is a **seatbelt, not a sandbox against malicious code**:
+
+- It restricts the APIs listed above. Code with `--allow-addons` or `--allow-child-process` can escape it trivially by running native code or another process.
+- Already-open file descriptors and symlinks have had edge cases; the model evolves with security releases.
+- It does not restrict CPU or memory use; use container limits and `--max-old-space-size`.
+- It is process-wide. You cannot give one dependency fewer rights than another.
+
+It is valuable for: limiting blast radius of a compromised dependency doing opportunistic credential theft, enforcing that a service only writes to its own temp directory, and catching accidental access in tests. It does not replace OS isolation for running untrusted code. For truly untrusted code use separate processes in a container or microVM, `isolated-vm`, or a Wasm sandbox; never the `vm` module, which is explicitly not a security mechanism.
+
+## Container-level hardening
+
+Most production Node runs in containers, where the strongest controls live:
+
+```dockerfile title="Dockerfile"
+FROM node:22-slim AS build
+WORKDIR /app
+COPY package*.json ./
+RUN npm ci --omit=dev --ignore-scripts
+COPY . .
+
+FROM gcr.io/distroless/nodejs22-debian12
+WORKDIR /app
+COPY --from=build /app /app
+USER nonroot
+CMD ["server.js"]
+```
+
+```yaml title="k8s securityContext"
+securityContext:
+  runAsNonRoot: true
+  readOnlyRootFilesystem: true
+  allowPrivilegeEscalation: false
+  capabilities: { drop: ["ALL"] }
+  seccompProfile: { type: RuntimeDefault }
+```
+
+- **Non-root** limits what a compromise can change.
+- **Read-only root filesystem** with an `emptyDir` for `/tmp` prevents dropping persistent payloads.
+- **Distroless** images have no shell, so `child_process.exec('sh -c ...')` exploitation fails.
+- **Egress network policies** stop exfiltration to arbitrary hosts, which is often what malicious packages attempt.
+
+See [Docker and Kubernetes deployment](/nodejs/nodejs-docker-and-kubernetes-deployment) for the full deployment picture.
+
+## JavaScript-specific vulnerability classes
+
+### Prototype pollution
+
+JavaScript objects inherit from `Object.prototype`. If attacker-controlled keys like `__proto__` or `constructor.prototype` reach a recursive merge or path-setting function, the attacker can add properties to every object in the process.
+
+```javascript
+function merge(target, src) {               // vulnerable
+  for (const k in src) {
+    if (typeof src[k] === 'object') merge(target[k] ??= {}, src[k]);
+    else target[k] = src[k];
+  }
+}
+merge({}, JSON.parse('{"__proto__": {"isAdmin": true}}'));
+console.log({}.isAdmin);                    // true, for every object
+```
+
+Impact ranges from auth bypass (`if (user.isAdmin)`) to RCE via gadgets in template engines or `child_process` options. Defences:
+
+- Block `__proto__`, `constructor` and `prototype` keys in merge and set-by-path utilities, or use maintained libraries that do.
+- Use `Object.create(null)` or `Map` for dictionaries keyed by user input.
+- Validate request bodies with a strict schema (zod, ajv with `additionalProperties: false`).
+- `node --disable-proto=delete` removes the `__proto__` accessor entirely.
+- `Object.freeze(Object.prototype)` at startup is a blunt but effective mitigation if your dependencies tolerate it.
+
+### ReDoS
+
+Regular expressions with nested quantifiers like `/(a+)+$/` can take exponential time on crafted input. Because regex matching is synchronous, one request can block the event loop for seconds or minutes, taking down the whole process.
+
+```javascript
+/^(\w+\s?)*$/.test('a'.repeat(40) + '!');   // catastrophic backtracking
+```
+
+Defences: avoid nested quantifiers on overlapping patterns, limit input length before matching, use linting rules (eslint-plugin-regexp, `safe-regex`), or use a linear-time engine such as RE2 via the `re2` package for user-supplied patterns. V8 has an experimental non-backtracking engine flag as well.
+
+### Command injection
+
+```javascript
+// BAD: shell interprets ; && $(...) in filename
+exec(`convert ${req.query.file} out.png`);
+
+// GOOD: no shell, arguments passed as an array
+execFile('convert', [req.query.file, 'out.png']);
+```
+
+Even with `execFile`, validate arguments: a filename starting with `-` can be interpreted as an option. Pass `--` before positional arguments where the tool supports it. Never set `shell: true` with user input. On Windows, spawning `.bat` or `.cmd` files implies a shell; Node security releases have tightened this, so keep Node patched.
+
+### Unsafe deserialization and eval
+
+- `eval`, `new Function`, `vm.runInNewContext` with user input are code execution.
+- Libraries that serialise functions (old `node-serialize`, unsafe YAML loaders) enable RCE. Use `JSON.parse` and safe YAML loading.
+- `v8.deserialize` on untrusted data is unsafe.
+- Disallow code generation from strings entirely with `node --disallow-code-generation-from-strings` if your dependencies allow it.
+
+### Path traversal
+
+```javascript
+const path = require('node:path');
+const ROOT = path.resolve('/app/uploads');
+
+function safeJoin(userPath) {
+  const full = path.resolve(ROOT, userPath);
+  if (!full.startsWith(ROOT + path.sep)) throw new Error('path traversal');
+  return full;
+}
+```
+
+Combined with `--allow-fs-read=/app/uploads`, even a missed check cannot read `/etc/passwd`. This is defence in depth working as intended.
+
+### SSRF
+
+Server-side fetches to user-supplied URLs can reach cloud metadata endpoints (`169.254.169.254`) and internal services. Allowlist hosts, resolve and check IPs against private ranges, disable redirects or re-check after each, and enforce IMDSv2 or equivalent on the cloud side.
+
+## Integrity of what you run
+
+- `npm ci` with a lockfile installs exact versions with integrity hashes.
+- `--ignore-scripts` (or package manager defaults that block lifecycle scripts, as pnpm and Bun do) stops install-time malware.
+- `npm audit signatures` verifies registry signatures and provenance attestations.
+- Node's older experimental **policy** feature (`--experimental-policy`) for manifest integrity checks was removed in recent versions in favour of the permission model; do not build on it.
+
+## Process-level safety flags
+
+| Flag | Effect |
+|---|---|
+| `--disable-proto=delete` | remove `__proto__` accessor |
+| `--disallow-code-generation-from-strings` | block eval and new Function |
+| `--frozen-intrinsics` (experimental) | freeze built-in prototypes |
+| `--max-old-space-size=N` | cap heap so leaks fail fast |
+| `--max-http-header-size` | limit header size |
+| `--secure-heap=N` | OpenSSL secure heap for key material |
+
+Set these via `NODE_OPTIONS` in your container so they apply consistently.
+
+## Comparison with Deno
+
+Deno was designed with permissions from day one (`--allow-read`, `--allow-net=api.example.com`, `--allow-env=DATABASE_URL`) including **network and environment granularity**, and prompts interactively in development. Node's model arrived later and is narrower but follows the same principle. See [Deno in depth](/nodejs/deno-runtime-in-depth).
+
+<KeyPoints>
+- By default every dependency runs with the full rights of the OS user, so runtime restrictions limit blast radius.
+- `node --permission` denies filesystem, child process, worker, addon and WASI access unless granted with allow flags.
+- The permission model is a seatbelt against mistakes and opportunistic attacks, not a sandbox for malicious code; allowing addons or child processes defeats it.
+- Container hardening (non-root, read-only root, distroless, dropped capabilities, egress policies) is the strongest layer.
+- Prevent prototype pollution with key filtering, null-prototype objects, strict schemas and `--disable-proto`.
+- ReDoS blocks the event loop; limit input sizes and avoid backtracking-prone regexes or use RE2.
+- Use execFile with argument arrays, safe path joining, SSRF allowlists and never eval untrusted data.
+</KeyPoints>
+
+<Interview>
+<QA q="What does node --permission do by default?" level="easy">
+It enables deny-by-default for filesystem reads and writes, child processes, worker threads, native addons and WASI. Each must be granted with flags like --allow-fs-read=/app or --allow-child-process, and denied calls throw ERR_ACCESS_DENIED.
+</QA>
+<QA q="Is the Node permission model enough to safely run untrusted user code?" level="medium">
+No. The documentation describes it as a seatbelt that limits accidental or opportunistic access, not a sandbox. Untrusted code should run in a separate isolated process, container, microVM or Wasm sandbox with resource limits; the vm module is not a security boundary either.
+</QA>
+<QA q="Explain prototype pollution and one way it leads to privilege escalation." level="hard">
+Attacker-controlled keys like __proto__ passed into a recursive merge set properties on Object.prototype, so every object inherits them. If authorisation checks read user.isAdmin and the user object lacks its own property, the polluted prototype value true is used, granting admin rights.
+</QA>
+<QA q="Why is ReDoS especially damaging in Node?" level="medium">
+Regex matching is synchronous on the single main thread, so one crafted input that triggers catastrophic backtracking blocks the event loop and stalls every request in the process, not just the attacker's.
+</QA>
+<QA q="How do you call an external program with user-supplied filenames safely?" level="medium">
+Use execFile or spawn with an argument array and no shell, validate the input, guard against values starting with - by using -- where supported, and run with least privilege so a bug has limited impact.
+</QA>
+<QA q="Name three container settings that harden a Node service." level="easy">
+Run as a non-root user, use a read-only root filesystem with a writable tmp volume, and drop all Linux capabilities with no privilege escalation; distroless images and egress network policies also help.
+</QA>
+</Interview>

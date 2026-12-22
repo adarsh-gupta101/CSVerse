@@ -1,0 +1,244 @@
+---
+title: "Catalyst Optimizer and Tungsten"
+description: "How Spark turns DataFrame code into fast execution: the Catalyst pipeline (unresolved logical plan, analysis, logical optimization, physical planning, code generation), rule-based rewrites like predicate pushdown, column pruning and constant folding, cost-based optimization and statistics, Adaptive Query Execution, dynamic partition pruning, Tungsten's binary row format and whole-stage code generation, reading explain() output, and native vectorized engines like Photon, Gluten and Comet."
+difficulty: advanced
+tags: [data engineering, spark, catalyst, tungsten, query optimization, aqe]
+---
+
+Two Spark jobs that compute the same result can differ in runtime by 100x. Much of the difference is decided by the optimizer before a single task runs. Spark's **Catalyst** optimizer rewrites your query into an efficient plan, and **Tungsten** executes that plan with low-level techniques borrowed from databases and compilers. Knowing how they work tells you which code Spark can optimize, which it cannot, and how to read the plans it shows you.
+
+## The Catalyst pipeline
+
+Catalyst is a tree transformation framework written in Scala. A query, whether from SQL, Python, Scala or R, becomes a tree that passes through four phases:
+
+```text
+SQL / DataFrame API
+        |
+        v
+ Unresolved logical plan      (names not yet checked)
+        |  Analysis: resolve tables, columns, types via the catalog
+        v
+ Analyzed logical plan
+        |  Logical optimization: rule-based rewrites
+        v
+ Optimized logical plan
+        |  Physical planning: choose strategies (join algorithms, etc.)
+        v
+ Physical plan(s) -> selected physical plan
+        |  Code generation (Tungsten)
+        v
+ RDD of InternalRow executed on the cluster
+```
+
+### 1. Analysis
+
+The parser produces an **unresolved** plan: `orders` and `amount` are just names. The **analyzer** resolves them using the catalog, assigns data types, resolves functions and applies implicit casts. Errors like `[UNRESOLVED_COLUMN.WITH_SUGGESTION] A column with name 'amout' cannot be resolved` come from here. With Spark Connect, analysis happens on the server, so some errors appear only when an action runs.
+
+### 2. Logical optimization
+
+A batch of rules rewrites the plan repeatedly until it stops changing (a fixed point). Important rules:
+
+| Rule | What it does | Example |
+|---|---|---|
+| Predicate pushdown | Moves filters as close to the data source as possible, through projections, joins and into the file reader | Filter on `country` applied before a join, and pushed into the Parquet scan |
+| Column pruning | Removes columns that are never used | Reads 3 columns of a 200-column table |
+| Constant folding | Evaluates constant expressions once | `col > 10 * 60` becomes `col > 600` |
+| Boolean simplification | Simplifies predicates | `x AND true` becomes `x` |
+| Combine filters / projections | Merges adjacent operators | Two `filter` calls become one |
+| Null propagation | Simplifies expressions that are always null | |
+| Limit pushdown | Pushes limits through unions and projections | |
+| Infer filters from constraints | Adds `IS NOT NULL` filters on join keys | Inner join on `id` adds `id IS NOT NULL` to both sides |
+| Subquery rewriting | Converts `IN` / `EXISTS` subqueries to semi or anti joins | |
+
+These are why the same logical query written in different orders usually yields the same plan:
+
+```python
+# Both produce the same optimized plan: filter pushed below the join, columns pruned
+a = orders.join(customers, "customer_id").filter(F.col("country") == "DE").select("order_id", "amount")
+b = orders.join(customers.filter(F.col("country") == "DE"), "customer_id").select("order_id", "amount")
+```
+
+### 3. Physical planning
+
+Strategies turn logical operators into physical ones. For a join, Catalyst chooses among **broadcast hash join**, **sort-merge join**, **shuffle hash join**, and broadcast nested loop or cartesian product for non-equi joins, using size estimates and hints. Aggregations become hash aggregates (or sort aggregates for unsupported types), typically split into a partial aggregate before the shuffle and a final aggregate after it. Exchange operators (shuffles) are inserted wherever the required data distribution is not satisfied.
+
+### 4. Code generation
+
+The chosen physical plan is compiled into Java bytecode at runtime (see whole-stage codegen below).
+
+## Reading explain()
+
+```python
+q = (spark.read.table("lake.silver.orders")
+     .filter("order_date >= '2026-12-01' AND country = 'DE'")
+     .groupBy("customer_id").agg(F.sum("amount").alias("total")))
+
+q.explain(mode="formatted")   # also "simple", "extended", "cost", "codegen"
+```
+
+Simplified output:
+
+```text
+== Physical Plan ==
+AdaptiveSparkPlan (8)
++- HashAggregate (7)               keys=[customer_id], functions=[sum(amount)]   <- final
+   +- Exchange (6)                 hashpartitioning(customer_id, 200)             <- shuffle
+      +- HashAggregate (5)         keys=[customer_id], functions=[partial_sum(amount)]
+         +- Project (4)            [customer_id, amount]
+            +- Filter (3)          (country = DE)
+               +- ColumnarToRow (2)
+                  +- Scan parquet lake.silver.orders (1)
+                       PartitionFilters: [order_date >= 2026-12-01]
+                       PushedFilters:    [IsNotNull(country), EqualTo(country,DE)]
+                       ReadSchema:       struct<customer_id:string,amount:decimal(14,2),country:string>
+```
+
+What to check:
+
+- **PartitionFilters:** directory or partition pruning is happening.
+- **PushedFilters:** the predicate reaches the Parquet reader, which uses row group statistics to skip data.
+- **ReadSchema:** only needed columns are read.
+- **Exchange:** each one is a shuffle. Count them and ask whether each is necessary.
+- **Join type:** `BroadcastHashJoin` versus `SortMergeJoin`.
+- Operators marked with `*` and a number like `*(2)` in simple mode are inside a whole-stage codegen region.
+
+<Callout type="warning" title="Things that block optimization">
+Python and Scala UDFs are opaque: a filter written as a UDF cannot be pushed into the scan. Casting a partition column in the filter (`to_date(event_ts) = '...'` against a partition on `event_date`) can prevent partition pruning. Reading via `rdd` and back loses all plan information. Compare `explain()` output before and after to confirm pushdown.
+</Callout>
+
+## Cost-based optimization and statistics
+
+Rule-based optimization does not know table sizes. **CBO** uses statistics to choose join order and join strategies:
+
+```sql
+ANALYZE TABLE lake.silver.orders COMPUTE STATISTICS;                       -- row count, size
+ANALYZE TABLE lake.silver.orders COMPUTE STATISTICS FOR COLUMNS customer_id, country;  -- distinct counts, min/max, nulls, histograms
+```
+
+```python
+spark.conf.set("spark.sql.cbo.enabled", "true")
+spark.conf.set("spark.sql.cbo.joinReorder.enabled", "true")
+```
+
+CBO matters most for multi-way joins in star schemas. Its weakness is stale or missing statistics, and estimates that compound errors through several operators. Table formats such as Iceberg and Delta keep file-level statistics in metadata, which Spark uses for size estimates and data skipping.
+
+## Adaptive Query Execution
+
+Static plans are made with estimates. **AQE** (enabled by default since Spark 3.2) re-optimizes the plan at runtime at each shuffle boundary, using actual statistics from completed stages.
+
+Three main features:
+
+1. **Coalescing shuffle partitions.** You might set 200 shuffle partitions, but after a selective filter each partition holds 1 MB. AQE merges small adjacent partitions toward a target size (`spark.sql.adaptive.advisoryPartitionSizeInBytes`, default 64 MB), reducing task overhead.
+2. **Switching join strategies.** If one side turns out to be small after filtering, AQE converts a planned sort-merge join into a broadcast hash join (or a shuffled hash join for local partitions).
+3. **Skew join handling.** If a few partitions are much larger than the median, AQE splits them into sub-partitions and replicates the matching side, so one giant task does not stall the stage.
+
+```python
+spark.conf.set("spark.sql.adaptive.enabled", "true")
+spark.conf.set("spark.sql.adaptive.coalescePartitions.enabled", "true")
+spark.conf.set("spark.sql.adaptive.skewJoin.enabled", "true")
+spark.conf.set("spark.sql.adaptive.skewJoin.skewedPartitionFactor", "5")
+spark.conf.set("spark.sql.adaptive.skewJoin.skewedPartitionThresholdInBytes", "256MB")
+```
+
+In the UI and `explain()` after execution, AQE plans show `AdaptiveSparkPlan isFinalPlan=true`, `AQEShuffleRead coalesced` and skew annotations. See [Spark joins and data skew](/data-engineering/spark-joins-and-data-skew) and [Spark performance tuning](/data-engineering/spark-performance-tuning).
+
+## Dynamic partition pruning
+
+In a star schema query, the filter is on the dimension, but the large fact table is partitioned:
+
+```sql
+SELECT SUM(f.amount)
+FROM fact_sales f
+JOIN dim_date d ON f.date_key = d.date_key
+WHERE d.fiscal_quarter = '2026-Q4';
+```
+
+Static pruning cannot help because the fact table has no filter. **Dynamic partition pruning** (DPP) evaluates the dimension filter first, collects the matching `date_key` values, and injects them as a partition filter into the fact scan at runtime. In plans this appears as `dynamicpruningexpression` in `PartitionFilters`. Combined with broadcast joins, DPP can cut fact scans from years to weeks. Runtime **bloom filters** extend the idea to non-partition columns.
+
+## Tungsten: execution efficiency
+
+Project Tungsten (Spark 1.4 to 2.0) attacked CPU and memory efficiency, because once I/O was optimized, the JVM itself became the bottleneck: object headers, garbage collection, virtual function calls per row.
+
+### Binary row format and off-heap memory
+
+Instead of Java objects per row (a string of 4 characters can take 48 or more bytes as a Java object), Tungsten stores rows in a compact **UnsafeRow** binary format: a null bitmap, fixed-width slots for primitives, and offsets into a variable-length region. Operations work directly on bytes using `sun.misc.Unsafe`-style memory access. Benefits: much smaller memory footprint, far less GC pressure, cheap hashing and comparison of raw bytes, and serialization for shuffles that is basically a memory copy. Memory can be managed explicitly, including off-heap (`spark.memory.offHeap.enabled`).
+
+### Cache-aware algorithms
+
+Sorting and hashing use layouts that keep key prefixes in contiguous arrays so CPU caches are used well, for example sorting on pointers plus key prefixes instead of chasing object references.
+
+### Whole-stage code generation
+
+The classic database execution model (Volcano or iterator model) calls `next()` on each operator per row, with virtual calls and intermediate materialization between operators. Whole-stage codegen fuses a chain of operators (scan, filter, project, partial aggregate) into **one generated Java function** with a tight loop, as a hand-written program would be:
+
+```java
+// Conceptually what codegen produces for filter + project + partial sum
+while (input.hasNext()) {
+  InternalRow row = input.next();
+  if (!row.isNullAt(2) && row.getUTF8String(2).equals(DE)) {
+    long key = row.getLong(0);
+    Decimal amount = row.getDecimal(1, 14, 2);
+    hashMap.addToSum(key, amount);       // values stay in CPU registers
+  }
+}
+```
+
+Generated code is compiled by Janino and then JIT-compiled by the JVM. You can inspect it:
+
+```python
+q.explain(mode="codegen")
+```
+
+Codegen falls back to interpreted execution for very large generated methods (`spark.sql.codegen.hugeMethodLimit`) or unsupported expressions.
+
+### Vectorized reading
+
+The Parquet and ORC readers decode data in **columnar batches** (`ColumnarBatch`) rather than row by row, which is much faster. The plan shows `ColumnarToRow` where execution switches to row-based processing.
+
+## Native engines beyond Tungsten
+
+The JVM row-based model still leaves performance on the table compared to modern vectorized C++ engines. Several projects replace Spark's physical execution while keeping its APIs and Catalyst planning:
+
+| Engine | Approach | Notes |
+|---|---|---|
+| Databricks Photon | Proprietary C++ vectorized engine | Databricks runtimes only |
+| Apache Gluten (incubating) | Offloads plans to native backends (Velox, ClickHouse) via Substrait | Open source; used by several large companies |
+| Apache DataFusion Comet | Native execution based on Apache DataFusion (Rust, Arrow) | Open source accelerator plugin |
+| NVIDIA RAPIDS Accelerator | Runs SQL operators on GPUs | Benefits from large scans, joins and aggregations |
+
+Speedups vary heavily by workload; unsupported operators fall back to the JVM path. Benchmark on your own queries and check current versions and coverage.
+
+<Callout type="tip" title="Write code the optimizer can see">
+Use built-in functions over UDFs, filter on raw partition columns, select only the columns you need early (Catalyst prunes anyway, but explicit is clearer), keep statistics fresh, leave AQE on, and verify with `explain("formatted")`. Most "Spark is slow" problems become visible in the plan.
+</Callout>
+
+<KeyPoints>
+- Catalyst transforms queries through analysis, rule-based logical optimization, physical planning and code generation.
+- Rules like predicate pushdown, column pruning and constant folding make equivalent queries produce the same efficient plan.
+- Read explain output for PartitionFilters, PushedFilters, ReadSchema, Exchange operators and join strategies.
+- UDFs and transformations on partition columns can block pushdown and pruning.
+- Cost-based optimization depends on fresh statistics; AQE re-plans at shuffle boundaries using real sizes to coalesce partitions, switch to broadcast joins and split skewed partitions.
+- Dynamic partition pruning applies dimension filters to fact table partitions at runtime.
+- Tungsten uses compact binary rows, explicit memory management, cache-aware algorithms, whole-stage codegen and vectorized readers; native engines like Photon, Gluten and Comet go further.
+</KeyPoints>
+
+<Interview>
+<QA q="What are the phases of the Catalyst optimizer?" level="easy">
+Analysis resolves names and types against the catalog to produce an analyzed logical plan; logical optimization applies rule-based rewrites; physical planning selects execution strategies such as join algorithms; and code generation compiles the physical plan into JVM bytecode for execution.
+</QA>
+<QA q="What is predicate pushdown and how do you verify it?" level="medium">
+Moving filters as close as possible to the data source, ideally into the file reader so Parquet row groups or partitions that cannot match are skipped. Verify with explain, where pushed predicates appear under PushedFilters and partition predicates under PartitionFilters on the scan node.
+</QA>
+<QA q="What does Adaptive Query Execution do?" level="medium">
+It re-optimizes the query at runtime at shuffle boundaries using actual statistics from completed stages. It coalesces small shuffle partitions, converts sort-merge joins to broadcast joins when a side turns out small, and splits skewed partitions in joins to avoid stragglers.
+</QA>
+<QA q="What is whole-stage code generation?" level="medium">
+Instead of executing each operator through a generic iterator with virtual calls per row, Spark fuses a pipeline of operators within a stage into a single generated Java function with a tight loop, keeping values in registers and avoiding intermediate rows. It significantly reduces CPU overhead.
+</QA>
+<QA q="Explain dynamic partition pruning with an example." level="hard">
+In a query joining a fact table partitioned by date_key with a date dimension filtered to one quarter, the fact table has no direct filter. DPP runs the dimension side first, collects the qualifying date keys, and injects them as a runtime partition filter into the fact scan, so only matching partitions are read. It works best when the dimension side is broadcast.
+</QA>
+<QA q="Why might a filter not be pushed down even though it looks simple?" level="hard">
+It may use a UDF the optimizer cannot inspect, apply a function or cast to the column such as to_date on a timestamp when the partition is on a separate date column, compare incompatible types causing implicit casts, involve a data source that does not support that predicate, or sit after a non-deterministic operation or across a boundary like an RDD conversion. Rewriting the predicate on raw columns usually fixes it.
+</QA>
+</Interview>

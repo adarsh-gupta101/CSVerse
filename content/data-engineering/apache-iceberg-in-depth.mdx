@@ -1,0 +1,286 @@
+---
+title: "Apache Iceberg in Depth"
+description: "Apache Iceberg internals and operations: the metadata tree (metadata.json, snapshots, manifest lists, manifests, data and delete files), how commits and optimistic concurrency work, hidden partitioning and partition transforms, partition and schema evolution with column IDs, time travel, branches and tags, row-level operations with copy-on-write and merge-on-read, catalogs including REST, Spark and Trino usage, metadata tables, maintenance procedures and spec v3 features."
+difficulty: advanced
+tags: [iceberg, lakehouse, table formats, spark, trino, catalogs, data lake]
+---
+
+Apache Iceberg is a table format specification and set of libraries that make a collection of files on object storage behave like a database table that many engines can share safely. Netflix built it because Hive tables could not scale to petabytes on S3: query planning required listing millions of files, and concurrent writes corrupted tables. Iceberg's answer was to never list directories and never rely on rename, instead tracking every file explicitly in a tree of immutable metadata. This lesson goes through that metadata, how commits work, Iceberg's distinctive partitioning, and how to run Iceberg tables in production. For the comparison with Delta and Hudi, see [open table formats](/data-engineering/open-table-formats-iceberg-delta-hudi).
+
+## The metadata tree
+
+```text
+Catalog:  sales.orders  ->  s3://lake/sales/orders/metadata/v12.metadata.json
+
+v12.metadata.json
+  schemas, current-schema-id
+  partition-specs, default-spec-id
+  sort-orders
+  snapshots: [ s1, s2, ..., s12 ], current-snapshot-id = s12
+  refs: main -> s12, branch "audit" -> s11, tag "eoy-2025" -> s7
+        |
+        v
+  snap-s12 manifest list (Avro)
+    manifest m1  (partition range summary, added/deleted counts)
+    manifest m2
+        |
+        v
+  manifest m2 (Avro)
+    data file  s3://.../data/order_date=2026-12-01/00001.parquet
+       partition values, record count, file size,
+       per-column lower/upper bounds, null counts, value counts
+    delete file s3://.../data/.../delete-00002.parquet
+```
+
+Layer by layer:
+
+- **Catalog pointer**: the only mutable piece. It records which metadata file is current.
+- **Table metadata file** (`vN.metadata.json`): schemas, partition specs, sort orders, properties, the list of snapshots and named references (branches and tags). Each commit writes a new metadata file.
+- **Snapshot**: the complete state of the table at a point in time, identified by ID, pointing to one manifest list.
+- **Manifest list**: one Avro file per snapshot, listing its manifests along with partition value ranges for each, so the planner can skip whole manifests.
+- **Manifest file**: Avro file listing data or delete files with their partition values and column-level statistics. Manifests are reused across snapshots; a commit that adds files writes a new manifest and references the old ones unchanged.
+- **Data files**: Parquet (or ORC, Avro).
+- **Delete files**: for merge-on-read row-level deletes.
+
+### How query planning works
+
+For `SELECT ... WHERE order_date = '2026-12-01' AND amount > 1000`:
+
+1. Read the current metadata file from the catalog pointer.
+2. Read the snapshot's manifest list; skip manifests whose partition ranges exclude `2026-12-01`.
+3. Read remaining manifests; skip data files whose partition does not match and whose `amount` upper bound is at most 1000.
+4. Hand the surviving files (with applicable delete files) to the engine's scan.
+
+No directory listing happens. Planning cost depends on metadata size, not the number of files under a prefix, and file-level column statistics provide skipping even within a partition.
+
+## Commits and concurrency
+
+A writer:
+
+1. Reads the current metadata (version N).
+2. Writes data files and new manifests.
+3. Writes a new manifest list and a new metadata file `vN+1` that includes the new snapshot.
+4. Asks the catalog to atomically swap the pointer from `vN` to `vN+1`.
+
+If another writer already moved the pointer, the swap fails. The writer then refreshes, checks whether its change conflicts with what was committed (for example, both deleted rows from the same files under serializable isolation), and if not, rewrites only the metadata and retries. Appends almost never conflict; concurrent overwrites or deletes of the same partitions do.
+
+Isolation levels for row-level operations are `serializable` (default) and `snapshot`, configured with properties like `write.delete.isolation-level`.
+
+## Hidden partitioning
+
+In Hive, if a table is partitioned by `event_date` derived from `event_ts`, every writer must compute `event_date` correctly and every reader must filter on `event_date`, not `event_ts`, or the query scans everything.
+
+Iceberg defines partitions as **transforms of source columns**:
+
+```sql
+CREATE TABLE lake.sales.orders (
+  order_id     BIGINT,
+  customer_id  BIGINT,
+  amount       DECIMAL(12,2),
+  status       STRING,
+  created_at   TIMESTAMP
+)
+USING iceberg
+PARTITIONED BY (days(created_at), bucket(16, customer_id));
+```
+
+| Transform | Result |
+|---|---|
+| `identity(col)` | The value itself |
+| `year`, `month`, `day`, `hour` | Time truncation |
+| `bucket(N, col)` | Hash into N buckets |
+| `truncate(W, col)` | Truncate strings to width W or numbers to multiples of W |
+
+Users write `WHERE created_at >= TIMESTAMP '2026-12-01 00:00:00'` and Iceberg derives the partition filter. Partition values live in metadata, not directory names.
+
+### Partition evolution
+
+If daily partitions become too small as data shrinks, or too large as it grows, change the spec:
+
+```sql
+ALTER TABLE lake.sales.orders REPLACE PARTITION FIELD days(created_at) WITH hours(created_at);
+ALTER TABLE lake.sales.orders ADD PARTITION FIELD truncate(2, status);
+```
+
+Old data keeps its old spec; new data uses the new one. Each data file records the spec ID it was written with, and planning handles both. No rewrite is required.
+
+## Schema evolution with column IDs
+
+Every column has a unique integer ID assigned at creation. Data files store values by ID, not by name or position. So:
+
+```sql
+ALTER TABLE lake.sales.orders ADD COLUMN channel STRING;
+ALTER TABLE lake.sales.orders RENAME COLUMN status TO order_status;
+ALTER TABLE lake.sales.orders ALTER COLUMN amount TYPE DECIMAL(14,2);  -- widening only
+ALTER TABLE lake.sales.orders DROP COLUMN channel;
+ALTER TABLE lake.sales.orders ALTER COLUMN order_status AFTER order_id;
+```
+
+are all metadata-only operations, and none can resurrect stale data. In Hive, dropping a column and adding a new one with the same name could make old values reappear; with IDs, the new column has a new ID and reads as null for old files.
+
+## Time travel, branches and tags
+
+Every snapshot is queryable until expired:
+
+```sql
+-- Spark SQL
+SELECT * FROM lake.sales.orders VERSION AS OF 4872391021823;
+SELECT * FROM lake.sales.orders TIMESTAMP AS OF '2026-12-01 00:00:00';
+
+-- Trino
+SELECT * FROM iceberg.sales.orders FOR TIMESTAMP AS OF TIMESTAMP '2026-12-01 00:00:00 UTC';
+```
+
+**Tags** name a snapshot and can be retained beyond normal expiration, for example for audits:
+
+```sql
+ALTER TABLE lake.sales.orders CREATE TAG `eoy-2025` RETAIN 3650 DAYS;
+```
+
+**Branches** are independent lines of snapshots. A common pattern is **write-audit-publish (WAP)**: write to a branch, run quality checks, then fast-forward `main`.
+
+```sql
+ALTER TABLE lake.sales.orders CREATE BRANCH audit;
+
+-- Write to the branch
+SET spark.wap.branch = audit;
+INSERT INTO lake.sales.orders SELECT * FROM staging_orders;
+
+-- Validate
+SELECT count(*) FROM lake.sales.orders VERSION AS OF 'audit' WHERE amount < 0;
+
+-- Publish
+CALL lake.system.fast_forward('sales.orders', 'main', 'audit');
+```
+
+Rollback is a metadata operation too:
+
+```sql
+CALL lake.system.rollback_to_snapshot('sales.orders', 4872391021823);
+```
+
+## Row-level operations
+
+```sql
+MERGE INTO lake.sales.orders t
+USING updates s
+ON t.order_id = s.order_id
+WHEN MATCHED AND s.op = 'D' THEN DELETE
+WHEN MATCHED THEN UPDATE SET *
+WHEN NOT MATCHED THEN INSERT *;
+
+DELETE FROM lake.sales.orders WHERE customer_id = 9182;
+```
+
+The mode is per operation:
+
+```sql
+ALTER TABLE lake.sales.orders SET TBLPROPERTIES (
+  'write.delete.mode' = 'merge-on-read',
+  'write.update.mode' = 'merge-on-read',
+  'write.merge.mode'  = 'merge-on-read',
+  'format-version'    = '2'
+);
+```
+
+In merge-on-read mode Iceberg writes:
+
+- **Position delete files**: (file path, row position) pairs marking deleted rows. Efficient to apply.
+- **Equality delete files**: column values such that any row matching them is deleted (for example `order_id = 42`). Cheap for streaming writers like Flink that do not know row positions, but expensive to apply at read time.
+
+Spec **v3** replaces position delete files with **deletion vectors** (Roaring bitmaps stored in Puffin files, at most one per data file), aligning with Delta's design. v3 also adds a `variant` type for semi-structured data, geospatial types, default column values, nanosecond timestamps and row lineage. Engine support for v3 is rolling out; check your engines' versions before upgrading tables.
+
+## Catalogs
+
+```python
+spark = (SparkSession.builder
+  .config("spark.sql.extensions",
+          "org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions")
+  .config("spark.sql.catalog.lake", "org.apache.iceberg.spark.SparkCatalog")
+  .config("spark.sql.catalog.lake.type", "rest")
+  .config("spark.sql.catalog.lake.uri", "https://catalog.internal/api/catalog")
+  .config("spark.sql.catalog.lake.warehouse", "analytics")
+  .config("spark.sql.catalog.lake.credential", f"{client_id}:{client_secret}")
+  .getOrCreate())
+```
+
+Catalog choices include Hive Metastore, AWS Glue, JDBC, Nessie (Git-like multi-table branches), and REST catalogs: Apache Polaris, Snowflake Open Catalog, Lakekeeper, Unity Catalog, Gravitino, and AWS S3 Tables, which manages Iceberg tables with automatic compaction. The REST protocol supports **credential vending**: the catalog hands the engine short-lived storage credentials scoped to the table, centralizing access control.
+
+PyIceberg gives Python access without Spark:
+
+```python
+from pyiceberg.catalog import load_catalog
+
+catalog = load_catalog("lake", **{"type": "rest", "uri": "https://catalog.internal/api/catalog"})
+table = catalog.load_table("sales.orders")
+df = table.scan(row_filter="amount > 1000", selected_fields=("order_id", "amount")).to_pandas()
+```
+
+## Metadata tables
+
+Iceberg exposes its metadata as queryable tables, invaluable for operations:
+
+```sql
+SELECT * FROM lake.sales.orders.snapshots;       -- commit history and operations
+SELECT * FROM lake.sales.orders.history;
+SELECT file_path, record_count, file_size_in_bytes
+FROM lake.sales.orders.files
+ORDER BY file_size_in_bytes LIMIT 20;            -- spot small files
+SELECT * FROM lake.sales.orders.manifests;
+SELECT * FROM lake.sales.orders.partitions;      -- per-partition counts
+SELECT * FROM lake.sales.orders.refs;            -- branches and tags
+```
+
+## Maintenance
+
+<Steps>
+
+1. **Compact data files** to fix small files and fold in deletes:
+   `CALL lake.system.rewrite_data_files(table => 'sales.orders', strategy => 'sort', sort_order => 'customer_id', options => map('target-file-size-bytes','536870912'));`
+2. **Expire snapshots** to bound metadata and allow file deletion:
+   `CALL lake.system.expire_snapshots(table => 'sales.orders', older_than => TIMESTAMP '2026-12-15 00:00:00', retain_last => 20);`
+3. **Remove orphan files** left by failed writes:
+   `CALL lake.system.remove_orphan_files(table => 'sales.orders');`
+4. **Rewrite manifests** when planning slows due to many small manifests:
+   `CALL lake.system.rewrite_manifests('sales.orders');`
+5. **Rewrite position deletes** in merge-on-read tables:
+   `CALL lake.system.rewrite_position_delete_files('sales.orders');`
+
+</Steps>
+
+Set `write.target-file-size-bytes` and a table sort order (`ALTER TABLE ... WRITE ORDERED BY customer_id`) so writers produce good files in the first place. Managed services (S3 Tables, Snowflake, some catalogs) run compaction automatically.
+
+<Callout type="warning" title="Expiring snapshots deletes history">
+After `expire_snapshots`, time travel to removed snapshots is impossible and their unreferenced data files are deleted. Align retention with business needs for rollback and audit, and use tags for snapshots that must be kept.
+</Callout>
+
+## Streaming with Iceberg
+
+Flink and Spark Structured Streaming write Iceberg tables with each checkpoint becoming a commit. Frequent commits create many small files and snapshots, so use commit intervals of a minute or more and schedule compaction. For CDC upserts from Flink, Iceberg uses equality deletes, which make reads slower until compacted. Incremental reads let downstream jobs consume only appended data between snapshots:
+
+```python
+(spark.read.format("iceberg")
+  .option("start-snapshot-id", "4872391021823")
+  .option("end-snapshot-id", "4872399912001")
+  .load("lake.sales.orders"))
+```
+
+<KeyPoints>
+- Iceberg tracks every data file in a tree: catalog pointer, metadata JSON, snapshots, manifest lists, manifests, data and delete files.
+- Planning uses manifest-level partition ranges and file-level column statistics, never directory listings.
+- Commits atomically swap the catalog pointer with optimistic concurrency and conflict checks.
+- Hidden partitioning with transforms frees users from partition columns, and partition specs can evolve without rewrites.
+- Column IDs make renames, drops, reorders and type widening safe metadata operations.
+- Snapshots enable time travel and rollback; branches and tags support write-audit-publish and retained audit versions.
+- Merge-on-read uses position or equality deletes, with deletion vectors in spec v3.
+- Production tables need compaction, snapshot expiry, orphan cleanup and manifest rewrites.
+</KeyPoints>
+
+<Interview>
+<QA q="Walk through Iceberg's metadata hierarchy." level="medium">The catalog points to the current table metadata JSON file, which lists schemas, partition specs and snapshots. Each snapshot points to a manifest list, which lists manifest files with partition summaries. Each manifest lists data or delete files with partition values and column statistics. Data files hold the actual rows.</QA>
+<QA q="Why doesn't Iceberg need to list directories?" level="easy">Every data file is recorded explicitly in manifests, with its path, partition and statistics. Planning reads metadata files instead of listing object storage prefixes, which avoids slow list operations and makes the table's content precisely defined per snapshot.</QA>
+<QA q="How does partition evolution work without rewriting data?" level="hard">Each data file records the partition spec ID it was written with. When the spec changes, new writes use the new spec and old files keep theirs. The planner evaluates filters against each file's own spec, so queries work across both layouts. Old data can optionally be rewritten later.</QA>
+<QA q="What is the difference between position deletes and equality deletes?" level="hard">Position deletes identify deleted rows by data file path and row position, which is cheap to apply but requires the writer to know positions. Equality deletes specify column values to delete; writers like streaming CDC jobs can emit them without reading data, but readers must compare every row against them, so they need frequent compaction.</QA>
+<QA q="Describe write-audit-publish with Iceberg branches." level="medium">Create a branch, direct writes to it, run data quality checks against the branch snapshot while main remains unchanged for consumers, and if checks pass, fast-forward main to the branch. If checks fail, discard the branch. Consumers never see bad data.</QA>
+<QA q="What maintenance does an Iceberg table need?" level="medium">Compaction with rewrite_data_files to fix small files and apply deletes, expire_snapshots to limit history and free storage, remove_orphan_files for files from failed writes, rewrite_manifests to keep planning fast, and rewriting delete files for merge-on-read tables.</QA>
+</Interview>

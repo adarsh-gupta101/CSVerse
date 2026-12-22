@@ -1,0 +1,174 @@
+---
+title: "Go Scheduler Internals: GMP, sysmon, the Netpoller and Preemption"
+description: "A deep walk through the Go scheduler: the G, M and P structures, run queue mechanics, work stealing order, handoff on blocking syscalls, the integrated netpoller, sysmon, cooperative and asynchronous preemption, LockOSThread, GOMAXPROCS in containers, and reading schedtrace output."
+difficulty: advanced
+tags: [go, runtime, scheduler, gmp, netpoller, sysmon, preemption, gomaxprocs, internals]
+---
+
+The overview in [Go runtime, scheduler and GC](/go/go-runtime-scheduler-and-gc) introduced G, M and P. This lesson goes one level down: what the scheduler actually does on every decision, why goroutines are cheap, how network I/O avoids blocking threads, and how to diagnose scheduling problems in production.
+
+## Why a user-space scheduler at all
+
+OS threads are expensive to create (a megabyte-class stack reservation, a kernel object) and expensive to switch (a kernel transition, TLB and cache effects). A Go program routinely runs hundreds of thousands of goroutines. The runtime multiplexes those goroutines (**G**) onto a small number of OS threads (**M**) using a fixed number of scheduling contexts (**P**). A goroutine switch is a user-space register save and restore, measured in tens to low hundreds of nanoseconds, and a fresh goroutine starts with a small stack (a few KB) that grows by copying.
+
+| Structure | Lives in | Key fields |
+| --- | --- | --- |
+| `g` | runtime/runtime2.go | stack bounds, saved `sched` registers (PC, SP), status, `m` pointer, preempt flag |
+| `m` | runtime/runtime2.go | the OS thread, `g0` (scheduler stack), `curg`, attached `p`, spinning flag |
+| `p` | runtime/runtime2.go | local run queue (256 slots), `runnext`, mcache for allocation, timers, GC work buffers |
+| `schedt` | global `sched` | global run queue, idle Ms and Ps, spinning count, lock |
+
+Goroutine statuses you will see in tracebacks and traces: `_Grunnable` (in a queue), `_Grunning` (on an M), `_Gsyscall`, `_Gwaiting` (blocked on channel, mutex, network, timer), `_Gdead` (finished, kept for reuse).
+
+## The scheduling loop
+
+Each M runs `schedule()` on its `g0` stack. Simplified, `findRunnable` looks for work in this order:
+
+<Steps>
+
+### Fairness check
+Every 61st schedule tick, take one G from the **global** queue first so global work cannot starve behind busy local queues.
+
+### runnext
+A slot holding the goroutine most recently readied by the current one (for example the receiver woken by a send). Running it next gives producer/consumer pairs cache locality. It inherits the remaining time slice so two goroutines ping-ponging cannot monopolise a P.
+
+### Local run queue
+A lock-free ring of 256 entries owned by the P. When it overflows, half is moved to the global queue.
+
+### Global run queue
+Protected by `sched.lock`; batches are pulled into the local queue.
+
+### Netpoller
+Non-blocking check for goroutines whose file descriptors became ready.
+
+### Work stealing
+Pick other Ps in random order and steal half of their local queue (also their timers). Up to four passes.
+
+### Park
+If nothing is found, the M releases its P, becomes idle and sleeps on a futex. A blocking netpoll may be done by the last thread.
+
+</Steps>
+
+**Spinning threads**: an M that is looking for work without having found it is *spinning*. The runtime limits spinning Ms to about half of the busy Ps, so idle CPU is not burned, while still ensuring newly readied work is picked up quickly. When a goroutine becomes runnable and there are idle Ps but no spinning M, the runtime wakes one (`wakep`).
+
+## Blocking system calls and handoff
+
+When a goroutine enters a syscall (`entersyscall`), its M keeps the P but marks it `_Psyscall`. Two outcomes:
+
+- **Fast syscall** (returns within ~20µs): the M reacquires its own P and continues. No thread created.
+- **Slow syscall**: `sysmon` notices the P has been in syscall too long and **retakes** it, handing it to another M (creating one if needed). When the syscall returns, the original goroutine tries to grab an idle P; if none, it goes to the global queue and the M parks.
+
+This is why a Go program can have far more threads than `GOMAXPROCS`: threads blocked in syscalls (file I/O on Linux, cgo calls) do not count against it. The default limit is 10,000 threads (`debug.SetMaxThreads`); exceeding it crashes the program, a useful signal of runaway blocking.
+
+<Callout type="warning" title="File I/O is not netpolled">
+Regular file reads on Linux block an OS thread (regular files are always "ready" to epoll). Thousands of concurrent disk reads mean thousands of threads. Bound disk concurrency with a semaphore.
+</Callout>
+
+## The integrated network poller
+
+Sockets in Go are put in non-blocking mode. A `conn.Read` that would block:
+
+1. Gets `EAGAIN` from the kernel.
+2. Registers interest in the fd with the poller (epoll on Linux, kqueue on BSD/macOS, IOCP on Windows) via `runtime.pollDesc`.
+3. Parks the goroutine (`gopark`) in `_Gwaiting`. The M is free to run other goroutines.
+4. When the fd becomes readable, `netpoll` returns the waiting G list and they are injected into run queues.
+
+This is why idiomatic Go uses blocking-style code (one goroutine per connection) yet scales like an event loop: the event loop exists, it is hidden in the runtime. Deadlines (`SetReadDeadline`) are implemented with runtime timers attached to the pollDesc.
+
+## sysmon: the watchdog thread
+
+`sysmon` runs on a dedicated M **without a P**, waking from 20µs up to 10ms depending on activity. Its jobs:
+
+| Job | Why |
+| --- | --- |
+| Retake Ps from long syscalls | keep CPUs busy |
+| Preempt goroutines running more than 10ms | fairness |
+| Poll the network if nobody has for 10ms | latency under CPU load |
+| Force a GC if none in 2 minutes | return memory, run finalizers |
+| Scavenge (return freed memory to the OS) | assisted by the background scavenger |
+
+## Preemption: cooperative and asynchronous
+
+Before Go 1.14, preemption was **cooperative**: the compiler inserted a stack-bound check in function prologues, and sysmon set the goroutine's stack guard to a poison value so the next function call would trap into the scheduler. A tight loop with no function calls could never be preempted, stalling GC stop-the-world phases and starving other goroutines.
+
+```go
+// Before Go 1.14 this could hang GC forever on GOMAXPROCS=1
+go func() {
+	for { i++ } // no calls, no preemption points
+}()
+```
+
+Since Go 1.14, **asynchronous preemption** uses signals: sysmon sends `SIGURG` to the thread, the signal handler checks the goroutine is at an async-safe point, and injects a call to `asyncPreempt` which saves all registers and yields. Consequences:
+
+- Tight loops are preemptible; GC latency is bounded.
+- Programs see `EINTR` more often on syscalls; the standard library retries, but cgo code and raw `syscall` users must handle it.
+- `GODEBUG=asyncpreemptoff=1` disables it for debugging.
+
+## Goroutine creation and the stack
+
+`go f(x)` evaluates arguments in the caller, allocates (or reuses from a per-P free list) a `g`, copies arguments to its stack, and puts it in `runnext` of the current P. The new goroutine typically runs soon on the same P, and the creator is pushed to the local queue.
+
+Stacks start small and grow: every non-leaf function prologue compares SP with the guard; on overflow `morestack` allocates a stack twice as big, copies frames and **adjusts pointers into the stack**. This is why Go forbids pointers to stack memory from escaping to C, and why `unsafe.Pointer` arithmetic on stack addresses is dangerous. Stacks shrink by half during GC when less than a quarter is used.
+
+## LockOSThread
+
+`runtime.LockOSThread()` wires the current goroutine to its M: no other goroutine runs on that thread until unlocked. Needed when:
+
+- A C library uses thread-local state (OpenGL, some GUI toolkits require the main thread; use `init` with `LockOSThread` to keep `main` on the main thread).
+- You change per-thread kernel state: Linux namespaces (`setns`), capabilities, `unshare`. If a locked goroutine exits without unlocking, the runtime **terminates the thread** instead of reusing tainted state.
+
+## GOMAXPROCS and containers
+
+`GOMAXPROCS` defaults to the number of CPUs the process may use. Historically in containers with a CPU **limit** (cgroup quota) Go saw all host cores, ran 64 Ps under a 2-core quota, and suffered CFS throttling with tail-latency spikes; teams used `go.uber.org/automaxprocs`. Since **Go 1.25**, the runtime reads the cgroup CPU limit on Linux and sets GOMAXPROCS accordingly, updating it periodically if the limit changes. Explicitly setting `GOMAXPROCS` or calling `runtime.GOMAXPROCS` disables this. Check the release notes for your version.
+
+## Observing the scheduler
+
+```bash
+# Print scheduler state every 1000ms
+GODEBUG=schedtrace=1000 ./server
+# SCHED 2004ms: gomaxprocs=8 idleprocs=6 threads=14 spinningthreads=1
+#   needspinning=0 idlethreads=7 runqueue=0 [0 3 0 0 1 0 0 0]
+GODEBUG=schedtrace=1000,scheddetail=1 ./server   # per-G/M/P dump
+```
+
+| Field | Meaning |
+| --- | --- |
+| `runqueue` | global queue length |
+| `[0 3 0 ...]` | each P's local queue length |
+| `threads` much greater than gomaxprocs | many Ms blocked in syscalls or cgo |
+| `idleprocs` 0 with long queues | CPU saturated: scale out or optimise |
+
+The **execution tracer** (`go tool trace`) shows per-P timelines, goroutine scheduling latency ("Scheduler latency profile"), syscall blocking and network blocking. It is the right tool for "why is this request slow when CPU is low". See [pprof and tracing in depth](/go/pprof-and-execution-tracing-in-depth).
+
+Runtime metrics (`runtime/metrics`) expose `/sched/latencies:seconds`, a histogram of time goroutines spent runnable before running. Export it to Prometheus: rising scheduling latency is an early saturation signal.
+
+## Common pathologies
+
+| Symptom | Likely cause | Fix |
+| --- | --- | --- |
+| Thread count in thousands | blocking file I/O or cgo | bound concurrency |
+| p99 spikes every 100ms in k8s | CFS throttling | correct GOMAXPROCS, raise limit |
+| One goroutine hogs CPU, others lag | very long non-preemptible cgo call | split work, avoid long cgo |
+| High scheduling latency, low CPU | lock contention, goroutines waking in herds | check mutex profile, shard locks |
+| Goroutine count grows forever | leak: blocked on channel without exit | goroutine profile, context cancellation |
+
+<KeyPoints>
+- G is a goroutine, M an OS thread, P a scheduling context with a 256-slot local run queue; GOMAXPROCS sets the number of Ps.
+- findRunnable checks runnext, local queue, global queue (every 61 ticks first), netpoller, then steals half of a random victim's queue.
+- Slow syscalls lose their P to another M via sysmon; blocked threads do not count toward GOMAXPROCS, so thread counts can exceed it.
+- Network I/O is non-blocking under the hood: goroutines park on epoll/kqueue/IOCP and are readied by the netpoller.
+- Since Go 1.14, signal-based asynchronous preemption bounds how long a goroutine can run, including tight loops.
+- Goroutine stacks start small and grow by copying, which is why stack pointers cannot be handed to C.
+- Since Go 1.25 the runtime respects cgroup CPU limits for GOMAXPROCS on Linux; older versions needed automaxprocs.
+- Use schedtrace, the execution tracer and /sched/latencies to diagnose scheduling issues.
+</KeyPoints>
+
+<Interview>
+<QA q="Why does Go need P in addition to M and G?" level="medium">P separates the right to run Go code from the thread. Before P existed (Go 1.0) there was one global run queue with a global lock. P gives each logical CPU a lock-free local queue, a memory cache and GC buffers, and lets the runtime hand the P to another thread when one blocks in a syscall, keeping exactly GOMAXPROCS threads running Go code.</QA>
+<QA q="What happens when a goroutine makes a blocking read on a TCP socket?" level="medium">The socket is non-blocking; the read returns EAGAIN, the goroutine registers with the netpoller and parks. The M runs other goroutines. When epoll reports readiness the goroutine is put back on a run queue and retries the read. No thread is blocked.</QA>
+<QA q="How does work stealing work?" level="medium">An M with an empty local queue, empty global queue and nothing from the netpoller picks other Ps in random order and steals half of their runnable goroutines (and may run their expired timers). This balances load without a central lock.</QA>
+<QA q="Explain asynchronous preemption and one side effect." level="hard">sysmon detects a goroutine running more than 10ms and sends SIGURG to its thread; the handler, if at an async-safe point, rewrites the context so the goroutine calls asyncPreempt, saving registers and yielding. Side effect: syscalls are interrupted more, so code must handle EINTR; it also requires precise stack maps at most instructions.</QA>
+<QA q="Why can a Go program have more threads than GOMAXPROCS?" level="easy">GOMAXPROCS limits threads executing Go code simultaneously. Threads blocked in syscalls or cgo calls have released their P, and new threads are created to run the Ps, so total threads can be much higher.</QA>
+<QA q="When would you use runtime.LockOSThread?" level="medium">When code depends on thread identity: C libraries with thread-local state, GUI main-thread requirements, or changing per-thread kernel state like Linux namespaces. If the goroutine exits while locked the thread is destroyed rather than reused.</QA>
+<QA q="A Go service in Kubernetes with a 2 CPU limit shows latency spikes. What do you check?" level="hard">GOMAXPROCS versus the quota: on older Go it defaults to node cores, causing CFS throttling. Check container_cpu_cfs_throttled metrics, set GOMAXPROCS or use automaxprocs (or Go 1.25+ which reads cgroup limits). Also check GC CPU and GOMEMLIMIT.</QA>
+</Interview>

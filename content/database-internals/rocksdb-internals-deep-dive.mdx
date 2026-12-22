@@ -1,0 +1,200 @@
+---
+title: "RocksDB Internals Deep Dive"
+description: "How RocksDB is built and operated: column families, the write path with write groups, pipelined and unordered writes, WAL recycling and sync options, MemTable implementations, version sets, the MANIFEST and CURRENT files, SuperVersion reference counting, block-based tables, HyperClockCache, transactions (optimistic and pessimistic, WritePrepared and WriteUnprepared), checkpoints and backups, statistics and tuning, and how CockroachDB's Pebble, TiKV and MyRocks build on it."
+difficulty: advanced
+tags: [database internals, rocksdb, lsm tree, storage engine, embedded database]
+---
+
+RocksDB began at Facebook in 2012 as a fork of Google's LevelDB, optimized for fast storage (flash) and multi-core servers. It is now an embedded storage engine inside dozens of systems: MyRocks, TiKV, Kafka Streams, Flink, CockroachDB (until it wrote Pebble, a Go reimplementation), YugabyteDB's DocDB, Ceph BlueStore metadata, and many more. The [Data Systems Internals](/infra-internals/rocksdb-and-lsm-engines) track introduces RocksDB; this lesson goes into how its pieces fit together. It assumes the LSM tree, compaction and bloom filter lessons.
+
+## The API
+
+RocksDB is a library, not a server: a sorted key-value map of byte strings.
+
+```cpp
+#include <rocksdb/db.h>
+rocksdb::Options opts;
+opts.create_if_missing = true;
+opts.IncreaseParallelism(8);
+opts.OptimizeLevelStyleCompaction();
+rocksdb::DB* db;
+rocksdb::DB::Open(opts, "/data/rdb", &db);
+
+db->Put(rocksdb::WriteOptions(), "user:1", "alice");
+std::string v; db->Get(rocksdb::ReadOptions(), "user:1", &v);
+
+rocksdb::WriteBatch batch;              // atomic multi-key write
+batch.Put("user:2", "bob"); batch.Delete("user:1");
+db->Write(rocksdb::WriteOptions(), &batch);
+
+auto* it = db->NewIterator(rocksdb::ReadOptions());
+for (it->Seek("user:"); it->Valid() && it->key().starts_with("user:"); it->Next()) {}
+```
+
+Bindings exist for Java (RocksJava), Python, Go and Rust (`rust-rocksdb`).
+
+## Column families
+
+A **column family** is a separate LSM tree (own memtables, SSTables, options, compaction) sharing one WAL with the others. Atomic writes across column families are possible because they share the WAL.
+
+Uses: separate data with different access patterns (TiKV uses `default`, `write`, `lock` CFs for Percolator; MyRocks maps tables and indexes onto CFs), apply different compaction or TTL per data type, drop a whole CF cheaply.
+
+## The write path
+
+### Write groups and group commit
+
+Many threads call `Write()` concurrently. RocksDB forms a **write group**: the first thread becomes the **leader**, collects batches from waiting followers, writes them all to the WAL in one append (and one fsync if `sync=true`), then inserts into the memtable. With `allow_concurrent_memtable_write` (default true for skip lists), followers insert their own batches into the memtable in parallel.
+
+### Write modes
+
+- **Pipelined writes** (`enable_pipelined_write`): the next group can write the WAL while the previous group writes the memtable.
+- **Unordered writes** (`unordered_write`): relax ordering between WAL and memtable for higher throughput; safe only with certain transaction policies.
+- **Two write queues** (`two_write_queues`): separate queue for WAL-only writes, used by WritePrepared transactions.
+
+### WAL options
+
+| Option | Effect |
+|---|---|
+| `WriteOptions::sync = true` | fsync the WAL before returning: durable per write |
+| `sync = false` (default) | WAL written to OS buffers; survives process crash, not power loss |
+| `disableWAL = true` | No WAL: data lost if the memtable is not flushed (bulk loads with external recovery) |
+| `manual_wal_flush` | Application decides when to flush WAL buffer |
+| `recycle_log_file_num` | Reuse WAL files to avoid filesystem metadata updates |
+| `wal_recovery_mode` | How to handle corrupted tail records on recovery (point-in-time, absolute consistency, skip) |
+
+Distributed systems built on RocksDB usually keep `sync=false` for the data and rely on their own replicated log (Raft) for durability, or batch syncs.
+
+## Memtables
+
+Options include `SkipListRep` (default, concurrent inserts), `HashSkipListRep` and `HashLinkListRep` (prefix-hashed, fast prefix lookups), and `VectorRep` (fast bulk insertion, sorted at flush). Memory accounting across all column families can be capped with a `WriteBufferManager`, optionally charging memtable memory against the block cache.
+
+## Versions, the MANIFEST and CURRENT
+
+At any moment the set of live SSTables per level is a **Version**. Each flush or compaction produces a **VersionEdit** (files added and removed), appended to the **MANIFEST** log. The `CURRENT` file names the active MANIFEST. On startup, RocksDB reads CURRENT, replays the MANIFEST to reconstruct the latest version, then replays WAL files newer than the last flushed sequence number.
+
+```
+/data/rdb/
+  CURRENT              -> "MANIFEST-000123"
+  MANIFEST-000123      version edits
+  000456.log           WAL
+  000450.sst ...       SSTables
+  OPTIONS-000125       options snapshot
+  LOCK, LOG, IDENTITY
+```
+
+New MANIFESTs are written with the atomic-rename-plus-fsync pattern so the database is always recoverable.
+
+### SuperVersion
+
+A read needs a consistent view of the memtable, immutable memtables, and current Version. RocksDB bundles them in a reference-counted **SuperVersion**, cached in thread-local storage so `Get()` can grab it without a mutex. When a flush or compaction installs a new Version, a new SuperVersion is created; old SSTables are deleted only when no SuperVersion or iterator references them.
+
+## Block-based table details
+
+- `format_version` controls encoding features (5+ for new bloom filters, 6 for context checksums).
+- `block_size` (default 4 KiB; often 16-64 KiB for scan-heavy or compressed data).
+- **Index types:** binary search, hash search (prefix), two-level partitioned.
+- **Data block hash index:** an optional per-block hash for faster point lookups within a block.
+- **Checksums:** CRC32C or XXH3 per block, verified on read.
+- **Compression:** per level, with optional dictionary compression (ZSTD trained dictionaries) for small blocks.
+
+## Caching
+
+- **Block cache:** `LRUCache` (sharded LRU with mutexes) or **`HyperClockCache`** (lock-free clock, now recommended for most workloads).
+- **Secondary cache:** compressed blocks in a second tier (e.g. on local flash when primary data is remote).
+- **Row cache:** caches whole key-value results for point lookups.
+- **Table cache:** open SSTable readers.
+
+## Transactions
+
+RocksDB offers two transactional layers on top of the base engine:
+
+**OptimisticTransactionDB:** reads and writes proceed without locks; at commit, RocksDB checks whether any key the transaction wrote was modified since the transaction started (by checking memtable sequence numbers). Good for low contention.
+
+**TransactionDB (pessimistic):** a lock manager takes per-key locks on write (and on `GetForUpdate`), with deadlock detection and timeouts. Write policies:
+
+| Policy | Behaviour |
+|---|---|
+| WriteCommitted (default) | Writes buffered in the transaction, inserted into memtable at commit |
+| WritePrepared | Writes inserted at prepare (2PC) time; a commit map tracks which sequence numbers are committed |
+| WriteUnprepared | Writes inserted before prepare, so huge transactions do not need memory buffers |
+
+```cpp
+rocksdb::TransactionDB* tdb;
+rocksdb::TransactionDB::Open(opts, rocksdb::TransactionDBOptions(), path, &tdb);
+auto* txn = tdb->BeginTransaction(rocksdb::WriteOptions());
+std::string bal;
+txn->GetForUpdate(rocksdb::ReadOptions(), "acct:1", &bal);   // locks key
+txn->Put("acct:1", std::to_string(std::stoll(bal) - 100));
+txn->Put("acct:2", "...");
+rocksdb::Status s = txn->Commit();
+```
+
+MyRocks uses TransactionDB with WritePrepared for MySQL's two-phase commit with the binlog.
+
+## Snapshots, checkpoints and backups
+
+- `GetSnapshot()` returns a sequence-number snapshot for consistent reads.
+- **Checkpoint:** creates an openable copy of the DB in another directory using **hard links** for SSTables (immutable, so safe) plus copies of MANIFEST and WAL. Nearly instant on the same filesystem.
+- **BackupEngine:** incremental backups that share SSTables across backups.
+- **Ingest external files:** build SSTables offline with `SstFileWriter` and ingest them atomically: the fastest bulk load path (used by TiDB Lightning and CockroachDB imports).
+
+```cpp
+rocksdb::Checkpoint* cp; rocksdb::Checkpoint::Create(db, &cp);
+cp->CreateCheckpoint("/backup/rdb-2026-12-22");
+```
+
+## Observability
+
+```cpp
+opts.statistics = rocksdb::CreateDBStatistics();
+opts.stats_dump_period_sec = 60;
+std::string s; db->GetProperty("rocksdb.stats", &s);          // compaction stats per level
+db->GetProperty("rocksdb.estimate-pending-compaction-bytes", &s);
+db->GetProperty("rocksdb.num-files-at-level0", &s);
+```
+
+The `LOG` file in the DB directory records flushes, compactions, stalls and options. `ldb` and `sst_dump` tools inspect data and SSTables offline:
+
+```bash
+sst_dump --file=/data/rdb/000450.sst --command=raw --show_properties
+ldb --db=/data/rdb scan --max_keys=10
+```
+
+## Tuning starting points
+
+| Goal | Knobs |
+|---|---|
+| Write throughput | Larger `write_buffer_size`, more `max_write_buffer_number`, more `max_background_jobs`, universal compaction, BlobDB for big values |
+| Read latency | Larger block cache (HyperClockCache), bloom/ribbon filters, pin L0 and top-level index/filters, leveled compaction |
+| Space | Dynamic level bytes, ZSTD on bottommost level, periodic compaction |
+| Predictable latency | Rate limiter for compaction I/O, avoid huge L0, `max_subcompactions` |
+
+RocksDB has hundreds of options. Start from `OptimizeLevelStyleCompaction` or the tuning guide, change one thing at a time, and benchmark with `db_bench` against realistic key/value sizes.
+
+## Systems built on RocksDB
+
+- **MyRocks:** MySQL storage engine. Space savings over InnoDB from compression and no page fragmentation; Meta migrated its UDB tier to it.
+- **TiKV:** two RocksDB instances per store (one for Raft logs, one for KV data, the former being replaced by Raft Engine in newer versions), with Titan for large values.
+- **CockroachDB Pebble:** Go reimplementation, RocksDB-compatible SSTable format, purpose-built features (range keys, value separation, disaggregated shared storage). Removes cgo overhead and gives CockroachDB full control.
+- **Kafka Streams / Flink:** local state stores; Flink's incremental checkpoints ship new SSTables to durable storage.
+- **Speedb**, **ToplingDB**, and other forks optimize particular aspects.
+
+<KeyPoints>
+- RocksDB is an embedded sorted key-value library derived from LevelDB, optimized for flash and many cores.
+- Column families are separate LSM trees sharing a WAL, enabling atomic cross-family writes.
+- Write groups give group commit; pipelined and concurrent memtable writes raise throughput.
+- The MANIFEST logs version edits; CURRENT points to it; recovery replays MANIFEST then WAL.
+- SuperVersions give lock-free consistent read views; obsolete files are deleted when unreferenced.
+- Optimistic and pessimistic transactions exist; WritePrepared and WriteUnprepared support 2PC and large transactions.
+- Checkpoints hard-link immutable SSTables; external SST ingestion is the fastest bulk load.
+- Pebble, TiKV, MyRocks, Kafka Streams and Flink all build on RocksDB's design.
+</KeyPoints>
+
+<Interview>
+<QA q="What is a column family in RocksDB?" level="easy">An independent LSM tree within one RocksDB instance, with its own memtables, SSTables and options, sharing the WAL with other column families so writes across them can be atomic.</QA>
+<QA q="How does RocksDB recover after a crash?" level="medium">It reads CURRENT to find the active MANIFEST, replays version edits to rebuild the set of live SSTables per level, then replays WAL files containing entries newer than the last flushed sequence number into memtables.</QA>
+<QA q="Why can RocksDB create checkpoints almost instantly?" level="medium">SSTables are immutable, so a checkpoint hard-links them into a new directory instead of copying, and copies only the small MANIFEST, OPTIONS and WAL files.</QA>
+<QA q="Compare RocksDB's optimistic and pessimistic transactions." level="medium">Optimistic transactions take no locks and validate at commit that no written key changed since the transaction began, aborting on conflict; good for low contention. Pessimistic transactions lock keys on write or GetForUpdate using a lock manager with deadlock detection, avoiding wasted work under contention.</QA>
+<QA q="Why did CockroachDB replace RocksDB with Pebble?" level="hard">Pebble is a Go reimplementation that removes cgo call overhead, gives the team control over features they needed such as range keys, MVCC-aware optimizations and disaggregated storage, and lets them simplify and debug the engine in the same language as the rest of the database, while staying compatible with the RocksDB file format.</QA>
+<QA q="What does sync=false mean for durability?" level="medium">The WAL record is written to the OS page cache but not fsynced. Data survives a process crash because the kernel still holds it, but a power loss or kernel crash can lose recent writes. Systems relying on an external replicated log often accept this.</QA>
+</Interview>

@@ -1,0 +1,295 @@
+---
+title: "CDC with Debezium for Data Pipelines"
+description: "Change data capture from a data engineer's point of view: log-based vs query-based CDC, how Debezium reads the Postgres WAL and MySQL binlog, initial snapshots and incremental snapshots, the change event envelope, landing CDC into a lakehouse with MERGE, handling deletes and schema changes, ordering and deduplication, Debezium Server and embedded mode, and operational pitfalls like replication slot bloat."
+difficulty: intermediate
+tags: [data engineering, cdc, debezium, postgres, mysql, kafka, iceberg, merge]
+---
+
+Most analytical data starts life in an operational database. The orders table in Postgres, the users table in MySQL, the inventory collection in MongoDB. Getting that data into a warehouse or lakehouse quickly, completely and without hurting the source is one of the most common jobs a data engineer has. **Change data capture (CDC)** is the technique that does it well, and **Debezium** is the open-source tool most teams use to implement it.
+
+The Kafka Connect mechanics of running Debezium connectors are covered in [Kafka Connect and CDC with Debezium](/messaging/kafka-connect-and-cdc-with-debezium). This lesson focuses on the data pipeline side: what CDC gives you, how to land it correctly into analytical tables, and what breaks in production.
+
+## Why not just query the table?
+
+The naive way to replicate a table is to poll it:
+
+```sql
+SELECT * FROM orders WHERE updated_at > :last_watermark;
+```
+
+This **query-based CDC** works, and tools like Airbyte and Fivetran still offer it, but it has structural problems:
+
+| Problem | Query-based | Log-based (Debezium) |
+|---|---|---|
+| Hard deletes | Invisible (the row is gone) | Captured as delete events |
+| Intermediate updates | Lost if a row changes twice between polls | Every committed change captured |
+| Source load | Repeated scans, needs an index on `updated_at` | Reads the log the DB writes anyway |
+| Requires app discipline | Every write must bump `updated_at` | No schema requirements |
+| Latency | Poll interval (minutes) | Sub-second to seconds |
+| Transaction boundaries | Not visible | Available (transaction metadata topic) |
+
+**Log-based CDC** reads the database's own durability log: the write-ahead log (WAL) in Postgres, the binlog in MySQL, the oplog/change streams in MongoDB, the redo log in Oracle (via LogMiner or XStream), and the transaction log in SQL Server (via its built-in CDC tables). Every committed change is in there, in commit order, because the database needs it for crash recovery and replication.
+
+## How Debezium reads each database
+
+### PostgreSQL
+
+Postgres exposes the WAL through **logical decoding**. Debezium creates a **replication slot** and uses the built-in `pgoutput` plugin to receive decoded row changes for tables in a **publication**.
+
+```sql
+-- On the source (requires wal_level = logical, restart needed)
+ALTER SYSTEM SET wal_level = logical;
+
+CREATE ROLE debezium WITH LOGIN REPLICATION PASSWORD 'secret';
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO debezium;
+
+CREATE PUBLICATION dbz_pub FOR TABLE public.orders, public.customers;
+
+-- Make UPDATE/DELETE events carry the full old row, not just the key
+ALTER TABLE public.orders REPLICA IDENTITY FULL;
+```
+
+The slot remembers the last WAL position (LSN) the consumer confirmed. Postgres will **retain WAL until the slot advances**, which is the single biggest operational hazard of CDC on Postgres (more below).
+
+### MySQL
+
+MySQL's binlog must be in row format. Debezium connects as a replica, reads binlog events and tracks position via GTIDs.
+
+```ini
+# my.cnf
+server-id        = 223344
+log_bin          = mysql-bin
+binlog_format    = ROW
+binlog_row_image = FULL
+gtid_mode        = ON
+enforce_gtid_consistency = ON
+binlog_expire_logs_seconds = 604800
+```
+
+Debezium also keeps a **schema history topic** for MySQL, because binlog row events don't carry column names; Debezium replays DDL to know the table shape at each point in the log.
+
+## Snapshots: getting the existing data
+
+A new connector has to start somewhere. The log only contains recent changes, so Debezium first takes a **snapshot**: it reads current table contents and emits them as `op: r` (read) events, then switches to streaming from the log position captured at snapshot start.
+
+Snapshot modes worth knowing:
+
+| `snapshot.mode` | Behavior |
+|---|---|
+| `initial` | Snapshot once, then stream (default) |
+| `initial_only` | Snapshot and stop |
+| `no_data` (formerly `schema_only`) | Capture schema, stream from now, skip existing rows |
+| `when_needed` | Snapshot if offsets are missing or invalid |
+
+Classic snapshots of large tables are slow and block nothing but hold a long-running transaction. **Incremental snapshots** (signal-based, using the DBLog watermark algorithm from Netflix) solve this: they read the table in chunks by primary key while streaming continues, interleaving snapshot rows and live changes and resolving conflicts in memory. You trigger them by inserting into a signaling table or sending a Kafka signal:
+
+```sql
+INSERT INTO debezium_signal (id, type, data) VALUES (
+  'resnap-orders-1',
+  'execute-snapshot',
+  '{"data-collections": ["public.orders"], "type": "incremental"}'
+);
+```
+
+Incremental snapshots are also how you **backfill** a table you add to an existing connector, or re-sync after data was corrupted downstream.
+
+## The change event envelope
+
+Every Debezium event has a predictable shape. With JSON converter and schemas disabled, an update looks like:
+
+```json
+{
+  "before": { "id": 1042, "status": "PENDING", "amount": 59.90 },
+  "after":  { "id": 1042, "status": "SHIPPED", "amount": 59.90 },
+  "source": {
+    "connector": "postgresql", "db": "shop", "schema": "public",
+    "table": "orders", "lsn": 3489217744, "txId": 88123,
+    "ts_ms": 1766400000123
+  },
+  "op": "u",
+  "ts_ms": 1766400000456
+}
+```
+
+- `op`: `c` create, `u` update, `d` delete, `r` snapshot read, `t` truncate.
+- `before` is populated for updates and deletes only if the source provides the old row (Postgres needs `REPLICA IDENTITY FULL`).
+- `source.ts_ms` is when the change committed in the database; top-level `ts_ms` is when Debezium processed it. The difference is your **capture lag**.
+- Deletes are followed by a **tombstone** (key with null value) so Kafka log compaction can drop the key.
+
+For analytics, many teams apply the `ExtractNewRecordState` SMT to flatten events to just the `after` row plus metadata columns:
+
+```json
+"transforms": "unwrap",
+"transforms.unwrap.type": "io.debezium.transforms.ExtractNewRecordState",
+"transforms.unwrap.add.fields": "op,source.ts_ms,source.lsn",
+"transforms.unwrap.delete.handling.mode": "rewrite",
+"transforms.unwrap.drop.tombstones": "true"
+```
+
+With `delete.handling.mode=rewrite`, a delete becomes a row with `__deleted = true`, which is much easier to handle in SQL than a null payload.
+
+## Landing CDC into analytical tables
+
+A stream of changes is not a table. There are two landing patterns, and mature platforms use both.
+
+### Pattern 1: append-only change log (bronze)
+
+Write every event as an immutable row. This is your audit trail and replay source.
+
+```sql
+CREATE TABLE bronze.orders_cdc (
+  id            BIGINT,
+  status        STRING,
+  amount        DECIMAL(12,2),
+  _op           STRING,
+  _source_ts    TIMESTAMP,
+  _lsn          BIGINT,
+  _ingested_at  TIMESTAMP
+) USING iceberg
+PARTITIONED BY (days(_ingested_at));
+```
+
+### Pattern 2: current-state mirror (silver)
+
+Periodically (or continuously) apply changes with `MERGE`, keeping only the latest version per key. The crucial step is **deduplicating within the batch** first, because one batch can contain many changes to the same key:
+
+```sql
+MERGE INTO silver.orders t
+USING (
+  SELECT * FROM (
+    SELECT *,
+           ROW_NUMBER() OVER (PARTITION BY id ORDER BY _lsn DESC) AS rn
+    FROM bronze.orders_cdc
+    WHERE _ingested_at > :last_processed
+  ) WHERE rn = 1
+) s
+ON t.id = s.id
+WHEN MATCHED AND s._op = 'd' THEN DELETE
+WHEN MATCHED AND s._lsn > t._lsn THEN UPDATE SET *
+WHEN NOT MATCHED AND s._op != 'd' THEN INSERT *;
+```
+
+Three details make this correct:
+
+1. **Order by a log position**, not by a timestamp. `_lsn` (Postgres) or GTID/binlog position (MySQL) is monotonic per source; wall-clock timestamps can tie or drift.
+2. **Guard updates with `s._lsn > t._lsn`** so replayed or late batches never regress a row to an older state. This makes the merge idempotent.
+3. **Handle deletes explicitly** or the mirror slowly fills with ghosts.
+
+<Callout type="tip" title="Let the table format do it">
+Several tools handle this merge for you: Iceberg sinks for Kafka Connect, Flink CDC writing to Iceberg or Paimon with upsert mode, Delta Live Tables `APPLY CHANGES INTO`, Snowflake dynamic tables over a CDC stream, and BigQuery's CDC upserts via the Storage Write API. Understand the SQL above anyway: every one of them implements the same dedupe-order-apply logic.
+</Callout>
+
+If you need history rather than current state, the same change stream can feed an SCD Type 2 table; see [slowly changing dimensions and incremental loads](/data-engineering/slowly-changing-dimensions-and-incremental-loads).
+
+## Schema changes
+
+Source schemas evolve: columns are added, renamed, widened. Debezium emits events with the new schema as soon as the change appears in the log. What happens next depends on your sink:
+
+- **Adding a nullable column**: safe almost everywhere. Iceberg and Delta support schema evolution; enable it in the sink.
+- **Dropping a column**: downstream readers may break. Prefer keeping the column and letting it go null.
+- **Renaming**: looks like drop plus add to most sinks. Coordinate it.
+- **Type changes**: widening (int to bigint) is usually fine; narrowing or string-to-int is not.
+
+Using **Avro or Protobuf with a schema registry** gives you compatibility checks at the Kafka layer, so an incompatible change fails at the connector instead of corrupting a table. See [schema registry and evolution](/messaging/schema-registry-avro-protobuf-and-evolution). The longer-term fix is organizational: treat the source schema as an interface, which is the subject of [data contracts](/data-engineering/data-contracts).
+
+## Avoiding the dual-write trap: the outbox pattern
+
+CDC of raw tables couples analytics to the service's internal schema. An alternative is the **transactional outbox**: the service writes a domain event into an `outbox` table in the same transaction as its state change, and Debezium's outbox event router publishes those events to topics. You get intentional, versioned events with the reliability of CDC. See [outbox, inbox and idempotency](/messaging/messaging-patterns-outbox-inbox-and-idempotency).
+
+## Deployment options
+
+| Option | When to use |
+|---|---|
+| Debezium on Kafka Connect | You already run Kafka; want SMTs, many sinks, scaling |
+| Debezium Server | Stream to Kinesis, Pub/Sub, Pulsar, Redis, HTTP without Kafka |
+| Debezium Engine (embedded) | Embed CDC in your own JVM app |
+| Flink CDC | Read CDC directly into Flink jobs, write to Iceberg/Paimon/Doris |
+| Managed (Confluent, AWS DMS, Datastream, Fivetran) | Less ops, fewer knobs, check current pricing |
+
+A minimal Postgres connector config for Kafka Connect:
+
+```json
+{
+  "name": "shop-orders-cdc",
+  "config": {
+    "connector.class": "io.debezium.connector.postgresql.PostgresConnector",
+    "database.hostname": "pg-primary.internal",
+    "database.port": "5432",
+    "database.user": "debezium",
+    "database.password": "${file:/secrets/pg.properties:password}",
+    "database.dbname": "shop",
+    "topic.prefix": "shop",
+    "plugin.name": "pgoutput",
+    "publication.name": "dbz_pub",
+    "slot.name": "dbz_shop",
+    "table.include.list": "public.orders,public.customers",
+    "snapshot.mode": "initial",
+    "heartbeat.interval.ms": "10000",
+    "signal.data.collection": "public.debezium_signal",
+    "key.converter": "io.confluent.connect.avro.AvroConverter",
+    "value.converter": "io.confluent.connect.avro.AvroConverter",
+    "value.converter.schema.registry.url": "http://schema-registry:8081"
+  }
+}
+```
+
+## Production pitfalls
+
+### Replication slot bloat
+
+If the connector stops (crash, paused, misconfigured) the Postgres slot stops advancing and **WAL accumulates on the primary until the disk fills**, which takes the whole database down. Mitigations:
+
+- Alert on slot lag:
+
+```sql
+SELECT slot_name, active,
+       pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), confirmed_flush_lsn)) AS lag
+FROM pg_replication_slots;
+```
+
+- Set `max_slot_wal_keep_size` (Postgres 13+) so Postgres invalidates a runaway slot instead of filling the disk. You will need a re-snapshot, but the database survives.
+- Configure **heartbeats** (`heartbeat.interval.ms` plus `heartbeat.action.query`) so that a slot on a quiet database still advances when other databases on the same server are busy.
+
+### Failover
+
+Logical replication slots historically did not survive a primary failover. Postgres 17 added failover slots (`failover = true` with slot synchronization to standbys); on older versions or some managed services, plan for a re-snapshot after failover. Check your provider's support.
+
+### Large transactions and TOAST
+
+A bulk `UPDATE` of 50 million rows produces 50 million events. Downstream, that is a traffic spike, not a bug, but size your Kafka partitions and sink throughput for it. In Postgres, unchanged TOASTed columns (large text/jsonb) are sent as a placeholder value unless `REPLICA IDENTITY FULL` is set; your merge must not overwrite real data with the placeholder.
+
+### Ordering
+
+Debezium keys events by primary key, so all changes to one row land in one partition in order. Ordering **across** keys or tables is not guaranteed by Kafka. If you need transaction-consistent views (order header plus lines), use the transaction metadata topic or tolerate brief inconsistency.
+
+<Callout type="warning" title="At-least-once means duplicates">
+Debezium plus Kafka Connect is at-least-once by default: after a restart, some events are redelivered. Every sink must be idempotent, which the LSN-guarded MERGE above is. Kafka Connect supports exactly-once for source connectors on newer versions, but design for duplicates regardless.
+</Callout>
+
+## Monitoring checklist
+
+- **Capture lag**: `now - source.ts_ms` at the sink, and Debezium's `MilliSecondsBehindSource` JMX metric.
+- **Slot or binlog retention**: bytes behind on the source.
+- **Connector task state**: `FAILED` tasks via the Connect REST API.
+- **Event rate per table**: a sudden drop to zero often means a broken publication, not a quiet table.
+- **Row count reconciliation**: daily `COUNT(*)` and checksum comparisons between source and mirror catch silent drift. See [data observability](/data-engineering/data-observability-and-pipeline-monitoring).
+
+<KeyPoints>
+- Log-based CDC reads the database's WAL or binlog, capturing every committed change including hard deletes, with minimal source load.
+- Debezium snapshots existing data first, then streams; incremental snapshots backfill large tables without blocking streaming.
+- The event envelope carries before, after, op and source metadata; flatten it with ExtractNewRecordState for analytics.
+- Land CDC twice: an append-only bronze change log and a merged current-state silver table.
+- A correct MERGE deduplicates per key within the batch, orders by log position, guards against regressions and applies deletes.
+- Postgres replication slots retain WAL while the consumer is down; alert on slot lag and set max_slot_wal_keep_size.
+- Schema changes flow through automatically; use a schema registry and data contracts to stop breaking changes early.
+- Design every sink to be idempotent because CDC pipelines redeliver events after failures.
+</KeyPoints>
+
+<Interview>
+<QA q="Why is log-based CDC preferred over polling an updated_at column?" level="easy">Polling misses hard deletes, loses intermediate updates between polls, relies on every writer bumping updated_at, and repeatedly scans the source. Log-based CDC reads the WAL or binlog, so it sees every committed insert, update and delete in commit order with low latency and little extra load.</QA>
+<QA q="How do you apply a CDC stream to a lakehouse table correctly?" level="medium">Deduplicate each batch to the latest change per primary key using ROW_NUMBER ordered by a log position such as LSN, then MERGE: delete when the latest op is a delete, update only when the incoming position is newer than the stored one, insert when not matched and not a delete. The position guard makes replays idempotent.</QA>
+<QA q="What happens if a Debezium Postgres connector is down for a day?" level="medium">The replication slot stops advancing, so Postgres retains all WAL generated since the last confirmed LSN. Disk usage on the primary grows and can fill the volume, causing an outage. Monitor slot lag, set max_slot_wal_keep_size to cap retention, and be ready to re-snapshot if the slot is invalidated.</QA>
+<QA q="What is an incremental snapshot and when would you use it?" level="medium">A chunked, signal-triggered snapshot based on the DBLog watermark approach. It reads a table in primary-key chunks while streaming continues and deduplicates overlapping events. Use it to add a new table to a running connector, backfill after downstream corruption, or snapshot very large tables without a long blocking transaction.</QA>
+<QA q="Why does Postgres need REPLICA IDENTITY FULL for some CDC use cases?" level="hard">By default the WAL records only the primary key for the old row on updates and deletes, so the before image is mostly empty and unchanged TOASTed columns appear as placeholders. FULL logs the entire old row, enabling complete before images and avoiding overwriting large columns with placeholder values, at the cost of more WAL volume.</QA>
+<QA q="How would you guarantee transactional consistency between orders and order_lines downstream?" level="hard">Kafka only orders events per partition, so cross-table consistency is not automatic. Enable Debezium transaction metadata, which emits BEGIN and END markers with event counts per transaction, and have the consumer buffer until a transaction is complete before applying. Alternatively publish a single aggregate event through the outbox pattern.</QA>
+</Interview>

@@ -1,0 +1,337 @@
+---
+title: "Project: Build a Unix Shell in C"
+description: "Build a working Unix shell step by step: the read-parse-execute loop, tokenizing with quotes, fork and execvp, waitpid and exit statuses, built-ins like cd and exit, I/O redirection with dup2, pipelines of any length, background jobs, signal handling for Ctrl-C, and the job-control concepts of process groups and terminals."
+difficulty: intermediate
+tags: [c, project, shell, fork, exec, pipes, dup2, signals, process groups, posix]
+---
+
+Writing a shell is the best single exercise for understanding Unix processes. Every concept from [processes, signals and IPC](/c/processes-signals-and-ipc-in-c) appears: `fork`, `exec`, `wait`, file descriptors, pipes and signals. By the end you will have a shell, `msh`, that handles commands like:
+
+```bash
+msh> ls -l /usr | grep lib | wc -l > count.txt
+msh> sleep 10 &
+msh> cd /tmp
+msh> echo "hello world" >> log.txt
+```
+
+## The architecture
+
+```
+loop:
+  print prompt
+  read a line            (getline)
+  tokenize               (handle quotes, |, <, >, >>, &)
+  parse into a pipeline  (list of commands with argv and redirections)
+  if built-in: run in the shell process
+  else: fork a child per command, wire pipes, exec, wait
+```
+
+## Step 1: data structures
+
+```c
+#define _POSIX_C_SOURCE 200809L
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#define MAX_ARGS 64
+#define MAX_CMDS 16
+
+struct command {
+    char *argv[MAX_ARGS];
+    int   argc;
+    char *in_file;      /* < file */
+    char *out_file;     /* > or >> file */
+    int   append;
+};
+
+struct pipeline {
+    struct command cmds[MAX_CMDS];
+    int  ncmds;
+    int  background;
+};
+```
+
+Fixed-size arrays keep the project focused. A production shell grows these dynamically.
+
+## Step 2: tokenizing with quotes
+
+The tokenizer splits on whitespace, treats `|`, `<`, `>`, `>>` and `&` as separate tokens, and keeps quoted strings together. It copies word text into a caller-supplied buffer.
+
+```c
+enum { T_WORD, T_PIPE, T_IN, T_OUT, T_APPEND, T_BG, T_END };
+
+struct token { int type; char *text; };
+
+static int tokenize(const char *s, char *out, struct token *toks, int max) {
+    /* out must be at least strlen(s) + 1 bytes; words are copied there */
+    int n = 0;
+    while (*s && n < max - 1) {
+        while (*s == ' ' || *s == '\t' || *s == '\n') s++;
+        if (!*s) break;
+        if (*s == '|') { toks[n++] = (struct token){T_PIPE, NULL}; s++; continue; }
+        if (*s == '&') { toks[n++] = (struct token){T_BG, NULL};   s++; continue; }
+        if (*s == '<') { toks[n++] = (struct token){T_IN, NULL};   s++; continue; }
+        if (*s == '>') {
+            if (s[1] == '>') { toks[n++] = (struct token){T_APPEND, NULL}; s += 2; }
+            else             { toks[n++] = (struct token){T_OUT, NULL};    s++;    }
+            continue;
+        }
+        /* a word, possibly with quotes; copied into a separate buffer */
+        char *start = out;
+        while (*s && !strchr(" \t\n|&<>", *s)) {
+            if (*s == '"' || *s == '\'') {
+                char q = *s++;
+                while (*s && *s != q) *out++ = *s++;
+                if (*s == q) s++;
+            } else {
+                *out++ = *s++;
+            }
+        }
+        *out++ = '\0';
+        toks[n++] = (struct token){T_WORD, start};
+    }
+    toks[n] = (struct token){T_END, NULL};
+    return n;
+}
+```
+
+Words are copied into a separate buffer with quote characters removed, so the input line is never modified and special characters directly after a word (as in `ls|wc`) are still seen as separate tokens. Real shells also handle backslash escapes, variable expansion (`$HOME`), globbing (`*.c` via `glob(3)`) and command substitution.
+
+## Step 3: parsing into a pipeline
+
+```c
+static int parse(struct token *t, struct pipeline *p) {
+    memset(p, 0, sizeof *p);
+    struct command *c = &p->cmds[0];
+    p->ncmds = 1;
+    for (; t->type != T_END; t++) {
+        switch (t->type) {
+        case T_WORD:
+            if (c->argc < MAX_ARGS - 1) c->argv[c->argc++] = t->text;
+            break;
+        case T_PIPE:
+            if (c->argc == 0 || p->ncmds == MAX_CMDS) return -1;
+            c = &p->cmds[p->ncmds++];
+            break;
+        case T_IN: case T_OUT: case T_APPEND:
+            if (t[1].type != T_WORD) return -1;
+            if (t->type == T_IN) c->in_file = t[1].text;
+            else { c->out_file = t[1].text; c->append = (t->type == T_APPEND); }
+            t++;
+            break;
+        case T_BG:
+            p->background = 1;
+            break;
+        }
+    }
+    return c->argc > 0 ? 0 : -1;
+}
+```
+
+`argv` arrays stay `NULL`-terminated because the struct was zeroed and we stop one short of the maximum.
+
+## Step 4: built-ins
+
+Some commands must run inside the shell itself because they change the shell's own state. `cd` in a child process would change the child's directory and then vanish.
+
+```c
+static int run_builtin(struct command *c) {
+    if (strcmp(c->argv[0], "exit") == 0) exit(c->argc > 1 ? atoi(c->argv[1]) : 0);
+    if (strcmp(c->argv[0], "cd") == 0) {
+        const char *dir = c->argc > 1 ? c->argv[1] : getenv("HOME");
+        if (chdir(dir) < 0) perror("cd");
+        return 1;
+    }
+    if (strcmp(c->argv[0], "export") == 0 && c->argc > 1) {
+        char *eq = strchr(c->argv[1], '=');
+        if (eq) { *eq = '\0'; setenv(c->argv[1], eq + 1, 1); }
+        return 1;
+    }
+    return 0;
+}
+```
+
+## Step 5: redirection with dup2
+
+In the child, after `fork` and before `exec`, replace standard descriptors:
+
+```c
+static void apply_redirections(struct command *c) {
+    if (c->in_file) {
+        int fd = open(c->in_file, O_RDONLY);
+        if (fd < 0) { perror(c->in_file); _exit(1); }
+        dup2(fd, STDIN_FILENO);
+        close(fd);
+    }
+    if (c->out_file) {
+        int flags = O_WRONLY | O_CREAT | (c->append ? O_APPEND : O_TRUNC);
+        int fd = open(c->out_file, flags, 0644);
+        if (fd < 0) { perror(c->out_file); _exit(1); }
+        dup2(fd, STDOUT_FILENO);
+        close(fd);
+    }
+}
+```
+
+`dup2(fd, 1)` makes descriptor 1 refer to the same open file as `fd`. Programs simply write to stdout and never know they were redirected. That is the elegance of the Unix file descriptor model.
+
+## Step 6: pipelines
+
+For `a | b | c`, create `n - 1` pipes. Command `i` reads from pipe `i-1` and writes to pipe `i`.
+
+```c
+static void run_pipeline(struct pipeline *p) {
+    if (p->ncmds == 1 && run_builtin(&p->cmds[0])) return;
+
+    pid_t pids[MAX_CMDS];
+    int prev_read = -1;
+
+    for (int i = 0; i < p->ncmds; i++) {
+        int fds[2] = {-1, -1};
+        if (i < p->ncmds - 1 && pipe(fds) < 0) { perror("pipe"); return; }
+
+        pid_t pid = fork();
+        if (pid < 0) { perror("fork"); return; }
+        if (pid == 0) {
+            signal(SIGINT, SIG_DFL);             /* children die on Ctrl-C */
+            if (prev_read != -1) { dup2(prev_read, STDIN_FILENO); close(prev_read); }
+            if (fds[1] != -1)    { dup2(fds[1], STDOUT_FILENO); close(fds[1]); close(fds[0]); }
+            apply_redirections(&p->cmds[i]);     /* explicit files override pipes */
+            execvp(p->cmds[i].argv[0], p->cmds[i].argv);
+            fprintf(stderr, "msh: %s: %s\n", p->cmds[i].argv[0], strerror(errno));
+            _exit(127);
+        }
+        pids[i] = pid;
+        if (prev_read != -1) close(prev_read);   /* parent: done with old read end */
+        if (fds[1] != -1) close(fds[1]);         /* parent never writes */
+        prev_read = fds[0];
+    }
+
+    if (p->background) {
+        printf("[bg] %d\n", pids[p->ncmds - 1]);
+        return;
+    }
+    int status = 0;
+    for (int i = 0; i < p->ncmds; i++) waitpid(pids[i], &status, 0);
+    if (WIFSIGNALED(status) && WTERMSIG(status) != SIGINT)
+        fprintf(stderr, "msh: terminated by signal %d\n", WTERMSIG(status));
+}
+```
+
+<Callout type="warning" title="Close every unused pipe end">
+If the parent (or a sibling) keeps the write end of a pipe open, the reader never sees EOF and `grep` or `wc` hangs forever. The rule: every process closes every pipe end it does not use, immediately after `fork`/`dup2`.
+</Callout>
+
+Why `_exit` instead of `exit` in the child? `exit` flushes stdio buffers inherited from the parent, which can print the parent's buffered output twice.
+
+## Step 7: the main loop and signals
+
+```c
+static void reap_children(int sig) {
+    (void)sig;
+    int saved = errno;
+    while (waitpid(-1, NULL, WNOHANG) > 0) { }
+    errno = saved;
+}
+
+int main(void) {
+    struct sigaction sa = { .sa_handler = SIG_IGN };
+    sigaction(SIGINT, &sa, NULL);          /* shell survives Ctrl-C */
+
+    struct sigaction chld = { .sa_handler = reap_children, .sa_flags = SA_RESTART };
+    sigaction(SIGCHLD, &chld, NULL);       /* reap background jobs */
+
+    char *line = NULL;
+    size_t cap = 0;
+    struct token toks[256];
+    char *words = NULL;
+    struct pipeline p;
+
+    for (;;) {
+        if (isatty(STDIN_FILENO)) { fputs("msh> ", stdout); fflush(stdout); }
+        if (getline(&line, &cap, stdin) < 0) break;     /* Ctrl-D */
+        words = realloc(words, strlen(line) + 1);
+        if (tokenize(line, words, toks, 256) == 0) continue;
+        if (parse(toks, &p) < 0) { fputs("msh: syntax error\n", stderr); continue; }
+        run_pipeline(&p);
+    }
+    free(line);
+    free(words);
+    return 0;
+}
+```
+
+One subtlety: the `SIGCHLD` handler reaps *any* child, including foreground ones that `run_pipeline` is waiting for, so its `waitpid` can fail with `ECHILD`. A robust shell blocks `SIGCHLD` with `sigprocmask` while waiting for the foreground job, or tracks jobs in a table and lets the handler update it.
+
+Build and try it:
+
+```bash
+gcc -Wall -Wextra -O2 -g msh.c -o msh
+./msh
+msh> printf "b\na\nc\n" | sort | head -n 2
+a
+b
+```
+
+## Step 8: job control concepts
+
+Real shells (bash, zsh) also support `Ctrl-Z`, `fg`, `bg` and `jobs`. That requires:
+
+- **Process groups**: each pipeline runs in its own group (`setpgid(0, 0)` in children, also called from the parent to avoid races).
+- **Foreground terminal ownership**: `tcsetpgrp(STDIN_FILENO, pgid)` gives the job the terminal, so the kernel sends `SIGINT`/`SIGTSTP` from the keyboard to the job's group, not the shell.
+- **Stop notifications**: `waitpid(-pgid, &st, WUNTRACED)` returns when a job stops; `WIFSTOPPED(st)` tells you.
+- **Resuming**: `kill(-pgid, SIGCONT)`, then either wait (fg) or not (bg).
+- The shell ignores `SIGTTOU`/`SIGTTIN` so it can reclaim the terminal.
+
+With process groups in place you no longer need the shell to ignore `SIGINT` while children reset it; the terminal routes the signal correctly.
+
+## Extensions to try
+
+| Feature | Hint |
+|---|---|
+| `$VAR` expansion | Expand in the tokenizer with `getenv` |
+| Globbing | `glob(3)` on words containing `*?[` |
+| `&&`, `||`, `;` | Parse a list of pipelines with operators; use exit statuses |
+| `2>` and `2>&1` | Extend redirections with a target fd |
+| Exit status `$?` | Store `WEXITSTATUS` of the last foreground job |
+| Line editing and history | Link `readline` or `linenoise` |
+| Scripts | Read commands from a file argument |
+
+Testing tip: drive the shell non-interactively (`printf 'echo hi | tr a-z A-Z\n' | ./msh`) from a test script and compare against `/bin/sh` output.
+
+<KeyPoints>
+- A shell is a read-tokenize-parse-execute loop around `fork`, `execvp` and `waitpid`.
+- Built-ins like `cd`, `exit` and `export` must run in the shell process because they change its state.
+- Redirection is `open` plus `dup2` in the child before `exec`.
+- Pipelines need `n-1` pipes; every process must close the pipe ends it does not use or readers hang.
+- Children call `_exit` on exec failure to avoid flushing duplicated stdio buffers; 127 means command not found.
+- The shell ignores `SIGINT`, children restore defaults; `SIGCHLD` handlers reap background jobs.
+- Full job control adds process groups, `tcsetpgrp`, `WUNTRACED` and `SIGCONT`.
+</KeyPoints>
+
+<Interview>
+<QA q="Why must cd be a shell built-in?" level="easy">
+The current directory is per-process state. Running `cd` in a forked child changes only the child's directory, which disappears when it exits; the shell itself must call `chdir`.
+</QA>
+<QA q="How does a shell implement ls | wc -l?" level="medium">
+It creates a pipe, forks two children. The first `dup2`s the write end onto stdout and execs `ls`; the second `dup2`s the read end onto stdin and execs `wc`. Both close the unused ends, the parent closes both and waits for the children.
+</QA>
+<QA q="Why might a pipeline hang forever?" level="medium">
+Some process still holds the pipe's write end open, often the parent or a sibling that forgot to close it, so the reader never receives EOF.
+</QA>
+<QA q="Why use _exit in a child after a failed exec?" level="medium">
+The child inherited copies of the parent's stdio buffers; `exit` would flush them and print duplicated output, and would run atexit handlers meant for the parent.
+</QA>
+<QA q="How does Ctrl-C reach only the foreground job in bash?" level="hard">
+Each job runs in its own process group and the shell makes that group the terminal's foreground group with `tcsetpgrp`. The terminal driver sends `SIGINT` to the foreground process group, so the shell, in a different group, is not interrupted.
+</QA>
+<QA q="What does fork followed by exec cost, and what are alternatives?" level="hard">
+`fork` duplicates page tables (with copy-on-write pages), which is expensive for large processes; `exec` then discards them. `vfork` and `posix_spawn` avoid copying, and Linux `clone` with `CLONE_VM|CLONE_VFORK` underlies efficient `posix_spawn` implementations.
+</QA>
+</Interview>

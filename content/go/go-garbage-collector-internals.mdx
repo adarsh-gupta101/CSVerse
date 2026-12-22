@@ -1,0 +1,196 @@
+---
+title: "Go Garbage Collector Internals: Tri-Color Marking, Write Barriers, the Pacer and GOMEMLIMIT"
+description: "How Go's concurrent mark-sweep collector works: the allocator (mcache, mcentral, mheap, size classes), tri-color marking, the hybrid write barrier, mark assists, the GC pacer and GOGC, the soft memory limit GOMEMLIMIT, the scavenger, finalizers versus runtime.AddCleanup, weak pointers, and how to read gctrace."
+difficulty: advanced
+tags: [go, garbage collector, gc, gogc, gomemlimit, write barrier, pacer, allocator, memory]
+---
+
+Go's garbage collector is a **concurrent, non-moving, non-generational, tri-color mark-sweep** collector tuned for low latency. Pauses are typically well under a millisecond; the price is CPU spent concurrently and a heap that is larger than the live set. This lesson explains the machinery so tuning decisions stop being guesses.
+
+## The allocator first
+
+GC cost is driven by allocation, so start with how memory is handed out.
+
+| Layer | Scope | Role |
+| --- | --- | --- |
+| **mcache** | per P | cache of spans per size class; allocation without locks |
+| **mcentral** | per size class | lists of spans with free objects, shared across Ps |
+| **mheap** | global | manages pages (8 KB) obtained from the OS in arenas (64 MB on 64-bit) |
+
+- Objects up to 32 KB are rounded up to one of about 68 **size classes** (8, 16, 24, 32, 48 ... bytes). A span holds objects of one class.
+- Each size class has two span variants: **scan** (contains pointers) and **noscan** (no pointers). Noscan objects are never scanned by GC, so `[]byte` and `[]int64` are cheap for the collector; `[]*T` is not.
+- **Tiny allocator**: objects under 16 bytes with no pointers are packed into a shared 16-byte block.
+- Large objects (over 32 KB) get their own span directly from mheap.
+
+Allocation is a pointer bump in the common case, which is why Go allocation is fast, but every allocated byte brings the next GC closer.
+
+## Tri-color marking
+
+Objects are conceptually white (not yet seen), grey (seen, children not scanned) or black (scanned).
+
+<Steps>
+
+### Sweep termination and mark setup (stop the world, short)
+Finish sweeping the previous cycle, enable the **write barrier**, and enqueue roots. Pause is typically tens of microseconds.
+
+### Concurrent mark
+Background mark workers take 25% of GOMAXPROCS (dedicated plus fractional workers). They scan goroutine stacks (each goroutine is stopped briefly while its own stack is scanned), globals, and grey objects, turning them black. Application goroutines keep running and allocating; newly allocated objects are black.
+
+### Mark termination (stop the world, short)
+Drain remaining work, disable the write barrier, compute the next heap goal.
+
+### Concurrent sweep
+Spans are swept lazily: on allocation from a span, or by a background sweeper. Unmarked objects become free slots.
+
+</Steps>
+
+The invariant that keeps concurrent marking correct: **a black object must never point to a white object** that is otherwise unreachable. The mutator could break this by storing a white pointer into a black object and deleting the only other reference. The write barrier prevents it.
+
+## The hybrid write barrier
+
+Since Go 1.8, Go uses a **hybrid Yuasa-deletion plus Dijkstra-insertion barrier**: on a pointer write during marking, both the old value being overwritten and the new value (when the current stack is grey) are shaded grey. The key benefit is that **stacks do not need to be rescanned** at mark termination, which is what brought STW pauses from milliseconds to microseconds.
+
+The compiler emits a check on every heap pointer write:
+
+```go
+// conceptually, for *slot = ptr
+if writeBarrier.enabled {
+	gcWriteBarrier(slot, ptr) // buffers old and new pointers for shading
+}
+*slot = ptr
+```
+
+Writes of non-pointer data (ints, bytes) never incur a barrier, another reason pointer-free data structures are cheaper.
+
+## Mark assists
+
+If a goroutine allocates faster than background workers can mark, the heap would blow past its goal. The pacer charges allocation against **assist credit**: an allocating goroutine in debt must do marking work proportional to what it allocated before continuing. This is why allocation-heavy request handlers show latency spikes during GC: they are drafted into marking. In a CPU profile this appears as `runtime.gcAssistAlloc`.
+
+## The pacer and GOGC
+
+The **heap goal** for the next cycle is:
+
+```
+goal = live_heap + (live_heap + GC_roots) * GOGC / 100
+```
+
+With the default `GOGC=100`, if 200 MB survived the last cycle, the next GC is triggered so marking completes around 400 MB. The pacer starts marking before the goal (the trigger) based on measured allocation rate and scan rate, aiming to finish exactly at the goal while using roughly 25% CPU.
+
+| GOGC | Effect |
+| --- | --- |
+| 50 | GC twice as often, smaller heap, more CPU |
+| 100 | default |
+| 200-400 | fewer GCs, larger heap, less CPU |
+| off | GC disabled (only safe with GOMEMLIMIT) |
+
+Memory versus CPU is the fundamental trade-off: halving the GC frequency roughly halves GC CPU but needs more headroom.
+
+## GOMEMLIMIT: the soft memory limit
+
+Go 1.19 added `GOMEMLIMIT` (or `debug.SetMemoryLimit`): a limit on **total Go runtime memory** (heap plus stacks plus runtime overhead, not cgo memory). As usage approaches the limit, the GC runs more often regardless of GOGC.
+
+```bash
+# Container with 1 GiB limit: leave headroom for non-heap memory
+GOMEMLIMIT=900MiB GOGC=100 ./server
+# Or: rely mostly on the limit, GC rarely when far from it
+GOMEMLIMIT=900MiB GOGC=off ./server
+```
+
+<Callout type="warning" title="Death spirals">
+If the live heap itself exceeds the limit, the GC would run continuously. The runtime caps GC CPU at roughly 50% in this situation so the program keeps making progress (and eventually OOMs instead of hanging). GOGC=off with a too-small limit on a growing live set is dangerous; prefer a finite GOGC as a backstop.
+</Callout>
+
+Recommended pattern in containers: set `GOMEMLIMIT` to about 80-90% of the container memory limit and leave GOGC at 100. You get efficient GC when memory is plentiful and protection against OOM kills from heap growth spikes.
+
+## The scavenger: returning memory to the OS
+
+Freed pages stay in the heap for reuse. The **background scavenger** returns unused pages to the OS (`madvise(MADV_DONTNEED)` on Linux) at a paced rate aiming to keep RSS near the heap goal (and below GOMEMLIMIT). `debug.FreeOSMemory()` forces a GC and full scavenge. RSS lagging behind `HeapInuse` is normal.
+
+## Finalizers, cleanups and weak pointers
+
+```go
+// Old: runtime.SetFinalizer - resurrects object, one per object, order issues
+runtime.SetFinalizer(f, func(f *File) { f.Close() })
+
+// Go 1.24+: runtime.AddCleanup - does not resurrect, multiple allowed
+type File struct{ fd int }
+func Open(path string) *File {
+	f := &File{fd: openFD(path)}
+	runtime.AddCleanup(f, func(fd int) { closeFD(fd) }, f.fd)
+	return f
+}
+```
+
+Rules: the cleanup argument must not reference the object (or it never becomes unreachable). Cleanups run on a single goroutine at some point after the object becomes unreachable, possibly never if the program exits. They are a safety net for leaked OS resources, never a substitute for `Close`.
+
+**Weak pointers** (`weak.Pointer[T]`, Go 1.24) refer to an object without keeping it alive; `Value()` returns nil after it is collected. Used for canonicalisation maps and caches. The `unique` package (Go 1.23) interns comparable values (`unique.Make("us-east-1")`) so repeated strings share one copy and compare by pointer.
+
+## Reading gctrace
+
+```bash
+GODEBUG=gctrace=1 ./server
+# gc 42 @12.345s 2%: 0.031+4.2+0.044 ms clock, 0.25+1.1/8.3/12+0.35 ms cpu,
+#    195->201->98 MB, 200 MB goal, 0 MB stacks, 0 MB globals, 8 P
+```
+
+| Part | Meaning |
+| --- | --- |
+| `2%` | cumulative fraction of CPU spent in GC since start |
+| `0.031+4.2+0.044 ms clock` | STW sweep termination + concurrent mark + STW mark termination |
+| `1.1/8.3/12` | mark CPU: assist / background / idle |
+| `195->201->98 MB` | heap at GC start, at mark end, live after marking |
+| `200 MB goal` | the pacer's target |
+
+Large assist time means allocation outpaces marking: reduce allocation rate. Live heap (third number) steadily climbing means a leak or growing cache.
+
+## Programmatic metrics
+
+```go
+import "runtime/metrics"
+
+samples := []metrics.Sample{
+	{Name: "/gc/heap/live:bytes"},
+	{Name: "/gc/cycles/total:gc-cycles"},
+	{Name: "/cpu/classes/gc/total:cpu-seconds"},
+	{Name: "/memory/classes/total:bytes"},
+}
+metrics.Read(samples)
+for _, s := range samples {
+	fmt.Println(s.Name, s.Value.Uint64())
+}
+```
+
+Prefer `runtime/metrics` over `runtime.ReadMemStats`, which historically stopped the world. The Prometheus Go collector exports these.
+
+## Making GC cheaper
+
+| Technique | Why it helps |
+| --- | --- |
+| Reduce allocations ([escape analysis](/go/escape-analysis-and-allocation-in-go)) | fewer GC cycles |
+| Pointer-free data (indices instead of pointers, `[]struct` instead of `[]*struct`) | less scanning, no write barriers |
+| Preallocate slices and maps | avoid growth garbage |
+| `sync.Pool` for short-lived buffers | reuse across GCs |
+| Large cache? store in off-heap or pointer-free form | big pointerful heaps cost mark time |
+| Tune GOGC/GOMEMLIMIT | trade memory for CPU |
+
+The Green Tea collector, an experimental span-oriented marking algorithm in Go 1.25 (`GOEXPERIMENT=greenteagc`), improves locality for small objects; check the current release notes for its status.
+
+<KeyPoints>
+- Go uses a concurrent, non-moving, non-generational tri-color mark-sweep GC with two short STW phases.
+- Allocation goes through per-P mcache, mcentral and mheap with size classes; pointer-free (noscan) spans are never scanned.
+- The hybrid write barrier shades old and new pointers during marking, so stacks need no rescan and pauses stay in microseconds.
+- Mark assists make fast-allocating goroutines do marking work, which shows up as latency during GC.
+- GOGC sets heap growth relative to live heap; GOMEMLIMIT is a soft cap on total runtime memory that forces earlier GCs.
+- In containers set GOMEMLIMIT to roughly 80-90% of the memory limit and keep a finite GOGC.
+- Use runtime.AddCleanup (Go 1.24) instead of SetFinalizer, weak.Pointer for caches, unique for interning.
+- gctrace and runtime/metrics show GC frequency, assist time and live heap; the best fix is usually allocating less.
+</KeyPoints>
+
+<Interview>
+<QA q="Why is Go's GC not generational?" level="hard">Escape analysis already keeps many short-lived values on the stack, weakening the generational hypothesis benefit, and generational collection needs a moving collector or card-marking write barriers on every pointer write. Go prioritised low latency, non-moving memory (simplifying cgo and unsafe) and simple barriers. Experiments with a non-moving generational design did not pay off enough.</QA>
+<QA q="What does the write barrier protect against?" level="medium">During concurrent marking the mutator could store a pointer to a white object into a black object and drop the other reference, so the object would be freed while reachable. The barrier shades pointers involved in writes grey so the tri-color invariant holds.</QA>
+<QA q="Explain GOGC=100 with numbers." level="easy">If 300 MB is live after a GC, the next cycle targets about 600 MB total heap: the heap may grow by 100% of the live heap before the next collection completes.</QA>
+<QA q="When would you set GOMEMLIMIT and what is the risk?" level="medium">In containers with a hard memory limit to avoid OOM kills, letting the GC work harder only when near the limit. Risk: if the live set exceeds the limit, GC thrashes; the runtime caps GC CPU around 50% but the program degrades. Leave headroom for non-Go memory.</QA>
+<QA q="What is a mark assist and how do you spot it?" level="medium">A goroutine allocating during marking that is in assist debt must do marking work proportional to its allocation. It appears as runtime.gcAssistAlloc in CPU profiles and as the first number in the mark CPU section of gctrace.</QA>
+<QA q="Why prefer []Item over []*Item for a large in-memory index?" level="medium">A slice of structs without pointers is one noscan allocation: the GC never scans it and writes need no barrier. A slice of pointers means millions of objects to mark and pointer writes with barriers, increasing GC CPU and pause work.</QA>
+</Interview>

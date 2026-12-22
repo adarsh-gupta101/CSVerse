@@ -1,0 +1,179 @@
+---
+title: "Partitioning in PostgreSQL"
+description: "Declarative partitioning in PostgreSQL: range, list and hash partitioning, partition keys and primary key rules, partition pruning at plan and execution time, partition-wise joins and aggregates, attaching and detaching partitions concurrently, default partitions, automating with pg_partman, retention by dropping partitions, indexing partitioned tables, and pitfalls with too many partitions."
+difficulty: advanced
+tags: [postgresql, partitioning, pg_partman, time series, scalability]
+---
+
+**Partitioning** splits one logical table into many physical tables by a key. Queries on the parent see all rows, but PostgreSQL can skip partitions that cannot match, and you can drop whole partitions instantly. Distributing data across machines is a different technique covered in [sharding and partitioning](/databases/sharding-and-partitioning) and [Postgres at scale](/sql/postgres-at-scale-citus-and-sharding).
+
+## When to partition
+
+Good reasons:
+
+- **Retention**: dropping a month of data with `DROP TABLE` instead of a huge `DELETE` that bloats and generates WAL.
+- **Pruning**: most queries filter by the partition key (e.g. recent time range).
+- **Maintenance**: vacuum, reindex and backups per partition; smaller indexes per partition.
+- **Tiering**: older partitions on cheaper tablespaces or detached and archived.
+
+Bad reasons: "the table is big". A well-indexed 500 GB table can be fine. Partitioning adds planning overhead and constraints, and queries that do not filter on the key scan every partition.
+
+## Range partitioning
+
+```sql
+CREATE TABLE events (
+  id bigint GENERATED ALWAYS AS IDENTITY,
+  tenant_id int NOT NULL,
+  created_at timestamptz NOT NULL,
+  payload jsonb,
+  PRIMARY KEY (id, created_at)
+) PARTITION BY RANGE (created_at);
+
+CREATE TABLE events_2026_12 PARTITION OF events
+  FOR VALUES FROM ('2026-12-01') TO ('2027-01-01');
+CREATE TABLE events_2027_01 PARTITION OF events
+  FOR VALUES FROM ('2027-01-01') TO ('2027-02-01');
+```
+
+Bounds are inclusive at `FROM`, exclusive at `TO`. Inserting a row with no matching partition fails unless a **default partition** exists.
+
+## List and hash
+
+```sql
+CREATE TABLE customers (id bigint, region text, ...) PARTITION BY LIST (region);
+CREATE TABLE customers_eu PARTITION OF customers FOR VALUES IN ('EU', 'UK');
+CREATE TABLE customers_us PARTITION OF customers FOR VALUES IN ('US');
+CREATE TABLE customers_other PARTITION OF customers DEFAULT;
+
+CREATE TABLE sessions (id uuid, ...) PARTITION BY HASH (id);
+CREATE TABLE sessions_p0 PARTITION OF sessions FOR VALUES WITH (MODULUS 8, REMAINDER 0);
+-- ... p1 through p7
+```
+
+Hash partitioning spreads load evenly but gives no pruning for range queries and makes retention impossible by partition. Partitions can be sub-partitioned (e.g. list by tenant tier, then range by month).
+
+## Rules and limitations
+
+- Primary keys and unique constraints **must include all partition key columns**, because uniqueness is enforced per partition. A globally unique `id` alone is not possible.
+- Indexes created on the parent are created on every partition (and future ones).
+- Foreign keys referencing a partitioned table are supported (PG 12+).
+- Updating the partition key moves the row between partitions (delete + insert internally).
+- Row-level triggers on the parent are cloned to partitions.
+
+## Partition pruning
+
+```sql
+EXPLAIN SELECT count(*) FROM events WHERE created_at >= '2027-01-10';
+-- Aggregate
+--   -> Seq Scan on events_2027_01 ...
+```
+
+Only matching partitions appear. Pruning happens:
+
+- At **plan time** for constants.
+- At **execution time** for parameters (prepared statements) and values from subqueries or nested loop joins; EXPLAIN shows `Subplans Removed: N`.
+
+Pruning fails when the query wraps the key in a function (`WHERE date(created_at) = ...`) or does not filter on it. Make `enable_partition_pruning` stays on (default).
+
+## Partition-wise operations
+
+```sql
+SET enable_partitionwise_join = on;       -- default off
+SET enable_partitionwise_aggregate = on;  -- default off
+```
+
+If two tables are partitioned identically and joined on the key, PostgreSQL can join partition pairs separately, which is faster and parallelizes well. Off by default because planning costs grow with partition count.
+
+## Managing partitions
+
+### Attach and detach
+
+```sql
+-- prepare a table with the same structure, load data, add a matching CHECK to skip validation scan
+CREATE TABLE events_2027_02 (LIKE events INCLUDING DEFAULTS INCLUDING CONSTRAINTS);
+ALTER TABLE events_2027_02 ADD CONSTRAINT chk
+  CHECK (created_at >= '2027-02-01' AND created_at < '2027-03-01');
+ALTER TABLE events ATTACH PARTITION events_2027_02
+  FOR VALUES FROM ('2027-02-01') TO ('2027-03-01');
+
+-- retention: detach without blocking queries (PG 14+), then drop or archive
+ALTER TABLE events DETACH PARTITION events_2025_12 CONCURRENTLY;
+DROP TABLE events_2025_12;
+```
+
+`ATTACH PARTITION` takes only `SHARE UPDATE EXCLUSIVE` on the parent (PG 12+). If a default partition exists, attaching requires scanning it to ensure no rows belong to the new range, which can be slow: keep default partitions empty or avoid them for time-series.
+
+### Automating with pg_partman
+
+```sql
+CREATE EXTENSION pg_partman SCHEMA partman;
+SELECT partman.create_parent(
+  p_parent_table => 'public.events',
+  p_control => 'created_at',
+  p_interval => '1 month',
+  p_premake => 3
+);
+UPDATE partman.part_config
+SET retention = '12 months', retention_keep_table = false
+WHERE parent_table = 'public.events';
+-- run periodically (pg_cron or the background worker):
+CALL partman.run_maintenance_proc();
+```
+
+pg_partman pre-creates future partitions and drops old ones. Always pre-create ahead: a missing partition makes inserts fail at midnight on the first of the month.
+
+## Indexing partitioned tables
+
+```sql
+CREATE INDEX ON events (tenant_id, created_at);   -- cascades to all partitions
+```
+
+`CREATE INDEX CONCURRENTLY` is not supported directly on the parent. The safe pattern:
+
+```sql
+CREATE INDEX events_tenant_idx ON ONLY events (tenant_id);       -- invalid parent index
+CREATE INDEX CONCURRENTLY events_2027_01_tenant_idx ON events_2027_01 (tenant_id);
+ALTER INDEX events_tenant_idx ATTACH PARTITION events_2027_01_tenant_idx;
+-- repeat per partition; parent becomes valid when all are attached
+```
+
+Different partitions can have extra indexes: hot recent partitions might have more indexes than archived ones. BRIN often suits time-partitioned data.
+
+## Migrating an existing table
+
+Converting a large live table to partitioned is not in-place. Common approaches:
+
+1. Create the partitioned table, then **attach the old table as one big partition** for its historical range (with a CHECK constraint added `NOT VALID` then validated), and create new partitions for future data.
+2. Dual-write or use logical replication into a new partitioned table, then cut over.
+3. Batch-copy history into partitions while new writes go to the new table, behind a view.
+
+## How many partitions?
+
+Each partition is a table with files, catalog entries and locks. Planning and execution must lock every non-pruned partition; thousands of partitions with queries that cannot prune cause `LockManager` contention. Guidelines:
+
+- Hundreds to low thousands of partitions are workable on modern versions; tens of thousands rarely are.
+- Size partitions so each is reasonably large (gigabytes) but fits maintenance windows.
+- Daily partitions for very high volume, monthly for typical.
+
+<Callout type="tip" title="Time-series alternative">
+TimescaleDB automates time-based chunking, compression and retention with hypertables, built on similar ideas. See [Postgres extensions](/sql/postgres-extensions).
+</Callout>
+
+<KeyPoints>
+- Declarative partitioning supports range, list and hash, plus sub-partitioning.
+- Primary keys and unique constraints must include the partition key.
+- Pruning works at plan and execution time only when queries filter directly on the key.
+- Dropping or detaching partitions is the cheapest form of data retention.
+- ATTACH with a matching CHECK avoids validation scans; DETACH CONCURRENTLY avoids blocking.
+- pg_partman automates creating future partitions and dropping old ones.
+- Too many partitions increase planning and lock overhead; partition for retention and pruning, not just size.
+</KeyPoints>
+
+<Interview>
+<QA q="Why must a partitioned table's primary key include the partition key?" level="medium">PostgreSQL enforces uniqueness with per-partition indexes; there is no global index. Including the partition key guarantees duplicates could only collide within one partition, where the local index catches them.</QA>
+<QA q="When does partition pruning not happen?" level="medium">When the query does not filter on the partition key, wraps it in a function or casts it, or uses a non-immutable comparison the planner cannot evaluate. Runtime pruning handles parameters and join values.</QA>
+<QA q="How do you implement 90-day retention on a 5 TB events table?" level="medium">Range-partition by day or week on created_at, pre-create partitions with pg_partman, and detach concurrently and drop partitions older than 90 days. No DELETE, no vacuum, near-zero WAL.</QA>
+<QA q="List vs hash vs range partitioning?" level="easy">Range for ordered values like time; list for discrete categories like region or tenant tier; hash for spreading load evenly when no natural range or list exists, at the cost of pruning only on equality.</QA>
+<QA q="Why can a default partition make ATTACH slow?" level="hard">Attaching a new range requires proving no rows in the default partition fall into it, so PostgreSQL scans the default partition while holding a lock. Keep it empty or add a CHECK constraint excluding the range.</QA>
+<QA q="How do you build an index on a partitioned table without blocking writes?" level="hard">Create the index ON ONLY the parent (invalid), build matching indexes CONCURRENTLY on each partition, and ATTACH each to the parent index; once all partitions are attached, the parent index becomes valid.</QA>
+</Interview>

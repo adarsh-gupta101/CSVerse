@@ -1,0 +1,259 @@
+---
+title: "MinIO and Self-Hosted Object Storage"
+description: "Running S3-compatible object storage yourself with MinIO as the main example: erasure sets, server pools and quorum, bitrot protection, deployment topologies on bare metal and Kubernetes, the mc client, IAM policies, versioning, object locking and lifecycle rules, site and bucket replication, encryption with KMS, performance tuning, monitoring and healing, expansion, licensing considerations and alternatives such as Ceph RGW, SeaweedFS and Garage."
+difficulty: intermediate
+tags: [minio, object storage, s3, erasure coding, kubernetes, storage]
+---
+
+Object storage with an S3 API has become the default storage layer for data lakes, backups, ML datasets, logs (Loki, Tempo, Mimir, Thanos) and application uploads. Sometimes the public cloud is not an option: on-premises requirements, data sovereignty, egress costs, air-gapped sites, or edge locations. MinIO is the best-known self-hosted S3-compatible server. This lesson covers how it stores data, how to deploy and operate it, and what the alternatives are. For how object stores work internally in general, see [object storage and S3 internals](/infra-internals/object-storage-and-s3-internals).
+
+## How MinIO stores data
+
+MinIO is a single Go binary. There is **no separate metadata database**: each object's metadata is stored in an `xl.meta` file next to its data on disk. This makes MinIO simple to operate and strongly consistent: once a PUT returns success, every subsequent GET and LIST sees it (read-after-write and list-after-write consistency).
+
+### Erasure coding and erasure sets
+
+MinIO protects data with **Reed-Solomon erasure coding** instead of replication. Drives are grouped into **erasure sets** of 2 to 16 drives. Each object is split into data shards and parity shards spread across the drives of one set:
+
+| Erasure set size | Default parity (EC:N) | Data shards | Tolerates | Storage efficiency |
+|---|---|---|---|---|
+| 16 drives | EC:4 | 12 | 4 drive failures | 75% |
+| 8 drives | EC:4 | 4 | 4 failures | 50% |
+| 4 drives | EC:2 | 2 | 2 failures | 50% |
+
+Parity is configurable via storage classes (`MINIO_STORAGE_CLASS_STANDARD=EC:4`, `REDUCED_REDUNDANCY`). Compare with 3x replication at 33% efficiency.
+
+**Quorum**: reads need at least `data shards` drives available; writes need `data shards` (plus one if parity equals half the set) to succeed. Lose more drives than parity in one set and objects in that set become unavailable.
+
+Which set holds an object is determined by a deterministic hash of the object name, so there is no lookup service.
+
+### Bitrot protection and healing
+
+Each shard is checksummed with HighwayHash. On read, a corrupted shard is detected and reconstructed from others. Background **healing** scans for missing or corrupted shards (after a drive replacement, for example) and rebuilds them. The **scanner** also applies lifecycle rules and computes usage.
+
+### Server pools and expansion
+
+A deployment is one or more **server pools**. You cannot add drives to an existing erasure set; you expand by adding a whole new pool:
+
+```bash
+minio server https://minio{1...4}.example.com/mnt/disk{1...4}/minio \
+             https://minio{5...8}.example.com/mnt/disk{1...4}/minio
+```
+
+The `{1...4}` ellipsis notation expands to hosts and drives. The first group is pool 1 (16 drives), the second is pool 2. New objects are placed in pools proportionally to free space; existing objects stay where they are. Pools can be **decommissioned** (data drained to other pools) to retire old hardware.
+
+## Deployment topologies
+
+| Topology | Use |
+|---|---|
+| Single node, single drive (SNSD) | development, no erasure coding |
+| Single node, multiple drives (SNMD) | small deployments, survives drive failures only |
+| Multi-node, multi-drive (MNMD) | production: survives drive and node failures |
+
+Production guidelines:
+
+- **Locally attached drives** (JBOD), formatted XFS, mounted by label or UUID. No RAID, no LVM, no network filesystems; MinIO's erasure coding replaces RAID.
+- Identical hardware across a pool; the same number of drives per node.
+- Fast networking: 25 GbE or more for NVMe nodes, because erasure coding means every PUT talks to many nodes.
+- A load balancer or DNS round robin in front, with health checks on `/minio/health/live` and `/minio/health/ready` (and `/minio/health/cluster` for quorum).
+- Synchronized clocks (NTP); signature verification fails with skew.
+
+A systemd environment file:
+
+```bash
+# /etc/default/minio
+MINIO_VOLUMES="https://minio{1...4}.example.com:9000/mnt/disk{1...4}/minio"
+MINIO_OPTS="--console-address :9001"
+MINIO_ROOT_USER=admin-change-me
+MINIO_ROOT_PASSWORD=use-a-long-random-secret
+MINIO_SERVER_URL="https://s3.example.com"
+MINIO_PROMETHEUS_AUTH_TYPE=public
+```
+
+### On Kubernetes
+
+The MinIO Operator manages **Tenants** (each a MinIO cluster) as custom resources, provisioning StatefulSets, certificates and pools:
+
+```yaml
+apiVersion: minio.min.io/v2
+kind: Tenant
+metadata:
+  name: datalake
+  namespace: minio
+spec:
+  pools:
+  - name: pool-0
+    servers: 4
+    volumesPerServer: 4
+    volumeClaimTemplate:
+      spec:
+        storageClassName: directpv-min-io
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 4Ti
+  requestAutoCert: true
+  configuration:
+    name: datalake-env
+```
+
+Use local persistent volumes (DirectPV or a local-path provisioner) rather than network block storage; putting erasure coding on top of already-replicated EBS or Ceph volumes wastes capacity and adds latency.
+
+## Using the mc client
+
+```bash
+mc alias set prod https://s3.example.com ACCESS_KEY SECRET_KEY
+mc admin info prod                   # nodes, drives, usage, healing status
+mc mb prod/ml-datasets
+mc cp --recursive ./images prod/ml-datasets/images/
+mc ls --recursive --versions prod/ml-datasets
+mc mirror --watch ./exports prod/backups/exports
+mc stat prod/ml-datasets/images/cat.jpg
+mc admin heal prod --recursive
+mc support perf drive prod            # drive throughput test
+mc support perf object prod           # object PUT/GET benchmark
+```
+
+Any S3 SDK works by setting the endpoint and path-style addressing:
+
+```python
+import boto3
+s3 = boto3.client(
+    "s3",
+    endpoint_url="https://s3.example.com",
+    aws_access_key_id="...", aws_secret_access_key="...",
+    config=boto3.session.Config(signature_version="s3v4", s3={"addressing_style": "path"}),
+)
+s3.upload_file("model.pt", "models", "resnet/v7/model.pt")
+url = s3.generate_presigned_url("get_object", Params={"Bucket": "models", "Key": "resnet/v7/model.pt"}, ExpiresIn=3600)
+```
+
+Virtual-host-style addressing (`bucket.s3.example.com`) requires `MINIO_DOMAIN` and wildcard DNS and certificates.
+
+## Identity and access
+
+MinIO implements AWS-style IAM policies:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": ["s3:GetObject", "s3:PutObject"],
+      "Resource": ["arn:aws:s3:::ml-datasets/team-a/*"]
+    },
+    {
+      "Effect": "Allow",
+      "Action": ["s3:ListBucket"],
+      "Resource": ["arn:aws:s3:::ml-datasets"],
+      "Condition": { "StringLike": { "s3:prefix": ["team-a/*"] } }
+    }
+  ]
+}
+```
+
+```bash
+mc admin policy create prod team-a-rw team-a.json
+mc admin user add prod alice 'long-secret'
+mc admin policy attach prod team-a-rw --user alice
+mc admin user svcacct add prod alice      # scoped access keys for apps
+```
+
+For SSO, configure OpenID Connect (Keycloak, Okta, Entra ID) or LDAP/Active Directory so users get temporary credentials via STS. Applications in Kubernetes can use STS with service account tokens instead of static keys. Never let applications use the root credentials.
+
+## Data protection features
+
+**Versioning** keeps every version of an object; deletes create delete markers.
+
+```bash
+mc version enable prod/backups
+```
+
+**Object locking (WORM)** prevents deletion or overwrite until a retention date, in **governance** mode (privileged users can bypass) or **compliance** mode (nobody can, including root). Must be enabled at bucket creation. This is the ransomware defense for backups.
+
+```bash
+mc mb --with-lock prod/immutable-backups
+mc retention set --default COMPLIANCE 30d prod/immutable-backups
+mc legalhold set prod/immutable-backups/db-2026-12-01.dump
+```
+
+**Lifecycle rules** expire objects or noncurrent versions and transition to cheaper tiers (another MinIO cluster or a public cloud bucket):
+
+```bash
+mc ilm rule add prod/logs --expire-days 90
+mc ilm rule add prod/backups --noncurrent-expire-days 30
+mc ilm tier add s3 prod COLD --endpoint https://s3.amazonaws.com --bucket archive --access-key ... --secret-key ...
+mc ilm rule add prod/datasets --transition-days 180 --transition-tier COLD
+```
+
+**Encryption**: SSE-S3 or SSE-KMS with an external KMS (MinIO KES in front of Vault, AWS KMS, or others), and SSE-C with client-provided keys. Enable TLS on every node; put certificates in `~/.minio/certs` or `/root/.minio/certs`.
+
+## Replication
+
+- **Bucket replication**: asynchronous (or synchronous) replication of objects, versions, delete markers and metadata to a bucket on another deployment. Requires versioning.
+- **Site replication**: links multiple deployments into active-active peers, replicating buckets, objects, IAM users, policies and configuration. Good for multi-datacenter setups.
+
+```bash
+mc admin replicate add dc1 dc2 dc3
+mc admin replicate status dc1
+```
+
+Replication is asynchronous by default, so a site failure can lose the most recent writes (non-zero RPO). Monitor replication lag and failed counts.
+
+## Performance
+
+- MinIO is usually network-bound. Check per-node NIC throughput first.
+- Large objects use multipart uploads (parts of 5 MiB to 5 GiB, up to 10,000 parts); clients should upload parts in parallel.
+- Small objects are the hard case: each PUT writes metadata and shards to many drives. MinIO inlines very small objects into `xl.meta`. Batching small files into larger objects (Parquet, tar shards for ML, WebDataset) dramatically improves throughput.
+- Avoid listing huge flat prefixes repeatedly; LIST is far more expensive than GET. Use key prefixes that partition data (for example by date) and maintain your own index or table format (Iceberg, Delta) for data lakes.
+- Tune the kernel (`vm.swappiness`, transparent huge pages off, I/O scheduler `none` for NVMe); the `mc support` tools check common issues.
+
+## Monitoring and operations
+
+```bash
+mc admin prometheus generate prod      # scrape config
+mc admin trace prod --verbose          # live API calls
+mc admin top locks prod
+mc admin scanner status prod
+```
+
+Key metrics: `minio_cluster_drive_offline_total`, `minio_cluster_nodes_offline_total`, `minio_cluster_health_status`, healing progress, `minio_s3_requests_errors_total`, request latency per API, capacity usable versus used, and replication pending or failed counts. Alert on any offline drive: a set can survive parity failures, but the clock starts ticking until the next failure.
+
+Drive replacement: replace the failed drive, format and mount it at the same path, and MinIO automatically heals the new drive. Upgrades are rolling or simultaneous (`mc admin update`), and because all nodes must run the same version, read the release notes first.
+
+## Licensing and alternatives
+
+MinIO is licensed under AGPLv3, with a commercial license and subscription (AIStor) for enterprise features and support. The project has also moved some features and distribution channels behind its commercial offering over time, and the community edition's admin console was reduced. Check the current license terms, what features remain in the community edition, and your organization's AGPL policy before adopting.
+
+| Alternative | Notes |
+|---|---|
+| Ceph RGW | S3 gateway on Ceph; part of a unified block, file and object platform; see [Ceph distributed storage](/infra-tools/ceph-distributed-storage) |
+| SeaweedFS | optimized for billions of small files (Haystack-inspired volumes), S3 gateway, Apache 2.0 |
+| Garage | lightweight, geo-distributed, designed for small self-hosted clusters, AGPL |
+| OpenStack Swift | mature, eventually consistent, its own API plus S3 middleware |
+| Cloud vendor appliances, NetApp StorageGRID, Dell ECS, Pure FlashBlade | commercial on-prem S3 |
+| Rook | Kubernetes operator for running Ceph |
+
+<Callout type="tip" title="Test restores, not just backups">
+Object storage often holds backups. Enable versioning and object lock on backup buckets, replicate to a second site, and regularly restore from it. An S3-compatible endpoint you have never restored from is a hypothesis, not a backup.
+</Callout>
+
+<KeyPoints>
+- MinIO is a single Go binary that stores object metadata alongside data, with no external metadata database and strong read-after-write consistency.
+- Erasure sets of up to 16 drives use Reed-Solomon parity; quorum rules define how many drive failures a set survives.
+- Expansion happens by adding server pools; drives within a set cannot be added, and pools can be decommissioned.
+- Use locally attached XFS drives without RAID, identical hardware per pool, fast networking and load-balanced health checks.
+- IAM policies, OIDC or LDAP with STS, and service accounts replace root credentials for applications.
+- Versioning, object locking in compliance mode, lifecycle tiering, KMS encryption and site replication provide data protection.
+- Small objects and large listings are the main performance pitfalls; batch small files and partition keys.
+- Check MinIO's current licensing and community edition scope; Ceph RGW, SeaweedFS and Garage are common alternatives.
+</KeyPoints>
+
+<Interview>
+<QA q="Why does MinIO use erasure coding instead of replication?" level="medium">Erasure coding gives similar or better fault tolerance with far less overhead. A 16-drive set with 4 parity shards survives 4 drive failures with 75% usable capacity, while 3x replication survives 2 failures with 33% usable capacity. The trade-off is more CPU and network fan-out per operation.</QA>
+<QA q="How do you expand a MinIO cluster?" level="medium">Add a new server pool with its own erasure sets using the same command line plus the new endpoints, then restart all nodes with the updated volumes list. New writes are distributed across pools by free space; existing data stays in place. Old pools can later be decommissioned.</QA>
+<QA q="How would you protect backups stored in MinIO against ransomware?" level="hard">Create backup buckets with object locking and a default compliance-mode retention so nobody, including admins, can delete or overwrite objects before retention expires. Enable versioning, replicate to a separate site with separate credentials, restrict write-only credentials for backup jobs, and test restores.</QA>
+<QA q="Why shouldn't you run MinIO on RAID or network block storage?" level="medium">MinIO's erasure coding and healing already provide redundancy and bitrot protection per drive. RAID or replicated network volumes duplicate redundancy, waste capacity, hide individual drive failures from MinIO and add latency.</QA>
+<QA q="What makes small objects expensive in object storage?" level="hard">Each object requires metadata writes and shard writes across many drives, plus request overhead and listing entries, so per-object cost dominates rather than bytes. Packing small items into larger files or using table formats reduces request count and improves throughput.</QA>
+</Interview>

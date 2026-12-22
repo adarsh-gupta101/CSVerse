@@ -1,0 +1,278 @@
+---
+title: "Sidekiq and BullMQ: Redis-Backed Job Queues"
+description: "How the two most popular Redis job queues work: Sidekiq for Ruby with its threaded workers, BRPOP fetch, retries with exponential backoff, the dead set, scheduled jobs, queue weights, Sidekiq Pro reliable fetch, Enterprise uniqueness, rate limiting and periodic jobs; BullMQ for Node.js with Lua-scripted atomic state transitions, job lifecycle, stalled job detection, concurrency, rate limiters, flows, repeatable jobs and job schedulers, plus Redis configuration, idempotency, monitoring and choosing between them."
+difficulty: intermediate
+tags: [sidekiq, bullmq, redis, ruby, nodejs, background jobs, queues]
+---
+
+Redis is the most common backend for application job queues because it is fast, already in most stacks, and has atomic list and sorted-set operations that map well onto queues. **Sidekiq** dominates Ruby (GitHub, Shopify-scale Rails apps, GitLab) and **BullMQ** dominates Node.js. Both are much more than `LPUSH` and `BRPOP`, and knowing how they use Redis explains their guarantees and failure modes. For Python, see [Celery in depth](/infra-tools/celery-in-depth); for the Redis primitives themselves, see [Redis Streams and background job queues](/messaging/redis-streams-and-background-job-queues).
+
+## Sidekiq
+
+### How it works
+
+Sidekiq runs **one process with many threads** (default concurrency 5 in Sidekiq 7; commonly 10 to 25). Each thread is a "processor" that fetches and runs jobs. Because Ruby's GVL releases during I/O, threads work well for typical I/O-heavy jobs, and one process uses far less memory than many forked processes.
+
+Redis layout:
+
+| Key | Type | Purpose |
+|---|---|---|
+| `queue:default`, `queue:mailers` | List | Pending jobs (JSON payloads) |
+| `schedule` | Sorted set (score = run-at time) | Jobs scheduled for the future |
+| `retry` | Sorted set | Failed jobs waiting for their next retry |
+| `dead` | Sorted set | Jobs that exhausted retries (the "morgue") |
+| `processes`, `<identity>:work` | Hashes | Heartbeats and in-progress work for the Web UI |
+
+A job is plain JSON:
+
+```json
+{"class":"ReceiptJob","args":[4211],"queue":"mailers","jid":"b4a577edbccf1d805744efa9",
+ "retry":true,"created_at":1734512043.12,"enqueued_at":1734512043.13}
+```
+
+Fetch is `BRPOP queue:critical queue:default queue:low` with a timeout. A poller thread moves due jobs from `schedule` and `retry` into their queues.
+
+### Writing jobs
+
+```ruby
+class ReceiptJob
+  include Sidekiq::Job
+  sidekiq_options queue: :mailers, retry: 10, backtrace: 5
+
+  sidekiq_retry_in do |count, exception|
+    case exception
+    when RateLimited then exception.retry_after
+    else (count ** 4) + 15 + (rand(10) * (count + 1))   # default-like backoff
+    end
+  end
+
+  sidekiq_retries_exhausted do |job, ex|
+    Sentry.capture_message("ReceiptJob died", extra: { args: job["args"], error: ex.message })
+  end
+
+  def perform(order_id)
+    order = Order.find(order_id)
+    return if order.receipt_sent_at?
+    Mailer.receipt(order).deliver_now
+    order.update!(receipt_sent_at: Time.current)
+  end
+end
+
+ReceiptJob.perform_async(order.id)
+ReceiptJob.perform_in(10.minutes, order.id)
+ReceiptJob.set(queue: :critical).perform_async(order.id)
+```
+
+Same rules as any queue: **simple JSON arguments** (Sidekiq 7 warns or raises on non-native types with `strict_args!`), **idempotent** `perform`, and enqueue **after commit** (`after_commit` callbacks; Rails 7.2+ Active Job can defer enqueue until commit automatically). Rails apps may use Sidekiq through **Active Job** (`queue_adapter = :sidekiq`) or directly via `Sidekiq::Job`, which is faster and exposes all options.
+
+Default retries: 25 attempts with exponential backoff spanning roughly three weeks, then the job moves to the dead set (kept six months or 10,000 jobs). That long window is intentional: it outlasts a weekend-long third-party outage.
+
+### Configuration and queues
+
+```yaml
+# config/sidekiq.yml
+:concurrency: 10
+:timeout: 25            # seconds to finish jobs on shutdown before re-pushing them
+:queues:
+  - [critical, 6]
+  - [default, 3]
+  - [low, 1]
+```
+
+Weighted queues are sampled randomly by weight, so `low` still progresses. Listing queues without weights gives **strict priority**: `low` runs only when the others are empty, which can starve it. Many teams instead run separate Sidekiq processes per queue group for isolation.
+
+```ruby
+# config/initializers/sidekiq.rb
+Sidekiq.configure_server do |config|
+  config.redis = { url: ENV["REDIS_URL"], pool_timeout: 5 }
+  config.logger.level = Logger::INFO
+end
+Sidekiq.configure_client do |config|
+  config.redis = { url: ENV["REDIS_URL"] }
+end
+```
+
+Each thread needs a database connection: set the ActiveRecord pool at least equal to Sidekiq concurrency.
+
+### Reliability: what happens on crash
+
+Open-source Sidekiq uses `BRPOP`, which removes the job from Redis. On a graceful shutdown (SIGTERM), Sidekiq stops fetching, waits `timeout` seconds, then pushes unfinished jobs back to Redis. On a **hard crash** (SIGKILL, OOM, node loss), in-progress jobs are **lost**.
+
+**Sidekiq Pro** adds **super_fetch**: jobs are moved atomically with `LMOVE` into a per-process private list, and on startup orphaned private lists from dead processes are recovered. That turns at-most-once into at-least-once. Pro also adds batches (callbacks when a set of jobs completes) and expiring jobs. **Sidekiq Enterprise** adds unique jobs, rate limiters, periodic (cron) jobs, leader election and multi-process management. These are commercial licenses; check current pricing. Open-source alternatives include gems like `sidekiq-unique-jobs` and `sidekiq-cron`.
+
+```ruby
+# Enterprise rate limiter: at most 50 calls per second across the whole fleet
+LIMITER = Sidekiq::Limiter.window("stripe", 50, :second, wait_timeout: 5)
+def perform(id)
+  LIMITER.within_limit { Stripe::Charge.retrieve(id) }
+end
+```
+
+### Operations
+
+- **Web UI** (`mount Sidekiq::Web => "/sidekiq"` behind admin auth): queues, latency, retries, dead jobs, busy threads; retry or delete jobs.
+- **Queue latency** (`Sidekiq::Queue.new("default").latency`) is the age of the oldest job; alert on it per queue, not only on size.
+- Memory bloat in long-lived Ruby processes: use jemalloc and `MALLOC_ARENA_MAX=2`, and restart on memory thresholds.
+- In Kubernetes, give `terminationGracePeriodSeconds` above `:timeout`, and scale workers on queue latency (KEDA has a Redis list scaler).
+- Newer Ruby alternatives: **Solid Queue** (Rails 8 default, database-backed, no Redis) and **GoodJob** (Postgres). They trade raw throughput for transactional enqueue and one fewer dependency.
+
+## BullMQ
+
+### How it works
+
+BullMQ (successor to Bull) is a TypeScript library. Every state transition is a **Lua script** executed atomically in Redis, so moving a job from waiting to active, or active to completed, is a single indivisible step.
+
+Per queue (prefix `bull:<queue>:`):
+
+| Key | Type | Holds |
+|---|---|---|
+| `wait` | List | Jobs ready to run |
+| `active` | List | Jobs being processed |
+| `delayed` | Sorted set | Jobs with a future timestamp |
+| `prioritized` | Sorted set | Jobs with a priority |
+| `completed`, `failed` | Sorted sets | Finished jobs (trim these) |
+| `<id>` | Hash | Job data, options, progress, attempts, stack traces |
+| `<id>:lock` | String with TTL | The worker's lock on an active job |
+| `events` | Stream | Lifecycle events for QueueEvents listeners |
+
+When a worker takes a job, the script moves it to `active` and sets a **lock** with a TTL (default 30 seconds) that the worker renews periodically. If the worker dies, the lock expires; a **stalled-jobs checker** moves the job back to `wait` (or fails it after `maxStalledCount`). So BullMQ is at-least-once by design.
+
+### Producers and workers
+
+```ts
+import { Queue, Worker, QueueEvents } from 'bullmq';
+import IORedis from 'ioredis';
+
+const connection = new IORedis(process.env.REDIS_URL!, { maxRetriesPerRequest: null });
+
+export const emailQueue = new Queue('emails', {
+  connection,
+  defaultJobOptions: {
+    attempts: 8,
+    backoff: { type: 'exponential', delay: 1000 },
+    removeOnComplete: { age: 3600, count: 10_000 },
+    removeOnFail: { age: 7 * 24 * 3600 },
+  },
+});
+
+await emailQueue.add('receipt', { orderId: 4211 }, { jobId: `receipt-4211` }); // jobId dedupes
+await emailQueue.add('digest', { userId: 9 }, { delay: 60_000, priority: 10 });
+```
+
+```ts
+const worker = new Worker<{ orderId: number }>(
+  'emails',
+  async (job) => {
+    const order = await db.order.findUnique({ where: { id: job.data.orderId } });
+    if (!order || order.receiptSentAt) return 'skipped';
+    await job.updateProgress(50);
+    await mailer.send(order.email, 'receipt', { idempotencyKey: job.id });
+    await db.order.update({ where: { id: order.id }, data: { receiptSentAt: new Date() } });
+    return 'sent';
+  },
+  {
+    connection,
+    concurrency: 20,
+    limiter: { max: 50, duration: 1000 },  // global across all workers of this queue
+  },
+);
+
+worker.on('failed', (job, err) => logger.error({ jobId: job?.id, err }, 'job failed'));
+
+process.on('SIGTERM', async () => { await worker.close(); process.exit(0); });
+```
+
+Key details:
+
+- `maxRetriesPerRequest: null` is required on the worker connection so blocking commands are not aborted.
+- **Custom jobId** prevents duplicates while a job with the same ID exists; BullMQ also has a **deduplication** option with TTL-based debouncing or throttling.
+- **Concurrency** runs multiple jobs in one Node process via async I/O. CPU-heavy processors block the event loop and cause lock renewal to fail, producing stalled jobs; use **sandboxed processors** (a file path run in a child process or worker thread) for CPU work.
+- **Rate limiter** is global per queue because it is enforced in Redis. For per-tenant limits, use separate queues or BullMQ Pro's groups.
+- Throw `UnrecoverableError` to fail immediately without retries; use `job.moveToDelayed` for manual rescheduling, or the rate-limit helpers when an API returns 429.
+
+### Flows, repeatable jobs and schedulers
+
+**Flows** express parent-child dependencies: the parent runs only after all children complete, and can read their results.
+
+```ts
+import { FlowProducer } from 'bullmq';
+const flows = new FlowProducer({ connection });
+
+await flows.add({
+  name: 'assemble-video',
+  queueName: 'video',
+  data: { videoId: 77 },
+  children: [
+    { name: 'transcode', queueName: 'transcode', data: { videoId: 77, res: '1080p' } },
+    { name: 'transcode', queueName: 'transcode', data: { videoId: 77, res: '720p' } },
+    { name: 'thumbnails', queueName: 'media', data: { videoId: 77 } },
+  ],
+});
+// in the parent processor: const results = await job.getChildrenValues();
+```
+
+**Job schedulers** (newer API replacing "repeatable jobs") produce jobs on a cron pattern or interval, and are upserted idempotently so every app instance can declare them safely:
+
+```ts
+await reportQueue.upsertJobScheduler('nightly-report', { pattern: '0 2 * * *', tz: 'UTC' }, {
+  name: 'nightly', data: {}, opts: { attempts: 3 },
+});
+```
+
+### Operations
+
+- **Bull Board** or **Taskforce.sh** for dashboards; `queue.getJobCounts()` and `QueueEvents` for metrics; BullMQ has built-in metrics collection (`metrics: { maxDataPoints }`) and OpenTelemetry support.
+- **Always set removeOnComplete and removeOnFail**; otherwise completed job hashes accumulate until Redis runs out of memory.
+- Pause and drain: `queue.pause()`, `queue.drain()`, `queue.obliterate()` (destructive).
+- Redis Cluster requires a hash tag prefix (`prefix: '{bull}'`) so all of a queue's keys land in one slot for Lua scripts.
+
+## Redis configuration for job queues
+
+Both tools rely on Redis keeping data; Redis configured as a cache will silently delete jobs.
+
+```conf
+maxmemory-policy noeviction        # never evict job data; writes fail loudly instead
+appendonly yes                     # AOF persistence
+appendfsync everysec               # lose at most ~1 second on crash
+```
+
+- Use a **dedicated Redis** (or database) for queues, separate from your cache with `allkeys-lru`.
+- Replication with Sentinel or a managed service gives failover, but async replication can lose the last writes on failover, so idempotency matters. See [Redis replication, Sentinel and Cluster](/distributed-systems/redis-replication-sentinel-and-cluster).
+- Monitor memory, connected clients and command latency; a slow Redis is a slow job system.
+
+## Comparison
+
+| | Sidekiq | BullMQ |
+|---|---|---|
+| Language | Ruby | Node.js / TypeScript (Python, Elixir and PHP ports exist) |
+| Concurrency model | Threads in a process | Async concurrency per worker, optional sandboxed processes |
+| Fetch | BRPOP (OSS), reliable fetch in Pro | Atomic Lua move plus lock with TTL |
+| Crash semantics | OSS: in-progress jobs lost on hard crash; Pro: recovered | Stalled detection re-queues: at-least-once |
+| Retries | 25 by default, then dead set | Configurable attempts and backoff, then failed set |
+| Workflows | Batches (Pro) | Flows (parent/child) built in |
+| Scheduling | Enterprise or sidekiq-cron | Job schedulers built in |
+| Rate limiting | Enterprise limiters | Built-in global limiter |
+| Dashboard | Built-in Web UI | Bull Board, Taskforce.sh |
+
+<Callout type="tip" title="Rules that apply to both">
+Pass small IDs, make jobs idempotent, enqueue after the database commit, separate urgent from bulk queues, set timeouts on every external call, alert on oldest-job age per queue, and keep a playbook for draining or retrying dead jobs after an outage.
+</Callout>
+
+<KeyPoints>
+- Sidekiq runs many threads per Ruby process, stores jobs as JSON in Redis lists, and uses sorted sets for scheduled, retry and dead jobs.
+- Open-source Sidekiq loses in-progress jobs on a hard crash; Sidekiq Pro's super_fetch recovers them for at-least-once delivery.
+- Sidekiq retries 25 times over about three weeks by default, and weighted queues avoid starvation that strict ordering causes.
+- BullMQ moves jobs between states with atomic Lua scripts and protects active jobs with renewable locks; stalled jobs are re-queued.
+- BullMQ offers job IDs and deduplication, global rate limiters, flows for parent-child dependencies, and job schedulers for cron.
+- CPU-heavy BullMQ processors must run sandboxed or they block lock renewal and stall.
+- Run queue Redis with noeviction and AOF persistence, separate from cache Redis, and trim completed jobs.
+</KeyPoints>
+
+<Interview>
+<QA q="What happens to a running Sidekiq job if the process is killed with SIGKILL?" level="medium">In open-source Sidekiq the job was removed from Redis by BRPOP, so it is lost. On graceful SIGTERM shutdown Sidekiq re-pushes unfinished jobs after the timeout, but a hard kill gives no chance. Sidekiq Pro's super_fetch keeps in-progress jobs in a private Redis list and recovers them when a dead process is detected.</QA>
+<QA q="How does BullMQ detect a crashed worker?" level="medium">When a worker takes a job it sets a lock key with a TTL and keeps renewing it. If the worker dies or its event loop is blocked, the lock expires. The stalled-job checker finds active jobs without locks and moves them back to wait, or fails them after exceeding maxStalledCount.</QA>
+<QA q="Why should Redis used for job queues have maxmemory-policy noeviction?" level="easy">With an eviction policy, Redis deletes keys under memory pressure, which would silently drop jobs or job data. noeviction makes writes fail loudly instead so the problem is visible.</QA>
+<QA q="Why do BullMQ jobs stall when doing CPU-heavy work?" level="medium">Node runs JavaScript on one thread. A long synchronous computation blocks the event loop, so the lock renewal timer cannot run, the lock expires, and the job is considered stalled and possibly processed twice. Use sandboxed processors in child processes or worker threads.</QA>
+<QA q="Strict queue priority versus weighted queues in Sidekiq?" level="medium">Strict order always drains higher queues first, so lower queues may starve during sustained load. Weighted queues sample queues randomly in proportion to weights, so every queue makes progress while urgent ones get more capacity.</QA>
+<QA q="How do you prevent duplicate jobs for the same entity?" level="hard">Use deterministic job IDs or uniqueness features (BullMQ jobId or deduplication, Sidekiq Enterprise unique jobs) to avoid enqueue duplicates, and still make the job itself idempotent with state checks and idempotency keys, because at-least-once delivery and retries can still run a job twice.</QA>
+</Interview>

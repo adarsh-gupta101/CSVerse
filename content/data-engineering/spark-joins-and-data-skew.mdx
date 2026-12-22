@@ -1,0 +1,252 @@
+---
+title: "Spark Joins and Data Skew"
+description: "How Spark executes joins: broadcast hash join, shuffle hash join, sort-merge join, broadcast nested loop and cartesian joins, how the planner picks a strategy, join hints, AQE join conversion and skew-join handling, diagnosing skew in the Spark UI, salting, isolating hot keys, bucketing to avoid shuffles, and common join pitfalls such as null keys and exploding many-to-many joins."
+difficulty: advanced
+tags: [spark, joins, data skew, broadcast join, sort-merge join, aqe, salting, performance]
+---
+
+Joins are where most Spark jobs spend their time and where most of them fail. A join between two large tables forces both sides to be redistributed across the cluster so that rows with the same key land on the same executor. If keys are unevenly distributed, one task gets a huge share of the data, runs for an hour while the other 199 tasks finish in a minute, and eventually spills to disk or dies with an out-of-memory error. This lesson covers how Spark picks a join strategy, how to steer it, and how to fix skew. It builds on [Spark shuffles and partitioning](/data-engineering/spark-shuffles-and-partitioning) and the [Catalyst optimizer](/data-engineering/catalyst-optimizer-and-tungsten).
+
+## The five physical join strategies
+
+When you write `orders.join(customers, "customer_id")`, Catalyst produces a logical `Join` node. The physical planner then picks one of five implementations:
+
+| Strategy | Shuffle? | Requirements | Best for |
+|---|---|---|---|
+| Broadcast Hash Join (BHJ) | No shuffle of the large side | One side small enough to broadcast; equi-join | Fact table joined to small dimension |
+| Shuffle Hash Join (SHJ) | Both sides shuffled | Equi-join; build side fits in memory per partition | Medium tables, uneven sizes |
+| Sort-Merge Join (SMJ) | Both sides shuffled and sorted | Equi-join; sortable keys | Two large tables (default) |
+| Broadcast Nested Loop Join (BNLJ) | No shuffle | Any condition, one side broadcastable | Non-equi joins with a small side |
+| Cartesian Product | Full | Any condition, no broadcastable side | Almost never intentional |
+
+### Broadcast hash join
+
+The driver collects the small table, builds it into a hash table, and ships it to every executor. Each task of the large table then probes the hash table locally. No shuffle of the large side happens at all, which is why BHJ is usually the fastest join by a wide margin.
+
+Spark picks BHJ automatically when its size estimate of one side is below `spark.sql.autoBroadcastJoinThreshold` (10 MB by default). The estimate comes from table statistics or file sizes, and it is often wrong: a filtered table may be much smaller than its files, while a compressed Parquet table can expand several times in memory.
+
+```python
+from pyspark.sql.functions import broadcast
+
+# Force a broadcast regardless of statistics
+result = orders.join(broadcast(countries), "country_code")
+
+# Raise the automatic threshold to 100 MB
+spark.conf.set("spark.sql.autoBroadcastJoinThreshold", 100 * 1024 * 1024)
+
+# Disable automatic broadcast (useful when estimates are badly wrong)
+spark.conf.set("spark.sql.autoBroadcastJoinThreshold", -1)
+```
+
+<Callout type="warning" title="Broadcasts go through the driver">
+The broadcast side is collected to the driver before being distributed. Broadcasting a 2 GB table can crash the driver or stall the job on network transfer. There is also a hard limit of 8 GB on a broadcast table. Keep broadcasts to tens or low hundreds of megabytes and size the driver accordingly.
+</Callout>
+
+Outer joins constrain which side can be broadcast. In a left outer join, only the right side can be broadcast, because every row of the left side must be emitted even without a match, which requires seeing the full left side per task. A full outer join cannot use BHJ at all.
+
+### Sort-merge join
+
+SMJ is the default for two large tables. Both sides are shuffled by the join key into the same number of partitions (`spark.sql.shuffle.partitions`, 200 by default), each partition is sorted by key, and then the two sorted streams are merged like the merge step of merge sort. Because it streams through sorted data, SMJ can spill to disk and handle partitions larger than memory, which makes it robust but slower than hash-based joins.
+
+### Shuffle hash join
+
+SHJ shuffles both sides but, instead of sorting, builds a hash table from the smaller side of each partition. It skips the sort, so it can be faster than SMJ, but the build side must fit in memory per task. Spark prefers SMJ unless `spark.sql.join.preferSortMergeJoin` is false or you hint `SHUFFLE_HASH`. Since Spark 3.x, AQE can also convert SMJ to SHJ at runtime when partitions are small enough.
+
+### Nested loop and cartesian joins
+
+Non-equi joins like `a.ts BETWEEN b.start AND b.end` cannot be hashed or merged on a key. Spark falls back to BNLJ if one side is broadcastable, otherwise to a cartesian product followed by a filter. A cartesian join of two 10-million-row tables is 10^14 row comparisons. If you see `CartesianProduct` or `BroadcastNestedLoopJoin` on large inputs in `explain()`, rewrite the query: bucket time ranges into discrete keys, add an equality condition, or use a range-join optimization if your platform provides one (Databricks has a range join hint).
+
+## Reading the plan and using hints
+
+Always check what Spark actually chose:
+
+```python
+result.explain("formatted")
+```
+
+Look for `BroadcastHashJoin`, `SortMergeJoin`, `ShuffledHashJoin`, and `Exchange hashpartitioning(...)` nodes. Each `Exchange` is a shuffle.
+
+Join hints let you override the planner in both SQL and the DataFrame API:
+
+```sql
+SELECT /*+ BROADCAST(c) */ o.*, c.name
+FROM orders o JOIN customers c ON o.customer_id = c.id;
+
+SELECT /*+ MERGE(o, c) */ ...        -- sort-merge
+SELECT /*+ SHUFFLE_HASH(c) */ ...    -- shuffle hash, c as build side
+SELECT /*+ SHUFFLE_REPLICATE_NL(c) */ ... -- cartesian-style nested loop
+```
+
+```python
+orders.join(customers.hint("shuffle_hash"), "customer_id")
+```
+
+Priority when multiple hints conflict is BROADCAST, then MERGE, then SHUFFLE_HASH, then SHUFFLE_REPLICATE_NL. A hint is ignored if it is impossible, for example broadcasting the left side of a left outer join.
+
+## Adaptive Query Execution and joins
+
+AQE (on by default since Spark 3.2) re-optimizes the plan at stage boundaries using real runtime statistics from completed shuffle map stages. For joins, three features matter:
+
+1. **Dynamic join strategy switching.** If after a shuffle one side turns out to be small (for example after a selective filter), AQE converts the SMJ into a BHJ. The shuffle already happened, but the sort and merge are skipped, and the join is read locally. The threshold is `spark.sql.adaptive.autoBroadcastJoinThreshold`.
+2. **Coalescing shuffle partitions.** Many tiny partitions are merged into fewer reasonably sized ones, targeting `spark.sql.adaptive.advisoryPartitionSizeInBytes` (64 MB default).
+3. **Skew join optimization.** AQE detects skewed partitions and splits them.
+
+```python
+spark.conf.set("spark.sql.adaptive.enabled", "true")
+spark.conf.set("spark.sql.adaptive.skewJoin.enabled", "true")
+spark.conf.set("spark.sql.adaptive.skewJoin.skewedPartitionFactor", "5")
+spark.conf.set("spark.sql.adaptive.skewJoin.skewedPartitionThresholdInBytes", "256MB")
+```
+
+A partition is considered skewed when it is larger than both `skewedPartitionFactor` times the median partition size and `skewedPartitionThresholdInBytes`. AQE splits the skewed partition on the large side into several sub-partitions and replicates the matching partition from the other side to each. It works for sort-merge and shuffle hash joins, inner joins and most outer joins on the non-preserved side, but not for every plan shape, so you still need manual techniques.
+
+## What data skew looks like
+
+Skew means a few keys hold a disproportionate share of the rows. Real examples:
+
+- `customer_id` in an events table where a few bot or test accounts generate millions of events.
+- `country = 'US'` holding 60% of rows.
+- `NULL` keys: every row with a missing foreign key hashes to the same partition.
+- A default value like `user_id = 0` or `'unknown'`.
+
+In the Spark UI, open the stage and look at **Summary Metrics for Completed Tasks**. If the max task duration and shuffle read size are 10 to 100 times the median while the 75th percentile is close to the median, you have skew. Symptoms include a stage stuck at 199/200 tasks, heavy spill on one task, and `ExecutorLostFailure` from memory pressure.
+
+Find the culprits directly:
+
+```python
+from pyspark.sql import functions as F
+
+(events.groupBy("customer_id")
+       .count()
+       .orderBy(F.desc("count"))
+       .show(20))
+```
+
+## Fixing skew
+
+### 1. Filter or handle nulls separately
+
+If null keys cannot match anything (inner join), filter them out before the join. For a left join where you need to keep them, split the data:
+
+```python
+non_null = events.filter(F.col("customer_id").isNotNull())
+nulls    = events.filter(F.col("customer_id").isNull())
+
+joined = (non_null.join(customers, "customer_id", "left")
+          .unionByName(nulls.withColumn("name", F.lit(None).cast("string")),
+                       allowMissingColumns=True))
+```
+
+### 2. Broadcast if possible
+
+Skew only hurts in shuffle joins. If the other side is small, broadcasting removes the problem entirely because the large side is never repartitioned by key.
+
+### 3. Isolate hot keys
+
+Split the large side into hot keys and the rest. Join the hot portion with a broadcast of the matching small slice of the other side, and the rest with a normal shuffle join:
+
+```python
+hot_keys = [r.customer_id for r in
+            events.groupBy("customer_id").count()
+                  .filter("count > 10000000").collect()]
+
+hot  = events.filter(F.col("customer_id").isin(hot_keys))
+cold = events.filter(~F.col("customer_id").isin(hot_keys))
+
+hot_dim = customers.filter(F.col("customer_id").isin(hot_keys))
+
+result = (hot.join(F.broadcast(hot_dim), "customer_id")
+          .unionByName(cold.join(customers, "customer_id")))
+```
+
+### 4. Salting
+
+When both sides are large and the hot keys are many, add a random salt to spread each key across N partitions. The large skewed side gets a random salt in `[0, N)`; the other side is replicated N times, once per salt value.
+
+```python
+N = 16
+
+salted_events = events.withColumn("salt", (F.rand() * N).cast("int"))
+
+salts = spark.range(N).withColumnRenamed("id", "salt")
+salted_customers = customers.crossJoin(salts)
+
+result = (salted_events
+          .join(salted_customers, ["customer_id", "salt"])
+          .drop("salt"))
+```
+
+The cost is that the replicated side grows N times. Apply salting only to hot keys when possible (salt the hot rows, use salt 0 for the rest) to limit the blow-up.
+
+Salting also fixes skewed aggregations with a two-phase approach:
+
+```python
+partial = (events.withColumn("salt", (F.rand() * N).cast("int"))
+                 .groupBy("customer_id", "salt")
+                 .agg(F.sum("amount").alias("partial_sum")))
+
+total = partial.groupBy("customer_id").agg(F.sum("partial_sum").alias("total"))
+```
+
+This works for associative aggregates (sum, count, min, max), not directly for exact distinct counts or medians.
+
+## Avoiding shuffles with bucketing
+
+If the same two large tables are joined repeatedly on the same key, pre-partition them on disk. Bucketing hashes rows into a fixed number of files by key when writing:
+
+```python
+(orders.write
+   .bucketBy(256, "customer_id")
+   .sortBy("customer_id")
+   .mode("overwrite")
+   .saveAsTable("analytics.orders_bucketed"))
+
+(customers.write
+   .bucketBy(256, "customer_id")
+   .sortBy("customer_id")
+   .saveAsTable("analytics.customers_bucketed"))
+```
+
+When both tables are bucketed on the join key with the same (or compatible) bucket count, Spark can perform an SMJ with no `Exchange` on either side. Caveats: Hive-style bucketing works only through `saveAsTable` with a metastore, bucket counts must match, and bucketing is fragile in practice. Open table formats offer alternatives: Iceberg has bucket partition transforms and storage-partitioned joins in Spark 3.3+, and Delta Lake uses liquid clustering, covered in [Apache Iceberg in depth](/data-engineering/apache-iceberg-in-depth) and [Delta Lake in depth](/data-engineering/delta-lake-in-depth).
+
+## Other join pitfalls
+
+**Exploding joins.** A many-to-many join on a non-unique key multiplies rows. Joining a 1-billion-row table to a dimension that accidentally has duplicates per key can double the output silently. Check key uniqueness on the dimension side (`groupBy(key).count().filter("count > 1")`) before joining.
+
+**Ambiguous columns.** Joining on an expression (`a.id == b.id`) keeps both `id` columns; joining with a column-name list (`on="id"`) keeps one. Use aliases for self-joins.
+
+**Type mismatches.** Joining a `string` key to a `bigint` key forces an implicit cast that may produce nulls and kill performance. Cast explicitly.
+
+**Join order.** Catalyst reorders joins only when cost-based optimization is enabled (`spark.sql.cbo.enabled` and `spark.sql.cbo.joinReorder.enabled`) and table statistics exist (`ANALYZE TABLE ... COMPUTE STATISTICS FOR ALL COLUMNS`). Otherwise, put the most selective joins first manually.
+
+**Semi and anti joins.** `left_semi` returns left rows that have a match, without columns from the right and without duplication. `left_anti` returns rows with no match. They are cheaper and clearer than `join` followed by `distinct` or `isNull` filters.
+
+```python
+active_customers  = customers.join(orders, "customer_id", "left_semi")
+churned_customers = customers.join(orders, "customer_id", "left_anti")
+```
+
+<Callout type="tip" title="Order of attack for a slow join">
+1. Run `explain()` and confirm the strategy. 2. Broadcast if one side is small. 3. Filter and project columns before the join. 4. Check the Spark UI for skew. 5. Enable AQE skew handling. 6. Isolate hot keys or salt. 7. Consider bucketing or table-format clustering if the join repeats daily.
+</Callout>
+
+<KeyPoints>
+- Spark has five physical joins: broadcast hash, shuffle hash, sort-merge, broadcast nested loop and cartesian; sort-merge is the default for two large tables.
+- Broadcast hash join avoids shuffling the large side and is usually fastest, but broadcasts pass through the driver and must stay small.
+- Use `explain("formatted")` to confirm the strategy, and hints (`BROADCAST`, `MERGE`, `SHUFFLE_HASH`) to override bad estimates.
+- AQE converts sort-merge joins to broadcast joins at runtime, coalesces partitions and splits skewed partitions.
+- Skew shows up as a few tasks with 10x to 100x the median shuffle read; null and default keys are common culprits.
+- Fix skew by filtering nulls, broadcasting, isolating hot keys, or salting with a replicated smaller side.
+- Bucketing or table-format clustering removes repeated shuffles for joins that run on the same key every day.
+- Watch for exploding many-to-many joins, type-mismatched keys and missing statistics.
+</KeyPoints>
+
+<Interview>
+<QA q="When does Spark choose a broadcast hash join, and what are its risks?" level="easy">When the estimated size of one side is below spark.sql.autoBroadcastJoinThreshold (10 MB by default), when a BROADCAST hint is given, or when AQE sees a small side at runtime. The small side is collected to the driver and sent to every executor. Risks are driver OOM, network cost, the 8 GB broadcast limit, and bad size estimates for filtered or highly compressed data.</QA>
+<QA q="Why is sort-merge join the default for large tables instead of shuffle hash join?" level="medium">Sort-merge join streams through sorted partitions and can spill to disk, so it handles partitions larger than memory. Shuffle hash join needs the build side of each partition in memory and can OOM. Sort-merge is more robust; shuffle hash is faster when partitions are small, which is why AQE can convert to it at runtime.</QA>
+<QA q="How do you detect data skew in a Spark job?" level="medium">In the Spark UI stage page, compare max versus median task duration and shuffle read size. A max many times the median, a stage stuck on its last few tasks, and spill or executor loss on one task indicate skew. Confirm by grouping the join key and counting to find the heaviest keys.</QA>
+<QA q="Explain salting and its trade-off." level="hard">Add a random salt in [0, N) to the skewed large side and replicate the other side N times, once per salt value, then join on key plus salt. Each hot key is now spread across N partitions. The trade-off is that the replicated side grows N times, so salt only hot keys where possible and choose N based on the skew ratio.</QA>
+<QA q="How does AQE handle skewed joins?" level="medium">After the shuffle map stage, AQE knows actual partition sizes. Partitions larger than skewedPartitionFactor times the median and above skewedPartitionThresholdInBytes are split into sub-partitions, and the matching partition on the other side is duplicated for each sub-partition. It applies to sort-merge and shuffle hash joins in supported join types.</QA>
+<QA q="Why can null join keys cause skew, and how do you handle them?" level="easy">All null keys hash to the same partition, so a column with many nulls sends them all to one task. In inner joins nulls never match, so filter them out first. In outer joins, split nulls off, process the non-null rows with the join, and union the nulls back with null columns.</QA>
+<QA q="How would you avoid shuffling two large tables that are joined every day on the same key?" level="hard">Write both tables bucketed on the join key with the same bucket count (or use Iceberg bucket transforms with storage-partitioned joins, or Delta liquid clustering). Spark can then join partition-to-partition with no Exchange. Keep bucket counts aligned and verify in explain() that no exchange appears.</QA>
+</Interview>

@@ -1,0 +1,300 @@
+---
+title: "Offline-First Data and Paging 3"
+description: "Building offline-first Android apps: the database as single source of truth, read and write paths, outbox pattern for pending writes, sync with WorkManager, conflict resolution, then Paging 3 in depth: PagingSource, Pager and PagingData, RemoteMediator for network plus database paging, LazyPagingItems in Compose, load states, transformations and testing."
+difficulty: advanced
+tags: [android, offline-first, paging, sync, room, architecture]
+---
+
+Users open apps on trains, in elevators and on congested networks. An **offline-first** app reads from local storage instantly and syncs with the server in the background, so it is fast online and useful offline. **Paging 3** solves the related problem of loading large datasets incrementally. Mobile system design questions about offline-first are covered in [offline-first architecture](/mobile/offline-first-architecture-and-local-databases) and [data sync and conflict resolution](/mobile/data-sync-and-conflict-resolution); this lesson implements them on Android.
+
+## The model
+
+```
+          UI (observes)
+            ▲
+            │ Flow
+      ┌─────┴─────┐
+      │ Repository│──── writes locally first, marks pending
+      └─────┬─────┘
+            │
+      ┌─────▼─────┐        ┌──────────┐
+      │   Room    │◀──────▶│ Sync     │◀───▶ Server
+      │ (truth)   │        │ (Worker) │
+      └───────────┘        └──────────┘
+```
+
+- **Reads**: the UI only observes Room. Network responses are written into Room, which emits.
+- **Writes**: go to Room immediately (optimistic), flagged as pending, then synced.
+- **Sync**: a background job pushes pending changes and pulls server changes.
+
+## Read path
+
+```kotlin
+class OfflineFirstNotesRepository @Inject constructor(
+    private val dao: NoteDao,
+    private val api: NotesApi,
+    private val syncScheduler: SyncScheduler,
+) : NotesRepository {
+
+    override fun observeNotes(): Flow<List<Note>> =
+        dao.observeAll().map { list -> list.map(NoteEntity::toDomain) }
+
+    // Pull latest from network into the DB; UI updates via the Flow above
+    override suspend fun refresh(): Result<Unit> = try {
+        var cursor: String? = null
+        do {
+            val page = api.list(cursor = cursor)
+            dao.upsertAll(page.items.map { it.toEntity(SyncState.SYNCED) })
+            cursor = page.nextCursor
+        } while (cursor != null)
+        Result.success(Unit)
+    } catch (e: IOException) {
+        Result.failure(e)
+    }
+}
+```
+
+The screen shows cached data immediately, then refreshed data seamlessly. Errors from `refresh` become a snackbar, not a blank screen.
+
+## Write path and the outbox
+
+```kotlin
+enum class SyncState { SYNCED, PENDING_UPSERT, PENDING_DELETE }
+
+override suspend fun save(note: Note) {
+    dao.upsert(note.toEntity(syncState = SyncState.PENDING_UPSERT, updatedAt = clock.millis()))
+    syncScheduler.requestSync()          // enqueue unique WorkManager work with network constraint
+}
+
+override suspend fun delete(id: String) {
+    dao.markDeleted(id)                  // tombstone: hidden from UI queries, kept for sync
+    syncScheduler.requestSync()
+}
+```
+
+Generate IDs on the client (UUIDs) so notes created offline have stable identities before the server sees them.
+
+For complex domains, a separate **outbox table** of operations (`{op: "UPDATE", entityId, payload, createdAt}`) processed in order is more robust than flags on entities, especially when operations must be replayed in sequence.
+
+## Sync worker
+
+```kotlin
+@HiltWorker
+class SyncWorker @AssistedInject constructor(
+    @Assisted ctx: Context, @Assisted params: WorkerParameters,
+    private val dao: NoteDao, private val api: NotesApi, private val prefs: SyncPrefs,
+) : CoroutineWorker(ctx, params) {
+
+    override suspend fun doWork(): Result = try {
+        // 1. Push local changes
+        for (entity in dao.pendingSync()) {
+            when (entity.syncState) {
+                SyncState.PENDING_UPSERT -> {
+                    val saved = api.upsert(entity.id, entity.toDto())
+                    dao.upsert(saved.toEntity(SyncState.SYNCED))
+                }
+                SyncState.PENDING_DELETE -> { api.delete(entity.id); dao.hardDelete(entity.id) }
+                SyncState.SYNCED -> Unit
+            }
+        }
+        // 2. Pull server changes since last sync (delta sync)
+        val since = prefs.lastSyncToken()
+        val changes = api.changes(since)
+        dao.applyServerChanges(changes.upserts.map { it.toEntity(SyncState.SYNCED) }, changes.deletedIds)
+        prefs.setLastSyncToken(changes.nextToken)
+        Result.success()
+    } catch (e: IOException) {
+        if (runAttemptCount < 5) Result.retry() else Result.failure()
+    }
+}
+```
+
+`applyServerChanges` must skip rows that are still pending locally, or decide via conflict resolution. Scheduling is covered in [WorkManager](/android/workmanager-and-background-work).
+
+## Conflict resolution
+
+When the same note was edited on two devices:
+
+| Strategy | How | Trade-off |
+|---|---|---|
+| Last write wins | Compare `updatedAt` (server clock preferred) | Simple; silently loses one edit |
+| Server wins / client wins | Fixed precedence | Predictable; data loss |
+| Version check | Send `If-Match: etag`; server returns 412 on mismatch | Detects conflicts; must then resolve |
+| Field-level merge | Merge non-overlapping field changes | Better UX; more logic |
+| CRDTs | Data structures that merge automatically (text, counters, sets) | Robust collaborative editing; complex |
+
+Most apps use version checks plus last-write-wins per field, and show a "this note changed elsewhere" prompt when content truly conflicts.
+
+## Paging 3
+
+Loading 10,000 rows at once wastes memory and time. **Paging 3** loads data in pages as the user scrolls, with built-in loading states, retry, deduplication of requests and Flow integration.
+
+Core types:
+
+| Type | Role |
+|---|---|
+| `PagingSource<Key, Value>` | Loads one page given a key (page number, cursor) |
+| `RemoteMediator` | Fetches from network into the database when the DB runs out |
+| `Pager` | Configures and produces `Flow<PagingData<Value>>` |
+| `PagingData` | A stream of loaded pages for the UI |
+| `LazyPagingItems` | Compose adapter (`collectAsLazyPagingItems()`) |
+
+### Network-only PagingSource
+
+```kotlin
+class SearchPagingSource(private val api: SearchApi, private val query: String) : PagingSource<String, ResultDto>() {
+    override suspend fun load(params: LoadParams<String>): LoadResult<String, ResultDto> = try {
+        val page = api.search(query, cursor = params.key, limit = params.loadSize)
+        LoadResult.Page(data = page.items, prevKey = null, nextKey = page.nextCursor)
+    } catch (e: IOException) {
+        LoadResult.Error(e)
+    } catch (e: HttpException) {
+        LoadResult.Error(e)
+    }
+
+    override fun getRefreshKey(state: PagingState<String, ResultDto>): String? = null   // restart from top
+}
+```
+
+### Database-backed with RemoteMediator
+
+For offline-first paging, Room is the PagingSource and a `RemoteMediator` fills it:
+
+```kotlin
+@Dao interface FeedDao {
+    @Query("SELECT * FROM feed ORDER BY position ASC")
+    fun pagingSource(): PagingSource<Int, FeedEntity>
+    @Upsert suspend fun upsertAll(items: List<FeedEntity>)
+    @Query("DELETE FROM feed") suspend fun clear()
+}
+
+@OptIn(ExperimentalPagingApi::class)
+class FeedRemoteMediator(
+    private val db: AppDb, private val api: FeedApi,
+) : RemoteMediator<Int, FeedEntity>() {
+
+    override suspend fun initialize() =
+        if (db.remoteKeysDao().isFresh(maxAgeMs = 60 * 60 * 1000)) InitializeAction.SKIP_INITIAL_REFRESH
+        else InitializeAction.LAUNCH_INITIAL_REFRESH
+
+    override suspend fun load(loadType: LoadType, state: PagingState<Int, FeedEntity>): MediatorResult {
+        val cursor = when (loadType) {
+            LoadType.REFRESH -> null
+            LoadType.PREPEND -> return MediatorResult.Success(endOfPaginationReached = true)
+            LoadType.APPEND -> db.remoteKeysDao().nextCursor()
+                ?: return MediatorResult.Success(endOfPaginationReached = true)
+        }
+        return try {
+            val page = api.feed(cursor, state.config.pageSize)
+            db.withTransaction {
+                if (loadType == LoadType.REFRESH) { db.feedDao().clear(); db.remoteKeysDao().clear() }
+                val start = db.feedDao().maxPosition() + 1
+                db.feedDao().upsertAll(page.items.mapIndexed { i, dto -> dto.toEntity(position = start + i) })
+                db.remoteKeysDao().save(nextCursor = page.nextCursor)
+            }
+            MediatorResult.Success(endOfPaginationReached = page.nextCursor == null)
+        } catch (e: IOException) {
+            MediatorResult.Error(e)
+        }
+    }
+}
+
+// Repository
+@OptIn(ExperimentalPagingApi::class)
+fun feed(): Flow<PagingData<FeedItem>> = Pager(
+    config = PagingConfig(pageSize = 30, prefetchDistance = 10, enablePlaceholders = false),
+    remoteMediator = FeedRemoteMediator(db, api),
+    pagingSourceFactory = { db.feedDao().pagingSource() },
+).flow.map { data -> data.map(FeedEntity::toDomain) }
+```
+
+Room's generated PagingSource invalidates itself when the table changes, so the UI always shows what is in the database.
+
+### ViewModel and Compose
+
+```kotlin
+@HiltViewModel
+class FeedViewModel @Inject constructor(repo: FeedRepository) : ViewModel() {
+    val feed: Flow<PagingData<FeedItemUi>> = repo.feed()
+        .map { data -> data.map { it.toUi() } }
+        .cachedIn(viewModelScope)               // survive config changes; do not re-collect from scratch
+}
+
+@Composable
+fun FeedScreen(viewModel: FeedViewModel = hiltViewModel()) {
+    val items = viewModel.feed.collectAsLazyPagingItems()
+
+    PullToRefreshBox(isRefreshing = items.loadState.refresh is LoadState.Loading, onRefresh = items::refresh) {
+        LazyColumn {
+            items(count = items.itemCount, key = items.itemKey { it.id }, contentType = items.itemContentType { "post" }) { index ->
+                items[index]?.let { PostCard(it) } ?: PostPlaceholder()
+            }
+            when (val append = items.loadState.append) {
+                is LoadState.Loading -> item { LoadingRow() }
+                is LoadState.Error -> item { RetryRow(append.error.message, onRetry = items::retry) }
+                is LoadState.NotLoading -> Unit
+            }
+        }
+        if (items.loadState.refresh is LoadState.Error && items.itemCount == 0) {
+            FullScreenError(onRetry = items::retry)
+        }
+    }
+}
+```
+
+Rules:
+
+- Apply `cachedIn(viewModelScope)` after transformations; collecting a `PagingData` twice without caching throws.
+- `loadState.refresh`, `append` and `prepend` drive spinners and error rows; with a mediator, `loadState.mediator` and `loadState.source` separate network and DB states.
+- Transformations (`map`, `filter`, `insertSeparators`) operate on `PagingData` lazily:
+
+```kotlin
+.map { data ->
+    data.insertSeparators { before: FeedItemUi?, after: FeedItemUi? ->
+        if (after != null && before?.dayLabel != after.dayLabel) FeedRow.Header(after.dayLabel) else null
+    }
+}
+```
+
+### Testing paging
+
+```kotlin
+@Test fun pagingSource_returnsPage() = runTest {
+    val source = SearchPagingSource(FakeSearchApi(pages = mapOf(null to page(items = 3, next = "c2"))), "kotlin")
+    val result = source.load(PagingSource.LoadParams.Refresh(key = null, loadSize = 3, placeholdersEnabled = false))
+    assertEquals("c2", (result as PagingSource.LoadResult.Page).nextKey)
+}
+
+// Turning a PagingData flow into a list for assertions (paging-testing artifact)
+val snapshot: List<FeedItemUi> = viewModel.feed.asSnapshot { scrollTo(index = 50) }
+```
+
+`TestPager` and `asSnapshot` come from `androidx.paging:paging-testing`.
+
+<KeyPoints>
+- Offline-first apps make the local database the single source of truth that the UI observes; network responses are written into it.
+- Writes go to the database first with a pending state or into an outbox table, then a sync worker pushes them.
+- Generate IDs on the client so offline-created entities have stable identity.
+- Resolve conflicts with version checks, last-write-wins or merges, choosing per domain.
+- Paging 3 loads data in pages using PagingSource, Pager and PagingData, with built-in load states and retry.
+- RemoteMediator fills Room from the network while Room's PagingSource serves the UI.
+- Apply cachedIn(viewModelScope) and use collectAsLazyPagingItems with itemKey in Compose.
+</KeyPoints>
+
+<Interview>
+<QA q="What does single source of truth mean in an offline-first app?" level="easy">
+The UI reads only from one place, usually the local database. Network data is written into the database rather than delivered directly to the UI, so all screens show consistent data, the app works offline, and updates from any source propagate automatically through observable queries.
+</QA>
+<QA q="How do you handle a user editing data while offline?" level="medium">
+Write the change to the database immediately with a pending sync state or as an operation in an outbox, update the UI optimistically, and schedule a WorkManager sync with a network constraint. The worker pushes pending changes when connectivity returns, retries with backoff and resolves conflicts.
+</QA>
+<QA q="What is RemoteMediator?" level="medium">
+A Paging 3 component that loads pages from the network into the local database when the database PagingSource reaches the end of its data or on refresh. The UI pages from the database only, so data is cached for offline use and consistent with other database observers.
+</QA>
+<QA q="Why is cachedIn needed for PagingData?" level="medium">
+PagingData can only be collected once. cachedIn shares and caches loaded pages in a scope such as viewModelScope so configuration changes or multiple collectors reuse them instead of reloading or crashing.
+</QA>
+<QA q="Design conflict resolution for a notes app used on two devices." level="hard">
+Track a server version or ETag per note. Updates send If-Match; on a mismatch the server rejects with 412 and returns the current version. The client merges field by field when changes do not overlap, applies last-write-wins with server time for simple fields, and for conflicting body edits keeps both versions and prompts the user, or uses a CRDT for real-time collaboration.
+</QA>
+</Interview>

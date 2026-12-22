@@ -1,0 +1,183 @@
+---
+title: "B+Tree Concurrency: Latch Crabbing, B-link Trees and Optimistic Latching"
+description: "How many threads safely read and modify one B+tree: why a global lock fails, latch crabbing (coupling) for search, insert and delete, safe nodes, optimistic descent with leaf write latches, the Lehman-Yao B-link tree with right links and high keys used by PostgreSQL, leaf scan deadlocks and no-wait latching, optimistic lock coupling with version counters, and key-range and next-key locking for phantoms."
+difficulty: advanced
+tags: [database internals, b+tree, concurrency, latches, latch crabbing, b-link tree]
+---
+
+A B+tree in a real database serves hundreds of threads at once. Readers descend while writers split pages. Without care, a reader can follow a pointer into a page that is being split and land on the wrong half, or two writers can corrupt a parent. This lesson covers the protocols that make concurrent B+trees safe and fast. Remember from the buffer pool lesson: these are **latches** (short, physical, per-thread), not transaction locks.
+
+## Why a single tree latch fails
+
+A reader-writer latch over the whole tree is correct but serializes all writers and blocks readers during every insert. On a 64-core machine, throughput collapses. We want readers and writers on different leaves to proceed in parallel.
+
+## Latch crabbing (latch coupling)
+
+The basic protocol moves down the tree like a crab: grab the child before releasing the parent.
+
+**Search:**
+
+```text
+latch root in READ mode
+loop:
+    child = find child for key
+    latch child in READ mode
+    release parent
+    if child is leaf: break
+```
+
+At most two latches are held at a time. Readers never block each other.
+
+**Insert/delete (pessimistic):**
+
+```text
+latch root in WRITE mode
+loop:
+    child = find child; latch child in WRITE mode
+    if child is "safe": release all latches held on ancestors
+    if child is leaf: break
+modify leaf; split/merge upward using still-held ancestor latches
+release all
+```
+
+A node is **safe** if the operation cannot propagate past it:
+
+- For insert: the node is not full (a split of its child will fit).
+- For delete: the node is more than half full (a merge of its child will not underflow it).
+
+If the leaf is safe, only it ends up latched. If a split cascades, the writer already holds latches on exactly the ancestors that might change.
+
+### The root bottleneck
+
+Pessimistic writers take a WRITE latch on the root for every insert, even though splits reaching the root are rare. Every writer serializes at the root, even if only briefly.
+
+## Optimistic latch crabbing
+
+Bayer and Schkolnick's improvement: assume the leaf is safe (it usually is).
+
+```text
+descend with READ latches (crabbing), but take a WRITE latch on the leaf
+if leaf is safe: modify it, done
+else: release everything and restart with the pessimistic protocol
+```
+
+Since most inserts do not split (with ~500 entries per page, perhaps one insert in a few hundred splits), the root is almost always latched only in read mode.
+
+## Leaf scans and deadlock
+
+Crabbing is top-down, so latch ordering prevents deadlock during descent. Range scans move **sideways** along leaves, though. Thread A scanning left-to-right holds leaf 1 and wants leaf 2; thread B scanning right-to-left (or a split) holds leaf 2 and wants leaf 1. Deadlock.
+
+Latches have no deadlock detector. The standard answer is **no-wait**: when moving to a sibling, try to acquire the latch; if it fails immediately, release your latches and restart (or wait and retry). Most engines also restrict sideways movement to one direction for writers.
+
+## The B-link tree (Lehman and Yao, 1981)
+
+Lehman and Yao's idea allows **at most one latch held at a time** during descent, and splits without latching the parent during the first phase. PostgreSQL's nbtree is based on it.
+
+Each node gets two extras:
+
+- A **right-link** pointer to its right sibling at the same level (inner nodes too, not just leaves).
+- A **high key**: an upper bound on keys that can appear in this node.
+
+Splitting a node happens in two steps:
+
+1. Create the new right sibling, move the upper half to it, set the left node's high key and right-link to point to it. (Latch only the node being split and the new node.)
+2. Separately, insert the separator into the parent.
+
+Between steps 1 and 2 the parent does not know about the new node. A reader who reaches the left node looking for a key above its high key simply **follows the right-link** ("move right") until it finds the node whose range covers the key. The tree is always navigable even mid-split.
+
+```text
+search(key):
+    node = root
+    loop:
+        latch node (read)
+        while key > node.high_key:            # concurrent split moved our range
+            next = node.right_link; unlatch node; node = next; latch node
+        if node is leaf: return lookup
+        child = find child; unlatch node; node = child
+```
+
+PostgreSQL's implementation (in `src/backend/access/nbtree/README`) adds handling for page deletion, recording incomplete splits, and a "fast path" that remembers the rightmost leaf for sequential inserts. It is one of the most readable concurrency documents in open source.
+
+## Optimistic lock coupling (OLC)
+
+Modern in-memory engines (HyPer, Umbra, LeanStore) avoid even read latches, because acquiring a latch writes to shared memory and causes cache-line ping-pong between cores. **Optimistic lock coupling** (Leis et al.) uses a **version counter** per node:
+
+```text
+read_optimistic(node):
+    v = node.version                   # if odd (locked), spin/restart
+    ... read node contents ...
+    if node.version != v: restart      # someone modified it meanwhile
+
+write(node):
+    lock: CAS version from even v to v+1
+    modify
+    unlock: version = v + 2
+```
+
+Readers write nothing to shared memory, so concurrent readers scale perfectly. Writers lock only nodes they modify. The downside: readers might read garbage mid-modification, so code must validate before acting on anything read (and must not crash on garbage pointers, which requires careful memory reclamation such as epoch-based reclamation).
+
+## Other latch-free designs
+
+- **Bw-tree** (Microsoft): a mapping table from logical page IDs to physical addresses; updates prepend delta records with compare-and-swap; no latches at all. Research found it complex and not always faster than OLC.
+- **Masstree:** a trie of B+trees with optimistic concurrency, built for in-memory key-value stores.
+- **ART (Adaptive Radix Tree)** with OLC or ROWEX: used in HyPer and DuckDB for indexes.
+
+## Logical locking on top: phantoms and key ranges
+
+Latches keep the tree physically consistent; transactions still need logical isolation. The **phantom problem**: transaction T1 runs `SELECT count(*) FROM orders WHERE customer_id = 7` twice, and T2 inserts a new order for customer 7 in between. Row locks on existing rows cannot prevent that insert, because the row did not exist.
+
+Solutions in index-based engines:
+
+- **Key-range locking:** lock ranges of index keys, not just keys.
+- **Next-key locking** (InnoDB under REPEATABLE READ): when scanning, lock each index record found **and the gap before it**. Inserting into a locked gap blocks.
+- **Gap locks:** lock only the gap between records, not the record itself. Gap locks are compatible with each other; they only block inserts.
+- **Predicate locks** (PostgreSQL SSI): track which index pages or ranges a serializable transaction read and detect conflicting writes.
+
+```sql
+-- MySQL, REPEATABLE READ
+-- Session 1
+BEGIN;
+SELECT * FROM orders WHERE customer_id BETWEEN 5 AND 9 FOR UPDATE;
+-- Session 2 blocks: the gap is locked
+INSERT INTO orders (customer_id, total) VALUES (7, 10);
+```
+
+```sql
+SELECT engine_lock_id, lock_type, lock_mode, lock_data
+FROM performance_schema.data_locks;   -- see RECORD, GAP, X,GAP, X,REC_NOT_GAP
+```
+
+## Putting it together: an index insert in InnoDB
+
+1. Start a mini-transaction (mtr).
+2. Descend optimistically with S latches on inner pages, X latch on the leaf.
+3. Check transaction locks: does any other transaction hold a gap lock that conflicts with inserting here? If yes, wait (insert intention lock).
+4. If the leaf has space, insert; else restart pessimistically, latching the index's tree latch (`index->lock` in SX mode) and the pages along the path.
+5. Write redo log records into the mtr; on commit of the mtr, release latches.
+
+The InnoDB `index->lock` was historically a known bottleneck for split-heavy workloads; MySQL 5.7 introduced the SX mode so readers can proceed during structure modifications.
+
+## Practical tips
+
+- Contention on one hot leaf (sequential keys) is a latch problem, not a lock problem. It shows up as `LWLock:BufferContent` waits in PostgreSQL or page latch waits in SQL Server (`PAGELATCH_EX`) and InnoDB.
+- SQL Server's `OPTIMIZE_FOR_SEQUENTIAL_KEY` and hash-partitioned indexes address last-page insert contention.
+- In PostgreSQL, `pg_stat_activity.wait_event` shows latch-level waits.
+
+<KeyPoints>
+- B+tree concurrency uses latches (short, physical) distinct from transaction locks.
+- Latch crabbing acquires the child before releasing the parent; writers keep ancestor latches only until reaching a safe node.
+- Optimistic crabbing takes read latches down the tree and a write latch only on the leaf, restarting if the leaf is unsafe.
+- Sideways leaf scans risk deadlocks; engines use no-wait latch acquisition and restart.
+- B-link trees add right-links and high keys so readers can move right past concurrent splits with one latch at a time (PostgreSQL nbtree).
+- Optimistic lock coupling uses version counters so readers write nothing to shared memory.
+- Phantoms need key-range, next-key, gap, or predicate locking on top of latching.
+</KeyPoints>
+
+<Interview>
+<QA q="What is latch crabbing and what is a safe node?" level="medium">Latch crabbing acquires a latch on a child before releasing the latch on its parent, so the path cannot change underneath the thread. A safe node is one where the current operation cannot propagate upward: for inserts a node that is not full, for deletes a node more than half full. On reaching a safe node, a writer releases latches on all ancestors.</QA>
+<QA q="Why is optimistic latch crabbing faster than the pessimistic version?" level="medium">Pessimistic writers take a write latch on the root for every operation, serializing writers there. Optimistic writers take read latches down the tree and write-latch only the leaf, restarting pessimistically only when the leaf would split or merge, which is rare.</QA>
+<QA q="How does a Lehman-Yao B-link tree let readers survive concurrent splits?" level="hard">Every node has a right-link to its sibling and a high key bounding its contents. A split first moves the upper half to a new right sibling and links it, before the parent is updated. A reader who lands on a node whose high key is below the search key follows the right-link to find the correct node, so it never needs to hold more than one latch.</QA>
+<QA q="How can leaf-level scans deadlock and how is it avoided?" level="medium">Two threads moving in opposite directions along leaves can each hold a latch the other wants. Latches have no deadlock detection, so engines use try-latch with no wait: if the sibling latch is unavailable, release and restart the operation.</QA>
+<QA q="What is a next-key lock in InnoDB?" level="medium">A combination of a record lock on an index record and a gap lock on the gap before it. Under REPEATABLE READ, locking reads and updates take next-key locks on scanned ranges so other transactions cannot insert into those gaps, preventing phantoms.</QA>
+<QA q="What is optimistic lock coupling?" level="hard">Each node has a version counter. Readers record the version, read the node without acquiring a latch, and validate that the version is unchanged before continuing; otherwise they restart. Writers lock a node by atomically incrementing the version to odd and unlock by incrementing again. Readers do no shared-memory writes, which avoids cache-line contention.</QA>
+</Interview>

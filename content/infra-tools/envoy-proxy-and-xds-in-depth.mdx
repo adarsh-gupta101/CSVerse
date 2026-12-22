@@ -1,0 +1,311 @@
+---
+title: "Envoy Proxy and xDS in Depth"
+description: "Envoy's internals and operation: listeners, filter chains, the HTTP connection manager and HTTP filters, clusters and endpoints, threading model, outlier detection, circuit breakers, retries and timeouts, the xDS APIs (LDS, RDS, CDS, EDS, SDS) with state-of-the-world versus delta and ADS, building a control plane with go-control-plane, the admin interface, stats and access logs, and how Istio and gateways use it."
+difficulty: advanced
+tags: [envoy, xds, service mesh, proxy, istio, grpc, load balancing]
+---
+
+Envoy is the data plane behind Istio, many API gateways (Envoy Gateway, Gloo, Contour, Emissary), and the internal meshes of companies such as Lyft, where it was created. The overview in [Envoy, Traefik and API gateways](/cicd-tools/envoy-traefik-and-api-gateways) explains where it fits. This lesson explains how Envoy is built, how to read and write its configuration, and how its dynamic configuration protocol, xDS, works. If you understand xDS you understand how every Envoy-based mesh actually pushes configuration.
+
+## Core concepts
+
+| Concept | Meaning |
+|---|---|
+| **Listener** | a socket Envoy binds (address and port) plus filter chains |
+| **Filter chain** | ordered network filters selected by match criteria (SNI, ALPN, source IP) |
+| **Network filter** | L4 processing: `tcp_proxy`, `http_connection_manager`, `redis_proxy`, `mongo_proxy` |
+| **HTTP filter** | L7 processing inside HCM: `router`, `jwt_authn`, `ext_authz`, `ratelimit`, `cors`, `lua`, `wasm` |
+| **Route configuration** | virtual hosts and routes mapping requests to clusters |
+| **Cluster** | a logical upstream service with LB policy, health checks, circuit breakers |
+| **Endpoint** | an individual upstream host (IP and port) in a cluster, with locality and weight |
+
+A request flows: listener accepts the connection, a filter chain is selected, the HTTP connection manager decodes HTTP/1.1, HTTP/2 or HTTP/3, HTTP filters run in order, the router filter picks a route and cluster, the cluster's load balancer picks an endpoint, and a pooled upstream connection is used.
+
+## Threading model
+
+Envoy has a **main thread** (config updates, admin, stats flushing) and N **worker threads** (`--concurrency`, default number of cores). Each listener's connections are accepted by one worker and stay on it for their lifetime; all processing for that connection is lock-free on that thread. Configuration changes are built on the main thread and published to workers via thread-local storage. Connection pools are per worker, so with 8 workers and 2 upstream hosts you can have 16 HTTP/2 connections, not 2. Keep this in mind when sizing `max_connections` circuit breakers.
+
+## A complete static configuration
+
+```yaml
+static_resources:
+  listeners:
+  - name: ingress_http
+    address:
+      socket_address: { address: 0.0.0.0, port_value: 8080 }
+    filter_chains:
+    - filters:
+      - name: envoy.filters.network.http_connection_manager
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+          stat_prefix: ingress
+          codec_type: AUTO
+          use_remote_address: true
+          request_timeout: 30s
+          access_log:
+          - name: envoy.access_loggers.stdout
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog
+              log_format:
+                json_format:
+                  status: "%RESPONSE_CODE%"
+                  flags: "%RESPONSE_FLAGS%"
+                  duration: "%DURATION%"
+                  upstream: "%UPSTREAM_HOST%"
+                  path: "%REQ(:PATH)%"
+                  request_id: "%REQ(X-REQUEST-ID)%"
+          route_config:
+            name: local_route
+            virtual_hosts:
+            - name: api
+              domains: ["api.example.com"]
+              routes:
+              - match: { prefix: "/v2/" }
+                route:
+                  cluster: orders_v2
+                  timeout: 5s
+                  retry_policy:
+                    retry_on: "5xx,reset,connect-failure,refused-stream"
+                    num_retries: 2
+                    per_try_timeout: 2s
+              - match: { prefix: "/" }
+                route:
+                  weighted_clusters:
+                    clusters:
+                    - { name: orders_v1, weight: 90 }
+                    - { name: orders_v2, weight: 10 }
+          http_filters:
+          - name: envoy.filters.http.router
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+
+  clusters:
+  - name: orders_v1
+    type: STRICT_DNS
+    connect_timeout: 1s
+    lb_policy: LEAST_REQUEST
+    typed_extension_protocol_options:
+      envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+        "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+        explicit_http_config:
+          http2_protocol_options: {}
+    load_assignment:
+      cluster_name: orders_v1
+      endpoints:
+      - lb_endpoints:
+        - endpoint: { address: { socket_address: { address: orders-v1, port_value: 9000 } } }
+    health_checks:
+    - timeout: 1s
+      interval: 5s
+      unhealthy_threshold: 3
+      healthy_threshold: 2
+      http_health_check: { path: /healthz }
+    circuit_breakers:
+      thresholds:
+      - max_connections: 1024
+        max_pending_requests: 256
+        max_requests: 1024
+        max_retries: 3
+    outlier_detection:
+      consecutive_5xx: 5
+      interval: 10s
+      base_ejection_time: 30s
+      max_ejection_percent: 50
+  # orders_v2 defined similarly
+
+admin:
+  address:
+    socket_address: { address: 127.0.0.1, port_value: 9901 }
+```
+
+Every extension uses `typed_config` with an `@type` URL naming the protobuf message. Envoy's config is protobuf; YAML and JSON are just encodings.
+
+### Cluster discovery types
+
+| Type | Endpoints come from |
+|---|---|
+| `STATIC` | listed IPs |
+| `STRICT_DNS` | DNS, all returned A records become endpoints, re-resolved periodically |
+| `LOGICAL_DNS` | DNS, but only the first address is used for new connections (large external services) |
+| `EDS` | the Endpoint Discovery Service |
+| `ORIGINAL_DST` | the original destination of a redirected connection (transparent proxying) |
+
+## Resilience features
+
+**Timeouts.** Route `timeout` (default 15 s) is the total for the request including retries; `per_try_timeout` bounds each attempt; `idle_timeout` on connections and streams prevents leaks. For streaming gRPC, set route timeout to `0s` (disabled) and rely on idle timeouts.
+
+**Retries.** `retry_on` conditions include `5xx`, `gateway-error`, `reset`, `connect-failure`, `retriable-4xx` (409), `retriable-status-codes` and gRPC conditions like `unavailable`, `resource-exhausted`. Retries use exponential backoff with jitter (default base 25 ms). The `max_retries` circuit breaker caps concurrent retries cluster-wide, which prevents retry storms. Use **retry budgets** (`retry_budget` with `budget_percent`) for a ratio-based limit.
+
+**Circuit breakers.** Envoy's circuit breakers are concurrency limits, not the open/half-open state machine from libraries like Hystrix: `max_connections`, `max_pending_requests`, `max_requests`, `max_retries`. When exceeded, requests fail fast with response flag `UO` (upstream overflow).
+
+**Outlier detection.** Passive health checking: endpoints with consecutive 5xx, gateway errors or abnormal success rate (statistical outlier compared to peers) are ejected for `base_ejection_time * number_of_ejections`. `max_ejection_percent` keeps a floor so a bad deploy does not eject everything.
+
+**Panic threshold.** If healthy hosts fall below 50% (default), Envoy ignores health and spreads load across all hosts, on the theory that health checks are probably wrong and concentrating traffic would cause collapse.
+
+**Load balancing.** `ROUND_ROBIN`, `LEAST_REQUEST` (power of two choices by default), `RING_HASH` and `MAGLEV` (consistent hashing with `hash_policy` on header, cookie or source IP), `RANDOM`. Locality-aware and zone-aware routing prefer endpoints in the same zone, reducing cross-zone cost and latency.
+
+## Response flags
+
+Access log `%RESPONSE_FLAGS%` is the first thing to read in an incident:
+
+| Flag | Meaning |
+|---|---|
+| `UH` | no healthy upstream hosts |
+| `UF` | upstream connection failure |
+| `UO` | circuit breaker overflow |
+| `URX` | retry limit exceeded |
+| `UT` | upstream request timeout |
+| `UC` | upstream connection terminated |
+| `NR` | no route configured |
+| `DC` | downstream (client) terminated |
+| `RL` | rate limited locally or by the rate limit service |
+| `UAEX` | ext_authz denied |
+
+A 503 with `UH` is a discovery or health problem; `UO` is a capacity setting; `NR` is a routing config bug.
+
+## xDS: dynamic configuration
+
+Static config does not scale to a fleet where endpoints change every second. Envoy instead fetches resources from a **management server** (control plane) over gRPC (or REST polling, or files) using the xDS family:
+
+| API | Resource |
+|---|---|
+| LDS | Listeners |
+| RDS | RouteConfigurations (referenced by HCM via `rds`) |
+| CDS | Clusters |
+| EDS | ClusterLoadAssignments (endpoints) |
+| SDS | Secrets: TLS certificates and keys |
+| VHDS | Virtual hosts on demand |
+| SRDS | Scoped routes |
+| ECDS | Extension configs (individual filters) |
+| RTDS | Runtime values |
+
+### The protocol
+
+Envoy opens a bidirectional gRPC stream and sends a `DiscoveryRequest` with its node ID, the type URL and the resource names it wants. The server responds with `DiscoveryResponse` containing resources, a `version_info` and a `nonce`. Envoy then sends another request acknowledging: same version and nonce means ACK; previous version with an `error_detail` means NACK (the config was rejected and Envoy keeps using the last good one).
+
+- **State of the world (SotW)**: every response contains the full set of resources of that type (for LDS and CDS) or of the requested names.
+- **Incremental (delta) xDS**: only added, changed and removed resources are sent, essential when a cluster has tens of thousands of endpoints.
+- **ADS (Aggregated Discovery Service)**: all types multiplexed on one stream so the server can order updates. Ordering matters to avoid traffic drops: push CDS before EDS, and EDS before the RDS that references a new cluster; remove routes before removing clusters ("make before break").
+
+Bootstrap configuration points Envoy at the control plane:
+
+```yaml
+node:
+  id: orders-7f9c-abc12
+  cluster: orders
+dynamic_resources:
+  ads_config:
+    api_type: GRPC
+    transport_api_version: V3
+    grpc_services:
+    - envoy_grpc: { cluster_name: xds_cluster }
+  lds_config: { ads: {}, resource_api_version: V3 }
+  cds_config: { ads: {}, resource_api_version: V3 }
+static_resources:
+  clusters:
+  - name: xds_cluster
+    type: STRICT_DNS
+    connect_timeout: 1s
+    typed_extension_protocol_options:
+      envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+        "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+        explicit_http_config: { http2_protocol_options: {} }
+    load_assignment:
+      cluster_name: xds_cluster
+      endpoints:
+      - lb_endpoints:
+        - endpoint: { address: { socket_address: { address: control-plane, port_value: 18000 } } }
+```
+
+### A minimal control plane
+
+The `go-control-plane` library implements the server side; you supply snapshots:
+
+```go
+package main
+
+import (
+    "context"
+    "net"
+
+    clusterv3 "github.com/envoyproxy/go-control-plane/envoy/config/cluster/v3"
+    discoverygrpc "github.com/envoyproxy/go-control-plane/envoy/service/discovery/v3"
+    "github.com/envoyproxy/go-control-plane/pkg/cache/types"
+    "github.com/envoyproxy/go-control-plane/pkg/cache/v3"
+    "github.com/envoyproxy/go-control-plane/pkg/resource/v3"
+    serverv3 "github.com/envoyproxy/go-control-plane/pkg/server/v3"
+    "google.golang.org/grpc"
+)
+
+func main() {
+    snapCache := cache.NewSnapshotCache(true /* ADS */, cache.IDHash{}, nil)
+
+    snap, _ := cache.NewSnapshot("v1", map[resource.Type][]types.Resource{
+        resource.ClusterType:  {makeCluster("orders")},
+        resource.EndpointType: {makeEndpoints("orders", []string{"10.0.1.10", "10.0.1.11"})},
+        resource.ListenerType: {makeListener("ingress", "local_route")},
+        resource.RouteType:    {makeRoute("local_route", "orders")},
+    })
+    _ = snap.Consistent()                       // all references resolve
+    _ = snapCache.SetSnapshot(context.Background(), "orders-7f9c-abc12", snap)
+
+    srv := serverv3.NewServer(context.Background(), snapCache, nil)
+    g := grpc.NewServer()
+    discoverygrpc.RegisterAggregatedDiscoveryServiceServer(g, srv)
+    lis, _ := net.Listen("tcp", ":18000")
+    _ = g.Serve(lis)
+}
+
+func makeCluster(name string) *clusterv3.Cluster { /* EDS cluster */ return nil }
+// makeEndpoints, makeListener, makeRoute build the protobufs
+```
+
+When Kubernetes endpoints change, the control plane builds a new snapshot with a new version and calls `SetSnapshot`; connected Envoys receive the diff. Istio's `istiod` does exactly this at scale, translating `VirtualService`, `DestinationRule` and Kubernetes services into xDS, and also acts as the certificate authority serving SDS for mTLS. gRPC itself can consume xDS directly (proxyless gRPC), using the same control plane without a sidecar.
+
+## Extending Envoy
+
+- **ext_authz**: call an external gRPC or HTTP service (for example OPA) to allow or deny each request.
+- **ratelimit**: global rate limiting via the reference `envoyproxy/ratelimit` service backed by Redis; `local_ratelimit` provides a per-instance token bucket.
+- **Lua**: small inline scripts for header manipulation.
+- **Wasm**: filters compiled to WebAssembly (Rust, Go, C++) via Proxy-Wasm ABI, loaded at runtime.
+- **ext_proc**: stream request and response headers and bodies to an external processor.
+
+## The admin interface
+
+```bash
+curl -s localhost:9901/config_dump | jq '.configs[].["@type"]'
+curl -s localhost:9901/clusters | grep -E 'health_flags|cx_active'
+curl -s 'localhost:9901/stats?filter=upstream_rq_5xx'
+curl -s localhost:9901/stats/prometheus
+curl -s -X POST 'localhost:9901/logging?level=debug'
+curl -s localhost:9901/listeners
+curl -s -X POST localhost:9901/healthcheck/fail   # start draining
+```
+
+With Istio, `istioctl proxy-config clusters|routes|listeners|endpoints <pod>` wraps the same config dump, and `istioctl proxy-status` shows whether each sidecar is SYNCED with the control plane or STALE (has not ACKed recent config).
+
+Key stats: `cluster.<name>.upstream_rq_total`, `upstream_rq_time` histogram, `upstream_cx_connect_fail`, `upstream_rq_pending_overflow`, `outlier_detection.ejections_active`, `membership_healthy`, and `control_plane.connected_state`.
+
+<Callout type="warning" title="Hot restart and draining">
+Envoy supports hot restart: a new process takes over listening sockets and stats from the old one, which drains for `--drain-time-s`. With xDS, most changes do not need a restart at all. Listener updates do drain connections on the old listener, so frequent LDS churn can cause connection resets for long-lived clients.
+</Callout>
+
+<KeyPoints>
+- Envoy is built from listeners, filter chains, network and HTTP filters, routes, clusters and endpoints, all defined as typed protobuf.
+- Each connection lives on one worker thread; connection pools are per worker, which affects circuit breaker sizing.
+- Resilience is explicit: route and per-try timeouts, retry policies with budgets, concurrency-based circuit breakers, outlier ejection and the panic threshold.
+- Response flags such as `UH`, `UO`, `UT`, `NR` immediately classify a failure.
+- xDS delivers listeners, routes, clusters, endpoints and secrets over gRPC streams with version and nonce ACK/NACK semantics.
+- ADS orders updates on one stream to avoid traffic drops; delta xDS sends only changes for large fleets.
+- Control planes such as istiod are snapshot generators built on libraries like go-control-plane; proxyless gRPC consumes the same xDS.
+- The admin endpoint (`config_dump`, `clusters`, `stats`) is the primary debugging tool.
+</KeyPoints>
+
+<Interview>
+<QA q="Walk through what happens when Envoy receives an HTTP request." level="medium">A worker accepts the connection on a listener and selects a filter chain. The HTTP connection manager decodes the protocol and runs HTTP filters in order (auth, rate limit and others). The router filter matches a virtual host and route, selects a cluster, the cluster's load balancer picks a healthy endpoint, and the request is sent on a pooled upstream connection, with timeouts and retries applied.</QA>
+<QA q="How does xDS ACK and NACK work?" level="hard">Each DiscoveryResponse carries a version and a nonce. Envoy replies with a DiscoveryRequest containing that nonce: if it echoes the new version the config was accepted; if it sends the previous version with an error detail, it rejected the config and keeps running the last accepted version. The control plane can surface NACKs as stale or failed proxies.</QA>
+<QA q="Why does ADS exist?" level="hard">Separate streams per resource type can deliver updates in any order, for example a route referencing a cluster Envoy does not know yet, causing 503s with `NR` or `UH`. ADS multiplexes all types on one stream so the server can sequence updates: clusters and endpoints first, then routes, and remove references before removing resources.</QA>
+<QA q="How do Envoy circuit breakers differ from Hystrix-style circuit breakers?" level="medium">Envoy's are concurrency thresholds per cluster: max connections, pending requests, active requests and retries. Exceeding one fails requests immediately with overflow. Hystrix-style breakers track error rates and open or close. Envoy's error-based ejection is the separate outlier detection feature.</QA>
+<QA q="Clients see 503s with response flag UH. Where do you look?" level="medium">UH means no healthy upstream hosts. Check `/clusters` for the cluster's membership and health flags, verify EDS is delivering endpoints (control plane connectivity, service selectors), check active health checks and outlier ejections, and confirm the cluster name in the route matches.</QA>
+<QA q="What is the panic threshold?" level="hard">When the fraction of healthy hosts in a cluster drops below a threshold (50% by default), Envoy routes to all hosts regardless of health. The assumption is that mass unhealthiness more likely indicates broken health checks, and concentrating all traffic onto a few hosts would overload them.</QA>
+</Interview>

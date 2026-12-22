@@ -1,0 +1,203 @@
+---
+title: "Escape Analysis and Allocation in Go"
+description: "How the Go compiler decides stack versus heap: reading -gcflags=-m output, the common escape causes (returning pointers, interfaces, closures, slices of unknown size, goroutines), inlining and its budget, mid-stack inlining, profile-guided optimisation, and patterns for writing allocation-free hot paths with benchmarks to prove it."
+difficulty: advanced
+tags: [go, escape analysis, allocation, inlining, pgo, performance, compiler, heap, stack]
+---
+
+Go has no `new` versus stack keyword distinction that the programmer controls. You write `&T{}` or `make([]byte, n)` and the **compiler** decides whether the value lives on the goroutine stack (free to allocate, freed on return, invisible to GC) or the heap (allocated by the runtime, traced by the GC). That decision is **escape analysis**. Understanding it is the single most effective lever for Go performance after algorithm choice.
+
+## The rule
+
+A value can live on the stack if the compiler can prove that **no reference to it outlives the function frame** and its size is known at compile time and not too large. Otherwise it escapes to the heap. The analysis is static and conservative: when in doubt, it escapes.
+
+## Reading the compiler's decisions
+
+```bash
+go build -gcflags='-m' ./...        # escape and inlining decisions
+go build -gcflags='-m -m' ./pkg     # with reasons (verbose)
+go test -gcflags='-m' -run=X ./pkg  # same for tests
+```
+
+```go
+package demo
+
+type Point struct{ X, Y int }
+
+func newPoint() *Point {
+	p := Point{1, 2}
+	return &p // escapes: returned pointer outlives frame
+}
+
+func sum(ps []Point) int {
+	t := 0
+	for _, p := range ps { t += p.X + p.Y }
+	return t
+}
+
+func local() int {
+	ps := make([]Point, 8) // constant size, does not escape: stack
+	return sum(ps)
+}
+```
+
+```
+./demo.go:5:2: moved to heap: p
+./demo.go:9:10: ps does not escape
+./demo.go:16:12: make([]Point, 8) does not escape
+./demo.go:8:6: can inline sum
+```
+
+"moved to heap" and "escapes to heap" are the lines to hunt for in hot paths.
+
+## Common causes of escape
+
+| Cause | Example | Why |
+| --- | --- | --- |
+| Returning a pointer to a local | `return &p` | outlives frame |
+| Storing a pointer in a heap object or global | `cache[k] = &v` | reachable after return |
+| Converting to an interface (often) | `fmt.Println(x)`, `var i any = x` | interface data word holds a pointer; callee unknown |
+| Closures capturing variables by reference that outlive the frame | `go func() { use(x) }()` | goroutine outlives caller |
+| Size unknown at compile time | `make([]byte, n)` with variable n | stack frames are fixed size |
+| Very large values | arrays over ~64 KB, implicit `make` over the limit | stack size limits |
+| Calls through interfaces or function values | `w.Write(buf)` where w is `io.Writer` | compiler cannot see callee, assumes params escape |
+| Slices appended beyond capacity | `append` that grows | new backing array on heap |
+| Method values | `f := obj.Method` | closure allocation |
+
+### Interfaces and fmt
+
+```go
+func log(n int) {
+	fmt.Println(n) // n escapes: converted to any, passed to unknown code
+}
+```
+
+Small integer values 0-255 and zero-size values are special-cased (no allocation), and the compiler avoids allocation when converting constants. But in general, passing values to `...any` parameters allocates. In hot paths use `strconv.AppendInt` into a reused buffer, or structured loggers (`slog` with `slog.Int`) designed to avoid boxing.
+
+### Interface method calls hide parameters
+
+```go
+func write(w io.Writer) {
+	buf := make([]byte, 64) // escapes! w.Write might retain buf
+	w.Write(buf)
+}
+```
+
+The compiler cannot know what `Write` does with `buf`. If the concrete type is known at the call site after inlining (or devirtualised by PGO), the escape may disappear.
+
+## Inlining
+
+Inlining copies a small function's body into the caller. Besides removing call overhead, it **enables escape analysis to see through the call**: a pointer returned from an inlined constructor may stay on the stack.
+
+```go
+func NewBuffer() *Buffer { return &Buffer{} } // small: inlinable
+
+func use() {
+	b := NewBuffer() // after inlining: &Buffer{} does not escape -> stack
+	b.Reset()
+}
+```
+
+The inliner uses a **budget** (cost 80 nodes by default). Things that historically prevented inlining: `defer` in older versions, `recover`, `select`, `go` statements, type switches over large sets, closures calling closures. Go 1.12+ supports **mid-stack inlining** (inlining non-leaf functions). Check with `-gcflags=-m`: `can inline f` and `inlining call to f`.
+
+Patterns exploiting this:
+
+```go
+// Split fast path (inlinable) from slow path (not inlined)
+func (b *Buf) WriteByte(c byte) {
+	if len(b.data) < cap(b.data) { // fast path, tiny, inlines
+		b.data = append(b.data, c)
+		return
+	}
+	b.grow(c) // slow path in separate function
+}
+```
+
+`//go:noinline` disables inlining (useful in benchmarks). There is no "force inline" directive.
+
+## Profile-guided optimisation (PGO)
+
+Since Go 1.21, PGO is generally available. Put a representative CPU profile at `default.pgo` in the main package directory and `go build` uses it automatically.
+
+```bash
+curl -o cmd/server/default.pgo "http://prod-host:6060/debug/pprof/profile?seconds=30"
+go build ./cmd/server   # -pgo=auto is the default
+```
+
+PGO increases the inlining budget for hot call sites and **devirtualises** hot interface calls (`if w, ok := w.(*os.File); ok { direct call } else { interface call }`), which also improves escape analysis. Typical gains are 2-14% CPU; build time increases. Profiles from slightly older code still work because PGO matches by function and line offsets tolerantly.
+
+## Stack allocation of slices and other recent improvements
+
+The compiler keeps getting better. Recent releases can stack-allocate the backing store of small `make` calls with variable size when they fit a small threshold (Go 1.25 added this for slices up to 32 bytes) and handle more closure cases. Re-measure after upgrading rather than relying on folklore from old blog posts.
+
+## Writing allocation-free hot paths
+
+```go
+// Allocates on every call: string concatenation + interface boxing
+func key(user string, id int) string {
+	return fmt.Sprintf("%s:%d", user, id)
+}
+
+// Better: reuse a buffer, use strconv.Append
+func appendKey(dst []byte, user string, id int) []byte {
+	dst = append(dst, user...)
+	dst = append(dst, ':')
+	return strconv.AppendInt(dst, int64(id), 10)
+}
+```
+
+```go
+func BenchmarkKey(b *testing.B) {
+	b.ReportAllocs()
+	buf := make([]byte, 0, 64)
+	for b.Loop() {
+		buf = appendKey(buf[:0], "alice", 42)
+	}
+}
+// BenchmarkKey-8   80000000   14 ns/op   0 B/op   0 allocs/op
+```
+
+Techniques:
+
+- Accept a destination slice (`AppendX(dst, ...)` style APIs, like `strconv` and `time.AppendFormat`).
+- Preallocate: `make([]T, 0, n)`, `make(map[K]V, n)`, `strings.Builder.Grow`.
+- Pass large structs by pointer only if it does not cause escape; pass small structs by value (copying 3-4 words is cheaper than an allocation).
+- Use `sync.Pool` for buffers whose lifetime spans calls.
+- Avoid `[]byte` to `string` conversions in hot loops; the compiler optimises `m[string(b)]` lookups and comparisons without allocating.
+- Avoid capturing loop variables in goroutines in hot loops; pass arguments.
+- Use `testing.AllocsPerRun` in a unit test to lock in zero allocations:
+
+```go
+func TestKeyNoAlloc(t *testing.T) {
+	buf := make([]byte, 0, 64)
+	n := testing.AllocsPerRun(100, func() { buf = appendKey(buf[:0], "a", 1) })
+	if n != 0 { t.Fatalf("allocs = %v, want 0", n) }
+}
+```
+
+<Callout type="tip" title="Measure first">
+Allocation work matters in code that runs millions of times per second. Use the alloc_space profile (`go tool pprof -sample_index=alloc_space`) to find the top allocators before rewriting anything. Most code should optimise for clarity.
+</Callout>
+
+## Stack growth versus heap
+
+Stack allocation is not entirely free: a goroutine whose stack grows (deep recursion, big frames) pays for copying. But stack growth amortises; heap allocation adds GC pressure forever. Deep recursion over large frames in many goroutines can raise memory, visible as `/memory/classes/heap/stacks:bytes`.
+
+<KeyPoints>
+- Escape analysis decides stack versus heap at compile time; anything whose reference may outlive the frame escapes.
+- Use -gcflags=-m (and -m -m for reasons) to see "moved to heap" and inlining decisions.
+- Common escapes: returned pointers, interface conversions, unknown-size make, closures in goroutines, calls through interfaces.
+- Inlining exposes callees to escape analysis; keep fast paths small and push slow paths into separate functions.
+- PGO with default.pgo raises inlining budgets for hot paths and devirtualises interface calls for a few percent CPU.
+- Append-style APIs, preallocation, strconv, and sync.Pool produce allocation-free hot paths.
+- Prove improvements with b.ReportAllocs, benchstat and testing.AllocsPerRun.
+</KeyPoints>
+
+<Interview>
+<QA q="Is returning a pointer to a local variable safe in Go?" level="easy">Yes. Unlike C, the compiler detects the escape and allocates the variable on the heap, so the pointer stays valid; the cost is a heap allocation and GC work.</QA>
+<QA q="Why does fmt.Println(x) often cause x to escape?" level="medium">The argument is converted to an interface (any) whose data word points to the value, and the value is passed to code the compiler treats as retaining it, so the value is moved to the heap.</QA>
+<QA q="How does inlining interact with escape analysis?" level="hard">Escape analysis is per function but runs after inlining. If a constructor returning a pointer is inlined, the compiler sees the full lifetime in the caller and may keep the object on the stack; without inlining the return forces a heap allocation.</QA>
+<QA q="What is PGO in Go and what does it optimise?" level="medium">Profile-guided optimisation: a CPU profile in default.pgo guides the compiler to inline hot call sites beyond the normal budget and devirtualise hot interface method calls, typically yielding a few percent CPU savings.</QA>
+<QA q="Why does make([]byte, n) escape when n is a parameter?" level="medium">Stack frames have a fixed size determined at compile time, so a variable-size allocation cannot generally be placed in the frame. Recent compilers stack-allocate very small cases, but in general it goes to the heap.</QA>
+<QA q="How would you guarantee a function stays allocation free in CI?" level="medium">Write a test using testing.AllocsPerRun that fails if allocations are non-zero, plus benchmarks with ReportAllocs compared with benchstat.</QA>
+</Interview>

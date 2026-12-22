@@ -1,0 +1,318 @@
+---
+title: "Postgres High Availability with Patroni and PgBouncer"
+description: "Building highly available PostgreSQL: streaming replication and replication slots, synchronous versus asynchronous commit, Patroni architecture with etcd or Consul as the DCS, patroni.yml, failover and switchover with patronictl, fencing and split-brain protection, routing clients with HAProxy, Consul DNS or Kubernetes services, PgBouncer pooling modes and configuration, backups with pgBackRest, Kubernetes operators like CloudNativePG, and failure drills."
+difficulty: advanced
+tags: [postgresql, patroni, pgbouncer, high availability, replication, sre]
+---
+
+A single PostgreSQL server is a single point of failure. Making it highly available means solving four separate problems: keeping replicas up to date, deciding which node is primary when things fail, routing clients to that primary, and preventing a stale primary from accepting writes. **Patroni** handles the second and fourth, **HAProxy** or service discovery handles the third, and **PgBouncer** makes the connection layer survivable. Postgres internals (WAL, MVCC) are in [PostgreSQL internals](/infra-internals/postgresql-internals) and replication theory in [replication](/databases/replication).
+
+## Streaming replication refresher
+
+The primary ships its write-ahead log (WAL) to standbys, which replay it continuously.
+
+```sql
+-- On the primary
+CREATE ROLE replicator WITH REPLICATION LOGIN PASSWORD '...';
+SELECT * FROM pg_create_physical_replication_slot('standby_b');
+
+-- Lag per standby
+SELECT application_name, state, sync_state,
+       pg_wal_lsn_diff(pg_current_wal_lsn(), replay_lsn) AS replay_lag_bytes,
+       replay_lag
+FROM pg_stat_replication;
+```
+
+```bash
+# Seed a standby
+pg_basebackup -h pg-a -U replicator -D /var/lib/postgresql/17/main -X stream -R -S standby_b -P
+```
+
+- **Replication slots** make the primary retain WAL until the standby consumes it. Without them, a lagging standby can fall behind retained WAL and need a re-seed. With them, a dead standby makes WAL pile up until the primary's disk fills. Set `max_slot_wal_keep_size` as a safety cap and alert on slot lag.
+- **Hot standby** lets replicas serve read-only queries. Long queries on standbys can conflict with replay; `hot_standby_feedback = on` avoids cancellations at the cost of bloat on the primary.
+
+### Synchronous versus asynchronous
+
+| Mode | Commit returns after | Risk on primary failure |
+|---|---|---|
+| Async (default) | Local WAL flush | Lose transactions not yet shipped (seconds or less) |
+| `synchronous_commit = remote_write` | Standby received WAL in OS memory | Loss only if both fail |
+| `on` with `synchronous_standby_names` | Standby flushed WAL | No committed data loss |
+| `remote_apply` | Standby replayed it | Read-your-writes on that standby |
+
+`synchronous_standby_names = 'ANY 1 (pg_b, pg_c)'` (quorum commit) means any one of two standbys must confirm, so one standby can fail without blocking writes. With a single synchronous standby, losing it blocks all commits, so Patroni's `synchronous_mode` manages this list dynamically.
+
+## Patroni architecture
+
+Patroni is a Python daemon running next to each Postgres instance. It stores cluster state and a **leader lock** in a **distributed configuration store (DCS)**: etcd, Consul, ZooKeeper or the Kubernetes API.
+
+- The node holding the leader key (with a TTL, default 30s) is primary. It renews the key every `loop_wait` (default 10s).
+- If the primary cannot renew (crash, partition), the key expires; replicas race to acquire it. Patroni picks the healthiest candidate (least lag, within `maximum_lag_on_failover`) and promotes it.
+- A primary that loses contact with the DCS **demotes itself** to read-only, so a partitioned old primary stops taking writes. This self-fencing is why the DCS must itself be highly available: run a 3- or 5-node etcd cluster (see [etcd operations](/infra-tools/etcd-operations)).
+- Patroni manages `postgresql.conf`, `pg_hba.conf`, replication setup, `pg_rewind` of a failed old primary and re-joining it as a replica.
+
+```yaml
+# /etc/patroni/patroni.yml on pg-a
+scope: orders-db            # cluster name
+namespace: /service/
+name: pg-a
+
+restapi:
+  listen: 0.0.0.0:8008
+  connect_address: 10.0.1.21:8008
+
+etcd3:
+  hosts: 10.0.1.31:2379,10.0.2.31:2379,10.0.3.31:2379
+
+bootstrap:
+  dcs:
+    ttl: 30
+    loop_wait: 10
+    retry_timeout: 10
+    maximum_lag_on_failover: 1048576      # 1 MB
+    synchronous_mode: true
+    synchronous_node_count: 1
+    postgresql:
+      use_pg_rewind: true
+      use_slots: true
+      parameters:
+        wal_level: replica
+        hot_standby: "on"
+        max_wal_senders: 10
+        max_replication_slots: 10
+        wal_log_hints: "on"
+        max_slot_wal_keep_size: 50GB
+  initdb: [ { encoding: UTF8 }, data-checksums ]
+
+postgresql:
+  listen: 0.0.0.0:5432
+  connect_address: 10.0.1.21:5432
+  data_dir: /var/lib/postgresql/17/main
+  bin_dir: /usr/lib/postgresql/17/bin
+  authentication:
+    replication: { username: replicator, password: "..." }
+    superuser:   { username: postgres,  password: "..." }
+  pg_hba:
+    - host replication replicator 10.0.0.0/16 scram-sha-256
+    - host all all 10.0.0.0/16 scram-sha-256
+
+watchdog:
+  mode: required
+  device: /dev/watchdog
+
+tags:
+  nofailover: false
+  noloadbalance: false
+```
+
+The `bootstrap.dcs` section seeds cluster-wide configuration into the DCS on first start; afterward change it with `patronictl edit-config`, not by editing the file.
+
+<Callout type="info" title="Why a watchdog">
+Self-demotion depends on the Patroni process running. If Patroni hangs while Postgres keeps serving, the old primary could keep accepting writes after the leader key expires. A Linux watchdog (`softdog` or hardware) reboots the node if Patroni stops feeding it, closing that gap.
+</Callout>
+
+## Day-to-day with patronictl
+
+```bash
+patronictl -c /etc/patroni/patroni.yml list
+# + Cluster: orders-db ----+---------+-----------+----+-----------+
+# | Member | Host      | Role         | State     | TL | Lag in MB |
+# | pg-a   | 10.0.1.21 | Leader       | running   |  7 |           |
+# | pg-b   | 10.0.2.21 | Sync Standby | streaming |  7 |         0 |
+# | pg-c   | 10.0.3.21 | Replica      | streaming |  7 |         0 |
+
+patronictl switchover orders-db --leader pg-a --candidate pg-b --scheduled now  # planned
+patronictl failover orders-db --candidate pg-c        # forced, when leader is unhealthy
+patronictl restart orders-db pg-c                     # rolling restart for parameter changes
+patronictl reinit orders-db pg-c                      # re-seed a broken replica
+patronictl pause orders-db                            # maintenance mode: no automatic failover
+patronictl resume orders-db
+patronictl edit-config orders-db                      # change DCS-stored settings
+patronictl history orders-db                          # timeline of failovers
+```
+
+The REST API backs health checks: `GET /primary` (or `/leader`) returns 200 only on the leader, `GET /replica` only on healthy replicas, `GET /replica?lag=10MB` filters lagging ones, `GET /read-write` and `/read-only` exist too.
+
+## Routing clients to the primary
+
+Clients need a stable endpoint that follows failovers.
+
+### HAProxy with Patroni health checks
+
+```haproxy
+global
+  maxconn 10000
+defaults
+  mode tcp
+  timeout connect 4s
+  timeout client 30m
+  timeout server 30m
+
+listen primary
+  bind *:5000
+  option httpchk GET /primary
+  http-check expect status 200
+  default-server inter 3s fall 3 rise 2 on-marked-down shutdown-sessions
+  server pg-a 10.0.1.21:5432 check port 8008
+  server pg-b 10.0.2.21:5432 check port 8008
+  server pg-c 10.0.3.21:5432 check port 8008
+
+listen replicas
+  bind *:5001
+  balance roundrobin
+  option httpchk GET /replica?lag=16MB
+  http-check expect status 200
+  default-server inter 3s fall 3 rise 2 on-marked-down shutdown-sessions
+  server pg-a 10.0.1.21:5432 check port 8008
+  server pg-b 10.0.2.21:5432 check port 8008
+  server pg-c 10.0.3.21:5432 check port 8008
+```
+
+`on-marked-down shutdown-sessions` kills connections to a demoted primary so clients reconnect to the new one. Run two HAProxy instances behind a VIP (keepalived) or a cloud load balancer. See [HAProxy in depth](/infra-tools/haproxy-in-depth).
+
+### Other options
+
+- **Consul**: Patroni registers services with `master`/`primary` and `replica` tags; clients resolve `primary.orders-db.service.consul`. See [Consul](/infra-tools/consul-service-discovery-and-mesh).
+- **vip-manager**: moves a floating IP to whichever node holds the leader key.
+- **libpq multi-host strings**: `postgresql://pg-a,pg-b,pg-c/orders?target_session_attrs=read-write` makes the client try hosts until it finds the writable one. Simple, but every client must support it.
+- **Kubernetes**: Patroni with the Kubernetes DCS labels pods; a Service selects the leader label.
+
+## PgBouncer
+
+Postgres uses a process per connection (several MB each, plus snapshot overhead). Thousands of application connections, especially from serverless or many pods, overwhelm it. **PgBouncer** is a lightweight pooler multiplexing many client connections onto few server connections. Background in [connection pooling](/databases/connection-pooling-orms-and-the-n-plus-1-problem).
+
+### Pooling modes
+
+| Mode | Server connection held for | Compatibility |
+|---|---|---|
+| `session` | Whole client session | Everything works; little multiplexing |
+| `transaction` | One transaction | Best multiplexing; session state breaks |
+| `statement` | One statement | Forbids multi-statement transactions |
+
+**Transaction pooling** is the usual production choice. What breaks: session-level `SET`, advisory session locks, `LISTEN/NOTIFY`, temp tables across transactions, `WITH HOLD` cursors. Prepared statements historically broke too; PgBouncer 1.21+ supports protocol-level prepared statements in transaction mode via `max_prepared_statements`.
+
+```ini
+; /etc/pgbouncer/pgbouncer.ini
+[databases]
+orders = host=127.0.0.1 port=5000 dbname=orders     ; HAProxy primary port
+orders_ro = host=127.0.0.1 port=5001 dbname=orders
+
+[pgbouncer]
+listen_addr = 0.0.0.0
+listen_port = 6432
+auth_type = scram-sha-256
+auth_file = /etc/pgbouncer/userlist.txt
+; or auth_query to look up users in Postgres
+pool_mode = transaction
+max_client_conn = 5000
+default_pool_size = 40
+min_pool_size = 10
+reserve_pool_size = 10
+reserve_pool_timeout = 3
+server_reset_query = DISCARD ALL
+max_prepared_statements = 200
+server_lifetime = 3600
+server_idle_timeout = 600
+query_wait_timeout = 30
+so_reuseport = 1
+```
+
+Sizing rule of thumb: total server connections across all poolers should stay near what Postgres handles efficiently, often a small multiple of CPU cores (for example 50-200), regardless of how many clients connect.
+
+PgBouncer is single-threaded; for more throughput, run several instances with `so_reuseport`. Monitor via its admin console:
+
+```bash
+psql -h 127.0.0.1 -p 6432 -U pgbouncer pgbouncer -c 'SHOW POOLS;'   # cl_waiting is the key metric
+psql -h 127.0.0.1 -p 6432 -U pgbouncer pgbouncer -c 'SHOW STATS;'
+psql -h 127.0.0.1 -p 6432 -U pgbouncer pgbouncer -c 'PAUSE orders;'  # drain for maintenance
+```
+
+`PAUSE` waits for in-flight transactions, then holds new ones; combined with a switchover and `RESUME`, clients see a short delay instead of errors. Alternatives: **PgCat** and **Supavisor** (multi-threaded, sharding-aware), **Odyssey**, and **pgpool-II** (pooling plus load balancing, more complex), plus managed proxies like RDS Proxy.
+
+Placement: either PgBouncer on each database node (in front of local Postgres) or a central PgBouncer tier pointing at HAProxy. Application-side pools (HikariCP, SQLAlchemy) should be small when a pooler sits behind them.
+
+## Backups and point-in-time recovery
+
+Replication is not backup: a `DROP TABLE` replicates instantly. Use **pgBackRest** (or Barman, WAL-G) for full/differential/incremental backups and continuous WAL archiving to object storage.
+
+```ini
+# /etc/pgbackrest/pgbackrest.conf
+[global]
+repo1-type=s3
+repo1-s3-bucket=prod-pg-backups
+repo1-s3-region=us-east-1
+repo1-path=/orders-db
+repo1-retention-full=4
+start-fast=y
+compress-type=zst
+
+[orders]
+pg1-path=/var/lib/postgresql/17/main
+```
+
+```bash
+# Patroni parameters: archive_mode=on, archive_command='pgbackrest --stanza=orders archive-push %p'
+pgbackrest --stanza=orders stanza-create
+pgbackrest --stanza=orders --type=full backup
+pgbackrest --stanza=orders info
+pgbackrest --stanza=orders --type=time --target="2026-12-21 14:05:00+00" restore
+```
+
+Patroni can use pgBackRest for creating replicas (`create_replica_methods`) to avoid loading the primary.
+
+## Kubernetes operators
+
+On Kubernetes, operators package these pieces:
+
+- **CloudNativePG**: CNCF project; does not use Patroni, manages failover itself via the Kubernetes API, integrates Barman backups to object storage and PgBouncer poolers.
+- **Zalando postgres-operator** and **Crunchy PGO**: use Patroni internally; Crunchy integrates pgBackRest.
+- **StackGres**, **Percona Operator for PostgreSQL** are other options.
+
+```yaml
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata: { name: orders-db }
+spec:
+  instances: 3
+  storage: { size: 200Gi, storageClass: fast-ssd }
+  postgresql:
+    synchronous: { method: any, number: 1 }
+  backup:
+    barmanObjectStore:
+      destinationPath: s3://prod-pg-backups/orders-db
+      s3Credentials: { inheritFromIAMRole: true }
+    retentionPolicy: "30d"
+```
+
+## Failure drills
+
+Test these before they happen in production:
+
+1. Kill the primary's Postgres process: Patroni restarts it locally (no failover) if it recovers within TTL.
+2. Power off the primary node: failover within roughly TTL plus loop_wait (30-40s by default); HAProxy re-routes; applications reconnect.
+3. Partition the primary from etcd: it demotes itself; a replica takes over; on heal it rejoins via `pg_rewind`.
+4. Lose one etcd member: no impact. Lose etcd quorum: Patroni keeps the current primary running only if `failsafe_mode` is enabled (available since Patroni 3.0), otherwise primaries demote. Decide deliberately.
+5. Restore from pgBackRest to a point in time on a fresh node.
+
+Measure RTO (time to accept writes) and RPO (data lost) for each, and make applications retry on connection errors.
+
+<KeyPoints>
+- HA Postgres combines streaming replication, a failover manager, client routing and fencing; Patroni provides failover and self-fencing using a DCS leader lock.
+- Replication slots prevent replicas from losing needed WAL but can fill the primary's disk; cap them with max_slot_wal_keep_size.
+- Synchronous replication with quorum (ANY 1) gives zero committed data loss without one standby blocking writes; Patroni's synchronous_mode manages it.
+- Run the DCS (etcd or Consul) as a 3- or 5-node cluster and enable a watchdog so a hung Patroni cannot leave a rogue primary.
+- Route clients with HAProxy checking Patroni's /primary endpoint, Consul DNS, a VIP or libpq target_session_attrs.
+- PgBouncer in transaction mode multiplexes thousands of clients onto tens of server connections; avoid session state or use supported prepared statements.
+- Replication is not backup; use pgBackRest or similar with WAL archiving for point-in-time recovery.
+- Rehearse failover, partition and restore drills and measure RTO and RPO.
+</KeyPoints>
+
+<Interview>
+<QA q="How does Patroni prevent split brain?" level="medium">Only the node holding the leader key in the DCS may be primary, and it must renew the key's TTL. A primary that cannot reach the DCS demotes itself to read-only before the TTL expires, and a watchdog reboots the node if Patroni itself hangs. Replicas promote only after acquiring the key.</QA>
+<QA q="What is the difference between switchover and failover in Patroni?" level="easy">A switchover is a planned, graceful leadership change to a healthy candidate with no data loss. A failover is promotion of a replica when the leader is unhealthy or gone, automatically or forced with patronictl failover.</QA>
+<QA q="Why use PgBouncer in transaction mode, and what breaks?" level="medium">It returns server connections to the pool after each transaction, letting thousands of clients share a few dozen connections. Session-level state breaks: SET parameters, session advisory locks, LISTEN/NOTIFY, temp tables across transactions, and prepared statements on older versions.</QA>
+<QA q="What risk do replication slots introduce?" level="medium">The primary retains WAL until every slot's consumer catches up. A dead or slow standby or abandoned logical slot causes unbounded WAL growth, which can fill the disk and stop the primary. Set max_slot_wal_keep_size and alert on slot lag.</QA>
+<QA q="How do applications find the new primary after failover?" level="medium">Through an indirection layer: HAProxy health-checking Patroni's /primary REST endpoint, Consul DNS names updated by Patroni, a floating VIP moved by vip-manager or keepalived, a Kubernetes Service selecting the leader label, or libpq multi-host connection strings with target_session_attrs=read-write.</QA>
+<QA q="Async replication lost data in a failover. How would you reduce RPO to zero without hurting availability?" level="hard">Enable synchronous replication with a quorum such as ANY 1 of two standbys via Patroni synchronous_mode, so commits wait for one standby flush but a single standby failure does not block writes. Keep standbys in nearby zones to limit latency, and set maximum_lag_on_failover so only up-to-date replicas promote.</QA>
+<QA q="What happens if the etcd cluster used by Patroni loses quorum?" level="hard">Patroni cannot renew the leader key, so by default the primary demotes and the cluster becomes read-only, trading availability for safety. With failsafe_mode enabled, the primary keeps running if it can reach all other Patroni members via the REST API, since no other node could be promoted.</QA>
+</Interview>

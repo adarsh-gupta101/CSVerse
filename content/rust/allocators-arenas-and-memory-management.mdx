@@ -1,0 +1,236 @@
+---
+title: "Allocators, Arenas and Memory Management in Rust"
+description: "How Rust allocates memory and how to control it: stack vs heap, the GlobalAlloc trait, swapping in jemalloc or mimalloc, counting allocations, reducing allocations with capacity, SmallVec and Cow, arena allocation with bumpalo and typed arenas, object pools, and the allocator_api for per-collection allocators."
+difficulty: advanced
+tags: [rust, memory, allocators, arenas, jemalloc, mimalloc, bumpalo, performance]
+---
+
+Rust gives you control over memory without a GC, but by default it allocates through the system allocator, often more than you realize. In allocation-heavy services, parsers and compilers, choosing a better allocator or allocating less is one of the highest-leverage optimizations available.
+
+## Stack vs heap
+
+| | Stack | Heap |
+| --- | --- | --- |
+| Allocation cost | Bump a register: essentially free | Allocator call: tens of ns, possible locks, syscalls |
+| Lifetime | Tied to the function frame | Until freed (owner dropped) |
+| Size | Known at compile time; limited (often 8 MB main thread, 2 MB spawned threads by default) | Dynamic, large |
+| Examples | integers, arrays `[T; N]`, structs | `Box`, `Vec`, `String`, `HashMap`, `Rc`, `Arc` |
+
+Moving a value is a `memcpy` of its stack representation; moving a `Vec` copies three words, not the elements. Very large stack values (`[u8; 1_000_000]`) risk stack overflow and expensive copies; box them.
+
+## The global allocator
+
+All `Box`, `Vec`, `String` allocations go through the `#[global_allocator]`, by default `std::alloc::System` (glibc malloc on Linux, HeapAlloc on Windows, the system allocator on macOS). The trait:
+
+```rust
+pub unsafe trait GlobalAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8;
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout);
+    // provided: alloc_zeroed, realloc
+}
+```
+
+`Layout` carries size and alignment. Unlike C's `free`, Rust passes the layout back to `dealloc`, letting allocators skip storing sizes in headers.
+
+### Swapping allocators
+
+glibc malloc can fragment badly and contend under multithreaded workloads. Many Rust services switch to jemalloc or mimalloc with two lines:
+
+```toml
+[target.'cfg(not(target_env = "msvc"))'.dependencies]
+tikv-jemallocator = "0.6"
+# or: mimalloc = "0.1"
+```
+
+```rust
+#[cfg(not(target_env = "msvc"))]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+// static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+```
+
+| Allocator | Strengths |
+| --- | --- |
+| System (glibc) | No dependency; fine for many apps |
+| jemalloc | Low fragmentation for long-running servers, rich stats and heap profiling |
+| mimalloc | Very fast small allocations, good multithreaded scaling |
+| musl's malloc | Notoriously slow; static musl binaries benefit greatly from mimalloc/jemalloc |
+
+Benchmark with your workload: results vary, and memory usage matters as much as speed.
+
+### Counting allocations
+
+A wrapper allocator to measure allocations in tests or benchmarks:
+
+```rust
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+struct Counting;
+static ALLOCS: AtomicUsize = AtomicUsize::new(0);
+static BYTES: AtomicUsize = AtomicUsize::new(0);
+
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        ALLOCS.fetch_add(1, Relaxed);
+        BYTES.fetch_add(layout.size(), Relaxed);
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static A: Counting = Counting;
+
+fn main() {
+    let before = ALLOCS.load(Relaxed);
+    let s: Vec<String> = (0..100).map(|i| i.to_string()).collect();
+    println!("allocations: {}", ALLOCS.load(Relaxed) - before); // ~101
+    drop(s);
+}
+```
+
+Tools: `dhat` (heap profiling as a crate), `heaptrack`, jemalloc's profiler, Divan's `AllocProfiler`, and `bytehound`.
+
+## Allocating less
+
+Before changing allocators, remove unnecessary allocations.
+
+| Technique | Example |
+| --- | --- |
+| Pre-size collections | `Vec::with_capacity(n)`, `String::with_capacity`, `HashMap::with_capacity` |
+| Reuse buffers | `buf.clear()` keeps capacity; pass `&mut Vec<u8>` into loops |
+| Borrow instead of own | `&str` over `String` in parsed structs; zero-copy serde with `#[serde(borrow)]` |
+| `Cow<'a, str>` | Allocate only when modification is needed |
+| Small-size optimization | `smallvec::SmallVec<[T; 8]>`, `arrayvec`, `compact_str`, `smol_str` store small data inline |
+| Shared immutable data | `Arc<str>` instead of cloning `String`s; `bytes::Bytes` for cheap slicing of buffers |
+| String interning | Store each distinct string once, refer by `u32` symbol (`lasso`, `string-interner`) |
+| Avoid `format!` in hot paths | `write!` into a reused `String` |
+| Iterators over intermediate `collect` | Chain adapters; collect once |
+
+```rust
+// Reusing a buffer across lines: one allocation total instead of one per line
+use std::io::BufRead;
+
+fn count_long_lines(r: impl BufRead) -> std::io::Result<usize> {
+    let mut r = r;
+    let mut line = String::new();
+    let mut n = 0;
+    while r.read_line(&mut line)? != 0 {
+        if line.trim_end().len() > 80 { n += 1; }
+        line.clear(); // keep capacity
+    }
+    Ok(n)
+}
+```
+
+## Arena allocation
+
+An arena (bump allocator) allocates by bumping a pointer within big chunks and frees everything at once when the arena drops. Allocation is a few instructions, and there is no per-object free. Ideal when many objects share a lifetime: an AST, a request's temporary data, a frame in a game.
+
+```toml
+[dependencies]
+bumpalo = { version = "3", features = ["collections"] }
+```
+
+```rust
+use bumpalo::Bump;
+
+#[derive(Debug)]
+enum Expr<'a> {
+    Num(i64),
+    Add(&'a Expr<'a>, &'a Expr<'a>),
+    Mul(&'a Expr<'a>, &'a Expr<'a>),
+}
+
+fn eval(e: &Expr) -> i64 {
+    match e {
+        Expr::Num(n) => *n,
+        Expr::Add(a, b) => eval(a) + eval(b),
+        Expr::Mul(a, b) => eval(a) * eval(b),
+    }
+}
+
+fn main() {
+    let arena = Bump::new();
+    let two = arena.alloc(Expr::Num(2));
+    let three = arena.alloc(Expr::Num(3));
+    let four = arena.alloc(Expr::Num(4));
+    let sum = arena.alloc(Expr::Add(two, three));
+    let expr = arena.alloc(Expr::Mul(sum, four));
+    println!("{}", eval(expr)); // 20
+    println!("arena bytes: {}", arena.allocated_bytes());
+} // whole tree freed in one go
+```
+
+Arenas also solve borrow-checker pain: nodes are `&'a Expr<'a>` references with a single lifetime, so trees and even cyclic graphs (with `Cell` for back edges) are expressible without `Rc<RefCell<..>>`.
+
+Caveat: bumpalo does not run `Drop` for values allocated with `alloc` (memory is reclaimed, destructors are not run). Store plain data, or use `typed-arena`, which runs destructors for its single type.
+
+| Crate | Notes |
+| --- | --- |
+| `bumpalo` | Fast bump allocator, any types, arena-backed `Vec`/`String` |
+| `typed-arena` | Single type, runs `Drop`, returns `&mut T` |
+| `slotmap`, `generational-arena` | Index-based arenas with removal and stale-key detection |
+| `id-arena` / plain `Vec<T>` + `u32` ids | Simplest graph representation |
+
+### Index arenas
+
+Often the simplest "arena" is a `Vec` with indices:
+
+```rust
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct NodeId(u32);
+
+struct Graph { nodes: Vec<Node> }
+struct Node { value: String, edges: Vec<NodeId> }
+
+impl Graph {
+    fn add(&mut self, value: impl Into<String>) -> NodeId {
+        self.nodes.push(Node { value: value.into(), edges: vec![] });
+        NodeId(self.nodes.len() as u32 - 1)
+    }
+    fn connect(&mut self, a: NodeId, b: NodeId) { self.nodes[a.0 as usize].edges.push(b); }
+}
+```
+
+Compilers (rustc itself), ECS game engines (Bevy), and databases use this pattern heavily: cache-friendly, trivially serializable, no lifetime parameters.
+
+## Object pools
+
+For expensive-to-create objects (big buffers, connections), reuse them instead of reallocating. Database pools (`sqlx::Pool`, `deadpool`, `bb8`) are the familiar case; for buffers, keep a `Vec<Vec<u8>>` free list or use crates like `object-pool`. Return-to-pool happens in the guard's `Drop`.
+
+## Per-collection allocators
+
+The unstable `allocator_api` (nightly) lets collections take an allocator parameter: `Vec::new_in(&bump)`. On stable, `bumpalo::collections::Vec` and the `allocator-api2` crate (used by `hashbrown`) provide the same idea. Check the current stabilization status of the allocator API before depending on it.
+
+## Handling allocation failure
+
+By default, allocation failure calls `handle_alloc_error`, which aborts the process. For code that must survive (kernels, embedded, databases with memory limits), use fallible APIs: `Vec::try_reserve`, `String::try_reserve`, `Box::try_new` (nightly). Linux overcommit means `malloc` rarely fails anyway; the OOM killer is the more likely outcome, so set memory limits and watch RSS.
+
+## Memory in long-running services
+
+- RSS that never decreases is often allocator retention, not a leak; jemalloc and mimalloc return memory more eagerly (configurable, e.g. jemalloc `background_thread`, `dirty_decay_ms`).
+- True leaks in safe Rust come from `Rc`/`Arc` cycles, `Box::leak`, unbounded caches, and tasks that never finish holding data.
+- Use bounded caches (`moka`, `lru`) and bounded channels.
+
+<KeyPoints>
+- Stack allocation is nearly free; heap allocation costs an allocator call, so hot paths should minimize it.
+- All heap allocations go through `#[global_allocator]`; jemalloc or mimalloc often beat glibc and musl.
+- Measure allocations with a counting allocator, dhat or heaptrack before optimizing.
+- Pre-size, reuse buffers, borrow, use `Cow`, `SmallVec`, `Arc<str>` and interning to allocate less.
+- Arenas allocate by bumping a pointer and free everything at once; great for ASTs and per-request data.
+- bumpalo does not run destructors; typed-arena does; index arenas avoid lifetimes entirely.
+- Allocation failure aborts by default; use `try_reserve` where survival matters.
+</KeyPoints>
+
+<Interview>
+<QA q="Why does Rust's dealloc take a Layout?" level="medium">The caller always knows the size and alignment of what it allocated, so passing it back lets allocators avoid storing per-allocation headers and pick the right size class quickly.</QA>
+<QA q="When would you switch to jemalloc or mimalloc?" level="medium">For multithreaded, allocation-heavy or long-running services where glibc malloc shows contention or fragmentation, and almost always for static musl builds. Validate with benchmarks and memory metrics.</QA>
+<QA q="What is an arena allocator and when is it useful?" level="medium">An allocator that hands out memory by bumping a pointer in large chunks and frees everything at once. Useful when many objects share a lifetime, such as AST nodes or per-request scratch data.</QA>
+<QA q="Why do index-based arenas help with the borrow checker?" level="medium">Nodes refer to each other with plain integer IDs rather than references, so there are no lifetime relationships or aliasing conflicts; the single Vec owns everything.</QA>
+<QA q="Memory usage of a Rust service keeps growing. How do you investigate?" level="hard">Distinguish allocator retention from leaks with allocator stats; profile the heap with jemalloc profiling, heaptrack or dhat; look for Arc cycles, unbounded caches, channels and task queues, and long-lived tasks holding data.</QA>
+</Interview>

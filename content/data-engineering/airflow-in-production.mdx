@@ -1,0 +1,209 @@
+---
+title: "Airflow in Production"
+description: "Running Apache Airflow reliably at scale: components and the metadata database, Local, Celery and Kubernetes executors, KubernetesPodOperator, pools, priority and concurrency limits, DAG parsing performance, deployment with the Helm chart and managed services (MWAA, Cloud Composer, Astronomer), CI/CD and testing DAGs, alerting and SLAs, observability with StatsD and OpenTelemetry, upgrades, and common failure modes."
+difficulty: advanced
+tags: [airflow, orchestration, kubernetes, celery, production, data platform]
+---
+
+Writing a DAG is easy. Running hundreds of DAGs and tens of thousands of task instances per day without the scheduler stalling, workers starving, or the metadata database melting is a real engineering discipline. This lesson covers what production Airflow looks like. It assumes the concepts from [Apache Airflow fundamentals](/data-engineering/apache-airflow-fundamentals).
+
+## Components
+
+| Component | Role | Scaling notes |
+|---|---|---|
+| Scheduler | Creates DAG runs, evaluates dependencies, queues task instances | Run 2+ for HA (active-active since 2.0, uses DB row locks) |
+| DAG processor | Parses DAG files into serialized DAGs stored in the DB | Standalone process in Airflow 3; scale for many files |
+| API server / webserver | UI and REST API | Stateless, scale horizontally |
+| Triggerer | Runs async triggers for deferred tasks | One process handles thousands of triggers; run 2+ for HA |
+| Executor + workers | Run task instances | Depends on executor type |
+| Metadata database | PostgreSQL (recommended) or MySQL; all state | The real bottleneck; size and tune it |
+
+In Airflow 3, workers execute tasks via the **Task Execution API** on the API server instead of connecting to the metadata database directly. This improves security (task code cannot read arbitrary DB rows) and reduces DB connection counts, and enables remote execution environments.
+
+### The metadata database
+
+Every task state transition, heartbeat, XCom and log reference hits the database. Production guidance:
+
+- Use managed **PostgreSQL** with enough connections, and put **PgBouncer** in front (the official Helm chart can deploy it).
+- Purge old records periodically with `airflow db clean --clean-before-timestamp '2026-09-01' --yes`; tables like `task_instance`, `xcom`, `log` and `dag_run` grow forever otherwise.
+- Monitor slow queries and connection saturation; a slow DB shows up as "tasks stuck in queued".
+
+## Executors
+
+The executor decides where and how task instances run.
+
+| Executor | How it works | Good for |
+|---|---|---|
+| LocalExecutor | Subprocesses on the scheduler machine | Small deployments, single node |
+| CeleryExecutor | Scheduler pushes tasks to a broker (Redis/RabbitMQ); a fleet of Celery workers pulls them | Many short tasks, low latency, steady load |
+| KubernetesExecutor | One new pod per task instance | Isolation, per-task resources, bursty load, scale to zero |
+| CeleryKubernetes / multiple executors | Route per task (Airflow 2.10+ supports configuring multiple executors and choosing per task) | Mixed workloads |
+| Edge / remote executors | Workers in other networks or clouds | Hybrid deployments (check current status) |
+
+**Celery** gives low task start latency (workers are already warm) but workers are long-lived and share one image, so dependency conflicts between teams accumulate and you pay for idle workers (autoscale with KEDA on queue length). **Kubernetes** gives full isolation and per-task resources but adds pod startup latency (seconds to a minute) and puts load on the Kubernetes API for very high task volumes.
+
+```python
+# Per-task resources on KubernetesExecutor
+from kubernetes.client import models as k8s
+
+@task(executor_config={"pod_override": k8s.V1Pod(spec=k8s.V1PodSpec(containers=[
+    k8s.V1Container(name="base", resources=k8s.V1ResourceRequirements(
+        requests={"cpu": "2", "memory": "8Gi"}, limits={"memory": "8Gi"}))]))})
+def heavy_transform(): ...
+
+# Route a task to a dedicated Celery queue
+@task(queue="gpu")
+def train(): ...
+```
+
+### KubernetesPodOperator: the escape hatch for dependencies
+
+Regardless of executor, the cleanest pattern for real work is to run it in its **own container image**:
+
+```python
+from airflow.providers.cncf.kubernetes.operators.pod import KubernetesPodOperator
+
+transform = KubernetesPodOperator(
+    task_id="transform_orders",
+    name="transform-orders",
+    namespace="data-jobs",
+    image="registry.example.com/orders-etl:1.14.2",
+    cmds=["python", "-m", "orders_etl"],
+    arguments=["--start", "{{ data_interval_start }}", "--end", "{{ data_interval_end }}"],
+    container_resources=k8s.V1ResourceRequirements(requests={"cpu": "4", "memory": "16Gi"}),
+    get_logs=True,
+    on_finish_action="delete_succeeded_pod",
+    deferrable=True,
+)
+```
+
+Each team ships its own image with its own dependencies; Airflow's environment stays minimal. This avoids the classic "upgrading pandas for team A broke team B's DAG" problem.
+
+## Concurrency controls
+
+Several knobs limit parallelism, and confusing them causes "why is nothing running?" incidents:
+
+| Setting | Scope |
+|---|---|
+| `core.parallelism` | Max running task instances per scheduler |
+| `max_active_tasks` (DAG arg) | Max running tasks of one DAG across its runs |
+| `max_active_runs` (DAG arg) | Max concurrent DAG runs of one DAG |
+| `max_active_tis_per_dag` (task arg) | Max concurrent instances of one task |
+| Pools | Named slot counts shared across DAGs (e.g., `snowflake_pool` with 10 slots) |
+| `priority_weight` + `weight_rule` | Which queued tasks get slots first |
+| Celery `worker_concurrency` | Tasks per Celery worker |
+
+Pools protect external systems: if 40 DAGs all hit the same database at 02:00, a pool of 8 slots ensures at most 8 queries run at once.
+
+```python
+SQLExecuteQueryOperator(task_id="agg", conn_id="snowflake", sql="sql/agg.sql",
+                        pool="snowflake_pool", priority_weight=10)
+```
+
+## DAG parsing performance
+
+The DAG processor imports every Python file in the DAGs folder in a loop. Slow parsing delays scheduling across the whole deployment.
+
+- Keep top-level code trivial; move imports of heavy libraries (pandas, TensorFlow) inside task functions.
+- No network or DB calls at top level (no `Variable.get()` outside templates).
+- Use `.airflowignore` to skip helper modules.
+- Watch the `dag_processing.total_parse_time` and per-file `dag_processing.last_duration` metrics; profile with `airflow dags report`.
+- Tune `min_file_process_interval` (how often unchanged files are reparsed) and `parsing_processes`.
+
+**Dynamic DAG generation** (one Python file producing many DAGs from a YAML config) is fine if config is read from local files bundled with the code, not fetched remotely at parse time.
+
+## Deployment options
+
+| Option | Notes |
+|---|---|
+| Official Helm chart on Kubernetes | Most control; you operate DB, upgrades, scaling |
+| Amazon MWAA | Managed on AWS; versions lag upstream somewhat; constrained plugin/requirements model |
+| Google Cloud Composer | Managed on GCP, runs on GKE |
+| Astronomer (Astro) | Commercial managed Airflow on multiple clouds, strong dev tooling |
+| Docker Compose / VM | Dev and small teams only |
+
+Check each managed service's supported Airflow versions and pricing before choosing.
+
+DAG code delivery options: bake DAGs into the image (immutable, versioned, requires redeploy), git-sync sidecar (pulls a repo branch periodically), or object storage sync (MWAA, Composer). Airflow 3's **DAG bundles** formalize this and enable DAG versioning: a DAG run continues with the code version it started with.
+
+## CI/CD and testing
+
+```python
+# tests/test_dag_integrity.py
+import pytest
+from airflow.models import DagBag
+
+@pytest.fixture(scope="session")
+def dagbag():
+    return DagBag(dag_folder="dags/", include_examples=False)
+
+def test_no_import_errors(dagbag):
+    assert dagbag.import_errors == {}, dagbag.import_errors
+
+def test_every_dag_has_owner_and_retries(dagbag):
+    for dag_id, dag in dagbag.dags.items():
+        assert dag.default_args.get("retries", 0) >= 1, dag_id
+        assert dag.tags, f"{dag_id} needs tags"
+
+def test_daily_sales_structure(dagbag):
+    dag = dagbag.get_dag("daily_sales")
+    assert dag.get_task("load").upstream_task_ids == {"validate"}
+```
+
+A typical pipeline: lint (ruff), DAG integrity test, unit tests on business logic (kept in importable modules, not in DAG files), `airflow dags test` for a smoke run against a dev environment, then deploy. Keep transformation logic in libraries or containers so it can be tested without Airflow.
+
+## Alerting, SLAs and observability
+
+- **Callbacks**: `on_failure_callback`, `on_retry_callback`, `on_success_callback` at DAG or task level, typically posting to Slack or PagerDuty. Notifier classes (Slack, SMTP, PagerDuty providers) make this declarative.
+- **SLAs**: Airflow 2's `sla` feature was unreliable and removed in Airflow 3; deadline alerts are its replacement direction. Many teams instead monitor "data freshness" of output tables externally (see [data observability](/data-engineering/data-observability-and-pipeline-monitoring)), which captures what users actually care about.
+- **Metrics**: Airflow emits StatsD or OpenTelemetry metrics: scheduler heartbeat, `executor.open_slots`, `executor.queued_tasks`, `pool.starving_tasks`, `dagrun.duration.success.<dag_id>`, `ti.failures`. Scrape into Prometheus and build Grafana dashboards.
+- **Logs**: ship task logs to S3/GCS/Elasticsearch via remote logging; local worker disks are ephemeral under Kubernetes.
+- **Lineage**: the OpenLineage provider emits lineage events to Marquez or a data catalog, see [data catalogs and metadata](/data-engineering/data-catalogs-and-metadata).
+
+```python
+from airflow.providers.slack.notifications.slack import SlackNotifier
+
+@dag(..., on_failure_callback=SlackNotifier(
+        slack_conn_id="slack", channel="#data-alerts",
+        text="DAG {{ dag.dag_id }} failed for {{ ds }}: {{ ti.log_url }}"))
+def critical_pipeline(): ...
+```
+
+## Common failure modes
+
+| Symptom | Likely causes |
+|---|---|
+| Tasks stuck in `queued` | No executor slots (parallelism, pool, worker capacity), Celery broker issues, Kubernetes pod scheduling failures, DB saturation |
+| Tasks stuck in `scheduled` | `max_active_tasks`/`max_active_runs` hit, pool full, scheduler overloaded |
+| Zombie / killed tasks | Worker OOM-killed, pod evicted, missed heartbeats; increase memory, use requests/limits |
+| DAG missing from UI | Import error (check UI banner or `airflow dags list-import-errors`), parse timeout, `.airflowignore` |
+| Scheduler slow | Parsing too slow, DB slow, too many DAG runs active |
+| Duplicate data after retry | Non-idempotent task |
+
+<Callout type="warning" title="Do not use Airflow as a data processor or a streaming system">
+Airflow is designed for batch orchestration with task granularity of minutes to hours. Running thousands of tasks per minute, sub-minute schedules, or moving large data through worker memory leads to pain. Use streaming systems for continuous processing (see [stream processing fundamentals](/data-engineering/stream-processing-fundamentals)) and push heavy compute to engines built for it.
+</Callout>
+
+## Upgrades
+
+Airflow releases frequently, and providers version independently. Upgrade path: read release notes, run `airflow db migrate` in a staging copy of the production DB, run the `ruff` Airflow rules (`AIR3xx`) to flag code that breaks on Airflow 3, test DAGs in staging, then upgrade production during a quiet window with schedulers paused. Pin provider versions and use the official constraints files.
+
+<KeyPoints>
+- Production Airflow is schedulers, DAG processor, API server, triggerer, executor/workers and a PostgreSQL metadata DB, which is usually the bottleneck.
+- Celery gives warm, low-latency workers; Kubernetes gives per-task isolation and resources at the cost of pod startup time.
+- Run real work in containers via KubernetesPodOperator so team dependencies never conflict in the Airflow environment.
+- Understand the layered concurrency limits (parallelism, max_active_tasks/runs, pools, priority) to diagnose stuck tasks.
+- Keep DAG files cheap to parse; slow parsing delays scheduling for every DAG.
+- Test DAG integrity in CI, keep logic in testable modules, and deliver DAGs as versioned bundles or images.
+- Alert with callbacks/notifiers, export metrics to Prometheus/Grafana, ship logs remotely, and monitor output data freshness.
+- Clean the metadata DB regularly and upgrade via staging with constraints files and the Airflow 3 migration lint rules.
+</KeyPoints>
+
+<Interview>
+<QA q="Compare the CeleryExecutor and KubernetesExecutor." level="medium">Celery uses a message broker and a fleet of persistent workers that pull tasks: low start latency and efficient for many short tasks, but workers share one environment and cost money when idle unless autoscaled. Kubernetes launches a pod per task: strong isolation, per-task images and resources, scale to zero, but pod startup adds latency and very high task rates stress the Kubernetes API. Many deployments mix them per task.</QA>
+<QA q="Tasks are piling up in the queued state. How do you debug it?" level="hard">Check executor metrics (open slots, queued tasks), core.parallelism, pool slots and starving tasks, and whether workers are alive and consuming (Celery broker queue depth, worker logs) or, on Kubernetes, whether pods are Pending due to insufficient resources or quota. Check metadata DB health and connection limits, and scheduler logs for errors. Then scale workers, raise limits appropriately, or fix the infrastructure issue.</QA>
+<QA q="What is a pool and when would you use it?" level="easy">A pool is a named set of slots shared across DAGs; a task assigned to a pool needs a free slot to run. Use it to cap concurrent load on a shared external resource such as a database, API with rate limits, or license-limited system, regardless of which DAG the tasks come from.</QA>
+<QA q="Why do many teams run every task via KubernetesPodOperator?" level="medium">It decouples task dependencies from the Airflow environment: each job ships its own image with pinned libraries and resources, so teams can upgrade independently and Airflow upgrades do not break jobs. It also gives isolation, resource requests per job and language independence. The cost is pod startup latency and image management.</QA>
+<QA q="How do you test Airflow DAGs?" level="medium">Load all DAGs with DagBag in CI and assert no import errors; assert conventions (retries, owners, tags, no cycles, expected dependencies); unit-test transformation logic in separate modules; run airflow dags test for a full run against a dev environment or with mocked connections; and run integration tests for critical pipelines in staging with sample data.</QA>
+<QA q="What changed in Airflow 3 that affects production operations?" level="hard">Workers communicate through the Task Execution API instead of directly with the metadata database, improving security and reducing connections; the DAG processor runs as a separate component; DAG bundles and versioning mean runs keep the code version they started with; assets replace datasets; SLAs and several deprecated features were removed; and a new UI and backfill mechanism were introduced. Code using removed context variables or imports must be migrated.</QA>
+</Interview>

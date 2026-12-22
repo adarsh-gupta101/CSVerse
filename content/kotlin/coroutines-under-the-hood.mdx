@@ -1,0 +1,205 @@
+---
+title: "Coroutines Under the Hood: CPS, State Machines and Dispatchers"
+description: "How Kotlin coroutines actually work: the continuation-passing style transform, the Continuation interface, compiler-generated state machines and labels, COROUTINE_SUSPENDED, suspendCoroutine and suspendCancellableCoroutine for bridging callbacks, CoroutineContext elements, how Dispatchers.Default, IO and Main schedule work, intercepted continuations, and the cost of suspension compared to threads."
+difficulty: advanced
+tags: [kotlin, coroutines, continuation, cps, state machine, dispatchers, internals]
+---
+
+The coroutine lessons so far ([fundamentals](/kotlin/coroutines-fundamentals), [cancellation and supervision](/kotlin/coroutine-cancellation-exceptions-and-supervision)) treat `suspend` as magic: a function that can pause without blocking a thread. This lesson opens the box. Knowing the mechanics explains why coroutines are cheap, why stack traces look odd, why `Thread.sleep` inside a coroutine is a bug, and how to wrap any callback API as a suspend function.
+
+## Two layers
+
+Kotlin coroutines are split into:
+
+| Layer | Provides |
+| --- | --- |
+| **Compiler + stdlib** (`kotlin.coroutines`) | The `suspend` keyword, the CPS transform, `Continuation`, `CoroutineContext`, `suspendCoroutine`, `createCoroutine` |
+| **kotlinx.coroutines library** | `launch`, `async`, `Job`, structured concurrency, dispatchers, `Flow`, channels, cancellation |
+
+The language provides only the primitive of a suspendable computation. Everything you use day to day is a library built on top.
+
+## The CPS transform
+
+The compiler rewrites every `suspend` function into **continuation-passing style**. It gains an extra parameter, and its return type becomes `Any?`:
+
+```kotlin
+// what you write
+suspend fun fetchUser(id: Long): User
+
+// roughly what the JVM sees
+fun fetchUser(id: Long, completion: Continuation<User>): Any?
+```
+
+The `Continuation` is "the rest of the computation":
+
+```kotlin
+public interface Continuation<in T> {
+    public val context: CoroutineContext
+    public fun resumeWith(result: Result<T>)
+}
+```
+
+The return value is either the actual result (the function finished without suspending) or the special marker **`COROUTINE_SUSPENDED`**, meaning "I have stored your continuation and will call `resumeWith` later." This is why a suspend function that never actually suspends costs almost nothing: it just returns a value.
+
+## The state machine
+
+A suspend function with several suspension points becomes a state machine. Take:
+
+```kotlin
+suspend fun placeOrder(id: Long): Receipt {
+    val user = fetchUser(id)          // suspension point 1
+    val cart = fetchCart(user)        // suspension point 2
+    return charge(user, cart)         // suspension point 3
+}
+```
+
+The compiler generates something like this (simplified):
+
+```kotlin
+fun placeOrder(id: Long, completion: Continuation<Receipt>): Any? {
+    val sm = completion as? PlaceOrderSM ?: PlaceOrderSM(completion)   // reuse on resume
+    when (sm.label) {
+        0 -> {
+            sm.id = id
+            sm.label = 1
+            val r = fetchUser(id, sm)
+            if (r === COROUTINE_SUSPENDED) return COROUTINE_SUSPENDED
+            sm.result = r
+        }
+        1 -> { /* resumed: sm.result holds the User */ }
+        // ...
+    }
+    if (sm.label == 1) {
+        sm.user = sm.result as User
+        sm.label = 2
+        val r = fetchCart(sm.user, sm)
+        if (r === COROUTINE_SUSPENDED) return COROUTINE_SUSPENDED
+        sm.result = r
+    }
+    // label 2 -> 3 likewise, finally return charge(...)
+}
+
+class PlaceOrderSM(completion: Continuation<*>) : ContinuationImpl(completion) {
+    var label = 0
+    var id = 0L
+    lateinit var user: User
+    var result: Any? = null
+    override fun invokeSuspend(result: Result<Any?>): Any? {
+        this.result = result.getOrThrow()
+        return placeOrder(id, this)       // re-enter at the saved label
+    }
+}
+```
+
+Key consequences:
+
+- **Local variables that live across a suspension point become fields** of the state-machine object. That object is the coroutine's "stack frame" on the heap, typically a few dozen bytes.
+- **Resuming** calls `invokeSuspend`, which re-enters the function and jumps to the saved `label`.
+- Suspension unwinds the real thread stack completely, so the thread is free to run something else. There is no stack copying.
+- A chain of suspend calls forms a linked list of continuations, each pointing at its caller via `completion`. That list is the coroutine's logical stack.
+
+You can see this for real with *Tools > Kotlin > Show Kotlin Bytecode > Decompile* in IntelliJ.
+
+<Callout type="info" title="Why stack traces look strange">
+When a coroutine resumes on a different thread, the JVM stack only contains the frames from `invokeSuspend` downward. kotlinx.coroutines reconstructs the missing logical frames in debug mode (`-Dkotlinx.coroutines.debug` or running with assertions enabled), and IntelliJ's coroutine debugger shows the continuation chain.
+</Callout>
+
+## Bridging callbacks: suspendCancellableCoroutine
+
+The lowest-level way to suspend is to capture the current continuation and hand it to something that will resume it later:
+
+```kotlin
+suspend fun OkHttpClient.await(request: Request): Response =
+    suspendCancellableCoroutine { cont ->
+        val call = newCall(request)
+        cont.invokeOnCancellation { call.cancel() }          // propagate coroutine cancellation
+        call.enqueue(object : Callback {
+            override fun onResponse(call: Call, response: Response) = cont.resume(response)
+            override fun onFailure(call: Call, e: IOException) = cont.resumeWithException(e)
+        })
+    }
+```
+
+Rules:
+
+- Resume **exactly once**. A second `resume` throws `IllegalStateException`.
+- Prefer `suspendCancellableCoroutine` over the stdlib `suspendCoroutine`, so cancellation of the coroutine cancels the underlying operation.
+- Do not block inside the lambda; register the callback and return.
+
+The same technique adapts `CompletableFuture` (`kotlinx-coroutines-jdk8`'s `await()`), Android callbacks, and gRPC stubs.
+
+## CoroutineContext
+
+Every continuation carries a `CoroutineContext`: an immutable, indexed set of **elements** keyed by type.
+
+| Element | Role |
+| --- | --- |
+| `Job` | Lifecycle, cancellation, parent-child links |
+| `ContinuationInterceptor` (the dispatcher) | Decides which thread resumes the coroutine |
+| `CoroutineName` | Debug name |
+| `CoroutineExceptionHandler` | Last-resort handler for uncaught exceptions |
+| `ThreadContextElement` | Restores thread-locals (MDC, tracing) when the coroutine runs |
+
+```kotlin
+val ctx = Dispatchers.IO + CoroutineName("sync") + SupervisorJob()
+println(ctx[CoroutineName])      // CoroutineName(sync)
+```
+
+`+` merges contexts, with the right-hand side winning for the same key. A child coroutine inherits the parent's context, then overrides elements and gets a new `Job` whose parent is the parent's job: that is structured concurrency at the data-structure level.
+
+## Dispatchers and interception
+
+A dispatcher is a `ContinuationInterceptor`. When a coroutine starts or resumes, the library calls `interceptContinuation`, which wraps the continuation in a `DispatchedContinuation`. Resuming it does not run the code directly; it calls `dispatcher.dispatch(context, runnable)` to schedule it on the right thread.
+
+| Dispatcher | Backed by | Use for |
+| --- | --- | --- |
+| `Dispatchers.Default` | Shared pool, threads = CPU cores (min 2) | CPU-bound work |
+| `Dispatchers.IO` | Same pool, elastic up to 64 threads (or cores, if more) by default | Blocking I/O |
+| `Dispatchers.Main` | UI thread (Android Looper, Swing, JavaFX) | UI updates |
+| `Dispatchers.Unconfined` | Whatever thread resumes it | Tests and special cases |
+| `Dispatchers.IO.limitedParallelism(n)` | A view with at most `n` concurrent tasks | Bounding access to a resource |
+
+Default and IO **share threads**: switching with `withContext(Dispatchers.IO)` from Default often avoids an actual thread switch. The scheduler is work-stealing, similar to ForkJoinPool, with per-thread local queues.
+
+`Dispatchers.Main.immediate` skips the dispatch if already on the main thread, avoiding an unnecessary frame delay on Android.
+
+<Callout type="warning" title="Blocking inside a coroutine">
+`Thread.sleep(1000)` inside `launch(Dispatchers.Default)` blocks one of only N threads, starving every other coroutine. Use `delay`, which registers a timer and suspends. Wrap unavoidable blocking calls in `withContext(Dispatchers.IO)`.
+</Callout>
+
+## How delay and cancellation work
+
+`delay(ms)` uses `suspendCancellableCoroutine` and asks the dispatcher (if it implements `Delay`) or a default event-loop thread to resume the continuation after the timeout. Nothing is blocked while waiting.
+
+Cancellation is cooperative: cancelling a `Job` sets its state, and the next time the coroutine reaches a cancellable suspension point (any `suspendCancellableCoroutine`, including `delay`, channel operations and `yield`), it is resumed with a `CancellationException`. A tight CPU loop with no suspension points will never notice cancellation unless it checks `isActive` or calls `ensureActive()`.
+
+## Cost compared to threads
+
+| | Platform thread | Coroutine |
+| --- | --- | --- |
+| Memory | ~1 MB stack reserved, OS structures | State-machine objects, often under 1 KB total |
+| Creation | Microseconds, syscall | Nanoseconds, an allocation |
+| Switch | Kernel context switch | Function return plus a queue push |
+| Number practical | Thousands | Millions |
+
+Java's [virtual threads](/java/virtual-threads) reach similar density by a different route: they copy real stack frames to the heap on block, so blocking code works unchanged, while Kotlin's approach needs the `suspend` keyword ("function colouring") but works on any platform, including JavaScript, Native and Wasm, where there is no JVM to help.
+
+<KeyPoints>
+- The compiler rewrites suspend functions into continuation-passing style with an extra `Continuation` parameter and an `Any?` return.
+- `COROUTINE_SUSPENDED` signals that the function stored the continuation and will resume it later.
+- Each suspend function becomes a state machine; locals that span suspension points become heap fields, and a `label` records where to resume.
+- `suspendCancellableCoroutine` turns callback APIs into suspend functions; resume exactly once and propagate cancellation.
+- `CoroutineContext` is an indexed set of elements such as Job, dispatcher, name and exception handler, inherited by children.
+- Dispatchers are continuation interceptors; Default and IO share a work-stealing pool.
+- Cancellation is cooperative and only observed at suspension points or explicit checks.
+- Coroutines are cheap because suspension unwinds the thread stack and keeps only small heap objects.
+</KeyPoints>
+
+<Interview>
+<QA q="What does the Kotlin compiler do to a suspend function?" level="medium">It applies a continuation-passing style transform: it adds a Continuation parameter, changes the return type to Any?, and turns the body into a state machine with a label per suspension point. Variables live across suspensions are stored in a continuation object on the heap.</QA>
+<QA q="What is COROUTINE_SUSPENDED?" level="medium">A sentinel value returned by a suspend function to indicate it has suspended and will deliver its result later by calling resumeWith on the continuation, rather than returning a value directly.</QA>
+<QA q="How would you convert a callback-based API into a suspend function?" level="easy">Use suspendCancellableCoroutine, register the callback inside the block, call resume or resumeWithException from the callback exactly once, and use invokeOnCancellation to cancel the underlying operation.</QA>
+<QA q="Why is calling Thread.sleep inside a coroutine on Dispatchers.Default a problem?" level="easy">It blocks one of a small number of shared threads, preventing other coroutines from running on it and potentially starving the pool. delay suspends without blocking.</QA>
+<QA q="How do Dispatchers.Default and Dispatchers.IO relate?" level="hard">They share the same underlying work-stealing thread pool. Default limits parallelism to the number of cores, while IO allows many more threads for blocking tasks. Switching between them often does not require moving to another thread.</QA>
+<QA q="Compare Kotlin coroutines with Java virtual threads." level="hard">Kotlin coroutines are a compiler transform requiring suspend functions, work on all Kotlin targets and expose structured concurrency through a library. Virtual threads are a JVM feature that makes ordinary blocking code cheap by mounting and unmounting stacks, requiring no code changes but only working on the JVM.</QA>
+</Interview>

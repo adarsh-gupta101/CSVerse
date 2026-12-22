@@ -1,0 +1,196 @@
+---
+title: "Views and Materialized Views"
+description: "Using views and materialized views well in PostgreSQL: simple and complex views, updatable views and WITH CHECK OPTION, security_barrier and security_invoker, how the planner inlines views, materialized views and REFRESH CONCURRENTLY, scheduling refreshes, indexing materialized views, dependency management and when to use summary tables instead."
+difficulty: intermediate
+tags: [sql, postgresql, views, materialized views, refresh, security]
+---
+
+A **view** is a named query. A **materialized view** is a named query whose result is stored on disk. Both give a stable interface over changing tables, but they behave very differently for performance, freshness and security. The conceptual introduction lives in [views, stored procedures and triggers](/databases/views-stored-procedures-and-triggers); this lesson is about using them in production PostgreSQL.
+
+## Plain views
+
+```sql
+CREATE VIEW active_customers AS
+SELECT c.id, c.email, c.created_at, count(o.id) AS order_count
+FROM customers c
+LEFT JOIN orders o ON o.customer_id = c.id
+WHERE c.deleted_at IS NULL
+GROUP BY c.id;
+
+SELECT * FROM active_customers WHERE order_count > 10;
+```
+
+A view stores **no data**. PostgreSQL implements it as a rewrite rule: when you query the view, the parser substitutes the view definition as a subquery, and the planner optimizes the combined query. That means:
+
+- A view is never slower than writing the subquery yourself, in the common case.
+- Filters on the outer query can be **pushed down** into the view (for simple views and many grouped ones).
+- A view over a slow query is still a slow query.
+
+```sql
+EXPLAIN SELECT * FROM active_customers WHERE id = 42;
+-- The plan shows an Index Scan on customers using customers_pkey:
+-- the id = 42 predicate was pushed through the GROUP BY because id is the grouping key.
+```
+
+### Pushdown barriers
+
+Some constructs stop predicates from moving inside: window functions, `LIMIT`/`OFFSET`, `DISTINCT ON`, set-returning functions in the select list, and volatile functions. If a view ends in `ORDER BY ... LIMIT 100`, a filter applied outside the view is evaluated after the limit, which changes the result, so PostgreSQL cannot push it.
+
+<Callout type="warning" title="Views on views">
+Stacking views five deep is a common way to hide a 20-table join. The planner sees all of it, and `join_collapse_limit` (default 8) can stop it from reordering joins optimally. Keep views shallow and run `EXPLAIN` on the real queries that use them.
+</Callout>
+
+## Why use views
+
+| Use | Example |
+|---|---|
+| Encapsulation | Hide a soft-delete filter so every consumer gets it right |
+| Stable API | Rename a column in the base table but keep the old name in the view |
+| Security | Grant `SELECT` on a view that excludes salary columns |
+| Readability | Name a complex join once |
+
+## Updatable views
+
+A view is **automatically updatable** if it selects from exactly one table (or updatable view), with no `GROUP BY`, `DISTINCT`, aggregates, window functions, `LIMIT`, set operations or `WITH` at the top level. Then `INSERT`, `UPDATE` and `DELETE` on the view hit the base table.
+
+```sql
+CREATE VIEW eu_customers AS
+SELECT id, email, region FROM customers WHERE region = 'EU'
+WITH CHECK OPTION;
+
+INSERT INTO eu_customers (email, region) VALUES ('a@x.com', 'US');
+-- ERROR: new row violates check option for view "eu_customers"
+```
+
+`WITH CHECK OPTION` rejects writes that would produce rows invisible through the view. `LOCAL` checks only this view's condition; `CASCADED` (default) checks underlying views too.
+
+For non-updatable views you can attach `INSTEAD OF` triggers (see [triggers in Postgres](/sql/triggers-in-postgres)) to define custom write logic.
+
+## Views and security
+
+By default, a view accesses base tables with the **view owner's** privileges. That is how "grant on view, not on table" works. Two options refine this:
+
+```sql
+-- Run base-table permission and RLS checks as the querying user (PG 15+)
+CREATE VIEW orders_v WITH (security_invoker = true) AS SELECT * FROM orders;
+
+-- Prevent leaky functions from seeing rows the view's WHERE filters out
+CREATE VIEW my_rows WITH (security_barrier) AS
+SELECT * FROM documents WHERE owner = current_user;
+```
+
+Without `security_barrier`, a user could write `SELECT * FROM my_rows WHERE leak(secret)` where `leak` raises a notice with its argument; the planner might evaluate the cheap user function before the view's filter. `security_barrier` forces the view's quals first, at some optimization cost. Row-level security, covered in [roles and row-level security](/sql/roles-and-row-level-security), is usually the better tool.
+
+## Materialized views
+
+```sql
+CREATE MATERIALIZED VIEW daily_revenue AS
+SELECT date_trunc('day', created_at)::date AS day,
+       sum(total_cents) AS revenue_cents,
+       count(*) AS orders
+FROM orders
+WHERE status = 'paid'
+GROUP BY 1
+WITH DATA;
+
+CREATE UNIQUE INDEX ON daily_revenue (day);
+```
+
+The result is stored like a table. Reads are fast and can use indexes. The data is a **snapshot** from the last refresh.
+
+### Refreshing
+
+```sql
+REFRESH MATERIALIZED VIEW daily_revenue;               -- takes ACCESS EXCLUSIVE lock
+REFRESH MATERIALIZED VIEW CONCURRENTLY daily_revenue;  -- readers keep reading
+```
+
+| | Plain REFRESH | CONCURRENTLY |
+|---|---|---|
+| Blocks readers | Yes, for the whole refresh | No |
+| Requirement | None | A unique index on the matview (no WHERE clause, column-only) |
+| Cost | Rebuild and swap | Rebuild into temp, diff against old, apply changes |
+| Bloat | None | Produces dead tuples; needs vacuum |
+| First population | Works | Cannot be used on an unpopulated view |
+
+`CONCURRENTLY` is slower in total work, especially when much of the data changes, but it keeps the view available. PostgreSQL has **no built-in incremental refresh**; every refresh recomputes the whole query. Extensions such as `pg_ivm` provide incremental view maintenance.
+
+### Scheduling
+
+Refresh from cron, from your job scheduler, or with the `pg_cron` extension:
+
+```sql
+CREATE EXTENSION pg_cron;
+SELECT cron.schedule('refresh-revenue', '*/10 * * * *',
+  $$REFRESH MATERIALIZED VIEW CONCURRENTLY daily_revenue$$);
+```
+
+Only one refresh of a given matview runs at a time; a second one waits on the lock. Make sure a refresh finishes well inside its interval.
+
+<Callout type="tip" title="Summary tables beat matviews for incremental data">
+If only today's rows change, a matview still recomputes years of history. A regular table maintained with `INSERT ... ON CONFLICT DO UPDATE` for the current day (see [upserts and MERGE](/sql/upserts-and-merge)) is far cheaper. Use a matview when the full recompute is affordable.
+</Callout>
+
+## Dependencies
+
+Views record dependencies on the columns they use. You cannot drop or change the type of a column a view references:
+
+```sql
+ALTER TABLE customers ALTER COLUMN email TYPE citext;
+-- ERROR: cannot alter type of a column used by a view or rule
+```
+
+You must drop and recreate dependent views, usually in one transaction in a migration. Find dependents with:
+
+```sql
+SELECT DISTINCT dependent.relname
+FROM pg_depend d
+JOIN pg_rewrite r ON r.oid = d.objid
+JOIN pg_class dependent ON dependent.oid = r.ev_class
+JOIN pg_class source ON source.oid = d.refobjid
+WHERE source.relname = 'customers' AND dependent.relname <> 'customers';
+```
+
+`CREATE OR REPLACE VIEW` can add columns at the end but cannot remove or reorder them. `DROP TABLE ... CASCADE` silently drops dependent views, which is a classic production accident.
+
+## Checking freshness
+
+Matviews do not record their last refresh time. Track it yourself:
+
+```sql
+CREATE TABLE matview_refresh_log (name text PRIMARY KEY, refreshed_at timestamptz);
+-- after each refresh:
+INSERT INTO matview_refresh_log VALUES ('daily_revenue', now())
+ON CONFLICT (name) DO UPDATE SET refreshed_at = excluded.refreshed_at;
+```
+
+Alert when `now() - refreshed_at` exceeds the expected interval.
+
+## Choosing
+
+| Need | Choose |
+|---|---|
+| Encapsulate logic, always fresh | View |
+| Hide columns or rows | View (with security options) or RLS |
+| Expensive aggregate, minutes of staleness OK | Materialized view |
+| Expensive aggregate, append-mostly data | Summary table updated incrementally |
+| Real-time aggregates at scale | Streaming or a columnar/OLAP store |
+
+<KeyPoints>
+- A view is a stored query rewritten into the caller's query; it costs nothing extra but also saves nothing.
+- Window functions, LIMIT, DISTINCT ON and volatile functions block predicate pushdown into views.
+- Single-table simple views are auto-updatable; `WITH CHECK OPTION` keeps writes inside the view's filter.
+- Views run with owner privileges unless `security_invoker`; `security_barrier` stops leaky-function attacks.
+- Materialized views store results; `REFRESH ... CONCURRENTLY` needs a unique index and avoids blocking readers.
+- PostgreSQL refreshes matviews fully; use summary tables or extensions for incremental maintenance.
+- View dependencies block column type changes; `DROP ... CASCADE` removes dependent views silently.
+</KeyPoints>
+
+<Interview>
+<QA q="Is querying a view slower than querying the tables directly?" level="easy">Normally no. PostgreSQL rewrites the view into the query and optimizes the whole thing. It can be slower if the view contains constructs that block predicate pushdown, such as LIMIT or window functions, or if it joins tables the caller does not need.</QA>
+<QA q="What does REFRESH MATERIALIZED VIEW CONCURRENTLY require and what does it cost?" level="medium">It requires a unique index covering all rows (column-only, no WHERE) and a populated view. It computes the new result, diffs it against the current contents and applies inserts, updates and deletes, so readers are not blocked. It does more total work and creates dead tuples.</QA>
+<QA q="When is a view automatically updatable?" level="medium">When it reads from a single table or updatable view, with no aggregates, GROUP BY, DISTINCT, window functions, LIMIT/OFFSET, set operations or top-level WITH. Columns that are expressions are read-only but other columns stay updatable.</QA>
+<QA q="What is a security_barrier view?" level="hard">A view whose WHERE conditions are guaranteed to run before any user-supplied functions in the outer query, preventing a malicious function from observing rows the view should hide. It limits some optimizations. Only leakproof functions may be pushed below it.</QA>
+<QA q="How would you keep a dashboard aggregate fresh within one minute over a billion-row table?" level="hard">Not with a full matview refresh. Maintain a summary table incrementally: aggregate only new rows (by id or timestamp watermark) and upsert into per-bucket totals, or use triggers/CDC into a rollup table, or offload to a columnar or streaming system.</QA>
+<QA q="Why might ALTER TABLE fail with a message about a view?" level="easy">Views depend on specific columns; changing a referenced column's type or dropping it is blocked. Drop and recreate the dependent views in the same migration transaction.</QA>
+</Interview>

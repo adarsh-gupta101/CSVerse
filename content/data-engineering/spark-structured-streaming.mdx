@@ -1,0 +1,314 @@
+---
+title: "Spark Structured Streaming"
+description: "Stream processing with the Spark DataFrame API: the unbounded table model, sources and sinks, triggers (processing time, available-now, continuous and real-time modes), output modes, checkpoints and the offset and commit logs, event-time windows and watermarks, stateful operations with transformWithState, stream-stream and stream-static joins, foreachBatch upserts into Delta and Iceberg, monitoring with StreamingQueryListener, tuning, and comparison with Flink."
+difficulty: advanced
+tags: [spark, structured streaming, pyspark, delta lake, streaming, kafka]
+---
+
+**Spark Structured Streaming** brings streaming to the same DataFrame and SQL API you use for batch. You write a query as if over a static table; Spark runs it incrementally as new data arrives. For organizations already on Spark or Databricks, it is often the default streaming engine: one API, one cluster, one set of skills, and first-class integration with Delta Lake and Iceberg.
+
+This lesson assumes familiarity with [Spark DataFrames](/data-engineering/spark-dataframes-and-spark-sql) and [stream processing fundamentals](/data-engineering/stream-processing-fundamentals). (The older DStream-based Spark Streaming API is legacy; do not start new work on it.)
+
+## The model: an unbounded table
+
+Structured Streaming treats a stream as an **input table that is continuously appended**. Your query defines a result table. Each **trigger**, Spark processes newly arrived rows incrementally, updates the result (and any state), and writes changes to the sink.
+
+```text
+trigger 1: input rows 1-100   → result v1 → sink
+trigger 2: input rows 101-180 → result v2 (incremental update) → sink
+trigger 3: ...
+```
+
+Under the hood, the default engine is **micro-batch**: each trigger plans and executes a small Spark job over the new offset range.
+
+## A first query
+
+```python
+from pyspark.sql import SparkSession, functions as F, types as T
+
+spark = (SparkSession.builder
+         .appName("orders-stream")
+         .config("spark.sql.shuffle.partitions", "64")
+         .getOrCreate())
+
+schema = T.StructType([
+    T.StructField("order_id", T.StringType()),
+    T.StructField("customer_id", T.StringType()),
+    T.StructField("amount", T.DecimalType(10, 2)),
+    T.StructField("country", T.StringType()),
+    T.StructField("order_time", T.TimestampType()),
+])
+
+raw = (spark.readStream
+       .format("kafka")
+       .option("kafka.bootstrap.servers", "kafka:9092")
+       .option("subscribe", "orders")
+       .option("startingOffsets", "earliest")
+       .option("maxOffsetsPerTrigger", 500_000)       # rate limit per micro-batch
+       .load())
+
+orders = (raw
+          .select(F.from_json(F.col("value").cast("string"), schema).alias("o"))
+          .select("o.*")
+          .filter(F.col("amount") > 0))
+
+revenue = (orders
+           .withWatermark("order_time", "10 minutes")
+           .groupBy(F.window("order_time", "5 minutes"), "country")
+           .agg(F.sum("amount").alias("revenue"), F.count("*").alias("orders")))
+
+query = (revenue.writeStream
+         .format("delta")
+         .outputMode("append")
+         .option("checkpointLocation", "s3://lake/_checkpoints/revenue_5m")
+         .trigger(processingTime="30 seconds")
+         .toTable("gold.revenue_5m"))
+
+query.awaitTermination()
+```
+
+The Kafka source exposes columns `key`, `value`, `topic`, `partition`, `offset`, `timestamp` and `headers`; you parse `value` yourself (or use `from_avro` with a schema registry integration on Databricks).
+
+## Sources and sinks
+
+| Sources | Notes |
+|---|---|
+| Kafka | Most common; replayable, offset-tracked |
+| Files (S3, ADLS, GCS, HDFS) | New files in a directory; Databricks Auto Loader adds scalable file discovery and schema evolution |
+| Delta / Iceberg tables | Read a table's new commits as a stream (change data feed for row-level changes) |
+| Kinesis, Event Hubs, Pub/Sub | Via connectors |
+| Rate, socket | Testing only |
+
+| Sinks | Exactly-once? |
+|---|---|
+| Delta, Iceberg, Hudi | Yes (idempotent commit per batch ID) |
+| File sink | Yes (metadata log of committed files) |
+| Kafka | At-least-once (duplicates possible on batch retry) |
+| `foreachBatch` | Depends on your code; make it idempotent |
+| `foreach` | Per-row writer; at-least-once |
+| Console, memory | Debugging |
+
+## Triggers
+
+| Trigger | Behavior | Use |
+|---|---|---|
+| Default (unspecified) | Next micro-batch starts as soon as the previous finishes | Low latency, continuous load |
+| `processingTime="1 minute"` | Micro-batch at fixed intervals | Predictable cost and file sizes |
+| `availableNow=True` | Process everything available now in multiple batches, then stop | Incremental batch: run from a scheduler, streaming semantics, no always-on cluster |
+| `continuous="1 second"` | Experimental continuous processing, at-least-once, limited operations | Rarely used |
+| Real-time mode | Newer low-latency mode on Databricks and recent Spark (check availability) | Millisecond-latency use cases |
+
+`availableNow` deserves emphasis: many "streaming" pipelines really need hourly freshness. Running the same streaming query with `availableNow` from Airflow every hour gives exactly-once incremental processing, state and checkpoints, at batch cost. When requirements tighten, switch the trigger, not the code.
+
+## Output modes
+
+| Mode | Writes | Valid for |
+|---|---|---|
+| Append | Only new final rows; rows never change once written | Non-aggregating queries; windowed aggregations with a watermark (emitted after the window closes) |
+| Update | Only rows that changed since the last trigger | Aggregations to upsert-capable sinks (usually via foreachBatch) |
+| Complete | The entire result table every trigger | Small aggregations without watermark (dashboards, testing) |
+
+With append mode and a windowed aggregation, a window's result is written once the watermark passes its end, so output latency is window size plus watermark delay. Update mode emits partial results each trigger, requiring the sink to upsert.
+
+## Checkpoints: how recovery works
+
+The `checkpointLocation` is mandatory in production and holds:
+
+```text
+checkpoint/
+├── offsets/    write-ahead log: batch N will process offsets X..Y (written BEFORE processing)
+├── commits/    batch N completed (written AFTER the sink write)
+├── state/      versioned state store files per operator and partition
+├── sources/    file source metadata
+└── metadata    query ID
+```
+
+On restart, Spark finds the last batch in `offsets/`; if it has no matching entry in `commits/`, it re-runs that batch with **exactly the same offsets**. Determinism plus an idempotent sink gives end-to-end exactly-once (details in [exactly-once in stream processing](/data-engineering/exactly-once-in-stream-processing)).
+
+Rules:
+
+- One checkpoint location per query, never shared.
+- Changing the query is limited: you can change filters and sink options; changing aggregation keys, adding stateful operators, or changing the number of shuffle partitions is not compatible with existing state. `spark.sql.shuffle.partitions` is fixed for a stateful query's lifetime (it determines state partitioning), so set it deliberately before first start.
+- Deleting the checkpoint restarts from `startingOffsets`, reprocessing or skipping data.
+
+## Stateful processing
+
+### State stores
+
+Aggregations, deduplication, joins and arbitrary stateful operators keep state in a **state store** per shuffle partition, versioned per batch and checkpointed. Two providers:
+
+- **HDFSBackedStateStore** (default in OSS): in-memory hash map on executors, snapshots and deltas to checkpoint storage. Limited by executor memory.
+- **RocksDB state store**: keeps state on local disk; recommended for large state.
+
+```python
+spark.conf.set("spark.sql.streaming.stateStore.providerClass",
+               "org.apache.spark.sql.execution.streaming.state.RocksDBStateStoreProvider")
+spark.conf.set("spark.sql.streaming.stateStore.rocksdb.changelogCheckpointing.enabled", "true")
+```
+
+Changelog checkpointing uploads only changes per batch, reducing checkpoint latency.
+
+### Watermarks and state cleanup
+
+`withWatermark("order_time", "10 minutes")` tells Spark that events more than 10 minutes behind the maximum event time seen can be dropped, and state for windows older than the watermark can be evicted. Without a watermark, aggregation state grows forever. Spark computes one global watermark from the minimum (default policy) across inputs; `spark.sql.streaming.multipleWatermarkPolicy` can be set to `max`. See [windowing, watermarks and late data](/data-engineering/windowing-watermarks-and-late-data).
+
+### Deduplication
+
+```python
+deduped = (orders
+           .withWatermark("order_time", "1 hour")
+           .dropDuplicatesWithinWatermark(["order_id"]))
+```
+
+`dropDuplicatesWithinWatermark` (Spark 3.5+) keeps state only for the watermark duration. Plain `dropDuplicates` on a stream without event-time columns keeps state forever.
+
+### Arbitrary stateful operations
+
+For logic beyond built-in aggregations (sessionization with custom rules, state machines, alerting), Spark 4.0 introduced **transformWithState** (and `transformWithStateInPandas`), replacing the older `mapGroupsWithState`/`flatMapGroupsWithState`/`applyInPandasWithState`. It provides multiple typed state variables per key (value, list, map), timers, TTL and schema evolution:
+
+```python
+from pyspark.sql.streaming import StatefulProcessor, StatefulProcessorHandle
+from pyspark.sql.types import StructType, StructField, LongType
+import pandas as pd
+
+class CountAlerts(StatefulProcessor):
+    def init(self, handle: StatefulProcessorHandle) -> None:
+        self.count = handle.getValueState("count", StructType([StructField("c", LongType())]))
+
+    def handleInputRows(self, key, rows, timerValues):
+        total = self.count.get()[0] if self.count.exists() else 0
+        for pdf in rows:
+            total += len(pdf)
+        self.count.update((total,))
+        if total >= 100:
+            yield pd.DataFrame({"customer_id": [key[0]], "orders": [total]})
+
+    def close(self) -> None:
+        pass
+
+alerts = (orders.groupBy("customer_id")
+          .transformWithStateInPandas(
+              statefulProcessor=CountAlerts(),
+              outputStructType="customer_id string, orders long",
+              outputMode="Update",
+              timeMode="None"))
+```
+
+Check the API details for your Spark version; this area evolved across 4.0 releases.
+
+## Joins
+
+| Join | Support |
+|---|---|
+| Stream-static | Inner and left outer (stream on left); static side re-read per batch if it is a Delta table, giving fresh dimensions |
+| Stream-stream inner | Supported; add watermarks on both sides and a time-range condition to bound state |
+| Stream-stream outer | Requires watermarks and time constraints; outer rows emitted when the watermark guarantees no match |
+
+```python
+impressions = impressions_raw.withWatermark("imp_time", "2 hours")
+clicks = clicks_raw.withWatermark("click_time", "3 hours")
+
+attributed = impressions.join(
+    clicks,
+    F.expr("""
+        click_ad_id = imp_ad_id AND
+        click_time >= imp_time AND
+        click_time <= imp_time + interval 1 hour
+    """),
+    "leftOuter")
+```
+
+## foreachBatch: the universal sink
+
+`foreachBatch` hands you each micro-batch as a regular DataFrame, so you can use any batch writer, write to multiple sinks, or run `MERGE`:
+
+```python
+from delta.tables import DeltaTable
+from pyspark.sql import Window
+
+def upsert_customers(batch_df, batch_id: int):
+    latest = (batch_df
+              .withColumn("rn", F.row_number().over(
+                  Window.partitionBy("customer_id").orderBy(F.col("updated_at").desc())))
+              .filter("rn = 1").drop("rn"))
+    (DeltaTable.forName(spark, "silver.customers").alias("t")
+       .merge(latest.alias("s"), "t.customer_id = s.customer_id")
+       .whenMatchedUpdateAll(condition="s.updated_at > t.updated_at")
+       .whenNotMatchedInsertAll()
+       .execute())
+
+(cdc_stream.writeStream
+   .foreachBatch(upsert_customers)
+   .option("checkpointLocation", "s3://lake/_checkpoints/silver_customers")
+   .trigger(processingTime="1 minute")
+   .start())
+```
+
+This is the standard pattern for applying CDC streams (see [CDC with Debezium](/data-engineering/cdc-with-debezium-for-data-pipelines)) into lakehouse tables. Because a batch may be re-run after failure, the logic must be idempotent: the `MERGE` with an `updated_at` guard is. For non-idempotent targets, record `batch_id` in the target and skip already-applied batches (Delta supports `txnAppId`/`txnVersion` options for idempotent writes).
+
+Databricks adds **Delta Live Tables / Lakeflow Declarative Pipelines** with `APPLY CHANGES` (AUTO CDC) that handles ordering and SCD types declaratively.
+
+## Monitoring
+
+```python
+q = query.lastProgress
+print(q["numInputRows"], q["inputRowsPerSecond"], q["processedRowsPerSecond"],
+      q["durationMs"]["triggerExecution"], q["stateOperators"])
+
+from pyspark.sql.streaming import StreamingQueryListener
+class Metrics(StreamingQueryListener):
+    def onQueryStarted(self, e): pass
+    def onQueryProgress(self, e):
+        p = e.progress
+        push_metric("stream.input_rps", p.inputRowsPerSecond, tags={"query": p.name})
+        push_metric("stream.processed_rps", p.processedRowsPerSecond, tags={"query": p.name})
+    def onQueryIdle(self, e): pass
+    def onQueryTerminated(self, e): alert_if_failed(e)
+spark.streams.addListener(Metrics())
+```
+
+Key health signals: **processedRowsPerSecond lower than inputRowsPerSecond** means falling behind; batch duration exceeding the trigger interval means no headroom; growing `stateOperators[].numRowsTotal` and memory means missing watermarks; Kafka lag per partition from `sources[].metrics` (`avgOffsetsBehindLatest`). The Spark UI's Structured Streaming tab charts these.
+
+## Tuning
+
+- Set `spark.sql.shuffle.partitions` for stateful queries to match cluster cores and state size before first run (it cannot change later without resetting state).
+- Rate-limit with `maxOffsetsPerTrigger` (Kafka) or `maxFilesPerTrigger` so a backlog does not create a giant first batch.
+- Use the RocksDB state store for large state; avoid huge per-key state.
+- Avoid small files: longer triggers, or table optimization (Delta `OPTIMIZE`, auto compaction, Iceberg compaction).
+- Keep the driver healthy: very short triggers with many partitions spend most time on planning.
+- Kafka partitions bound read parallelism; `minPartitions` can split them further.
+
+## Structured Streaming versus Flink
+
+| | Spark Structured Streaming | Flink |
+|---|---|---|
+| Execution | Micro-batch by default (real-time mode emerging) | Continuous, record-at-a-time |
+| Typical latency | Hundreds of ms to seconds+ | Milliseconds |
+| API | Same DataFrame/SQL as batch | DataStream, Table API, SQL |
+| Event-time features | Watermarks, windows; fewer trigger options | Rich: custom triggers, allowed lateness, side outputs, timers everywhere |
+| State | State store (HDFS-backed or RocksDB) | RocksDB/HashMap/ForSt, very large state, savepoints |
+| Exactly-once | Idempotent sinks by batch ID | Checkpoint barriers plus 2PC sinks |
+| Ecosystem fit | Databricks, Delta, existing Spark teams | Kafka-centric platforms, low-latency apps |
+| Incremental batch | `availableNow` trigger | Batch execution mode |
+
+Choose Spark when your team and lakehouse are already Spark-based and second-level latency is acceptable; choose Flink for low latency, complex event-time logic, very large state or event-driven applications.
+
+<KeyPoints>
+- Structured Streaming models a stream as an unbounded, continuously appended table and runs DataFrame queries incrementally, usually as micro-batches.
+- Triggers control cadence: default, fixed interval, availableNow for incremental batch, plus experimental continuous and newer real-time modes.
+- Output modes: append (final rows only; windowed aggregates need watermarks), update (changed rows, upsert sinks), complete (whole result).
+- Checkpoints store a write-ahead offset log, commit log and versioned state; batches re-run with identical offsets, so idempotent sinks give exactly-once.
+- Watermarks bound state for aggregations, deduplication and joins; shuffle partitions are fixed for a stateful query's lifetime.
+- transformWithState (Spark 4) supersedes mapGroupsWithState for custom stateful logic with timers and TTL.
+- foreachBatch with idempotent MERGE is the standard way to apply streams and CDC into Delta or Iceberg tables.
+- Compare processed versus input rate, batch duration and state size to detect falling behind and state growth.
+</KeyPoints>
+
+<Interview>
+<QA q="What is the availableNow trigger and when would you use it?" level="medium">It processes all data available at query start, possibly in multiple rate-limited batches, then stops. Run from a scheduler, it gives streaming semantics (checkpointed offsets, exactly-once, state) at batch cost without an always-on cluster. Use it when freshness of minutes to hours is sufficient, and switch to a continuous trigger later without code changes.</QA>
+<QA q="Why does a windowed aggregation in append mode require a watermark?" level="medium">Append mode only writes rows that will never change. Spark can only know a window's result is final when the watermark passes the window end, guaranteeing no more events for it will be accepted. Without a watermark, a window could always receive more data, so Spark rejects append mode for such aggregations.</QA>
+<QA q="How does Structured Streaming recover from a failure without duplicates?" level="hard">Before processing a batch, Spark writes its offset range to the offsets write-ahead log; after the sink write, it records the batch in the commits log. On restart, an uncommitted batch is re-executed with the same offsets and state version, producing the same output. Sinks such as Delta and the file sink record committed batch IDs and ignore duplicates, giving end-to-end exactly-once; custom sinks must be idempotent.</QA>
+<QA q="Your streaming query's batch duration keeps rising and memory grows. What do you check?" level="hard">State growth: an aggregation, deduplication or join without a watermark or with an overly long one, or a growing key space. Check stateOperators metrics (numRowsTotal, memory), add or tighten watermarks, use dropDuplicatesWithinWatermark, switch to the RocksDB state store, and confirm input rate has not outgrown cluster capacity or created skewed partitions.</QA>
+<QA q="How would you apply a Debezium CDC stream to a Delta table with Structured Streaming?" level="medium">Read the change topic, parse the Debezium envelope into operation, key, values and source timestamp or LSN, then in foreachBatch deduplicate to the latest change per key within the batch and MERGE into the target: delete for 'd' operations, update when the incoming version is newer, insert otherwise. The MERGE guard on version makes re-run batches idempotent.</QA>
+<QA q="When would you choose Flink over Spark Structured Streaming?" level="medium">When you need millisecond latency, complex event-time handling such as custom triggers, allowed lateness and timers, very large keyed state with savepoint-based upgrades and rescaling, or event-driven applications with per-key logic. Spark fits teams already on Spark or Databricks with second-level latency requirements and lakehouse-centric pipelines.</QA>
+</Interview>

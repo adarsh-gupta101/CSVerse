@@ -1,0 +1,180 @@
+---
+title: "Upgrading PostgreSQL"
+description: "How PostgreSQL versioning works and how to upgrade safely: minor releases as binary swaps, major upgrades with pg_dump/pg_restore, pg_upgrade in copy, link and clone modes, upgrading replicas with rsync, near-zero-downtime upgrades with logical replication, managed-service blue/green deployments, extension and statistics handling, a pre-upgrade checklist, testing, and rollback plans."
+difficulty: advanced
+tags: [postgresql, upgrades, pg_upgrade, logical replication, operations]
+---
+
+PostgreSQL releases a new major version every year (around September/October) and supports each for five years. Minor releases with bug and security fixes come out roughly quarterly. Staying current matters: older majors stop getting security fixes, and newer ones bring real performance gains (better vacuum, faster sorts, incremental backups, async I/O). Yet many teams fall years behind because major upgrades feel risky. This lesson makes them routine.
+
+## Versioning
+
+Since PostgreSQL 10, versions are `MAJOR.MINOR`: 17.2 is major 17, minor 2.
+
+| Upgrade type | Example | On-disk format | Method |
+|---|---|---|---|
+| Minor | 17.2 to 17.4 | Unchanged | Install new binaries, restart |
+| Major | 16.x to 17.x | System catalog format changes | dump/restore, `pg_upgrade`, or logical replication |
+
+Check the official versioning policy page for end-of-life dates; plan to upgrade before your version reaches EOL.
+
+## Minor upgrades
+
+Always apply them. Read the release notes because occasionally a fix requires extra action (for example, reindexing certain index types after a bug fix).
+
+```bash
+# Debian/Ubuntu with the PGDG repository
+sudo apt update && sudo apt install --only-upgrade postgresql-17
+sudo systemctl restart postgresql@17-main
+SELECT version();
+```
+
+With replicas, upgrade replicas first, then fail over or restart the primary. With Patroni, rolling restarts handle this ([HA with Patroni](/sql/high-availability-with-patroni)).
+
+## Major upgrades: three methods
+
+### 1. pg_dump and pg_restore
+
+Logical export and re-import into a new cluster.
+
+```bash
+pg_dump -Fd -j 8 -d appdb -f /backup/appdb.dump
+pg_dumpall --globals-only > globals.sql       # roles, tablespaces
+psql -h newhost -f globals.sql postgres
+createdb -h newhost appdb
+pg_restore -h newhost -d appdb -j 8 /backup/appdb.dump
+```
+
+- Works across any versions, architectures and operating systems.
+- Rebuilds every index and table, removing bloat.
+- Downtime is proportional to database size: hours for hundreds of gigabytes. Practical for small databases only.
+- Use the **newer** version's `pg_dump` to dump the old server.
+
+### 2. pg_upgrade
+
+`pg_upgrade` creates a new cluster and migrates the system catalogs, reusing the user data files because their format rarely changes between majors.
+
+| Mode | How data files move | Speed | Old cluster after |
+|---|---|---|---|
+| `--copy` (default) | Copied | Proportional to size | Intact, usable for rollback |
+| `--link` | Hard links | Seconds to minutes | Unusable once new cluster starts |
+| `--clone` | Reflinks (XFS, Btrfs, APFS) | Fast | Intact |
+| `--swap` (PG 18) | Moves directories | Fastest | Unusable |
+
+```bash
+# Stop both clusters. Run as postgres user.
+/usr/lib/postgresql/17/bin/pg_upgrade \
+  --old-bindir=/usr/lib/postgresql/16/bin \
+  --new-bindir=/usr/lib/postgresql/17/bin \
+  --old-datadir=/var/lib/postgresql/16/main \
+  --new-datadir=/var/lib/postgresql/17/main \
+  --old-options='-c config_file=/etc/postgresql/16/main/postgresql.conf' \
+  --new-options='-c config_file=/etc/postgresql/17/main/postgresql.conf' \
+  --link --jobs=8 --check
+```
+
+<Steps>
+
+1. Install the new major version's packages, including the same extensions built for it (PostGIS, pgvector, TimescaleDB and so on).
+2. `initdb` the new cluster with the same locale, encoding and data checksum setting.
+3. Run `pg_upgrade --check` against the running old cluster; fix reported incompatibilities.
+4. Stop the application and the old cluster; run `pg_upgrade` for real.
+5. Start the new cluster, port configuration changes (`postgresql.conf`, `pg_hba.conf`).
+6. Update statistics: before PG 18, `pg_upgrade` does not carry planner statistics, so run `vacuumdb --all --analyze-in-stages`. PG 18 preserves most statistics, but extended statistics still need ANALYZE.
+7. Update extensions: `ALTER EXTENSION postgis UPDATE;` as the generated script suggests.
+8. Run smoke tests, re-enable traffic, then delete the old cluster with the generated script once confident.
+
+</Steps>
+
+With `--link`, downtime is usually a few minutes regardless of data size, dominated by catalog migration (large numbers of tables or large objects slow it down) and the analyze step.
+
+<Callout type="warning" title="Have a backup and know your rollback">
+In link mode, once the new cluster starts and writes, the old one cannot be used. Take a fresh base backup first, or use copy/clone mode, or keep an un-upgraded replica as the rollback target.
+</Callout>
+
+#### Replicas and pg_upgrade
+
+Physical replicas cannot replay WAL across a major version. Options: rebuild them from the upgraded primary with `pg_basebackup`, or use the documented `rsync --hard-links --size-only` procedure that relinks the replica's files to match the upgraded primary quickly (both must be stopped; follow the official steps exactly). Logical replication slots are preserved by `pg_upgrade` from PostgreSQL 17 onward (when upgrading from 17); for older sources they must be recreated.
+
+### 3. Logical replication upgrade
+
+For near-zero downtime: run the new major version as a separate cluster, replicate all changes into it logically, then switch traffic.
+
+```sql
+-- On old primary (wal_level = logical)
+CREATE PUBLICATION upgrade_pub FOR ALL TABLES;
+
+-- On new cluster: load schema only, then subscribe
+-- pg_dump --schema-only appdb | psql -h new appdb
+CREATE SUBSCRIPTION upgrade_sub
+  CONNECTION 'host=old dbname=appdb user=replicator'
+  PUBLICATION upgrade_pub;
+```
+
+Cutover:
+
+<Steps>
+
+1. Wait until initial copy finishes and lag is near zero (`pg_stat_subscription`).
+2. Stop writes to the old primary (pause PgBouncer, set the database read-only, or stop app).
+3. Confirm the subscriber has caught up to the final LSN.
+4. **Sync sequences**: logical replication does not replicate sequence values (until PG 18-era improvements in some workflows; verify for your version). Set each with `setval` to the old value plus margin.
+5. Point applications at the new cluster; resume traffic.
+6. Optionally keep reverse replication from new to old for a rollback window.
+
+</Steps>
+
+Caveats of logical replication:
+
+- DDL is not replicated; freeze schema changes during the migration.
+- Tables need a primary key or `REPLICA IDENTITY` to replicate updates and deletes.
+- Large objects are not replicated.
+- Initial sync of huge tables takes time and generates load.
+- PostgreSQL 17 adds `pg_createsubscriber`, which converts a physical standby into a logical subscriber, avoiding the initial copy.
+
+Tools that wrap this: pglogical, AWS DMS, and managed **blue/green deployments** (RDS and Aurora, plus similar features elsewhere) that build a green environment on the new version via replication and switch over in about a minute.
+
+## Choosing a method
+
+| Situation | Method |
+|---|---|
+| Small DB (tens of GB), downtime OK | pg_dump/pg_restore |
+| Large DB, minutes of downtime OK | pg_upgrade --link (or --clone) |
+| Downtime must be seconds | Logical replication or managed blue/green |
+| Changing OS, architecture or collation provider too | Dump/restore or logical replication |
+
+## Pre-upgrade checklist
+
+- Read the release notes "Migration" section for **every** major version you skip.
+- Inventory extensions and confirm versions exist for the target (`SELECT * FROM pg_extension;`).
+- Check for removed features and changed defaults in configuration.
+- Watch for **collation changes**: upgrading the OS (glibc 2.28 notably) changes sort order, silently corrupting text indexes. Reindex affected indexes, or use ICU or the builtin C.UTF-8 provider (PG 17). Check `pg_database.datcollversion` warnings.
+- Run `pg_upgrade --check` in a staging copy restored from a production backup.
+- Run the application test suite and replay representative queries against the upgraded staging copy; compare plans of top `pg_stat_statements` queries.
+- Plan statistics regeneration time.
+- Prepare and rehearse rollback.
+
+## After the upgrade
+
+- `ANALYZE` (or `vacuumdb --analyze-in-stages`) to restore planner statistics.
+- Reset and watch `pg_stat_statements` for regressions.
+- Update client drivers if the release notes require it (for example, SCRAM authentication changes in the past).
+- Update monitoring queries that reference renamed views or columns (e.g. `pg_stat_bgwriter` split into `pg_stat_checkpointer` in 17).
+
+<KeyPoints>
+- Minor releases are binary swaps with a restart; always apply them.
+- Major upgrades change catalog format and need dump/restore, `pg_upgrade` or logical replication.
+- `pg_upgrade --link` upgrades terabyte databases in minutes but destroys the rollback path once the new cluster runs.
+- Regenerate planner statistics after `pg_upgrade` (largely preserved starting in PG 18).
+- Logical replication enables near-zero downtime but does not replicate DDL, sequences or large objects; sync sequences at cutover.
+- Rehearse on a production-sized copy, check extensions and collation changes, and plan rollback.
+</KeyPoints>
+
+<Interview>
+<QA q="What is the difference between a minor and major PostgreSQL upgrade?" level="easy">Minor upgrades (17.2 to 17.4) keep the on-disk format and just need new binaries and a restart. Major upgrades (16 to 17) change system catalogs, requiring dump/restore, pg_upgrade or logical replication.</QA>
+<QA q="How does pg_upgrade --link make upgrades fast, and what is the risk?" level="medium">It migrates catalogs and hard-links the existing data files into the new cluster instead of copying them. Once the new cluster modifies files, the old cluster can no longer start safely, so you need a backup or replica for rollback.</QA>
+<QA q="Why can't a physical streaming replica stay attached across a major upgrade?" level="medium">Physical replication replays WAL byte-for-byte, and WAL and catalog formats differ between majors. Replicas must be rebuilt or relinked with the rsync procedure.</QA>
+<QA q="Describe a near-zero-downtime major upgrade." level="hard">Create the new-version cluster, copy schema, set up a publication for all tables and a subscription on the new cluster, wait for catch-up, briefly stop writes, confirm the final LSN, sync sequences, switch connection strings, and optionally replicate back for rollback.</QA>
+<QA q="What hidden danger exists when upgrading the OS alongside Postgres?" level="hard">Collation changes in glibc or ICU can change text sort order, making existing B-tree indexes on text silently inconsistent. Reindex affected indexes or use a stable collation provider.</QA>
+<QA q="What must you do after pg_upgrade before declaring success?" level="medium">Regenerate statistics (vacuumdb --analyze-in-stages, if the version did not preserve them), update extensions, verify config and hba, run smoke tests, compare top query plans and watch for regressions.</QA>
+</Interview>

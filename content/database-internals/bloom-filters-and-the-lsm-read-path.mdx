@@ -1,0 +1,185 @@
+---
+title: "Bloom Filters and the LSM Read Path"
+description: "How LSM engines make reads fast: bloom filter math for false positive rate, bits per key and hash count, implementation with double hashing, blocked and cache-local bloom filters, ribbon filters and cuckoo filters, prefix bloom filters for range scans, partitioned filters and indexes, Monkey's optimal per-level allocation, the block cache and table cache, and point lookup cost analysis."
+difficulty: advanced
+tags: [database internals, bloom filter, lsm tree, probabilistic data structures, rocksdb]
+---
+
+An LSM point lookup for a key that does not exist must, in principle, check every L0 file plus one file per level. Reading an index block and a data block from each would be painfully slow. **Bloom filters** reduce this to nearly one I/O, by answering "this key is definitely not in this file" with a few memory accesses. This lesson covers the math, implementations, modern alternatives and the rest of the read path.
+
+## Bloom filter basics
+
+A bloom filter (Burton Bloom, 1970) is an array of `m` bits and `k` hash functions.
+
+- **Add(x):** set bits `h1(x) mod m, ..., hk(x) mod m`.
+- **Query(x):** if any of those bits is 0, x is **definitely absent**; if all are 1, x is **possibly present**.
+
+No false negatives; false positives occur when other keys happened to set all k bits.
+
+### The math
+
+For `n` keys, `m` bits and `k` hashes, the false positive rate is approximately:
+
+```
+FPR ≈ (1 - e^(-k n / m))^k
+optimal k = (m / n) * ln 2
+at optimal k: FPR ≈ 0.6185^(m/n)
+```
+
+| Bits per key (m/n) | Optimal k | FPR |
+|---|---|---|
+| 5 | 3 | ~9% |
+| 8 | 6 | ~2% |
+| 10 | 7 | ~1% |
+| 15 | 10 | ~0.1% |
+| 20 | 14 | ~0.01% |
+
+Rule of thumb: **10 bits per key gives about 1% false positives**, and every additional ~4.8 bits per key cuts FPR by 10x. For a billion keys at 10 bits/key, filters need about 1.25 GB of memory.
+
+### Implementation with double hashing
+
+Computing k independent hashes is expensive. Kirsch and Mitzenmacher showed two hashes suffice: `g_i(x) = h1(x) + i * h2(x)`. LevelDB derives h2 by rotating h1.
+
+```python
+import hashlib, math
+
+class Bloom:
+    def __init__(self, n, bits_per_key=10):
+        self.m = max(64, n * bits_per_key)
+        self.k = max(1, round(bits_per_key * math.log(2)))
+        self.bits = bytearray((self.m + 7) // 8)
+
+    def _hashes(self, key: bytes):
+        d = hashlib.blake2b(key, digest_size=16).digest()
+        h1 = int.from_bytes(d[:8], "little"); h2 = int.from_bytes(d[8:], "little") | 1
+        for i in range(self.k):
+            yield (h1 + i * h2) % self.m
+
+    def add(self, key: bytes):
+        for b in self._hashes(key): self.bits[b >> 3] |= 1 << (b & 7)
+
+    def may_contain(self, key: bytes) -> bool:
+        return all(self.bits[b >> 3] & (1 << (b & 7)) for b in self._hashes(key))
+
+bf = Bloom(100_000)
+for i in range(100_000): bf.add(f"user:{i}".encode())
+fp = sum(bf.may_contain(f"other:{i}".encode()) for i in range(100_000))
+print(f"FPR ~ {fp / 1000:.2f}%")    # about 1%
+```
+
+### Cache-local (blocked) bloom filters
+
+A standard filter touches k random cache lines per query: 7 cache misses for k=7. **Blocked bloom filters** first hash to one 64-byte cache line, then set all k bits inside it. One cache miss per query, at the cost of a slightly higher FPR for the same memory. RocksDB's "new" bloom filter format (`format_version=5`) is cache-local and uses fast hashing.
+
+## Ribbon filters
+
+RocksDB added **Ribbon filters** (Dillinger and Walzer, 2021): built by solving a banded linear system over GF(2). They use about **30% less memory** than bloom filters for the same FPR, at the cost of more CPU during construction. RocksDB lets you use Ribbon for lower levels (most data, built during compaction) and Bloom for L0 (built during flushes, where speed matters):
+
+```cpp
+// Bloom-equivalent 10 bits/key, Ribbon from level 1 down
+table_options.filter_policy.reset(rocksdb::NewRibbonFilterPolicy(10, /*bloom_before_level=*/1));
+```
+
+## Cuckoo and XOR filters
+
+- **Cuckoo filters** store short fingerprints in a cuckoo hash table: support deletion and are space-efficient at low FPRs.
+- **XOR filters** and **binary fuse filters**: static, smaller than bloom filters, fast queries. Good for immutable files.
+- **Quotient filters:** cache-friendly, mergeable, resizable.
+
+Since SSTables are immutable, static filters (Ribbon, XOR) fit LSM trees well.
+
+## What filters cannot do: range scans
+
+A bloom filter answers membership for exact keys. A range query `[a, b)` cannot use it. Options:
+
+- **Prefix bloom filters:** if queries always specify a key prefix (e.g. `user:123:` then scan that user's items), hash only the prefix. RocksDB's `prefix_extractor` plus `prefix_same_as_start` lets prefix scans skip files without that prefix.
+- **Range filters:** research structures (SuRF, Rosetta, REMIX) answer "any key in this range?" with tries or hierarchical blooms. Some are used in production engines.
+
+```cpp
+options.prefix_extractor.reset(rocksdb::NewFixedPrefixTransform(8));
+ReadOptions ro; ro.prefix_same_as_start = true;
+auto it = db->NewIterator(ro);
+for (it->Seek("user:123"); it->Valid(); it->Next()) { /* ... */ }
+```
+
+## Optimal allocation across levels: Monkey
+
+Uniform bits per key across levels is not optimal. **Monkey** (SIGMOD 2017) observed that the last level holds ~90% of keys, so giving it 10 bits per key costs most of the memory, while a false positive at any level costs the same one I/O. Monkey allocates **more bits per key to smaller upper levels and fewer to the large bottom level**, minimizing the sum of FPRs for a fixed memory budget. Result: lookup cost becomes nearly independent of the number of levels.
+
+A related trick: RocksDB's `optimize_filters_for_hits` skips building filters for the bottom level entirely, if most lookups are for keys that exist (a hit at the last level needs no filter since you will read it anyway). Saves ~90% of filter memory.
+
+## The rest of the read path
+
+### Table cache
+
+Opening an SSTable means reading its footer, index and filter. RocksDB keeps open file handles and parsed metadata in a **table cache** (`max_open_files`; `-1` keeps all open).
+
+### Index and filter blocks
+
+For large SSTables, the index and filter blocks themselves get big (several MB for a 256 MB file). **Partitioned indexes and filters** split them into blocks with a top-level index, so only the relevant partition is loaded into the block cache. Pinning L0 and top-level index/filter blocks in cache avoids I/O for metadata.
+
+```cpp
+table_options.index_type = BlockBasedTableOptions::kTwoLevelIndexSearch;
+table_options.partition_filters = true;
+table_options.cache_index_and_filter_blocks = true;
+table_options.pin_top_level_index_and_filter = true;
+table_options.pin_l0_filter_and_index_blocks_in_cache = true;
+```
+
+### Block cache
+
+RocksDB's **block cache** holds uncompressed data blocks (LRU or HyperClockCache, the lock-free CLOCK variant now recommended). The OS page cache may hold compressed blocks too. Sizing the block cache is the LSM analogue of sizing the buffer pool.
+
+### Cost of a point lookup
+
+For a key that does **exist** in the last level, with L levels and filters in memory:
+
+- Memtable lookups: in memory.
+- Each L0 file and each upper level: filter check in memory; a false positive (1%) costs one data block read.
+- Last level: index lookup (cached), one data block read (unless in block cache).
+
+Expected I/O is about `1 + (number of files checked) * FPR`, so about 1.05 I/O for a typical configuration. For a missing key, about `(files checked) * FPR`, so nearly zero.
+
+### Seeks, iterators and readahead
+
+Iterators read sequential blocks; RocksDB does automatic readahead for iterators and can use async I/O (`ReadOptions::async_io`) to prefetch blocks from multiple levels in parallel.
+
+## Point lookup flow
+
+```text
+Get(key):
+  check active memtable, immutable memtables (skip list search)
+  for each L0 file, newest first:
+      if key outside file's [smallest, largest]: skip
+      if !filter.may_contain(key): skip                 # memory only
+      idx = index block (block cache) -> data block handle
+      block = block cache or read+decompress
+      binary search restart points, scan entries
+      if found: return
+  for level 1..N:
+      file = binary search on file boundaries (in-memory version metadata)
+      same filter/index/block steps
+  return NotFound
+```
+
+<Callout type="info" title="Bloom filters elsewhere">
+The same structure appears across systems: Cassandra uses per-SSTable bloom filters (`bloom_filter_fp_chance`), PostgreSQL offers a `bloom` index extension and BRIN bloom opclasses, Parquet files can embed bloom filters per column chunk, browsers once used them for malicious URL lists, and distributed joins use them to filter rows before shuffling.
+</Callout>
+
+<KeyPoints>
+- Bloom filters answer "definitely not present" with no false negatives; 10 bits per key gives about 1% false positives.
+- Optimal hash count is (m/n) ln 2; double hashing derives k hashes from two.
+- Blocked bloom filters keep all probes in one cache line; Ribbon filters save about 30% memory.
+- Filters do not help range scans; prefix bloom filters and range filters cover prefix-bounded scans.
+- Monkey allocates more bits per key to upper levels; optimize_filters_for_hits skips bottom-level filters.
+- Partitioned index and filter blocks, the table cache and the block cache keep metadata and hot data in memory.
+- A well-tuned LSM point lookup costs about one I/O for present keys and nearly zero for absent keys.
+</KeyPoints>
+
+<Interview>
+<QA q="Why can a bloom filter have false positives but not false negatives?" level="easy">Adding a key sets its k bits to 1 and bits are never cleared, so querying an added key always finds all its bits set. A key that was never added may find all its bits set by other keys, giving a false positive.</QA>
+<QA q="How many bits per key do you need for a 1% false positive rate?" level="medium">About 9.6 bits per key with about 7 hash functions, commonly rounded to 10 bits per key. Each additional 4.8 bits per key reduces the rate tenfold.</QA>
+<QA q="How do LSM engines speed up range scans if bloom filters cannot help?" level="hard">If queries share a known key prefix, prefix bloom filters hash only the prefix and let scans skip files without it. Otherwise engines rely on file key-range metadata, index blocks, block cache, readahead and async I/O. Research range filters such as SuRF can answer range membership approximately.</QA>
+<QA q="What is the insight behind Monkey?" level="hard">A false positive costs one I/O regardless of level, but the bottom level holds most keys and therefore most filter memory. Shifting bits per key toward smaller upper levels lowers the total expected false positives for the same memory, making lookup cost nearly independent of the number of levels.</QA>
+<QA q="What is a blocked bloom filter?" level="medium">A bloom filter where each key's k bits are all placed within a single cache-line-sized block selected by one hash. A query touches one cache line instead of k, trading a slightly higher false positive rate for much better CPU performance.</QA>
+</Interview>

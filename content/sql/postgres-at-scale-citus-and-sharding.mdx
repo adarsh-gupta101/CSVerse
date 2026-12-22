@@ -1,0 +1,163 @@
+---
+title: "Postgres at Scale: Citus and Sharding"
+description: "How to grow PostgreSQL beyond one machine: vertical scaling and read replicas first, then choosing a shard key, application-level sharding with tenant routing, Citus distributed and reference tables, co-location, distributed queries and rebalancing, schema-based sharding, alternatives (Neon, Aurora, AlloyDB, YugabyteDB, CockroachDB, PgDog, Vitess-style proxies), and the operational costs of cross-shard transactions, resharding and global IDs."
+difficulty: advanced
+tags: [postgresql, citus, sharding, scaling, distributed databases]
+---
+
+A single PostgreSQL server goes much further than most people expect: instances with 96+ cores, hundreds of gigabytes of RAM and fast NVMe handle tens of thousands of transactions per second and many terabytes of data. Sharding adds permanent complexity, so the first rule of scaling Postgres is to exhaust simpler options. When you do need to shard, the shard key decision dominates everything. For general theory see [sharding and partitioning](/databases/sharding-and-partitioning) and [replication](/databases/replication).
+
+## The scaling ladder
+
+<Steps>
+
+1. **Optimize queries and indexes.** `pg_stat_statements`, EXPLAIN, removing N+1 queries.
+2. **Tune and scale vertically.** Bigger instance, faster storage, configuration ([tuning](/sql/tuning-postgresql-conf)).
+3. **Connection pooling** to handle many clients ([PgBouncer](/sql/connection-pooling-with-pgbouncer)).
+4. **Caching** for hot reads (Redis, application caches, materialized views).
+5. **Read replicas** for read-heavy workloads, accepting replication lag.
+6. **Partitioning** within one server for very large tables and easy retention ([partitioning](/sql/partitioning-in-postgres)).
+7. **Functional splits**: separate databases per service or domain.
+8. **Sharding**: split one logical dataset across many servers.
+
+</Steps>
+
+Signals that you have outgrown one primary: write throughput saturates CPU or WAL bandwidth, the dataset exceeds what one machine can store or vacuum in reasonable time, or backup and restore times exceed your recovery objectives.
+
+## Choosing a shard key
+
+The shard key (distribution column) determines which server owns a row. A good key:
+
+- **Has high cardinality** and spreads data and load evenly.
+- **Appears in most queries**, so each query routes to one shard.
+- **Groups data that is joined or updated together** (co-location).
+- **Avoids hot spots**: monotonically increasing keys with range sharding send all inserts to one shard.
+
+| Workload | Typical shard key |
+|---|---|
+| Multi-tenant SaaS | `tenant_id` / `account_id` |
+| Consumer app | `user_id` |
+| IoT / events | `device_id` (often combined with time partitioning) |
+| Marketplace orders | Depends: `buyer_id` and `seller_id` queries conflict, often needing duplication |
+
+Multi-tenant SaaS is the easiest case: nearly every query has `WHERE tenant_id = ?`, and tenants rarely interact. The hard part is a few giant tenants; you may need to isolate them on their own nodes.
+
+## Application-level sharding
+
+The application decides which database to query.
+
+```python
+import hashlib
+
+SHARDS = ["postgres://db0/app", "postgres://db1/app", "postgres://db2/app", "postgres://db3/app"]
+
+def shard_for(tenant_id: int) -> str:
+    # Use a directory table in production so tenants can be moved.
+    h = int(hashlib.sha1(str(tenant_id).encode()).hexdigest(), 16)
+    return SHARDS[h % len(SHARDS)]
+```
+
+Simple modulo hashing makes adding shards painful because most keys move. Better approaches:
+
+- **Directory (lookup) table**: `tenant_id -> shard`, cached in the app. Moving a tenant is a data copy plus a directory update.
+- **Many logical shards on few physical servers**: hash into, say, 4,096 logical shards (each a schema or database), assigned to physical hosts. Rebalancing moves whole logical shards. Instagram's early Postgres sharding used this idea.
+- **Consistent hashing** to limit movement when nodes change.
+
+Costs you take on: cross-shard queries and reports need fan-out and merging; transactions across shards lose atomicity unless you use two-phase commit or sagas; schema migrations must run on every shard; unique constraints are only per shard; and you need globally unique IDs (UUIDv7, Snowflake-style IDs or per-shard sequences with offsets).
+
+## Citus
+
+**Citus** is an open-source extension (from Microsoft; also offered as Azure Cosmos DB for PostgreSQL) that turns Postgres into a distributed database. A **coordinator** node holds metadata and routes queries; **worker** nodes hold shards, which are ordinary Postgres tables.
+
+```sql
+CREATE EXTENSION citus;
+SELECT citus_add_node('worker-1', 5432);
+SELECT citus_add_node('worker-2', 5432);
+
+CREATE TABLE tenants (id bigint PRIMARY KEY, name text);
+CREATE TABLE projects (
+  tenant_id bigint, id bigint, name text,
+  PRIMARY KEY (tenant_id, id)
+);
+CREATE TABLE tasks (
+  tenant_id bigint, id bigint, project_id bigint, title text, done boolean,
+  PRIMARY KEY (tenant_id, id)
+);
+CREATE TABLE countries (code text PRIMARY KEY, name text);
+
+SELECT create_distributed_table('tenants',  'id');
+SELECT create_distributed_table('projects', 'tenant_id', colocate_with => 'tenants');
+SELECT create_distributed_table('tasks',    'tenant_id', colocate_with => 'projects');
+SELECT create_reference_table('countries');  -- copied to every worker
+```
+
+Table types:
+
+| Type | Stored | Use for |
+|---|---|---|
+| Distributed | Hash-sharded by distribution column (32 shards by default) | Large tables |
+| Reference | Full copy on every node | Small lookup tables joined by everything |
+| Local | Coordinator only | Admin/metadata tables |
+
+**Co-location** places shards with the same hash range on the same worker, so joins and foreign keys on the distribution column stay local:
+
+```sql
+-- Routed to one worker: single-tenant query
+SELECT p.name, count(*) FILTER (WHERE NOT t.done) AS open_tasks
+FROM projects p JOIN tasks t
+  ON t.tenant_id = p.tenant_id AND t.project_id = p.id
+WHERE p.tenant_id = 42
+GROUP BY p.name;
+
+-- Parallelized across all workers: analytics
+SELECT tenant_id, count(*) FROM tasks GROUP BY tenant_id ORDER BY 2 DESC LIMIT 10;
+```
+
+Citus supports multi-shard transactions with two-phase commit, distributed deadlock detection, online shard rebalancing (`citus_rebalance_start()`), and **schema-based sharding** (Citus 12+): each tenant schema becomes its own shard group, which suits apps that already use schema-per-tenant.
+
+Limitations to know: joins between distributed tables on non-distribution columns require repartitioning and are slow; some SQL features have restrictions; unique constraints must include the distribution column; and the coordinator can become a bottleneck (Citus allows querying from any node to spread it). Check current documentation for features at your version.
+
+## Other options
+
+| Option | Model | Notes |
+|---|---|---|
+| **Aurora PostgreSQL / AlloyDB** | Single writer, distributed storage | Much faster replicas and failover, larger storage; still one writer (Aurora Limitless adds sharding) |
+| **Neon** | Separated storage and compute | Branching, scale to zero; single writer |
+| **YugabyteDB** | Distributed SQL, Postgres-compatible query layer | Automatic sharding, Raft consensus, multi-region |
+| **CockroachDB** | Distributed SQL, Postgres wire protocol | Serializable by default, automatic range sharding; not all Postgres features |
+| **PgDog / PgCat sharding** | Proxy that routes by shard key | Keeps plain Postgres underneath |
+| **Spanner (PostgreSQL interface)** | Google's globally distributed database | TrueTime, external consistency |
+
+Distributed SQL systems remove manual sharding but change performance characteristics: every write involves consensus, cross-region latency appears in commits, and Postgres extension support is limited. Benchmark your real workload.
+
+## Operating sharded systems
+
+- **Resharding** is the hardest operation. Plan for moving logical shards online with logical replication or Citus rebalancing.
+- **Hot tenants**: track per-shard load; isolate big tenants (`isolate_tenant_to_new_shard` in Citus).
+- **Schema changes** must be backward-compatible and applied everywhere; see [schema migration tooling](/sql/schema-migration-tooling).
+- **Backups** must be consistent across shards if you need a global point in time; Citus provides restore points across nodes.
+- **Observability** per shard: lag, size, query volume.
+- **Global uniqueness and IDs**: avoid relying on a single sequence.
+
+<Callout type="tip" title="Partition before you shard">
+Declarative partitioning by time or tenant on a single node gives fast retention, smaller indexes and easier vacuum. Many tables that "need sharding" really need partitioning plus archiving.
+</Callout>
+
+<KeyPoints>
+- One well-tuned Postgres server scales further than most teams need; shard last.
+- The shard key should be high-cardinality, present in most queries and group related data.
+- Multi-tenant SaaS shards naturally by tenant; watch for giant tenants.
+- Use many logical shards or a directory table so adding servers does not reshuffle everything.
+- Citus distributes tables across workers with co-location, reference tables and online rebalancing.
+- Sharding costs: cross-shard queries and transactions, global IDs, per-shard migrations and resharding.
+- Distributed SQL (YugabyteDB, CockroachDB, Spanner) automates sharding with different trade-offs.
+</KeyPoints>
+
+<Interview>
+<QA q="What would you try before sharding Postgres?" level="easy">Query and index optimization, vertical scaling, configuration tuning, connection pooling, caching, read replicas, partitioning and splitting databases by service.</QA>
+<QA q="How do you choose a shard key for a multi-tenant SaaS app?" level="medium">Usually tenant_id: almost every query filters by it, tenant data is joined together and tenants rarely interact. Co-locate all tenant tables by it and plan to isolate very large tenants.</QA>
+<QA q="Why is hash modulo N a poor sharding scheme for growth?" level="medium">Changing N remaps most keys, forcing massive data movement. Use many fixed logical shards mapped to servers, consistent hashing, or a directory table.</QA>
+<QA q="Explain co-location and reference tables in Citus." level="medium">Co-located distributed tables share the same shard placement for equal distribution values, so joins and foreign keys on that column are local. Reference tables are fully replicated to every node so any shard can join them locally.</QA>
+<QA q="How do you handle transactions that span shards?" level="hard">Avoid them through shard key design. If needed, use two-phase commit (Citus does this internally) at a latency and availability cost, or model the workflow as a saga with idempotent steps and compensations.</QA>
+<QA q="How would you generate unique IDs across shards?" level="medium">UUIDs (preferably time-ordered UUIDv7 for index locality), Snowflake-style IDs combining time, shard and sequence, or per-shard sequences with distinct offsets and increments.</QA>
+</Interview>

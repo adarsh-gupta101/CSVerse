@@ -1,0 +1,264 @@
+---
+title: "Django in Depth: ORM, Admin, Django REST Framework and Scaling"
+description: "Building production Django apps: project and app structure, settings management, models and migrations, the QuerySet API and laziness, select_related and prefetch_related, F and Q expressions, annotations and aggregates, transactions and select_for_update, signals, the request/middleware pipeline, class-based views, the admin, authentication and permissions, Django REST Framework serializers and viewsets, async views, caching, Celery integration and deployment."
+difficulty: intermediate
+tags: [python, django, orm, drf, web, rest api, backend]
+---
+
+Django is the "batteries included" Python web framework behind Instagram, early Pinterest, Disqus and many internal tools. It gives you an ORM, migrations, an admin, auth, forms, templating and security defaults. [Web APIs with FastAPI & Django](/python/python-web-apis-fastapi-and-django) compares frameworks; this lesson goes deep on Django itself.
+
+## Project structure
+
+```bash
+uv add django djangorestframework
+uv run django-admin startproject config .
+uv run python manage.py startapp orders
+```
+
+```text
+config/settings/{base.py, dev.py, prod.py}   # split settings
+config/urls.py
+orders/{models.py, views.py, serializers.py, admin.py, services.py, tests/}
+```
+
+A Django **project** is configuration; **apps** are reusable feature packages listed in `INSTALLED_APPS`. Keep business logic in plain modules (`services.py`, `selectors.py`) rather than fat views or signals, so it is testable without HTTP. Read secrets from the environment (`django-environ` or `os.environ`), and set `DEBUG=False`, `ALLOWED_HOSTS`, `SECRET_KEY`, `SECURE_*` and `CSRF_TRUSTED_ORIGINS` in production; `manage.py check --deploy` audits them.
+
+## Models and migrations
+
+```python
+from django.db import models
+from django.conf import settings
+
+class Product(models.Model):
+    sku = models.CharField(max_length=32, unique=True)
+    name = models.CharField(max_length=200)
+    price = models.DecimalField(max_digits=10, decimal_places=2)
+    active = models.BooleanField(default=True, db_index=True)
+
+class Order(models.Model):
+    class Status(models.TextChoices):
+        NEW = "new"; PAID = "paid"; SHIPPED = "shipped"
+    customer = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT,
+                                 related_name="orders")
+    status = models.CharField(max_length=10, choices=Status, default=Status.NEW)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        indexes = [models.Index(fields=["customer", "-created_at"])]
+        constraints = [models.CheckConstraint(condition=~models.Q(status=""), name="status_not_blank")]
+
+class OrderItem(models.Model):
+    order = models.ForeignKey(Order, on_delete=models.CASCADE, related_name="items")
+    product = models.ForeignKey(Product, on_delete=models.PROTECT)
+    qty = models.PositiveIntegerField()
+```
+
+```bash
+python manage.py makemigrations && python manage.py migrate
+python manage.py sqlmigrate orders 0002     # see the SQL
+```
+
+Start every project with a custom user model (`AUTH_USER_MODEL`); changing it later is painful. Use `on_delete=PROTECT` for financial data. Data migrations use `RunPython`; large table changes need the same expand/contract care as any database.
+
+## QuerySets: lazy and chainable
+
+```python
+from django.db.models import F, Q, Sum, Count, Value, Prefetch
+from django.db.models.functions import Coalesce
+
+qs = Order.objects.filter(status="paid", created_at__gte=cutoff)   # no query yet
+qs = qs.exclude(customer__email__endswith="@test.io")
+recent = qs.order_by("-created_at")[:20]                           # LIMIT 20, still lazy
+list(recent)                                                       # executes now
+```
+
+A QuerySet runs when iterated, sliced with a step, `len()`ed, `list()`ed or evaluated in a boolean context; results are cached on that QuerySet object. Use `.exists()` and `.count()` rather than evaluating to check emptiness or size.
+
+**Expressions:**
+
+```python
+Product.objects.filter(active=True).update(price=F("price") * 1.05)   # in-database, race-free
+Order.objects.filter(Q(status="new") | Q(status="paid"), ~Q(customer__is_staff=True))
+
+top = (Order.objects
+       .values("customer__email")
+       .annotate(revenue=Coalesce(Sum(F("items__qty") * F("items__product__price")), Value(0)),
+                 n=Count("id", distinct=True))
+       .order_by("-revenue")[:10])
+```
+
+`Subquery`, `OuterRef`, `Exists`, `Window`, `Case/When` cover most SQL. `.raw()` and `connection.cursor()` remain for the rest.
+
+## Avoiding N+1
+
+```python
+# N+1: each order.customer and order.items triggers queries
+orders = (Order.objects
+          .select_related("customer")                                  # JOIN for FK/one-to-one
+          .prefetch_related(Prefetch("items", queryset=OrderItem.objects.select_related("product"))))
+```
+
+`select_related` follows forward foreign keys with a JOIN; `prefetch_related` runs a second query for reverse FK and many-to-many and joins in Python. Detect N+1 with `django-debug-toolbar`, `nplusone`, or `assertNumQueries` in tests. `.only()` / `.defer()` limit columns; `.values()` / `.values_list()` skip model instantiation; `.iterator(chunk_size=2000)` streams large result sets.
+
+## Transactions and concurrency
+
+```python
+from django.db import transaction
+
+@transaction.atomic
+def pay(order_id: int) -> None:
+    order = Order.objects.select_for_update().get(pk=order_id)
+    if order.status != Order.Status.NEW:
+        raise ValueError("already processed")
+    order.status = Order.Status.PAID
+    order.save(update_fields=["status"])
+    transaction.on_commit(lambda: send_receipt.delay(order_id))   # only after commit
+```
+
+`ATOMIC_REQUESTS = True` wraps each request in a transaction; explicit `atomic` blocks give finer control, and nested ones create savepoints. Always enqueue background jobs with `on_commit`, otherwise a worker might read the row before it is committed.
+
+## Signals: use carefully
+
+`post_save`, `pre_delete`, `m2m_changed` and custom signals decouple apps, but they hide control flow, do not fire on `bulk_create`/`update()`, and make ordering hard. Prefer explicit service function calls; reserve signals for genuinely cross-cutting hooks (cache invalidation, auditing in third-party apps).
+
+## Request pipeline
+
+Request flow: WSGI/ASGI handler, middleware (in `MIDDLEWARE` order on the way in, reverse on the way out), URL resolver, view, response through middleware again.
+
+```python
+import time, logging
+log = logging.getLogger(__name__)
+
+class TimingMiddleware:
+    def __init__(self, get_response):
+        self.get_response = get_response
+    def __call__(self, request):
+        start = time.perf_counter()
+        response = self.get_response(request)
+        response["Server-Timing"] = f"app;dur={(time.perf_counter()-start)*1000:.1f}"
+        return response
+```
+
+Built-in middleware gives security headers, sessions, CSRF protection, authentication and clickjacking protection. Views can be functions or class-based (`ListView`, `DetailView`, `FormView`); generic views shine for CRUD HTML pages.
+
+## The admin
+
+```python
+from django.contrib import admin
+
+@admin.register(Order)
+class OrderAdmin(admin.ModelAdmin):
+    list_display = ("id", "customer", "status", "created_at")
+    list_filter = ("status", "created_at")
+    search_fields = ("customer__email", "id")
+    list_select_related = ("customer",)
+    readonly_fields = ("created_at",)
+    actions = ["mark_shipped"]
+
+    @admin.action(description="Mark selected as shipped")
+    def mark_shipped(self, request, queryset):
+        queryset.update(status=Order.Status.SHIPPED)
+```
+
+The admin is an internal back-office for staff, not a customer-facing UI. Restrict it by permissions, put it on a non-default URL, and enable 2FA.
+
+## Django REST Framework
+
+```python
+from rest_framework import serializers, viewsets, permissions
+from rest_framework.decorators import action
+from rest_framework.response import Response
+
+class OrderItemSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = OrderItem
+        fields = ["product", "qty"]
+
+class OrderSerializer(serializers.ModelSerializer):
+    items = OrderItemSerializer(many=True)
+    class Meta:
+        model = Order
+        fields = ["id", "status", "created_at", "items"]
+        read_only_fields = ["status", "created_at"]
+
+    def create(self, data):
+        items = data.pop("items")
+        order = Order.objects.create(customer=self.context["request"].user, **data)
+        OrderItem.objects.bulk_create(OrderItem(order=order, **i) for i in items)
+        return order
+
+class OrderViewSet(viewsets.ModelViewSet):
+    serializer_class = OrderSerializer
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get_queryset(self):           # tenant isolation: users see only their orders
+        return (Order.objects.filter(customer=self.request.user)
+                .prefetch_related("items"))
+
+    @action(detail=True, methods=["post"])
+    def cancel(self, request, pk=None):
+        order = self.get_object()
+        cancel_order(order)
+        return Response({"status": "cancelled"})
+```
+
+Register with a `DefaultRouter`. Configure pagination (`CursorPagination` for large feeds), throttling, filtering (`django-filter`), and an OpenAPI schema (`drf-spectacular`). Django Ninja is a FastAPI-style alternative using type hints and pydantic.
+
+## Async Django
+
+Django supports async views, middleware and ORM methods (`await Order.objects.aget(pk=1)`, `async for o in qs`), served by an ASGI server like uvicorn or daphne. The ORM still uses sync database drivers under the hood with thread offloading, so async helps most for views that call external HTTP APIs or stream. Wrap sync code with `sync_to_async` and async code with `async_to_sync` (from asgiref). Channels adds WebSockets.
+
+## Performance and scaling
+
+- Caching: per-view (`cache_page`), template fragment, and low-level `cache.get_or_set` with Redis.
+- Persistent DB connections: `CONN_MAX_AGE` and `CONN_HEALTH_CHECKS`, or Django 5.1+ native Postgres connection pooling; PgBouncer at scale.
+- Background work: Celery or Django's tasks framework (6.0) with a backend; never do slow work inside the request.
+- Static files: `collectstatic` with WhiteNoise or a CDN.
+- Deployment: gunicorn (WSGI) or uvicorn workers (ASGI) behind a reverse proxy, `migrate` run as a separate release step.
+
+## Testing
+
+```python
+import pytest
+
+@pytest.mark.django_db
+def test_customer_sees_only_own_orders(client, django_user_model, django_assert_num_queries):
+    alice = django_user_model.objects.create_user("alice", password="pw")
+    bob = django_user_model.objects.create_user("bob", password="pw")
+    Order.objects.create(customer=bob)
+    client.force_login(alice)
+    with django_assert_num_queries(3):
+        r = client.get("/api/orders/")
+    assert r.json()["results"] == []
+```
+
+<KeyPoints>
+- A Django project is configuration and apps are features; keep business logic in plain service modules and start with a custom user model.
+- QuerySets are lazy and cached; use exists, count, values and iterator appropriately.
+- F and Q expressions, annotate, Subquery and Window push work into the database and avoid race conditions.
+- select_related joins forward relations and prefetch_related batches reverse and many-to-many relations to prevent N+1 queries.
+- Use transaction.atomic with select_for_update for consistency, and on_commit to enqueue background jobs.
+- The admin is a staff back-office; DRF serializers and viewsets build APIs, with get_queryset enforcing per-user access.
+- Async views help I/O-bound endpoints; scale with caching, connection pooling, background workers and separate migration steps.
+</KeyPoints>
+
+<Interview>
+<QA q="What is the difference between select_related and prefetch_related?" level="medium">
+select_related follows foreign key and one-to-one relations with a SQL JOIN in a single query. prefetch_related issues a separate query per relation, typically WHERE id IN (...), and stitches results in Python, which works for reverse foreign keys and many-to-many.
+</QA>
+<QA q="When is a Django QuerySet evaluated?" level="easy">
+When iterated, converted with list or bool, len() is called, sliced with a step, pickled or repr()ed; filter and other chained methods only build the query.
+</QA>
+<QA q="Why use F expressions for updates?" level="medium">
+F("stock") - 1 makes the database compute the new value atomically in one UPDATE, avoiding the read-modify-write race where two requests read the same value and overwrite each other.
+</QA>
+<QA q="Why should you use transaction.on_commit when queuing a Celery task?" level="hard">
+If the task is queued inside an open transaction, a worker may run before the commit and not see the new row, or the transaction may roll back leaving a task for data that never existed. on_commit defers enqueueing until the transaction commits.
+</QA>
+<QA q="What are the drawbacks of Django signals?" level="medium">
+They hide control flow, run synchronously in the same transaction, do not fire for bulk operations or queryset update, are hard to order and test, and couple apps implicitly. Explicit service calls are clearer for business logic.
+</QA>
+<QA q="How do you enforce that API users only see their own data in DRF?" level="medium">
+Filter in get_queryset by request.user (or tenant), so list, retrieve, update and delete all operate on a scoped queryset, and add object-level permissions for finer rules.
+</QA>
+</Interview>

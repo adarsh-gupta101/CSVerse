@@ -1,0 +1,209 @@
+---
+title: "Cassandra and ScyllaDB Operations"
+description: "Running Apache Cassandra and ScyllaDB clusters: topology with datacenters, racks and vnodes or tablets, keyspace replication strategies, tunable consistency in practice, nodetool essentials, repairs and tombstones, compaction strategy selection, adding, decommissioning and replacing nodes, backups with snapshots and Medusa, JVM and OS tuning, monitoring key metrics, and how ScyllaDB's shard-per-core design changes operations."
+difficulty: advanced
+tags: [cassandra, scylladb, nosql, operations, nodetool, wide-column]
+---
+
+Cassandra and ScyllaDB power some of the largest write-heavy systems in the world: messaging, IoT telemetry, activity feeds, fraud signals. They are masterless, scale linearly and survive datacenter loss, but only if operated with discipline. Forgotten repairs, tombstone buildup and the wrong compaction strategy cause most incidents. The data model and storage engine are explained in [Cassandra and wide-column stores](/infra-internals/cassandra-and-wide-column-stores) and [RocksDB and LSM engines](/infra-internals/rocksdb-and-lsm-engines); this lesson is about running clusters.
+
+## Topology
+
+- **Node**: one Cassandra (JVM) or Scylla (C++) process.
+- **Rack**: a failure domain, typically an availability zone.
+- **Datacenter (DC)**: a group of racks, often a region. Replication is configured per DC.
+- **Token ring**: partition keys hash (Murmur3) to tokens; each node owns token ranges. Classic Cassandra uses **vnodes** (`num_tokens`, 16 recommended since 4.0 instead of the old 256). ScyllaDB has moved to **tablets**, dynamically split and migrated ranges, as the default for new keyspaces in recent releases; check your version.
+
+```yaml
+# cassandra.yaml essentials
+cluster_name: 'prod-events'
+num_tokens: 16
+allocate_tokens_for_local_replication_factor: 3
+seed_provider:
+  - class_name: org.apache.cassandra.locator.SimpleSeedProvider
+    parameters:
+      - seeds: "10.0.1.10,10.0.2.10,10.0.3.10"
+endpoint_snitch: GossipingPropertyFileSnitch
+listen_address: 10.0.1.11
+rpc_address: 10.0.1.11
+concurrent_compactors: 4
+compaction_throughput: 64MiB/s
+```
+
+```properties
+# cassandra-rackdc.properties
+dc=us-east
+rack=us-east-1a
+```
+
+Seeds are only used for gossip bootstrap; pick 2-3 per DC and do not make every node a seed. `GossipingPropertyFileSnitch` is the standard choice; cloud-specific snitches exist.
+
+## Keyspaces and replication
+
+```sql
+CREATE KEYSPACE events WITH replication = {
+  'class': 'NetworkTopologyStrategy',
+  'us-east': 3,
+  'eu-west': 3
+} AND durable_writes = true;
+```
+
+Always use `NetworkTopologyStrategy` in production (`SimpleStrategy` ignores racks and DCs). RF=3 per DC is the standard; with racks equal to RF, each rack holds one replica of everything, so losing an AZ loses one replica of each range.
+
+Changing replication (for example adding a DC) requires running `nodetool rebuild -- <source-dc>` on new DC nodes, or a full repair after increasing RF.
+
+## Consistency in practice
+
+| Level | Replicas that must respond |
+|---|---|
+| `ONE` | 1 |
+| `QUORUM` | majority across all DCs |
+| `LOCAL_QUORUM` | majority in the coordinator's DC |
+| `EACH_QUORUM` | majority in every DC (writes) |
+| `ALL` | every replica |
+| `LOCAL_ONE` | 1 in local DC |
+
+Strong consistency within a DC comes from `LOCAL_QUORUM` reads plus `LOCAL_QUORUM` writes (R + W greater than RF). Multi-DC applications usually use `LOCAL_QUORUM` and accept cross-DC eventual consistency. Lightweight transactions (`IF NOT EXISTS`, `IF version = 3`) use Paxos (Cassandra 5 adds Accord-based transactions work; check status) and cost several round trips; use them sparingly.
+
+Drivers (DataStax Java/Python, gocql, ScyllaDB shard-aware drivers) should use a **token-aware, DC-aware** load-balancing policy so requests go directly to a replica in the local DC.
+
+## nodetool essentials
+
+```bash
+nodetool status                    # UN = Up/Normal; DN = Down; UJ = joining; UL = leaving
+nodetool info                      # heap, load, uptime, caches
+nodetool ring | head
+nodetool describecluster           # schema agreement, snitch, partitioner
+nodetool tpstats                   # thread pools: pending, blocked, dropped messages
+nodetool tablestats events.user_activity   # SSTables, partitions, tombstones per read
+nodetool tablehistograms events.user_activity  # partition size, read latency percentiles
+nodetool compactionstats           # running compactions and pending tasks
+nodetool proxyhistograms           # coordinator latency
+nodetool getendpoints events user_activity 'user-42'  # which nodes own a key
+```
+
+Scylla ships the same `nodetool` commands plus `scylla-manager` (`sctool`) and the Scylla Monitoring Stack (Prometheus + Grafana).
+
+Dropped mutations in `tpstats` mean nodes are overloaded and writes timed out on replicas; hints will try to deliver them later, and repair must fix the rest.
+
+## Repair: the job you cannot skip
+
+Because replicas can miss writes (node down longer than `max_hint_window`, default 3 hours; dropped mutations), you must run **anti-entropy repair** regularly. The hard rule: **every range must be repaired within `gc_grace_seconds`** (default 10 days). Otherwise, a tombstone can be compacted away on some replicas before reaching others, and the deleted data **resurrects** ("zombie data").
+
+Options:
+
+- `nodetool repair -pr` on every node in sequence (primary range only, so each range is repaired once per cycle).
+- **Incremental repair** (reliable since 4.0) repairs only unrepaired SSTables.
+- **Cassandra Reaper** (open source) or **Scylla Manager** schedule and segment repairs, with pause and intensity controls. Use one of them; hand-rolled cron repair tends to fail silently.
+
+```bash
+# Reaper-style manual equivalent for one node
+nodetool repair -pr --full events
+# ScyllaDB
+sctool repair -c prod-events --intensity 1
+```
+
+If a node is down longer than `gc_grace_seconds`, do not bring it back with its old data; replace it and rebuild from peers.
+
+## Tombstones
+
+Deletes, TTL expirations and writing `null` columns create tombstones. Reads must scan past them until compaction removes them after `gc_grace_seconds`. Symptoms: `TombstoneOverwhelmingException` (read aborted past `tombstone_failure_threshold`, default 100,000), warnings in logs, slow reads.
+
+Avoid them with modeling:
+
+- Do not use Cassandra as a queue (insert, read, delete creates tombstone-filled partitions).
+- Do not insert explicit nulls; omit columns or use prepared statements with unset values.
+- Prefer TTLs on time-bucketed partitions with TWCS so whole SSTables expire and drop at once.
+- Delete whole partitions or ranges rather than many individual cells.
+
+## Compaction strategies
+
+| Strategy | Best for | Trade-off |
+|---|---|---|
+| STCS (SizeTiered) | Write-heavy, default historically | Read amplification; needs up to 50% free disk for big compactions |
+| LCS (Leveled) | Read-heavy, updates to same rows | Higher write amplification, predictable reads |
+| TWCS (TimeWindow) | Time series with TTL, append-only | Bad with out-of-order writes or deletes |
+| UCS (Unified, Cassandra 5.0) | Tunable to behave like STCS or LCS | New; default in 5.0 configs |
+| ICS (Incremental, Scylla Enterprise) | Space-efficient STCS | Scylla-specific |
+
+```sql
+ALTER TABLE events.sensor_readings WITH compaction = {
+  'class': 'TimeWindowCompactionStrategy',
+  'compaction_window_unit': 'DAYS',
+  'compaction_window_size': 1
+} AND default_time_to_live = 2592000;   -- 30 days
+```
+
+Watch `nodetool compactionstats` pending tasks; a constantly growing backlog means compaction cannot keep up with writes and read latency will degrade.
+
+## Changing the cluster
+
+**Adding a node**: configure it with the same cluster name, seeds, snitch and its DC/rack, `auto_bootstrap: true` (default), start it, wait for `UN`. Then run `nodetool cleanup` on the other nodes in that DC (one at a time) to remove data they no longer own. Add one node at a time in Cassandra (Scylla with tablets can scale faster).
+
+```bash
+nodetool status   # wait for UJ -> UN
+for h in node1 node2 node3; do ssh $h nodetool cleanup; done
+```
+
+**Decommissioning** a healthy node streams its data to others:
+
+```bash
+nodetool decommission     # on the node leaving
+nodetool removenode <host-id>   # for a dead node that cannot decommission (run elsewhere)
+```
+
+**Replacing a dead node** keeps token ownership: start the new node with `-Dcassandra.replace_address_first_boot=<dead_ip>` (Scylla: `replace_node_first_boot` in scylla.yaml). It streams data for the same ranges.
+
+Before any topology change, verify schema agreement (`nodetool describecluster`) and no ongoing repairs or streams (`nodetool netstats`).
+
+## Backups
+
+- `nodetool snapshot -t pre-upgrade events` creates hard links to current SSTables (instant, no copy). Copy them off-node, then `nodetool clearsnapshot`.
+- `incremental_backups: true` hard-links each newly flushed SSTable for continuous backup.
+- **Cassandra Medusa** automates snapshots to S3/GCS and cluster-wide restores; **Scylla Manager** does the same for Scylla.
+- Restores require matching schema; test regularly, including restoring a single table to a different cluster.
+
+## JVM and OS tuning (Cassandra)
+
+- Java 17 is supported in Cassandra 5.0; G1GC with 16-31 GB heap is typical; ZGC/Shenandoah are options. Long GC pauses mark nodes down via the failure detector.
+- Disable swap, set `vm.max_map_count` high, use the `noop`/`none` I/O scheduler on SSDs, raise file descriptor limits, and use XFS or ext4 on local NVMe. Network-attached disks are a common cause of latency problems.
+- Keep per-node data density moderate (historically 1-2 TB per Cassandra node; newer versions and Scylla handle much more) so streaming and repair finish in reasonable time.
+
+## ScyllaDB differences
+
+ScyllaDB is a C++ reimplementation compatible with CQL (and DynamoDB via Alternator). Operationally:
+
+- **Shard-per-core**: each CPU core owns a slice of data and its own memory, avoiding locks and the JVM; no GC tuning. Use **shard-aware drivers** to route to the right core.
+- Self-tuning I/O scheduler and compaction controllers; `scylla_setup` configures the OS (RAID, IRQ affinity, clocks).
+- Much higher throughput per node usually means fewer, larger nodes.
+- Scylla Manager handles repair, backup and health checks; Scylla Monitoring provides dashboards.
+- Licensing changed in late 2024 (source-available for newer releases); check current terms.
+
+## Monitoring
+
+Key metrics: read/write latency p99 per table and coordinator, dropped messages, pending compactions, SSTables per read, tombstones scanned per read, hints in progress, heap/GC pauses (Cassandra), disk usage (keep headroom for compaction), and repair completion within gc_grace. Expose via the JMX Prometheus exporter or the Cassandra 4+ virtual tables (`system_views.*`), or the Scylla Monitoring Stack.
+
+```sql
+SELECT * FROM system_views.thread_pools;
+SELECT * FROM system_views.clients;
+```
+
+<KeyPoints>
+- Use NetworkTopologyStrategy with RF=3 per datacenter and racks mapped to availability zones.
+- LOCAL_QUORUM reads and writes give strong consistency within a DC; use token-aware, DC-aware drivers.
+- Repair every range within gc_grace_seconds, ideally with Reaper or Scylla Manager, or deleted data can resurrect.
+- Tombstones slow reads; avoid queue patterns and explicit nulls, and prefer TTL with TimeWindowCompactionStrategy for time series.
+- Pick compaction per workload: STCS for writes, LCS for reads and updates, TWCS for TTL'd time series, UCS in Cassandra 5.
+- Add nodes one at a time and run cleanup afterward; decommission healthy nodes, removenode or replace dead ones.
+- Snapshots are hard links; ship them off-node with Medusa or Scylla Manager and test restores.
+- ScyllaDB's shard-per-core C++ design removes GC tuning and favors fewer, bigger nodes with shard-aware drivers.
+</KeyPoints>
+
+<Interview>
+<QA q="How do you get strong consistency in Cassandra?" level="easy">Choose read and write consistency levels such that R + W exceeds the replication factor, typically LOCAL_QUORUM for both with RF=3, so every read overlaps at least one replica that has the latest write.</QA>
+<QA q="Why must repair run within gc_grace_seconds?" level="medium">Tombstones are purged after gc_grace_seconds. If a replica missed the delete and repair has not propagated the tombstone before it is purged elsewhere, that replica's old value will later be repaired back to the others, resurrecting deleted data.</QA>
+<QA q="Why is using Cassandra as a queue a bad idea?" level="medium">Consuming and deleting messages creates many tombstones in the same partitions. Reads must scan past them, latency rises and queries can fail with TombstoneOverwhelmingException.</QA>
+<QA q="When would you choose TimeWindowCompactionStrategy?" level="medium">For append-only time series with TTLs where data is written in time order. Each window compacts into one SSTable which expires wholesale, so deletes are cheap. It performs poorly with out-of-order writes, updates or explicit deletes.</QA>
+<QA q="What steps follow adding a new node?" level="medium">Wait until nodetool status shows it Up/Normal, then run nodetool cleanup on the existing nodes in the DC, one at a time, to drop data for token ranges they no longer own.</QA>
+<QA q="How does ScyllaDB achieve higher per-node throughput than Cassandra?" level="hard">It is written in C++ on the Seastar framework with a shard-per-core architecture: each core owns its data, memory and network queues, avoiding locks, context switches and JVM garbage collection, and it has its own userspace I/O and compaction schedulers. Shard-aware drivers route requests straight to the owning core.</QA>
+</Interview>

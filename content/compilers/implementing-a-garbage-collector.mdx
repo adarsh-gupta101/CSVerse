@@ -1,0 +1,308 @@
+---
+title: "Implementing a Garbage Collector"
+description: "Build a working garbage collector in C for a small language runtime: object headers and heap layout, finding roots precisely and conservatively, a mark-sweep collector with an explicit mark stack, a Cheney copying collector, triggering and heap growth, then how production collectors add generations, write barriers, card tables, incremental tri-color marking and concurrent collection."
+difficulty: advanced
+tags: [compilers, garbage collection, runtime, mark sweep, copying gc, write barrier, generational gc, c]
+---
+
+The [garbage collection algorithms lesson](/compilers/garbage-collection-algorithms) surveys the design space. This lesson builds collectors: first a mark-sweep collector for a tiny dynamic language runtime, then a copying collector, then the extensions (generations, barriers, incremental and concurrent marking) that real runtimes like V8, the JVM, Go and .NET add on top.
+
+## The runtime we are collecting
+
+A minimal value model, similar to what a bytecode VM from the [bytecode VM lesson](/compilers/build-a-bytecode-compiler-and-vm) would use:
+
+```c
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef enum { OBJ_PAIR, OBJ_STRING, OBJ_ARRAY } ObjType;
+
+typedef struct Obj {
+    ObjType type;
+    bool    marked;
+    struct Obj *next;          /* intrusive list of all objects, for sweeping */
+} Obj;
+
+typedef struct Value Value;
+typedef enum { VAL_NIL, VAL_INT, VAL_OBJ } ValType;
+struct Value { ValType type; union { int64_t i; Obj *obj; } as; };
+
+typedef struct { Obj hdr; Value car, cdr; }              Pair;
+typedef struct { Obj hdr; size_t len; char chars[]; }    String;
+typedef struct { Obj hdr; size_t len; Value items[]; }   Array;
+```
+
+Every heap object starts with a **header** containing its type (so the collector knows how to find pointers inside it) and a mark bit. Real runtimes pack this into one word: type/class pointer, mark bits, hash, lock state.
+
+## Roots
+
+Roots are the pointers the program can use directly, without going through another heap object:
+
+- The VM's value stack and call frames.
+- Global variables.
+- Registers and locals in native (C) code that hold objects.
+- Runtime-internal tables (interned strings, open upvalues, handles).
+
+```c
+#define STACK_MAX 1024
+typedef struct {
+    Value  stack[STACK_MAX];
+    size_t sp;
+    Value  globals[256];
+    Obj   *objects;            /* all allocated objects */
+    size_t bytes_allocated;
+    size_t next_gc;
+    Obj  **gray;               /* mark stack */
+    size_t gray_count, gray_cap;
+} VM;
+```
+
+### Precise versus conservative roots
+
+A **precise** collector knows exactly which slots are pointers. Our VM stack is tagged (`Value.type`), so that is easy. Native C code is harder: a C local holding an `Obj *` is invisible. Options:
+
+- **Handles / shadow stack**: native code registers pointers it holds (`PUSH_ROOT(&p)`), as V8's `HandleScope` and many embedded interpreters do.
+- **Stack maps**: the compiler records, for each safepoint, which stack slots and registers hold pointers. JVMs, Go and .NET use these; LLVM supports them via `gc.statepoint`.
+- **Conservative scanning**: treat any word on the native stack that looks like a pointer into the heap as a root. Boehm GC, early WebKit and Mono's old collector do this. Objects found this way cannot be moved.
+
+## Allocation and triggering
+
+```c
+static void collect(VM *vm);
+
+static Obj *alloc_obj(VM *vm, size_t size, ObjType type) {
+    if (vm->bytes_allocated + size > vm->next_gc) collect(vm);
+    Obj *o = malloc(size);
+    if (!o) { collect(vm); o = malloc(size); if (!o) abort(); }
+    o->type = type;
+    o->marked = false;
+    o->next = vm->objects;
+    vm->objects = o;
+    vm->bytes_allocated += size;
+    return o;
+}
+
+static Pair *new_pair(VM *vm, Value car, Value cdr) {
+    Pair *p = (Pair *)alloc_obj(vm, sizeof(Pair), OBJ_PAIR);
+    p->car = car; p->cdr = cdr;
+    return p;
+}
+```
+
+<Callout type="warning" title="The classic GC bug">
+In `new_pair`, `car` and `cdr` may be objects referenced only by C locals. If `alloc_obj` triggers a collection, they are not roots and get freed. Fix: push them on the VM stack (making them roots) before allocating, and pop after. Testing with "collect on every allocation" (a stress mode) flushes out these bugs quickly.
+</Callout>
+
+## Mark phase
+
+Marking is graph traversal from the roots. Recursion can overflow the C stack on long lists, so use an explicit **mark stack** of gray objects:
+
+```c
+static void mark_obj(VM *vm, Obj *o) {
+    if (!o || o->marked) return;
+    o->marked = true;
+    if (vm->gray_count == vm->gray_cap) {
+        vm->gray_cap = vm->gray_cap ? vm->gray_cap * 2 : 64;
+        vm->gray = realloc(vm->gray, vm->gray_cap * sizeof(Obj *));  /* system malloc, not GC heap */
+        if (!vm->gray) abort();
+    }
+    vm->gray[vm->gray_count++] = o;
+}
+
+static void mark_value(VM *vm, Value v) { if (v.type == VAL_OBJ) mark_obj(vm, v.as.obj); }
+
+static void trace_children(VM *vm, Obj *o) {
+    switch (o->type) {
+    case OBJ_PAIR:   mark_value(vm, ((Pair *)o)->car); mark_value(vm, ((Pair *)o)->cdr); break;
+    case OBJ_ARRAY:  for (size_t i = 0; i < ((Array *)o)->len; i++) mark_value(vm, ((Array *)o)->items[i]); break;
+    case OBJ_STRING: break;                       /* no outgoing pointers */
+    }
+}
+
+static void mark_roots(VM *vm) {
+    for (size_t i = 0; i < vm->sp; i++) mark_value(vm, vm->stack[i]);
+    for (size_t i = 0; i < 256; i++)    mark_value(vm, vm->globals[i]);
+}
+
+static void mark_all(VM *vm) {
+    mark_roots(vm);
+    while (vm->gray_count > 0) trace_children(vm, vm->gray[--vm->gray_count]);
+}
+```
+
+This is the **tri-color** abstraction: white (unmarked, presumed garbage), gray (marked, children not yet scanned: on the mark stack), black (marked, children scanned). Marking ends when no gray objects remain.
+
+## Sweep phase
+
+```c
+static void sweep(VM *vm) {
+    Obj **link = &vm->objects;
+    while (*link) {
+        Obj *o = *link;
+        if (o->marked) {
+            o->marked = false;                    /* reset for next cycle */
+            link = &o->next;
+        } else {
+            *link = o->next;
+            vm->bytes_allocated -= obj_size(o);
+            free(o);
+        }
+    }
+}
+
+static void collect(VM *vm) {
+    mark_all(vm);
+    sweep(vm);
+    vm->next_gc = vm->bytes_allocated * 2;        /* grow heap target proportionally */
+    if (vm->next_gc < 1 << 20) vm->next_gc = 1 << 20;
+}
+```
+
+(`obj_size` computes size from the type and length fields.)
+
+The heap growth factor trades memory for time: collecting when the heap doubles means GC work is proportional to live data and amortized over allocations. Go exposes this as `GOGC` (default 100, meaning collect when the heap has grown 100% since the last live size), plus a memory limit (`GOMEMLIMIT`).
+
+### Mark-sweep properties
+
+- Does not move objects: C code can hold raw pointers safely, conservative roots work.
+- Sweep cost is proportional to heap size, not live data; lazy sweeping spreads it over allocations.
+- Fragmentation: free memory is scattered. Production mark-sweep collectors allocate from **size-class segregated free lists** (like `malloc`) to limit this, and some add occasional compaction (mark-compact).
+
+## A copying collector
+
+Cheney's algorithm splits the heap into two semispaces. Allocation is a pointer bump; collection copies live objects from from-space to to-space and leaves garbage behind.
+
+```c
+static char *from_space, *to_space, *alloc_ptr, *alloc_end;
+static size_t SEMI;
+
+/* In a copying collector, the header holds a forwarding pointer once copied. */
+typedef struct CObj { uint32_t type; uint32_t size; struct CObj *forward; } CObj;
+
+static CObj *copy(CObj *o, char **free_ptr) {
+    if (o->forward) return o->forward;           /* already moved */
+    CObj *n = (CObj *)*free_ptr;
+    memcpy(n, o, o->size);
+    *free_ptr += o->size;
+    n->forward = NULL;
+    o->forward = n;                              /* leave forwarding address */
+    return n;
+}
+
+static void cheney_collect(CObj ***roots, size_t nroots) {
+    char *scan = to_space, *free_ptr = to_space;
+    for (size_t i = 0; i < nroots; i++)
+        if (*roots[i]) *roots[i] = copy(*roots[i], &free_ptr);
+    while (scan < free_ptr) {                    /* to-space doubles as the BFS queue */
+        CObj *o = (CObj *)scan;
+        for_each_pointer_field(o, field)         /* runtime-specific iteration */
+            if (*field) *field = copy(*field, &free_ptr);
+        scan += o->size;
+    }
+    char *t = from_space; from_space = to_space; to_space = t;
+    alloc_ptr = free_ptr; alloc_end = from_space + SEMI;
+}
+```
+
+Properties:
+
+- Work proportional to **live** objects only; garbage costs nothing. Ideal when most objects die young.
+- Compacts automatically: no fragmentation, bump allocation (a few instructions inline in compiled code).
+- Wastes half the heap; every pointer must be updatable, so roots must be precise.
+- Breadth-first copying scatters related objects; some collectors copy depth-first for locality.
+
+## Generational collection
+
+The **weak generational hypothesis**: most objects die young. So collect a small young generation often and the large old generation rarely.
+
+```
+ young (nursery, copying)          old (mark-sweep/compact)
+ [eden | survivor]   --promote-->  [ long-lived objects ]
+```
+
+A minor collection traces only the nursery. But old objects can point into the nursery, and those pointers are roots for a minor GC. Scanning the whole old generation would defeat the purpose, so the mutator records old-to-young pointers with a **write barrier**:
+
+```c
+static inline void write_field(Obj *holder, Value *slot, Value v) {
+    *slot = v;
+    if (v.type == VAL_OBJ && is_old(holder) && is_young(v.as.obj))
+        remember(holder);                        /* remembered set */
+}
+```
+
+Variants: **remembered sets** (exact list of slots or objects) or **card tables** (the heap is divided into cards of e.g. 512 bytes; the barrier marks a byte per card dirty; minor GC scans dirty cards). The JVM uses card tables; V8 uses remembered sets per page. Compiled code inlines the barrier, so its cost matters: a few instructions per pointer store.
+
+## Incremental and concurrent marking
+
+Stop-the-world marking of a multi-gigabyte heap pauses for a long time. Incremental collectors interleave marking with program execution; concurrent collectors mark on other threads. Either way the mutator changes the graph during marking, which can break the tri-color invariant: if the program stores a pointer to a white object into a black object and removes all other paths to it, the white object is freed while reachable.
+
+Barriers maintain one of two invariants:
+
+| Approach | Barrier | Used by |
+|---|---|---|
+| **Incremental update** (Dijkstra) | On store `holder.f = v`: if `v` is white, shade it gray | Many incremental collectors |
+| **Snapshot-at-the-beginning** (Yuasa) | On store, shade the **old** value of `holder.f` gray | G1, Shenandoah, ZGC marking variants |
+| **Hybrid** | Shade both | Go (since 1.8), allowing no stack rescanning |
+
+```c
+static inline void satb_write(Obj *holder, Value *slot, Value v) {
+    if (gc_marking && slot->type == VAL_OBJ) mark_obj(&vm, slot->as.obj);  /* old value */
+    *slot = v;
+}
+```
+
+Moving objects concurrently is harder still: the program might read a stale copy. ZGC and Shenandoah use **load barriers** or forwarding indirection so every pointer load sees the current location, enabling sub-millisecond pauses on huge heaps.
+
+## Production collectors at a glance
+
+| Runtime | Collector |
+|---|---|
+| HotSpot JVM | G1 (default: regionalized, generational, mostly concurrent), ZGC (generational, concurrent, colored pointers, load barriers), Parallel, Serial, Shenandoah |
+| Go | Non-moving, concurrent tri-color mark-sweep with hybrid write barrier; non-generational |
+| V8 | Orinoco: parallel scavenger for young gen, concurrent/incremental mark-compact for old gen |
+| .NET | Generational (gen0/1/2 + large object heap), background GC, regions |
+| CPython | Reference counting plus a cycle-detecting generational collector |
+| Ruby (CRuby) | Generational, incremental mark-sweep with compaction support |
+| OCaml 5 | Parallel minor heaps per domain, concurrent major mark-sweep |
+
+## Testing a collector
+
+- **Stress mode**: collect on every allocation; catches missing roots immediately.
+- **Poisoning**: fill freed memory with a pattern (`0xDEADBEEF`) so use-after-free fails loudly.
+- **Heap verification**: after each GC, walk all live objects and assert every pointer targets a live, valid object.
+- Run the test suite under ASan with the GC's free list disabled.
+- Fuzz with random programs.
+
+<KeyPoints>
+- Objects need headers with type info and mark state; roots come from stacks, globals and native handles.
+- Precise roots require tagged values, handles or compiler stack maps; conservative scanning prevents moving objects.
+- Mark-sweep uses an explicit gray stack and sweeps the object list; it does not move objects but fragments.
+- Cheney copying uses to-space as a BFS queue, costs proportional to live data, compacts and enables bump allocation.
+- Allocation in runtime C code must protect temporaries from collection; stress-test by collecting on every allocation.
+- Generational GC needs write barriers with remembered sets or card tables to track old-to-young pointers.
+- Incremental and concurrent marking require barriers (incremental update, SATB or hybrid); concurrent moving needs load barriers.
+</KeyPoints>
+
+<Interview>
+<QA q="What are GC roots?" level="easy">
+References directly accessible to the program without traversing the heap: stack slots and registers in active frames, global variables, and runtime-held references such as handles and interned tables.
+</QA>
+<QA q="Why use an explicit mark stack rather than recursion?" level="medium">
+Recursion depth equals the longest pointer chain, so a long linked list could overflow the native stack during GC. An explicit, growable stack has no such limit.
+</QA>
+<QA q="Compare mark-sweep and copying collection." level="medium">
+Mark-sweep does work proportional to the heap during sweep, does not move objects, and fragments memory. Copying does work proportional to live data, compacts and allows bump allocation, but needs twice the space and precise pointer knowledge to update references.
+</QA>
+<QA q="Why do generational collectors need write barriers?" level="medium">
+A minor GC traces only young objects, so pointers from old objects into the young generation must be known roots. The write barrier records such stores in a remembered set or card table so the old generation need not be scanned.
+</QA>
+<QA q="What is the tri-color invariant violation in concurrent marking?" level="hard">
+The mutator stores a pointer to a white object into a black object and deletes the only other path to it from gray objects. The collector never revisits the black object, so the reachable white object is freed. Write barriers prevent this by shading either the new target or the overwritten value.
+</QA>
+<QA q="How can a moving collector run concurrently with the program?" level="hard">
+By ensuring every pointer use sees the object's current location, for example with load barriers that check pointer metadata and fix up stale references (ZGC) or forwarding pointers consulted on access (Shenandoah).
+</QA>
+</Interview>

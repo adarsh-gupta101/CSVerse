@@ -1,0 +1,166 @@
+---
+title: "Snowflake and Distributed ID Generation"
+description: "How real companies generate unique IDs without a central database: Twitter Snowflake's 41-bit timestamp, 10-bit worker and 12-bit sequence layout, Discord and Instagram variants, Flickr's ticket servers, MongoDB ObjectId, UUIDv4 versus time-ordered UUIDv7 and ULID, clock skew and worker ID assignment, and why sortable IDs matter for B-tree and LSM indexes."
+difficulty: intermediate
+tags: [snowflake, ids, uuid, distributed systems, twitter, databases]
+---
+
+Every tweet, Discord message, Instagram photo and order needs a unique ID. At scale you cannot ask one database for `AUTO_INCREMENT`: it becomes a bottleneck and a single point of failure, and sharded databases cannot coordinate it. The real-world solutions are a handful of well-documented schemes. This lesson walks through each, with code, and the trade-offs that matter in practice. For the interview version see [unique ID generation](/system-design/unique-id-generation).
+
+## Requirements
+
+- **Unique** across all machines, forever.
+- **Fast**: generated locally, ideally without a network call.
+- **Roughly time-sortable** (k-sorted) so recent items cluster and you can paginate by ID.
+- **Compact**: 64 bits fits a `BIGINT` and is cheap to index; 128 bits is acceptable.
+
+## Twitter Snowflake (2010)
+
+Twitter announced Snowflake in 2010 when moving off MySQL to Cassandra, which has no auto-increment. The open-sourced design (archived on GitHub) packs a 64-bit integer:
+
+```
+| 1 bit unused | 41 bits ms timestamp | 10 bits worker id | 12 bits sequence |
+                  since custom epoch     (5 DC + 5 worker)    per ms per worker
+```
+
+- 41 bits of milliseconds ≈ 69 years from the custom epoch (Twitter's is 1288834974657, November 4, 2010).
+- 10 bits → 1,024 workers.
+- 12 bits → 4,096 IDs per millisecond per worker, about 4 million per second per worker.
+
+```python
+import threading, time
+
+class Snowflake:
+    EPOCH = 1288834974657
+    def __init__(self, worker_id: int):
+        assert 0 <= worker_id < 1024
+        self.worker_id, self.seq, self.last = worker_id, 0, -1
+        self.lock = threading.Lock()
+
+    def _now(self): return int(time.time() * 1000)
+
+    def next_id(self) -> int:
+        with self.lock:
+            ts = self._now()
+            if ts < self.last:
+                raise RuntimeError(f"clock moved backwards by {self.last - ts} ms")
+            if ts == self.last:
+                self.seq = (self.seq + 1) & 0xFFF
+                if self.seq == 0:            # exhausted this ms, spin to next
+                    while ts <= self.last: ts = self._now()
+            else:
+                self.seq = 0
+            self.last = ts
+            return ((ts - self.EPOCH) << 22) | (self.worker_id << 12) | self.seq
+
+def decode(i: int):
+    return {"ms": (i >> 22) + Snowflake.EPOCH, "worker": (i >> 12) & 0x3FF, "seq": i & 0xFFF}
+```
+
+Decode any public tweet ID and you get its creation time; tools that date tweets do exactly this.
+
+### Real problems Snowflake has to handle
+
+| Problem | Mitigation |
+|---|---|
+| Clock moves backwards (NTP step) | Refuse to generate until time catches up, or use a monotonic clock offset; run NTP in slew mode |
+| Duplicate worker IDs | Assign via ZooKeeper (Twitter's original), etcd leases, Kubernetes StatefulSet ordinal, or config |
+| IDs exposed in JavaScript | 64-bit ints exceed 2^53; Twitter's API returns `id_str` as a string |
+| Leaks business info | IDs reveal volume and timing; competitors can estimate growth |
+
+<Callout type="warning" title="JavaScript and 64-bit IDs">
+`Number` in JavaScript is a double and loses precision above 2^53. Always serialize Snowflake IDs as strings in JSON, or use `BigInt`. Discord's API does this for every ID.
+</Callout>
+
+## Variants in production
+
+**Discord** uses Snowflakes with epoch 2015-01-01 (1420070400000): 42-bit timestamp, 5-bit worker, 5-bit process, 12-bit increment, all documented in its developer docs. Message IDs double as sort keys in its Cassandra/ScyllaDB storage (see [Discord message storage and voice](/real-world-systems/discord-message-storage-and-voice)).
+
+**Instagram** (2012 engineering post "Sharding & IDs at Instagram") generated IDs inside PostgreSQL with a PL/pgSQL function:
+
+```
+| 41 bits ms since custom epoch | 13 bits logical shard id | 10 bits sequence |
+```
+
+```sql
+CREATE OR REPLACE FUNCTION insta5.next_id(OUT result bigint) AS $$
+DECLARE
+  our_epoch bigint := 1314220021721;
+  seq_id bigint; now_ms bigint; shard_id int := 5;
+BEGIN
+  SELECT nextval('insta5.table_id_seq') % 1024 INTO seq_id;
+  SELECT FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000) INTO now_ms;
+  result := (now_ms - our_epoch) << 23;
+  result := result | (shard_id << 10);
+  result := result | (seq_id);
+END;
+$$ LANGUAGE PLPGSQL;
+```
+
+Embedding the logical shard ID means the ID itself tells you which shard holds the row.
+
+**Sonyflake** (Sony): 39-bit time in 10 ms units (174 years), 8-bit sequence, 16-bit machine ID, favoring lifetime over per-ms throughput.
+
+**Baidu UidGenerator** and **Meituan Leaf** are Chinese variants; Leaf offers both segment (ticket batch) and Snowflake modes.
+
+## Flickr ticket servers (2010)
+
+Before Snowflake, Flickr used two MySQL servers dedicated to issuing IDs:
+
+```sql
+CREATE TABLE Tickets64 (id bigint unsigned NOT NULL auto_increment,
+  stub char(1) NOT NULL default '', PRIMARY KEY (id), UNIQUE KEY stub (stub)) ENGINE=InnoDB;
+REPLACE INTO Tickets64 (stub) VALUES ('a');
+SELECT LAST_INSERT_ID();
+-- server 1: auto_increment_increment=2, offset=1 → odd IDs
+-- server 2: auto_increment_increment=2, offset=2 → even IDs
+```
+
+Simple, gives compact integers, but requires a network call and IDs are not time-ordered across servers. The modern refinement is **segment allocation**: a service grabs a block of 10,000 IDs at once and hands them out from memory.
+
+## UUIDs, ULID and UUIDv7
+
+| Scheme | Size | Sortable | Notes |
+|---|---|---|---|
+| UUIDv4 | 128 bits | No | 122 random bits; no coordination at all |
+| UUIDv1 | 128 bits | Partially | Timestamp + MAC; leaks MAC, odd byte order |
+| MongoDB ObjectId | 96 bits | Yes (seconds) | 4-byte time, 5-byte random per process, 3-byte counter |
+| ULID | 128 bits | Yes (ms) | 48-bit time + 80 random bits, Crockford base32 |
+| UUIDv7 | 128 bits | Yes (ms) | Standardized in RFC 9562 (2024): 48-bit Unix ms + random |
+| Snowflake | 64 bits | Yes (ms) | Needs worker ID assignment |
+
+```sql
+-- PostgreSQL 18 adds native uuidv7()
+SELECT uuidv7();
+```
+
+```python
+import uuid
+print(uuid.uuid4())
+# Python 3.14+ includes uuid.uuid7(); otherwise use the uuid6/uuid-utils package
+```
+
+## Why sortability matters for databases
+
+B-tree indexes (InnoDB clustered primary keys, PostgreSQL indexes) insert random UUIDv4 values all over the tree: page splits, poor cache locality, write amplification, and bloated indexes. Time-ordered IDs append to the right edge of the tree, keeping hot pages in memory. Percona and others have benchmarked large insert slowdowns with random UUID primary keys on big tables.
+
+The flip side: in range-partitioned distributed databases (Spanner, Bigtable, HBase, CockroachDB), monotonically increasing keys send all inserts to one range, a **hotspot**. There you want randomness at the front (UUIDv4, hashed or bit-reversed IDs) or hash partitioning. Choose IDs with your storage engine in mind.
+
+<KeyPoints>
+- Central auto-increment does not scale across shards; real systems generate IDs locally.
+- Snowflake packs a 41-bit ms timestamp, 10-bit worker ID and 12-bit sequence into 64 bits.
+- Clock rollback and duplicate worker IDs are the operational hazards; coordinate worker IDs and refuse on backward clocks.
+- Instagram embedded a logical shard ID in the ID, generated in PostgreSQL.
+- Flickr's ticket servers and segment allocation give compact integers with a network dependency.
+- UUIDv7 (RFC 9562) and ULID are time-ordered 128-bit IDs needing no coordination.
+- Time-ordered IDs help B-trees but hotspot range-partitioned stores; pick based on the database.
+</KeyPoints>
+
+<Interview>
+<QA q="Describe the bit layout of a Twitter Snowflake ID." level="easy">One unused sign bit, 41 bits of milliseconds since a custom epoch, 10 bits of worker ID (originally 5 datacenter and 5 worker), and a 12-bit per-millisecond sequence.</QA>
+<QA q="What happens in Snowflake if the clock goes backwards?" level="medium">The generator could produce duplicate or out-of-order IDs, so it refuses to issue IDs (errors or waits) until the clock passes the last timestamp used. NTP should slew rather than step.</QA>
+<QA q="Why do APIs like Twitter's and Discord's return IDs as strings?" level="easy">JavaScript numbers are IEEE doubles that exactly represent integers only up to 2^53, so 64-bit IDs would be corrupted when parsed.</QA>
+<QA q="Why are random UUIDv4 primary keys slow in MySQL InnoDB?" level="medium">InnoDB clusters rows by primary key in a B-tree; random keys insert into random pages causing page splits, low buffer pool hit rates and fragmentation, whereas sequential keys append to the end.</QA>
+<QA q="When would sequential IDs be harmful?" level="hard">In range-partitioned distributed stores like Spanner, Bigtable or HBase, monotonically increasing keys route all new writes to the last range, creating a single hot server; randomize or hash the leading bits there.</QA>
+<QA q="How would you assign worker IDs in Kubernetes?" level="medium">Use StatefulSet pod ordinals, or have pods acquire a lease on an ID in etcd/ZooKeeper/Redis with TTL renewal, ensuring no two live generators share an ID.</QA>
+</Interview>

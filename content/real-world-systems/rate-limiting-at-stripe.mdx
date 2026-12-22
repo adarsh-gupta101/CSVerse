@@ -1,0 +1,165 @@
+---
+title: "Rate Limiting at Stripe"
+description: "How Stripe protects its API, based on its 2017 engineering post 'Scaling your API with rate limiters': the four limiters (request rate, concurrent requests, fleet usage load shedder and worker utilization load shedder), token buckets in Redis with Lua, prioritizing critical traffic, 429 responses and Retry-After, plus how GitHub, Cloudflare and Envoy rate limit and how clients should back off."
+difficulty: intermediate
+tags: [rate limiting, stripe, redis, load shedding, api design, reliability]
+---
+
+Stripe processes payments for millions of businesses, so its API must stay up under bursts, buggy client loops and traffic spikes like Black Friday. In 2017 Stripe published "Scaling your API with rate limiters" (by Paul Tarjan), one of the clearest public accounts of production rate limiting, along with a Redis-based sample implementation as a GitHub gist. This lesson walks through Stripe's four layers, then compares with other public designs. For algorithm fundamentals see [rate limiting](/system-design/rate-limiting) and [design a rate limiter](/system-design/design-rate-limiter).
+
+## Rate limiting versus load shedding
+
+Stripe's post draws a distinction that many designs blur:
+
+- **Rate limiter**: controls how much traffic each *user* can send. Protects against one client hogging resources. Always on.
+- **Load shedder**: controls traffic based on the *whole system's* state. Drops low-priority work when the system is overloaded, regardless of who sent it. Only bites during incidents.
+
+## Stripe's four limiters
+
+| # | Limiter | What it limits | Type |
+|---|---|---|---|
+| 1 | Request rate limiter | Each user to N requests per second | Rate limiter (token bucket) |
+| 2 | Concurrent requests limiter | Each user to K requests in flight at once | Rate limiter |
+| 3 | Fleet usage load shedder | Reserves a fraction of the fleet for critical requests | Load shedder |
+| 4 | Worker utilization load shedder | Sheds by traffic priority when workers are saturated | Load shedder |
+
+### 1. Request rate limiter
+
+The most-triggered limiter; the post says it rejected millions of requests per month. A **token bucket** per user (keyed by API key), allowing short bursts above the average rate, since real traffic is bursty (for example a merchant running a batch job). Stripe's post noted they let users burst for events like flash sales.
+
+### 2. Concurrent requests limiter
+
+Some endpoints are expensive (long-running API calls). A user retrying aggressively while requests are slow multiplies load. Limiting **in-flight** requests (e.g., 20 concurrent per user) caps resource usage directly. The post says this limiter triggered much less often but was critical for controlling CPU-intensive endpoints.
+
+### 3. Fleet usage load shedder
+
+Stripe classifies requests as **critical** (creating charges, i.e., money movement) versus **non-critical** (listing past charges). This shedder ensures that, for example, 20 percent of workers are always available for critical requests: if non-critical traffic would push usage past 80 percent, non-critical requests get 503.
+
+### 4. Worker utilization load shedder
+
+The last line of defense. Each API server checks its own worker pool. When saturated, it starts shedding by priority tier:
+
+1. Test mode traffic first
+2. Then GET requests
+3. Then POST requests
+4. Critical methods last
+
+It sheds gradually and slowly restores, avoiding flapping. The post says this rarely triggered, only during major incidents.
+
+<Callout type="info" title="Why priority matters for a payment API">
+A dashboard listing last month's charges can wait. A checkout cannot. Shedding by business priority keeps revenue flowing during an overload instead of failing everything equally.
+</Callout>
+
+## Implementation: token bucket in Redis
+
+Stripe implemented limiters as middleware in front of API servers, with state in **Redis**, using Lua scripts so check-and-decrement is atomic. A simplified version of the published approach:
+
+```lua
+-- KEYS[1] = tokens key, KEYS[2] = timestamp key
+-- ARGV: rate (tokens/sec), capacity, now (seconds), requested
+local rate, capacity = tonumber(ARGV[1]), tonumber(ARGV[2])
+local now, requested = tonumber(ARGV[3]), tonumber(ARGV[4])
+local ttl = math.floor(capacity / rate * 2)
+
+local tokens = tonumber(redis.call("get", KEYS[1]) or capacity)
+local last = tonumber(redis.call("get", KEYS[2]) or 0)
+local delta = math.max(0, now - last)
+tokens = math.min(capacity, tokens + delta * rate)
+
+local allowed = tokens >= requested
+if allowed then tokens = tokens - requested end
+redis.call("setex", KEYS[1], ttl, tokens)
+redis.call("setex", KEYS[2], ttl, now)
+return { allowed and 1 or 0, tokens }
+```
+
+```python
+import time, redis
+r = redis.Redis()
+script = r.register_script(open("token_bucket.lua").read())
+
+def allow(api_key: str, rate=100, burst=200) -> bool:
+    ok, _ = script(keys=[f"rl:{api_key}:t", f"rl:{api_key}:ts"],
+                   args=[rate, burst, time.time(), 1])
+    return ok == 1
+```
+
+The concurrent limiter uses a sorted set per user: add a request ID with timestamp on start, remove on finish, count members, and drop entries older than a timeout so crashed requests do not leak slots.
+
+```python
+def acquire(user, req_id, limit=20, timeout=60):
+    now, key = time.time(), f"conc:{user}"
+    p = r.pipeline()
+    p.zremrangebyscore(key, 0, now - timeout)
+    p.zadd(key, {req_id: now})
+    p.zcard(key)
+    _, _, count = p.execute()
+    if count > limit:
+        r.zrem(key, req_id); return False
+    return True
+
+def release(user, req_id): r.zrem(f"conc:{user}", req_id)
+```
+
+## Operational lessons from the post
+
+- **Fail open**: if Redis is down, let requests through. A broken rate limiter must not take down the API.
+- **Dark launch**: run new limiters in log-only mode first, look at who would be limited.
+- **Good errors**: return `429 Too Many Requests` with a clear message; Stripe's docs tell clients to use exponential backoff.
+- **Let engineers bypass in emergencies**: feature flags to disable a limiter quickly.
+- **Build it in from day one** of an API; retrofitting is painful.
+
+## What clients should do
+
+Stripe's client libraries retry on network errors and 429/409/5xx with exponential backoff and jitter, always reusing the same **idempotency key** so retries cannot double charge (see [Stripe payments and idempotency](/real-world-systems/stripe-payments-and-idempotency)).
+
+```python
+import random, time, requests
+
+def call_with_backoff(fn, max_tries=6):
+    for attempt in range(max_tries):
+        resp = fn()
+        if resp.status_code not in (429, 500, 502, 503, 504):
+            return resp
+        retry_after = resp.headers.get("Retry-After")
+        delay = float(retry_after) if retry_after else min(30, (2 ** attempt)) * random.random()
+        time.sleep(delay)
+    return resp
+```
+
+Full jitter (`random * 2^attempt`) spreads retries so thousands of clients do not stampede at once (AWS Architecture Blog, "Exponential Backoff and Jitter").
+
+## How others do it
+
+| Company | Public approach |
+|---|---|
+| GitHub | Per-user hourly limits (e.g., 5,000/h for authenticated REST), exposed via `x-ratelimit-limit`, `x-ratelimit-remaining`, `x-ratelimit-reset`; secondary limits on concurrency and CPU time; GraphQL uses a points-based cost model |
+| Cloudflare | Rate limiting rules evaluated at each PoP; counters kept per data center with a sliding-window approximation (blog: "How we built rate limiting capable of scaling to millions of domains") |
+| Envoy / Lyft | Local token buckets per proxy plus a global rate limit service (open-source `ratelimit`, Go + Redis) consulted via gRPC |
+| Shopify | Leaky bucket for REST; calculated query cost for GraphQL with a restore rate |
+| Google APIs | Quotas per project per minute in Cloud console; 429 RESOURCE_EXHAUSTED |
+
+Cloudflare's sliding-window approximation is worth knowing: estimate current rate as `prev_window_count * (1 - elapsed/window) + current_count`. It needs only two counters per key and Cloudflare reported very low error versus an exact sliding log.
+
+## Standardizing headers
+
+The IETF draft "RateLimit header fields for HTTP" defines `RateLimit-Policy` and `RateLimit` headers to replace the ad hoc `X-RateLimit-*` family; check its status. `Retry-After` (RFC 9110) is standard for 429 and 503.
+
+<KeyPoints>
+- Rate limiters cap each user; load shedders protect the whole system during overload.
+- Stripe runs a request-rate limiter, a concurrency limiter, a fleet usage shedder and a worker utilization shedder.
+- Token buckets allow bursts while bounding average rate; Stripe stores them in Redis with atomic Lua scripts.
+- Concurrency limits protect expensive endpoints better than per-second limits.
+- Prioritize critical traffic (charges) over non-critical (listing, test mode) when shedding.
+- Fail open if the limiter's store is unavailable, and dark launch new limits.
+- Clients retry 429s with exponential backoff, full jitter and idempotency keys.
+</KeyPoints>
+
+<Interview>
+<QA q="What is the difference between a rate limiter and a load shedder?" level="easy">A rate limiter caps each client's traffic all the time. A load shedder drops traffic based on overall system health, usually by priority, only when the system is overloaded.</QA>
+<QA q="Why does Stripe limit concurrent requests in addition to requests per second?" level="medium">Slow, expensive requests consume resources for their duration; a client within its per-second limit can still pile up many in-flight requests during latency spikes. Concurrency limits cap actual resource consumption.</QA>
+<QA q="Why use a Lua script for a Redis token bucket?" level="medium">It makes read-refill-decrement-write atomic on the Redis server, avoiding race conditions between concurrent API servers without extra round trips or locks.</QA>
+<QA q="Should a rate limiter fail open or closed when Redis is unavailable?" level="medium">Usually fail open for an availability-critical API like Stripe's, so an outage in the limiter does not become an outage of the API; local fallback limits can provide some protection.</QA>
+<QA q="How does Cloudflare approximate a sliding window cheaply?" level="hard">It keeps counts for the current and previous fixed windows and estimates the rate as previous count weighted by the fraction of the previous window still inside the sliding window plus the current count.</QA>
+<QA q="Design rate limiting for a global API with many regions." level="hard">Enforce limits locally per region or per node with token buckets for low latency, periodically sync usage to a global store or allocate per-region shares of the quota, accept slight overshoot, and use a global service only for strict or expensive quotas.</QA>
+</Interview>

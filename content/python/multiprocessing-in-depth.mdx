@@ -1,0 +1,192 @@
+---
+title: "Multiprocessing in Depth: Start Methods, Pools, Shared Memory and IPC"
+description: "Parallel CPU work with multiprocessing: fork vs spawn vs forkserver and the 3.14 default change, pickling costs, Pool and ProcessPoolExecutor with chunksize and initializers, imap_unordered, Queues and Pipes, shared_memory with NumPy, Manager proxies, Value and Array with locks, avoiding deadlocks and zombie processes, sub-interpreters as an alternative, and choosing between processes, threads, free-threading and joblib."
+difficulty: advanced
+tags: [python, multiprocessing, parallelism, shared memory, ipc, concurrency, performance]
+---
+
+With the GIL, CPU-bound Python code only scales across cores using **multiple processes**. Each process has its own interpreter and memory, so the hard parts are starting processes, moving data between them cheaply and shutting them down cleanly. This lesson goes deeper than [Threads, Processes & concurrent.futures](/python/threads-processes-and-concurrent-futures).
+
+## Start methods
+
+| Method | How | Pros | Cons |
+|---|---|---|---|
+| `fork` | `fork()` copies the parent (copy-on-write) | fast start; children inherit globals | unsafe with threads (locks copied in held state), macOS frameworks crash; deprecated as implicit default |
+| `spawn` | fresh interpreter, re-imports main module | safe, portable; default on Windows and macOS | slow start (~50-200 ms), everything passed must pickle |
+| `forkserver` | a clean server process forks children on request | safe from parent threads, faster than spawn | Unix only |
+
+Python 3.14 changed the default on Linux from `fork` to `forkserver`. Set it explicitly so behaviour is the same everywhere:
+
+```python
+import multiprocessing as mp
+
+if __name__ == "__main__":
+    mp.set_start_method("spawn")          # once, at program start
+    # or: ctx = mp.get_context("forkserver"); ctx.Pool(...)
+```
+
+<Callout type="warning" title="The main guard is mandatory">
+With spawn and forkserver, children import your main module. Without `if __name__ == "__main__":`, they would start pools themselves recursively (Python raises a RuntimeError about bootstrapping). Also define worker functions at module top level: lambdas and nested functions cannot be pickled.
+</Callout>
+
+## Pools
+
+```python
+from concurrent.futures import ProcessPoolExecutor, as_completed
+import os
+
+def score(path: str) -> tuple[str, float]:
+    data = open(path, "rb").read()
+    return path, heavy_compute(data)
+
+if __name__ == "__main__":
+    paths = [...]
+    with ProcessPoolExecutor(max_workers=os.process_cpu_count()) as ex:
+        for path, s in ex.map(score, paths, chunksize=16):
+            print(path, s)
+```
+
+`os.process_cpu_count()` (3.13) respects CPU affinity, which matters in containers; `os.cpu_count()` may report all host cores. Note also cgroup CPU quotas: a container limited to 2 CPUs on a 64-core host should run about 2 workers.
+
+**chunksize** batches tasks to amortise IPC: each task round-trip pickles arguments, sends them through a pipe, and pickles results back. For thousands of small tasks, a chunksize of 10-100 can be a 10x speedup.
+
+`multiprocessing.Pool` offers more knobs:
+
+```python
+from multiprocessing import Pool
+
+def init(model_path):
+    global MODEL
+    MODEL = load_model(model_path)       # once per worker, not per task
+
+def predict(row):
+    return MODEL.predict(row)
+
+with Pool(processes=8, initializer=init, initargs=("model.bin",),
+          maxtasksperchild=1000) as pool:      # recycle workers to cap leaks
+    for result in pool.imap_unordered(predict, rows, chunksize=64):
+        handle(result)
+```
+
+`imap_unordered` yields results as they finish and streams input lazily, keeping memory flat. `ProcessPoolExecutor` also accepts `initializer` and `max_tasks_per_child` (3.11).
+
+## The cost model: pickling
+
+Everything crossing a process boundary is pickled. Sending a 500 MB DataFrame to each task can cost more than the computation. Strategies:
+
+1. **Send small descriptions** (file paths, row ranges, IDs) and let workers load data themselves.
+2. **Load once per worker** with an initializer.
+3. With `fork`, **inherit** read-only globals created before the pool starts (copy-on-write; but refcount updates touch pages, gradually copying them; `gc.freeze()` before forking reduces this).
+4. Use **shared memory** for large arrays.
+
+## Shared memory
+
+`multiprocessing.shared_memory` (3.8+) gives named blocks of raw memory that NumPy can view without copying:
+
+```python
+import numpy as np
+from multiprocessing import shared_memory
+from concurrent.futures import ProcessPoolExecutor
+
+def work(name, shape, dtype, start, stop):
+    shm = shared_memory.SharedMemory(name=name)
+    arr = np.ndarray(shape, dtype=dtype, buffer=shm.buf)
+    result = float(arr[start:stop].sum())
+    shm.close()
+    return result
+
+if __name__ == "__main__":
+    data = np.random.rand(50_000_000)
+    shm = shared_memory.SharedMemory(create=True, size=data.nbytes)
+    try:
+        shared = np.ndarray(data.shape, dtype=data.dtype, buffer=shm.buf)
+        shared[:] = data
+        n, k = len(data), 8
+        bounds = [(i * n // k, (i + 1) * n // k) for i in range(k)]
+        with ProcessPoolExecutor(k) as ex:
+            parts = ex.map(work, *zip(*[(shm.name, data.shape, data.dtype, a, b) for a, b in bounds]))
+            print(sum(parts))
+    finally:
+        shm.close()
+        shm.unlink()        # free the segment; otherwise it leaks until reboot on Linux
+```
+
+`ShareableList` stores a fixed-size list of primitives. For concurrent writes to overlapping regions you still need a lock. Apache Arrow and Ray's object store take the same idea further.
+
+## Queues, Pipes and synchronisation
+
+```python
+from multiprocessing import Process, Queue
+
+def producer(q):
+    for i in range(100):
+        q.put(i)
+    q.put(None)                     # sentinel
+
+def consumer(q):
+    while (item := q.get()) is not None:
+        process(item)
+
+if __name__ == "__main__":
+    q = Queue(maxsize=1000)         # bounded: backpressure
+    ps = [Process(target=producer, args=(q,)), Process(target=consumer, args=(q,))]
+    for p in ps: p.start()
+    for p in ps: p.join()
+```
+
+- `Queue` is a pipe plus a feeder thread plus locks; multi-producer, multi-consumer.
+- `Pipe()` returns two connections, faster for exactly two endpoints.
+- `Lock`, `RLock`, `Semaphore`, `Event`, `Condition`, `Barrier` mirror the threading versions across processes.
+- `Value("d", 0.0)` and `Array("i", 10)` are ctypes objects in shared memory with an optional lock: `with counter.get_lock(): counter.value += 1`.
+
+**Managers** (`mp.Manager().dict()`) run a server process and hand out proxies; every operation is an IPC round trip. Convenient, but slow for hot paths.
+
+## Deadlocks and shutdown pitfalls
+
+- A process that has put items on a `Queue` will not exit until they are flushed; joining it before draining the queue deadlocks. Drain first, then join.
+- Forking while another thread holds a lock (logging handlers are a classic) copies a locked lock into the child, which then hangs forever. Prefer spawn/forkserver.
+- A worker killed by the OOM killer makes `ProcessPoolExecutor` raise `BrokenProcessPool`; catch it, reduce memory per worker, or recycle workers.
+- Exceptions in workers are pickled back with a formatted remote traceback; unpicklable exceptions (custom ones with required init args) can surface as confusing errors.
+- Call `p.join()` (or use context managers) so children are reaped; `p.terminate()` sends SIGTERM and skips `finally` blocks.
+
+## Alternatives
+
+| Option | When |
+|---|---|
+| `multiprocessing` / `ProcessPoolExecutor` | CPU-bound pure Python on one machine |
+| Threads | I/O-bound work, or CPU work in C extensions that release the GIL (NumPy, hashlib, zlib) |
+| Free-threaded 3.13t/3.14t | CPU-bound threads with shared memory, if your dependencies support it |
+| Sub-interpreters (`concurrent.interpreters`, `InterpreterPoolExecutor`, 3.14) | isolation with lower overhead than processes; each has its own GIL |
+| `joblib` | scikit-learn style parallel loops with memmapping of large arrays |
+| Ray, Dask | multi-machine or task graphs |
+| Vectorisation (NumPy, Polars) | often beats parallelism outright |
+
+Always measure: parallelism has a fixed overhead per process and per task, and Amdahl's law limits speedup to the parallel fraction.
+
+<KeyPoints>
+- CPU-bound pure Python scales across cores with processes; each has its own interpreter and GIL.
+- Choose the start method explicitly; spawn and forkserver are safe but require the main guard and picklable top-level functions, and 3.14 made forkserver the Linux default.
+- Everything crossing processes is pickled, so send small descriptions, load per worker with initializers, and tune chunksize.
+- shared_memory with NumPy views avoids copying large arrays; always close and unlink segments.
+- Queues give backpressure when bounded; drain them before joining producers to avoid deadlock.
+- Managers are convenient but every operation is an IPC call; Value and Array need get_lock for read-modify-write.
+- Consider threads, free-threading, sub-interpreters, joblib, Ray or plain vectorisation depending on the workload.
+</KeyPoints>
+
+<Interview>
+<QA q="What is the difference between fork and spawn?" level="medium">
+fork duplicates the parent process with copy-on-write memory, so it starts fast and inherits state, but copies held locks from other threads and is unsafe on macOS. spawn starts a fresh interpreter that imports the main module and receives pickled arguments, which is slower but safe and portable.
+</QA>
+<QA q="Why might multiprocessing make a program slower?" level="medium">
+Process startup cost, pickling large arguments and results, many tiny tasks dominated by IPC overhead, oversubscription beyond available CPUs (especially in containers), and memory duplication causing swapping. Fix with chunksize, initializers, shared memory and correct worker counts.
+</QA>
+<QA q="How do you share a large NumPy array between processes without copying?" level="hard">
+Allocate a multiprocessing.shared_memory.SharedMemory block, create an ndarray over its buffer, copy data in once, pass the block's name, shape and dtype to workers, which attach by name and create their own ndarray views. Close in every process and unlink once in the owner.
+</QA>
+<QA q="Why is if __name__ == '__main__' required with multiprocessing?" level="easy">
+With spawn and forkserver, each child re-imports the main module; without the guard, the pool creation code would run again in the child, recursively starting processes.
+</QA>
+<QA q="What causes a deadlock when joining a process that used a Queue?" level="hard">
+A process that put data on a Queue keeps a feeder thread that must flush buffered items into the pipe before exit. If the parent joins it before consuming those items and the pipe is full, both wait forever. Consume the queue before joining.
+</QA>
+</Interview>

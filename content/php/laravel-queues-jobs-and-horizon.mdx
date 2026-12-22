@@ -1,0 +1,256 @@
+---
+title: "Queues, Jobs and Horizon"
+description: "Background processing in Laravel: queue drivers (database, Redis, SQS), writing jobs, dispatching with delays and to specific queues, retries, backoff and timeouts, failed jobs, idempotency, unique and rate-limited jobs with middleware, job chains and batches, dispatching after commit, running workers with Supervisor, and monitoring Redis queues with Horizon."
+difficulty: intermediate
+tags: [laravel, queues, jobs, horizon, redis, background processing]
+---
+
+Anything slow that the user does not need to wait for, such as sending email, generating PDFs, calling third-party APIs or processing uploads, belongs in a queue. Laravel's queue system gives a unified API over several backends.
+
+## Drivers
+
+| Driver | Notes |
+|---|---|
+| `sync` | runs immediately in-process (tests, local) |
+| `database` | jobs table; easy, fine for moderate volume |
+| `redis` | fast, supports Horizon; most common in production |
+| `sqs` | AWS managed; no Horizon; 256 KB payload limit, max delay 15 min |
+| `beanstalkd` | classic job queue |
+| Third-party | RabbitMQ, Kafka via packages |
+
+```dotenv
+QUEUE_CONNECTION=redis
+```
+
+Background on queues and brokers in general: [messaging track](/messaging).
+
+## Writing a job
+
+```bash
+php artisan make:job ProcessPodcast
+```
+
+```php
+class ProcessPodcast implements ShouldQueue
+{
+    use Queueable;
+
+    public int $tries = 5;
+    public int $timeout = 120;               // seconds before the worker kills the job
+    public int $maxExceptions = 3;
+
+    public function __construct(public Podcast $podcast) {}   // models serialize as IDs
+
+    public function backoff(): array { return [10, 60, 300]; }   // seconds between retries
+
+    public function handle(AudioProcessor $processor): void  // dependencies injected
+    {
+        $processor->transcode($this->podcast);
+        $this->podcast->update(['processed_at' => now()]);
+    }
+
+    public function failed(?Throwable $e): void
+    {
+        $this->podcast->owner->notify(new PodcastFailed($this->podcast));
+    }
+}
+```
+
+Eloquent models passed to the constructor are serialized as class and ID (`SerializesModels`) and re-fetched when the job runs, so the job sees fresh data. If the model was deleted meanwhile, the job fails unless `$deleteWhenMissingModels = true`.
+
+## Dispatching
+
+```php
+ProcessPodcast::dispatch($podcast);
+ProcessPodcast::dispatch($podcast)->onQueue('media')->delay(now()->addMinutes(5));
+ProcessPodcast::dispatchIf($podcast->needsProcessing(), $podcast);
+ProcessPodcast::dispatchSync($podcast);         // run now, in process
+dispatch(function () use ($user) { $user->recalculateStats(); });  // queued closure
+```
+
+### After commit
+
+```php
+DB::transaction(function () use ($order) {
+    $order->save();
+    SendReceipt::dispatch($order)->afterCommit();
+});
+```
+
+Without `afterCommit`, a fast worker can pick up the job before the transaction commits and not find the order. Setting `'after_commit' => true` on the connection makes this the default.
+
+## Running workers
+
+```bash
+php artisan queue:work redis --queue=high,default,low --tries=3 --timeout=90 --max-time=3600 --memory=256
+php artisan queue:listen       # reboots the framework per job; dev only
+php artisan queue:restart      # signal workers to exit gracefully after current job
+```
+
+- Queue order in `--queue=high,default` sets priority.
+- Workers are long-lived processes: **code changes are not picked up until restart**, so deploys must run `queue:restart`.
+- `--max-time` and `--max-jobs` recycle workers to limit memory growth.
+- `timeout` must be shorter than the connection's `retry_after`, otherwise a job still running may be handed to another worker.
+
+### Supervisor
+
+```ini
+[program:laravel-worker]
+process_name=%(program_name)s_%(process_num)02d
+command=php /var/www/app/artisan queue:work redis --sleep=3 --tries=3 --max-time=3600
+autostart=true
+autorestart=true
+stopasgroup=true
+killasgroup=true
+user=www-data
+numprocs=8
+stopwaitsecs=3600
+redirect_stderr=true
+stdout_logfile=/var/www/app/storage/logs/worker.log
+```
+
+In Kubernetes, run workers as a separate Deployment with the same image and a `queue:work` command.
+
+## Failures and retries
+
+```bash
+php artisan queue:failed
+php artisan queue:retry all
+php artisan queue:retry 5f1c...
+php artisan queue:forget 5f1c...
+php artisan queue:prune-failed --hours=168
+```
+
+Failed jobs land in the `failed_jobs` table with the exception. Use `retryUntil()` to retry for a time window rather than a count, and `$this->release(30)` to put a job back manually. `$this->fail($e)` fails immediately.
+
+## Idempotency
+
+Queues deliver **at least once**. A job can run twice: the worker crashes after the side effect but before acknowledging, or a timeout causes a retry while the first attempt is still running. Design handlers to be idempotent:
+
+```php
+public function handle(PaymentGateway $gateway): void
+{
+    if ($this->order->refunded_at) return;    // already done
+
+    $gateway->refund($this->order->charge_id, idempotencyKey: "refund-{$this->order->id}");
+    $this->order->update(['refunded_at' => now()]);
+}
+```
+
+<Callout type="warning" title="At-least-once delivery">
+Never assume a job runs exactly once. Use state checks, unique constraints, and idempotency keys with external APIs. This applies to every queue system, not only Laravel.
+</Callout>
+
+## Unique jobs and middleware
+
+```php
+class RecalculateReport implements ShouldQueue, ShouldBeUnique
+{
+    public int $uniqueFor = 3600;
+    public function uniqueId(): string { return (string) $this->team->id; }
+}
+```
+
+Job middleware wraps `handle`:
+
+```php
+use Illuminate\Queue\Middleware\{RateLimited, WithoutOverlapping, ThrottlesExceptions};
+
+public function middleware(): array
+{
+    return [
+        new WithoutOverlapping($this->user->id),           // one at a time per user
+        new RateLimited('stripe'),                          // RateLimiter::for('stripe', ...)
+        (new ThrottlesExceptions(10, 5 * 60))->backoff(5),  // circuit breaker on repeated failures
+    ];
+}
+```
+
+Unique jobs and `WithoutOverlapping` use atomic cache locks, which require a lock-capable cache (Redis, database, memcached).
+
+## Chains and batches
+
+```php
+// Chain: sequential; stops if one fails
+Bus::chain([
+    new ImportCsv($file),
+    new ValidateRows($file),
+    new NotifyImportDone($user),
+])->catch(fn (Throwable $e) => Log::error($e))->dispatch();
+
+// Batch: parallel with progress and completion callbacks (needs job_batches table)
+$batch = Bus::batch(
+    $rows->chunk(500)->map(fn ($chunk) => new ImportChunk($chunk))
+)->then(fn (Batch $b) => ImportFinished::dispatch($b->id))
+ ->catch(fn (Batch $b, Throwable $e) => report($e))
+ ->finally(fn (Batch $b) => Cache::forget('importing'))
+ ->allowFailures()
+ ->name('CSV import')
+ ->dispatch();
+
+Bus::findBatch($batch->id)->progress();   // percentage
+```
+
+Jobs in a batch use the `Batchable` trait and should check `$this->batch()->cancelled()`.
+
+## Horizon
+
+Horizon is a dashboard and supervisor for Redis queues, configured in code:
+
+```bash
+composer require laravel/horizon
+php artisan horizon:install
+php artisan horizon          # run under Supervisor instead of queue:work
+php artisan horizon:terminate  # on deploy
+```
+
+```php
+// config/horizon.php
+'environments' => [
+    'production' => [
+        'supervisor-1' => [
+            'connection' => 'redis',
+            'queue' => ['high', 'default'],
+            'balance' => 'auto',          // scale processes per queue by load
+            'minProcesses' => 2,
+            'maxProcesses' => 20,
+            'tries' => 3,
+            'timeout' => 90,
+        ],
+    ],
+],
+```
+
+Horizon shows throughput, runtime, failed jobs, retries, tags and wait times, and can alert when a queue's wait time exceeds a threshold. Protect the dashboard with the `viewHorizon` gate.
+
+## Testing
+
+```php
+Queue::fake();
+$this->post('/podcasts', [...]);
+Queue::assertPushed(ProcessPodcast::class, fn ($job) => $job->podcast->title === 'Ep 1');
+Queue::assertPushedOn('media', ProcessPodcast::class);
+Bus::fake(); Bus::assertBatched(fn ($batch) => $batch->jobs->count() === 3);
+
+// Test the job's logic directly
+(new ProcessPodcast($podcast))->handle(app(AudioProcessor::class));
+```
+
+<KeyPoints>
+- Queue slow work: email, APIs, media, exports; Redis and SQS are common in production.
+- Jobs serialize models as IDs and re-fetch them when run.
+- Configure `tries`, `backoff`, `timeout`; keep timeout below `retry_after`.
+- Dispatch after commit so workers do not race the transaction.
+- Delivery is at least once: make handlers idempotent.
+- Use unique jobs, `WithoutOverlapping`, `RateLimited` and chains or batches for coordination.
+- Workers are long-lived: restart them on deploy; Horizon supervises Redis queues.
+</KeyPoints>
+
+<Interview>
+<QA q="Why use queues in a web application?" level="easy">To keep requests fast and reliable by moving slow or failure-prone work like email, third-party API calls and file processing to background workers, with retries and independent scaling.</QA>
+<QA q="Why must queue jobs be idempotent?" level="medium">Queues guarantee at-least-once delivery. Worker crashes, timeouts and retries can execute a job more than once, so repeated execution must not duplicate side effects such as double charges or duplicate emails.</QA>
+<QA q="What is the relationship between job timeout and retry_after?" level="hard">retry_after is how long the queue waits before considering a reserved job abandoned and making it available again. If a job's timeout is longer, a still-running job can be released and processed by another worker concurrently. Timeout must be several seconds shorter.</QA>
+<QA q="Why use afterCommit when dispatching jobs?" level="medium">If a job is dispatched inside a transaction, a worker may process it before the transaction commits, so it cannot see the new rows or sees a rolled-back state. afterCommit delays the push until the transaction commits.</QA>
+<QA q="Chain vs batch?" level="medium">A chain runs jobs sequentially, each after the previous succeeds, stopping on failure. A batch runs jobs in parallel and tracks overall progress with then, catch and finally callbacks.</QA>
+<QA q="Why do code changes not apply to queue workers?" level="easy">queue:work boots the framework once and keeps the code in memory for many jobs. Workers must be restarted, for example with queue:restart or horizon:terminate during deploys.</QA>
+</Interview>

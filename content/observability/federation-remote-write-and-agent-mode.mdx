@@ -1,0 +1,182 @@
+---
+title: "Federation, Remote Write and Agent Mode"
+description: "How to move Prometheus data beyond one server: hierarchical and cross-service federation with /federate and its limits, remote_write internals (WAL-based shards, queue tuning, retries, relabeling and metadata), remote_read, Prometheus Agent mode as a lightweight forwarder, Remote-Write 2.0, high-availability pairs with deduplication, and choosing between federation, remote write and sidecars."
+difficulty: advanced
+tags: [prometheus, federation, remote write, agent mode, high availability]
+---
+
+A single Prometheus server scales surprisingly far, but eventually you need a global view across clusters, longer retention, or high availability. There are three mechanisms for getting data out of a Prometheus: **federation** (another Prometheus scrapes it), **remote write** (it pushes samples to a remote store), and **sidecars/object storage** (Thanos-style, covered in the [next lesson](/observability/scaling-prometheus-thanos-mimir-cortex-victoriametrics)).
+
+## Federation
+
+A Prometheus exposes `/federate`, which returns the latest value of series matching `match[]` selectors. Another Prometheus scrapes it like any target:
+
+```yaml
+scrape_configs:
+  - job_name: federate-clusters
+    scrape_interval: 60s
+    honor_labels: true                 # keep original job/instance labels
+    metrics_path: /federate
+    params:
+      match[]:
+        - '{__name__=~"job:.*"}'       # only recording-rule aggregates
+        - 'up'
+    static_configs:
+      - targets:
+          - prom-eu.example.com:9090
+          - prom-us.example.com:9090
+```
+
+### Patterns
+
+- **Hierarchical:** per-cluster Prometheus servers compute aggregates with recording rules; a global Prometheus federates only those aggregates for fleet-wide dashboards and alerts.
+- **Cross-service:** one team's Prometheus pulls a few series from another's to alert on a dependency.
+
+### Limits
+
+- It returns only the **latest** sample, so gaps appear if the federating server misses scrapes; there is no backfill.
+- Federating raw series at scale is a bad idea: huge responses, timeouts, and the global server becomes a bottleneck.
+- `honor_labels: true` is required to preserve source labels; with `external_labels` set on sources, you can tell clusters apart.
+
+Federation is still fine for small, aggregated global views. For anything larger, use remote write.
+
+## Remote write
+
+`remote_write` streams every ingested sample (after relabeling) to an HTTP endpoint using a snappy-compressed protobuf format. Receivers include Mimir, Cortex, Thanos Receive, VictoriaMetrics, Grafana Cloud, Amazon Managed Service for Prometheus, Google Managed Prometheus, Azure Monitor managed Prometheus, Datadog, New Relic, Chronosphere and many more.
+
+```yaml
+remote_write:
+  - url: https://mimir.example.com/api/v1/push
+    name: mimir
+    headers:
+      X-Scope-OrgID: team-a           # tenant for multi-tenant backends
+    basic_auth:
+      username: prom-eu
+      password_file: /etc/prometheus/mimir_pw
+    write_relabel_configs:
+      - source_labels: [__name__]
+        regex: "go_.*|process_.*"     # do not ship runtime noise
+        action: drop
+    queue_config:
+      capacity: 10000
+      max_shards: 50
+      min_shards: 1
+      max_samples_per_send: 2000
+      batch_send_deadline: 5s
+      min_backoff: 30ms
+      max_backoff: 5s
+    metadata_config:
+      send: true
+```
+
+### How it works internally
+
+```text
+scrape → TSDB append → WAL
+                         │ (remote write reads the WAL, not the scrape)
+                         ▼
+                  WAL watcher → series cache → sharded queues → HTTP POST batches
+```
+
+- Remote write **tails the WAL**, so samples survive receiver outages for as long as the WAL retains them (about 2 hours of head). Longer outages lose data.
+- Samples are hashed by series into **shards**; each shard sends batches in order. The number of shards scales dynamically between `min_shards` and `max_shards` based on throughput and latency.
+- Retries with exponential backoff on 5xx and 429; 4xx errors (bad data) are dropped.
+
+### Monitoring remote write
+
+```promql
+# how far behind (seconds); should be near 0
+prometheus_remote_storage_highest_timestamp_in_seconds
+  - ignoring(remote_name, url) group_right
+    prometheus_remote_storage_queue_highest_sent_timestamp_seconds
+
+rate(prometheus_remote_storage_samples_failed_total[5m])
+rate(prometheus_remote_storage_samples_dropped_total[5m])
+prometheus_remote_storage_shards
+prometheus_remote_storage_shards_desired
+```
+
+If `shards_desired` exceeds `max_shards` persistently, the receiver cannot keep up or network latency is too high. Raise `max_shards` or `max_samples_per_send`, or fix the receiver.
+
+### Remote-Write 2.0
+
+The Remote-Write 2.0 protocol (experimental in Prometheus 3.x) interns label strings per request, carries metadata, exemplars, native histograms and created timestamps natively, and reports written counts in response headers. It significantly reduces bandwidth. Enable it per remote with `protobuf_message: io.prometheus.write.v2.Request` where both sides support it; check version support first.
+
+## Remote read
+
+`remote_read` lets Prometheus query a remote store transparently as if it were local data, for example to run PromQL over years of history. It is less common now because Thanos Query and Mimir serve PromQL directly, and remote read can pull enormous amounts of raw data to the querying server.
+
+## Agent mode
+
+Prometheus **Agent mode** disables local querying, rules, alerting and long-term TSDB. It only scrapes, writes a WAL and remote-writes, using far less memory and disk. It is designed for edge clusters and for the "scrape locally, store centrally" architecture.
+
+```bash
+prometheus --agent --config.file=agent.yml --storage.agent.path=/data/agent
+```
+
+```yaml
+# agent.yml
+global:
+  scrape_interval: 30s
+  external_labels: { cluster: edge-17 }
+scrape_configs:
+  - job_name: node
+    kubernetes_sd_configs: [{ role: node }]
+remote_write:
+  - url: https://metrics.example.com/api/v1/push
+```
+
+Alternatives in the same role: **Grafana Alloy** (successor of Grafana Agent, which reached end of life in 2025), the **OpenTelemetry Collector** with the Prometheus receiver, **vmagent** from VictoriaMetrics, and vendor agents.
+
+| | Full Prometheus | Agent mode / Alloy / vmagent |
+|---|---|---|
+| Local queries and dashboards | Yes | No |
+| Local alerting rules | Yes | No (evaluate centrally) |
+| Memory | Head block for all series | Small WAL only |
+| Survives backend outage | Fully (local data) | For WAL duration only |
+
+## High availability
+
+Prometheus itself has no replication. The standard HA approach is **two identical replicas** scraping the same targets, each with a distinct replica label:
+
+```yaml
+global:
+  external_labels:
+    cluster: prod-eu
+    __replica__: prom-0      # prom-1 on the other server
+```
+
+- **Alerting:** both send alerts to all Alertmanagers, which deduplicate. Drop the replica label from alerts with `alert_relabel_configs`.
+- **Queries:** pick one replica, or use Thanos Query with `--query.replica-label`, which merges both and fills gaps.
+- **Remote write:** both replicas write; Mimir and Cortex use **HA tracker** deduplication based on `cluster` and `__replica__` labels, accepting samples from one elected replica at a time and failing over if it stops.
+
+The samples from two replicas are never identical (scrapes happen at slightly different times), so naive merging would create duplicate data; deduplication must be explicit.
+
+## Choosing a mechanism
+
+| Need | Use |
+|---|---|
+| Small global dashboard of aggregates | Federation of recording rules |
+| Central long-term store, multi-tenant | Remote write to Mimir, VictoriaMetrics or a managed service |
+| Long-term storage with local Prometheus as source of truth | Thanos sidecar uploading blocks |
+| Many small or edge clusters | Agent mode, Alloy or vmagent with remote write |
+| HA | Two replicas plus deduplication at query or ingest |
+
+<KeyPoints>
+- Federation scrapes the latest values from another Prometheus via /federate; use it only for aggregated series.
+- Remote write tails the WAL and streams samples in sharded, batched, compressed requests to a receiver.
+- Remote write survives receiver outages only for the WAL retention window, roughly two hours.
+- Monitor remote write lag, failed and dropped samples, and desired versus actual shards.
+- Agent mode, Alloy and vmagent scrape and forward with minimal resources but no local queries or rules.
+- HA means two identical replicas with a replica external label and explicit deduplication downstream.
+- Remote-Write 2.0 reduces bandwidth and carries metadata, exemplars and native histograms.
+</KeyPoints>
+
+<Interview>
+<QA q="Why is federating raw series a bad idea?" level="medium">The federate endpoint returns only the latest values of all matching series in one response; at scale responses become huge and time out, the global server must ingest everything, and missed scrapes create unrecoverable gaps.</QA>
+<QA q="How does remote write handle a receiver outage?" level="medium">It reads from the WAL, retrying with backoff, so it can catch up once the receiver returns as long as the WAL still contains the data, roughly two hours. Longer outages lose samples.</QA>
+<QA q="What is Prometheus Agent mode?" level="easy">A mode that only scrapes and remote-writes using a small WAL, without local querying, rules, alerting or long-term storage, designed for forwarding to a central backend.</QA>
+<QA q="How do Mimir and Cortex deduplicate HA Prometheus pairs?" level="hard">The HA tracker uses the cluster and replica labels, elects one replica per cluster as the accepted writer, drops samples from the other, and switches if the elected replica stops sending for a timeout.</QA>
+<QA q="Remote write shards_desired is always above max_shards. What does it mean?" level="hard">Throughput cannot keep up: the receiver is slow or rejecting, network latency is high, or volume grew. Increase max_shards or batch size, reduce volume with write relabeling, or scale the receiver; otherwise lag grows until data is dropped.</QA>
+<QA q="Why do two Prometheus replicas not produce identical data?" level="medium">They scrape at slightly different times and may see different values or miss different scrapes, so samples differ in timestamps and values, requiring deduplication rather than exact matching.</QA>
+</Interview>

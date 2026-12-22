@@ -1,0 +1,195 @@
+---
+title: "Reliability of Data Systems"
+description: "SRE for databases, caches, queues and pipelines: database SLOs, replication lag and failover, connection management with PgBouncer, schema change safety, data integrity and silent corruption, checksums and validation, Kafka reliability settings, data pipeline SLOs and backfills, cache reliability, and operating stateful systems on Kubernetes."
+difficulty: advanced
+tags: [sre, databases, data integrity, kafka, pipelines, postgres]
+---
+
+Stateless services are cattle; data systems are not. You can replace a crashed web server in seconds, but a corrupted database or a lost Kafka partition can mean permanent loss. Data reliability includes availability *and* integrity: the data is there, and it is correct.
+
+## Database SLOs
+
+Typical SLIs for a database platform:
+
+- **Availability:** proportion of successful queries (from client-side metrics or a proxy).
+- **Latency:** proportion of queries under a threshold, per query class.
+- **Replication lag:** proportion of time replica lag is under N seconds.
+- **Durability:** proportion of committed writes that are recoverable (verified by restore tests).
+- **Backup freshness:** last successful backup age under RPO.
+
+## Replication and failover
+
+| Mode | Behavior | Trade-off |
+|---|---|---|
+| Asynchronous | Primary commits without waiting for replicas | Fast; may lose recent writes on failover |
+| Semi-synchronous | Waits for at least one replica to receive | Small latency cost; much less loss |
+| Synchronous | Waits for replica(s) to persist | No loss; latency and availability depend on replicas |
+| Consensus (Raft/Paxos) | Majority must persist | No loss with majority; tolerates minority failures |
+
+PostgreSQL example settings:
+
+```ini
+# postgresql.conf on primary
+synchronous_commit = on
+synchronous_standby_names = 'ANY 1 (replica_a, replica_b)'   # quorum commit
+wal_level = replica
+max_wal_senders = 10
+```
+
+Failover managers (Patroni with etcd for PostgreSQL, Orchestrator for MySQL, managed services) automate promotion with leader leases to avoid split brain. Monitor:
+
+```sql
+-- on primary: lag per replica
+SELECT application_name, state, sync_state,
+       write_lag, flush_lag, replay_lag
+FROM pg_stat_replication;
+```
+
+Replication lag affects correctness: users write then read from a lagging replica and see stale data. Use read-your-writes routing (read from primary for a few seconds after a write, or track LSNs).
+
+## Connection management
+
+Databases have hard connection limits; each PostgreSQL connection is a process consuming memory. A fleet of 300 pods with 20 connections each wants 6,000 connections. Solutions:
+
+- **Connection poolers** like PgBouncer (transaction pooling), RDS Proxy, ProxySQL for MySQL.
+- Size application pools from Little's Law: concurrency equals throughput times query time, plus headroom.
+- Cap autoscaling so pods times pool size never exceeds the database limit.
+
+```ini
+; pgbouncer.ini
+[databases]
+orders = host=10.0.1.10 dbname=orders
+[pgbouncer]
+pool_mode = transaction
+max_client_conn = 10000
+default_pool_size = 80
+server_idle_timeout = 60
+```
+
+Transaction pooling breaks session-level features (session-level prepared statements in older setups, advisory locks held across transactions, `SET` without `LOCAL`). Check compatibility with your driver.
+
+## Schema changes
+
+Schema changes on large tables can lock writes for minutes:
+
+- PostgreSQL: adding a column with a non-volatile default is fast (11+); creating an index requires `CREATE INDEX CONCURRENTLY`; adding a foreign key or `NOT NULL` can scan the table (use `NOT VALID` then `VALIDATE`).
+- MySQL: use online DDL or tools like gh-ost and pt-online-schema-change.
+- Always set `lock_timeout` so a migration waiting on a lock does not block all queries behind it:
+
+```sql
+SET lock_timeout = '3s';
+SET statement_timeout = '15min';
+CREATE INDEX CONCURRENTLY idx_orders_customer ON orders (customer_id);
+ALTER TABLE orders ADD CONSTRAINT fk_customer
+  FOREIGN KEY (customer_id) REFERENCES customers(id) NOT VALID;
+ALTER TABLE orders VALIDATE CONSTRAINT fk_customer;
+```
+
+A DDL statement waiting for an `ACCESS EXCLUSIVE` lock queues behind a long-running query and blocks every subsequent query on that table: a classic outage.
+
+## Data integrity
+
+Availability incidents are loud; integrity incidents are silent and can go undetected for months, by which time backups also contain the bad data. Google's SRE book chapter on data integrity emphasizes defense in depth:
+
+- **Soft deletion** and delayed purges so mistakes can be undone.
+- **Backups and PITR** with long enough retention to cover late detection.
+- **Early detection:** continuous validation pipelines that check invariants.
+- **Checksums** end to end: storage systems (ZFS, Ceph, cloud object stores) detect bit rot; PostgreSQL `data_checksums` detects page corruption.
+- **Reconciliation:** compare independent sources (ledger vs payment processor reports, counts between source and warehouse).
+
+```sql
+-- invariant check: every paid order has exactly one captured payment
+SELECT o.id
+FROM orders o
+LEFT JOIN payments p ON p.order_id = o.id AND p.status = 'captured'
+WHERE o.status = 'paid'
+GROUP BY o.id
+HAVING count(p.id) <> 1;
+```
+
+Run checks like this continuously and alert on violations.
+
+## Kafka and queue reliability
+
+Durability settings for Kafka:
+
+```properties
+# topic / broker
+replication.factor=3
+min.insync.replicas=2
+unclean.leader.election.enable=false
+# producer
+acks=all
+enable.idempotence=true
+delivery.timeout.ms=120000
+```
+
+With `acks=all` and `min.insync.replicas=2`, a write is acknowledged only when at least two replicas have it, so one broker loss does not lose data. Disabling unclean leader election prevents an out-of-sync replica becoming leader (which would silently drop messages) at the cost of availability.
+
+Operational SLIs: consumer lag (messages and, more meaningfully, time), under-replicated partitions, offline partitions, produce error rate, end-to-end latency. Consumers should handle poison messages with retry topics and dead-letter queues, and be idempotent because delivery is at-least-once.
+
+## Data pipeline reliability
+
+Pipelines (batch and streaming) need SLOs on **freshness**, **completeness** and **correctness**:
+
+- Freshness: data for hour H available by H+30 minutes for 99% of hours.
+- Completeness: row counts within tolerance of source.
+- Correctness: data quality tests pass (tools like dbt tests, Great Expectations, Soda).
+
+Practices:
+
+- **Idempotent, deterministic jobs** so reruns and backfills are safe (write to partitions with overwrite semantics, not appends).
+- **Backfill tooling** that throttles to avoid overwhelming sources and warehouses.
+- **Lineage** to know which downstream tables and dashboards are affected by a bad upstream partition.
+- **Late data handling** with watermarks in streaming.
+- **Data contracts** between producers and consumers with schema registries enforcing compatibility.
+
+## Cache reliability
+
+Caches often become hidden hard dependencies: the database can only handle traffic because 95% of reads hit cache. If the cache cluster fails, the database receives 20x load and collapses.
+
+- Treat cache hit ratio as capacity: plan the database for cache loss or protect it with load shedding.
+- Warm caches before failover; avoid full flushes.
+- Use replication and sensible eviction policies; monitor memory and evictions.
+- Coalesce misses to protect the backing store.
+
+## Stateful workloads on Kubernetes
+
+Operators (CloudNativePG, Zalando Postgres Operator, Strimzi for Kafka, Vitess, K8ssandra) encode operational knowledge. Watch for:
+
+- PodDisruptionBudgets so node drains do not take down quorum.
+- Storage class performance and zone affinity (a volume in zone A cannot attach in zone B).
+- Anti-affinity spreading replicas across zones.
+- Backup and restore tested outside the cluster.
+
+Many teams prefer managed databases to reduce this burden; the trade-off is control and cost.
+
+<KeyPoints>
+- Data reliability means both availability and integrity; integrity failures are silent and long-lived.
+- Choose replication modes deliberately; async risks data loss on failover, sync adds latency.
+- Use failover managers with leases to avoid split brain, and route reads to handle replication lag.
+- Pool connections and cap pods times pool size below database limits.
+- Make schema changes online with lock timeouts and concurrent index builds.
+- Detect corruption early with invariant checks, checksums and reconciliation.
+- Kafka durability: replication factor 3, min.insync.replicas 2, acks all, no unclean leader election.
+- Pipelines need freshness, completeness and correctness SLOs, idempotent jobs and safe backfills.
+- Caches are often hidden hard dependencies; plan for their loss.
+</KeyPoints>
+
+<Interview>
+<QA q="What is the risk of asynchronous replication during failover?" level="easy">
+Writes committed on the primary but not yet replicated are lost when a replica is promoted, so RPO equals the replication lag at the time of failure.
+</QA>
+<QA q="Why can a simple ALTER TABLE cause an outage in PostgreSQL?" level="medium">
+Many ALTER operations need an ACCESS EXCLUSIVE lock. If a long-running query holds a conflicting lock, the ALTER waits, and all new queries on the table queue behind it, blocking the application. Setting lock_timeout and using online techniques avoids this.
+</QA>
+<QA q="What Kafka settings prevent data loss when a broker fails?" level="medium">
+Replication factor 3, min.insync.replicas 2, producer acks=all with idempotence enabled, and unclean leader election disabled, so acknowledged writes exist on at least two in-sync replicas and an out-of-sync replica cannot become leader.
+</QA>
+<QA q="How would you detect silent data corruption?" level="hard">
+Continuous validation jobs checking business invariants, reconciliation against independent sources, storage and database checksums, sampling comparisons between replicas and backups, and data quality tests in pipelines, with alerts on violations and backup retention long enough to restore from before the corruption began.
+</QA>
+<QA q="Your Redis cache cluster failed and the database went down a minute later. Why, and how do you prevent it?" level="medium">
+The database was sized for the cache-miss traffic only; losing the cache multiplied database reads beyond capacity. Prevent with database load shedding and concurrency limits, request coalescing, cache replication and failover, gradual warm-up, and capacity planning that treats cache hit ratio as a dependency.
+</QA>
+</Interview>

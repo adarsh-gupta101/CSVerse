@@ -1,0 +1,222 @@
+---
+title: "Interior Mutability in Depth"
+description: "Why UnsafeCell is the only legal way to mutate through a shared reference, and how Cell, RefCell, OnceCell, LazyCell, Mutex, RwLock, OnceLock, LazyLock and atomics build on it, with borrow-flag internals, panics, thread-safety rules and choosing the right primitive."
+difficulty: advanced
+tags: [rust, interior mutability, cell, refcell, oncecell, lazylock, unsafecell, mutex]
+---
+
+Rust's core aliasing rule is "many readers XOR one writer": `&T` means shared and immutable, `&mut T` means unique and mutable. **Interior mutability** is the controlled exception: types that let you mutate data through a `&T`, while still upholding memory safety by moving the check somewhere else: to the type system (`Cell`), to run time (`RefCell`), to the OS (`Mutex`), or to the hardware (atomics).
+
+## The root: `UnsafeCell<T>`
+
+Mutating through `&T` is undefined behavior in Rust, because the compiler assumes `&T` data does not change and optimizes accordingly (it tells LLVM the memory is `readonly`/`noalias`). The one exception is memory inside an `UnsafeCell<T>`. Every interior mutability type wraps one:
+
+```rust
+pub struct Cell<T: ?Sized> { value: UnsafeCell<T> }
+pub struct RefCell<T: ?Sized> { borrow: Cell<isize>, value: UnsafeCell<T> }
+pub struct Mutex<T: ?Sized> { inner: sys::Mutex, poison: Flag, data: UnsafeCell<T> }
+```
+
+`UnsafeCell::get(&self) -> *mut T` hands out a raw pointer; the wrapper type is responsible for making sure no `&mut T` ever aliases another reference. `UnsafeCell<T>` is `!Sync`, which is why `Cell` and `RefCell` cannot be shared across threads unless the wrapper explicitly (and unsafely) implements `Sync` with proper synchronization, as `Mutex` does.
+
+<Callout type="warning" title="Never transmute &T to &mut T">
+Casting a shared reference to a mutable one outside of UnsafeCell is always undefined behavior, even if "nobody else is using it". Miri will flag it.
+</Callout>
+
+## `Cell<T>`: copy in, copy out
+
+`Cell` never hands out a reference to its contents. You can only move values in and out, so no reference into the cell can be invalidated:
+
+```rust
+use std::cell::Cell;
+
+struct Counter { hits: Cell<u64> }
+
+impl Counter {
+    fn hit(&self) {           // note: &self, not &mut self
+        self.hits.set(self.hits.get() + 1);
+    }
+}
+
+fn main() {
+    let c = Counter { hits: Cell::new(0) };
+    c.hit(); c.hit();
+    println!("{}", c.hits.get()); // 2
+
+    let name = Cell::new(String::from("a"));
+    let old = name.replace(String::from("b")); // works for non-Copy too
+    let taken = name.take();                    // leaves Default::default()
+    println!("{old} {taken}");
+}
+```
+
+- `get` requires `T: Copy`; `set`, `replace`, `take` (`T: Default`) and `into_inner` work for any `T`.
+- Zero runtime overhead: no flags, no checks. It is as cheap as a plain field.
+- `Cell<T>` is `Send` if `T: Send` but never `Sync`.
+
+`Cell::from_mut` and `Cell::as_slice_of_cells` let you treat a `&mut [T]` as `&[Cell<T>]`, handy for algorithms that need to mutate two elements of a slice through shared references.
+
+## `RefCell<T>`: borrow checking at run time
+
+`RefCell` hands out real references, so it must track them. Internally it holds a `Cell<isize>` borrow flag:
+
+| Flag value | Meaning |
+| --- | --- |
+| 0 | unborrowed |
+| n > 0 | n active `Ref` (shared) borrows |
+| -1 | one active `RefMut` (exclusive) borrow |
+
+```rust
+use std::cell::RefCell;
+
+let v = RefCell::new(vec![1, 2, 3]);
+{
+    let r1 = v.borrow();     // flag = 1
+    let r2 = v.borrow();     // flag = 2
+    println!("{} {}", r1.len(), r2[0]);
+}                            // guards dropped -> flag = 0
+v.borrow_mut().push(4);      // flag = -1 then back to 0
+
+let r = v.borrow();
+let w = v.try_borrow_mut();  // Err(BorrowMutError) instead of panicking
+assert!(w.is_err());
+drop(r);
+```
+
+`borrow()` / `borrow_mut()` return guard types (`Ref<T>`, `RefMut<T>`) that decrement the flag on `Drop`. Violating the rules **panics** with `already borrowed: BorrowMutError`. Use `try_borrow*` where a conflict is a legitimate possibility.
+
+`Ref::map` and `RefMut::map` project a guard to a field without releasing the borrow:
+
+```rust
+use std::cell::{Ref, RefCell};
+
+struct Config { name: String, port: u16 }
+
+fn name(c: &RefCell<Config>) -> Ref<'_, String> {
+    Ref::map(c.borrow(), |c| &c.name)
+}
+```
+
+### The classic RefCell panic
+
+```rust
+use std::cell::RefCell;
+use std::rc::Rc;
+
+struct Node { children: RefCell<Vec<Rc<Node>>>, value: RefCell<i32> }
+
+fn bump_all(n: &Rc<Node>) {
+    for child in n.children.borrow().iter() {   // shared borrow held for the loop
+        *child.value.borrow_mut() += 1;          // fine: different RefCell
+        // n.children.borrow_mut().push(...);   // PANIC: children already borrowed
+    }
+}
+```
+
+The fix is to keep guards short-lived: clone what you need out of the borrow, drop it, then borrow mutably. Long-lived guards across function calls, especially across callbacks that may re-enter, are the main source of RefCell panics.
+
+<Callout type="tip" title="Rc<RefCell<T>> is a last resort">
+It is the idiomatic way to get shared mutable state in a single thread, but heavy use usually signals an object graph translated from a GC language. Arenas with indices (`Vec<Node>` + `usize` ids, or crates like slotmap) are often simpler and faster.
+</Callout>
+
+## One-time initialization: `OnceCell`, `LazyCell`, `OnceLock`, `LazyLock`
+
+These cover "compute once, then read forever" without paying for a lock on every read. All are in `std` (OnceCell/OnceLock since 1.70, LazyCell/LazyLock since 1.80), replacing most uses of the `once_cell` and `lazy_static` crates.
+
+| Type | Threads | Initialization |
+| --- | --- | --- |
+| `std::cell::OnceCell<T>` | single | `get_or_init` with a closure at use site |
+| `std::cell::LazyCell<T, F>` | single | closure given at construction |
+| `std::sync::OnceLock<T>` | multi | `get_or_init`, blocks other initializers |
+| `std::sync::LazyLock<T, F>` | multi | closure given at construction; ideal for statics |
+
+```rust
+use std::collections::HashMap;
+use std::sync::{LazyLock, OnceLock};
+
+static COUNTRIES: LazyLock<HashMap<&'static str, &'static str>> = LazyLock::new(|| {
+    HashMap::from([("IN", "India"), ("US", "United States")])
+});
+
+static CONFIG: OnceLock<String> = OnceLock::new();
+
+fn main() {
+    CONFIG.set("prod".into()).expect("set once");
+    println!("{:?} {}", COUNTRIES.get("IN"), CONFIG.get().unwrap());
+}
+
+struct Parser { regex: std::cell::OnceCell<String> }
+impl Parser {
+    fn pattern(&self) -> &str {
+        self.regex.get_or_init(|| "expensive".repeat(2)) // computed on first call
+    }
+}
+```
+
+## Thread-safe interior mutability
+
+| Type | Check | Notes |
+| --- | --- | --- |
+| `Mutex<T>` | OS/futex lock | One accessor at a time; guard unlocks on drop; poisoned if a holder panics |
+| `RwLock<T>` | lock | Many readers or one writer; writer starvation policy is platform dependent |
+| `AtomicU64`, `AtomicBool`, `AtomicPtr` ... | CPU instructions | Lock-free single-word updates; choose memory `Ordering` |
+| `OnceLock` / `LazyLock` | atomic + lock on init | Cheap reads after init |
+
+`Mutex<T>` is to threads what `RefCell<T>` is to one thread: instead of panicking on conflict, it blocks. `try_lock` is the analogue of `try_borrow_mut`. The `parking_lot` crate provides smaller, non-poisoning `Mutex`/`RwLock`; check whether you still need it, since std's implementation was rewritten to use futexes and is now competitive.
+
+```rust
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+let total = Arc::new(Mutex::new(0u64));
+let handles: Vec<_> = (0..4).map(|i| {
+    let total = Arc::clone(&total);
+    thread::spawn(move || { *total.lock().unwrap() += i; })
+}).collect();
+for h in handles { h.join().unwrap(); }
+println!("{}", total.lock().unwrap());
+```
+
+### Poisoning
+
+If a thread panics while holding a `MutexGuard`, the mutex becomes poisoned and later `lock()` returns `Err(PoisonError)`. The data may be in an inconsistent state. `err.into_inner()` recovers the guard if you know the invariants still hold. Many codebases simply `.unwrap()` (propagating the panic) or `.lock().unwrap_or_else(|e| e.into_inner())`.
+
+## Choosing the right primitive
+
+| Need | Use |
+| --- | --- |
+| Small `Copy` counter/flag, one thread | `Cell` |
+| Mutate a non-Copy field through `&self`, one thread | `RefCell` |
+| Shared + mutable, one thread | `Rc<RefCell<T>>` |
+| Shared + mutable, many threads | `Arc<Mutex<T>>` / `Arc<RwLock<T>>` |
+| Single counter across threads | `AtomicU64` |
+| Lazy global / config | `LazyLock` / `OnceLock` |
+| Lazy per-struct cache | `OnceCell` |
+| Hold across `.await` | `tokio::sync::Mutex` (or restructure to not hold a lock) |
+
+## Interior mutability and API design
+
+Interior mutability changes what `&self` promises. A method `fn get(&self)` that silently mutates a cache is fine (a "logically const" operation), but one that changes observable state surprises callers. Also note:
+
+- Types containing `Cell`/`RefCell` are not `Sync`, so they cannot be shared behind `Arc` across threads, and `&T` of them is not `Send`.
+- `UnsafeCell` disables some optimizations and changes how `static` items are placed (a `static` with interior mutability is put in writable memory).
+- Interior mutability breaks the "`&T` is a snapshot" reasoning; document it on public types.
+
+<KeyPoints>
+- `UnsafeCell<T>` is the only legal way to mutate behind `&T`; every interior-mutability type wraps it.
+- `Cell` moves values in and out, never lends references, and costs nothing at run time.
+- `RefCell` tracks borrows with an `isize` flag and panics on conflicts; `try_borrow*` avoids the panic.
+- Keep `RefCell` guards short; re-entrant callbacks while a guard is alive are the usual bug.
+- `OnceCell`/`LazyCell` (single thread) and `OnceLock`/`LazyLock` (threads) replace `lazy_static` and `once_cell`.
+- `Mutex`/`RwLock`/atomics are the thread-safe analogues; mutexes poison on panic.
+- Prefer arenas and indices over sprawling `Rc<RefCell<T>>` graphs.
+</KeyPoints>
+
+<Interview>
+<QA q="What is UnsafeCell and why does it exist?" level="medium">It is the primitive that tells the compiler data behind a shared reference may change, opting out of the immutability assumption. Every safe interior-mutability type is built on it and adds its own rules to prevent aliasing &amp;mut.</QA>
+<QA q="Difference between Cell and RefCell?" level="easy">Cell never hands out references, only copies or swaps values, with zero overhead. RefCell hands out Ref/RefMut guards and enforces borrow rules at run time with a counter, panicking on violation.</QA>
+<QA q="Why is RefCell not Sync?" level="medium">Its borrow flag is updated with non-atomic operations; two threads borrowing concurrently could race on the counter and create aliasing mutable references.</QA>
+<QA q="What is mutex poisoning?" level="medium">If a thread panics while holding the guard, std marks the mutex poisoned so later lockers learn the data may violate invariants. lock returns Err(PoisonError), from which the guard can still be recovered.</QA>
+<QA q="When do you use LazyLock vs OnceLock?" level="easy">LazyLock when the initializer is known at definition time (typical static tables). OnceLock when the value is supplied later at runtime, like config set in main.</QA>
+<QA q="How would you avoid a RefCell already-borrowed panic in an observer pattern?" level="hard">Do not hold a borrow while invoking callbacks: clone the list of observers (cheap Rc clones) out of the RefCell, drop the guard, then iterate. Alternatively queue mutations and apply them after the iteration.</QA>
+</Interview>

@@ -1,0 +1,266 @@
+---
+title: "MetalLB and ExternalDNS"
+description: "Giving bare-metal Kubernetes real LoadBalancer services with MetalLB in L2 (ARP/NDP) and BGP modes, IPAddressPools and advertisements, failover behavior and limits, then automating DNS records from Services, Ingresses and Gateway API routes with ExternalDNS, including providers, ownership TXT records, policies, annotations and safe rollout practices."
+difficulty: intermediate
+tags: [kubernetes, metallb, externaldns, bgp, dns, load balancing, bare metal]
+---
+
+On a cloud provider, creating a Service of `type: LoadBalancer` triggers the cloud controller to provision a load balancer and write its address into `status.loadBalancer.ingress`. On bare metal or in a home lab, nothing does that, and the Service sits in `pending` forever. **MetalLB** fills that gap by assigning IPs and announcing them on the network. **ExternalDNS** solves the next problem: making `api.example.com` point at whatever address the Service or Ingress received, automatically. Together they make on-prem clusters feel like cloud clusters.
+
+## MetalLB architecture
+
+MetalLB has two components:
+
+- **controller** (Deployment): watches Services of type LoadBalancer and allocates an IP from a configured pool.
+- **speaker** (DaemonSet): runs on every node and announces the assigned IPs to the network using either Layer 2 or BGP.
+
+Traffic arriving at the announced IP reaches a node, and from there kube-proxy (or Cilium's eBPF replacement) forwards it to Service endpoints like any other Service traffic.
+
+Install with Helm or manifests:
+
+```bash
+helm repo add metallb https://metallb.github.io/metallb
+helm install metallb metallb/metallb -n metallb-system --create-namespace
+```
+
+If kube-proxy runs in IPVS mode, enable `strictARP: true` in the kube-proxy ConfigMap so nodes don't answer ARP for addresses they don't own.
+
+## Layer 2 mode
+
+In L2 mode, one node is elected owner of each service IP and responds to ARP (IPv4) or NDP (IPv6) requests for it. All traffic for that IP goes to that single node.
+
+```yaml
+apiVersion: metallb.io/v1beta1
+kind: IPAddressPool
+metadata:
+  name: lan-pool
+  namespace: metallb-system
+spec:
+  addresses:
+    - 192.168.10.200-192.168.10.250
+---
+apiVersion: metallb.io/v1beta1
+kind: L2Advertisement
+metadata:
+  name: lan
+  namespace: metallb-system
+spec:
+  ipAddressPools: [lan-pool]
+  interfaces: [eth0]     # optional: restrict announcing interfaces
+```
+
+Properties of L2 mode:
+
+| Aspect | Behavior |
+|--------|----------|
+| Requirements | Nodes on the same L2 segment as clients; no router config |
+| Throughput | Bounded by the single owning node's NIC |
+| Failover | Another speaker takes over and sends gratuitous ARP; clients may take seconds to update caches |
+| Load spreading | Per-service, not per-connection; different services can land on different nodes |
+
+L2 mode is ideal for labs and small clusters. It is not true load balancing across nodes.
+
+## BGP mode
+
+In BGP mode, every speaker peers with your routers and advertises the service IP as a /32 (or /128) route. Routers with ECMP then spread flows across all advertising nodes.
+
+```yaml
+apiVersion: metallb.io/v1beta2
+kind: BGPPeer
+metadata:
+  name: tor-1
+  namespace: metallb-system
+spec:
+  myASN: 64512
+  peerASN: 64500
+  peerAddress: 10.0.0.1
+  bfdProfile: fast      # optional, faster failure detection
+---
+apiVersion: metallb.io/v1beta1
+kind: IPAddressPool
+metadata:
+  name: public-pool
+  namespace: metallb-system
+spec:
+  addresses: [203.0.113.0/26]
+---
+apiVersion: metallb.io/v1beta1
+kind: BGPAdvertisement
+metadata:
+  name: public
+  namespace: metallb-system
+spec:
+  ipAddressPools: [public-pool]
+  aggregationLength: 32
+  communities: [64500:100]
+```
+
+Caveats:
+
+- ECMP hashing is per flow. When a node leaves, many routers rehash all flows, breaking existing connections. Resilient hashing on the router reduces the blast radius.
+- Use `externalTrafficPolicy: Local` to preserve client source IPs; MetalLB then only advertises from nodes that host ready endpoints.
+- MetalLB can use the FRR-based backend (`frr` or `frr-k8s` mode) for BFD, IPv6 and more advanced BGP features.
+
+<Callout type="warning" title="Coordinate with the network team">
+BGP mode injects routes into production routers. Agree on ASNs, prefix filters and maximum-prefix limits so a misconfigured pool cannot leak routes or hijack someone else's addresses.
+</Callout>
+
+## Requesting addresses from a Service
+
+```yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: ingress-nginx
+  annotations:
+    metallb.universe.tf/address-pool: public-pool
+    metallb.universe.tf/loadBalancerIPs: 203.0.113.10
+spec:
+  type: LoadBalancer
+  externalTrafficPolicy: Local
+  selector: { app: ingress-nginx }
+  ports:
+    - { name: https, port: 443, targetPort: 443 }
+```
+
+Newer releases also accept `metallb.io/` prefixed annotations; check the docs for your version. Pools can set `autoAssign: false` so expensive public IPs are only handed out when explicitly requested, and `serviceAllocation` can restrict a pool to certain namespaces.
+
+Common practice is a single LoadBalancer Service for the ingress controller or Gateway, so one stable IP fronts many hostnames.
+
+Troubleshooting:
+
+```bash
+kubectl get svc -A | grep LoadBalancer           # EXTERNAL-IP pending?
+kubectl -n metallb-system logs -l component=controller
+kubectl -n metallb-system logs -l component=speaker | grep -i announce
+kubectl get servicel2statuses -A                  # which node owns an L2 IP (newer versions)
+arping -I eth0 192.168.10.200                     # who answers ARP?
+```
+
+## ExternalDNS
+
+ExternalDNS watches Kubernetes resources and reconciles records in an external DNS provider: Route 53, Cloud DNS, Azure DNS, Cloudflare, PowerDNS, RFC2136 (BIND), and many others.
+
+Sources it can read:
+
+- `service` (LoadBalancer IPs or hostnames)
+- `ingress` (spec.rules hosts mapped to the Ingress status address)
+- `gateway-httproute`, `gateway-grpcroute`, and other Gateway API sources
+- `crd` (DNSEndpoint objects for arbitrary records)
+
+### Deployment
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: external-dns
+  namespace: external-dns
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: external-dns } }
+  template:
+    metadata: { labels: { app: external-dns } }
+    spec:
+      serviceAccountName: external-dns
+      containers:
+        - name: external-dns
+          image: registry.k8s.io/external-dns/external-dns:v0.15.0  # check current version
+          args:
+            - --source=service
+            - --source=ingress
+            - --provider=cloudflare
+            - --domain-filter=example.com
+            - --policy=upsert-only
+            - --registry=txt
+            - --txt-owner-id=prod-cluster-1
+            - --txt-prefix=_externaldns.
+            - --interval=1m
+          env:
+            - name: CF_API_TOKEN
+              valueFrom: { secretKeyRef: { name: cloudflare, key: token } }
+```
+
+It needs RBAC to `get/watch/list` services, endpoints, ingresses, nodes and any Gateway resources you enable. For cloud providers, use workload identity (IRSA/EKS Pod Identity, GKE Workload Identity, Azure Workload Identity) instead of static keys, scoped to specific hosted zones.
+
+### Ownership registry
+
+ExternalDNS must not delete records it didn't create. With the TXT registry it writes a companion TXT record per managed name containing `heritage=external-dns,external-dns/owner=prod-cluster-1`. Only records with a matching owner are updated or deleted. Give each cluster a unique `--txt-owner-id`, or two clusters sharing a zone will fight.
+
+### Policies
+
+| Policy | Creates | Updates | Deletes |
+|--------|---------|---------|---------|
+| `sync` | yes | yes | yes |
+| `upsert-only` | yes | yes | no |
+| `create-only` | yes | no | no |
+
+Start with `upsert-only` and move to `sync` once you trust the configuration; `sync` cleans up stale records when Services are deleted.
+
+### Annotations
+
+```yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: api
+  annotations:
+    external-dns.alpha.kubernetes.io/hostname: api.example.com,api-v2.example.com
+    external-dns.alpha.kubernetes.io/ttl: "60"
+    external-dns.alpha.kubernetes.io/cloudflare-proxied: "true"
+spec:
+  type: LoadBalancer
+  ...
+```
+
+For Ingress and HTTPRoute, hostnames come from the spec automatically. Use `--annotation-filter` or `--label-filter` to run multiple ExternalDNS instances (for example, one for public and one for private zones).
+
+### Arbitrary records via CRD
+
+```yaml
+apiVersion: externaldns.k8s.io/v1alpha1
+kind: DNSEndpoint
+metadata:
+  name: mail
+spec:
+  endpoints:
+    - dnsName: mail.example.com
+      recordTTL: 300
+      recordType: A
+      targets: [203.0.113.25]
+```
+
+## Putting them together
+
+<Steps>
+1. MetalLB assigns `203.0.113.10` to the ingress controller's LoadBalancer Service and announces it via BGP.
+2. A team creates an Ingress with host `shop.example.com`.
+3. The ingress controller writes `203.0.113.10` into the Ingress status.
+4. ExternalDNS sees the Ingress, creates `shop.example.com A 203.0.113.10` plus its TXT ownership record.
+5. cert-manager solves an ACME challenge for the same host and issues a certificate.
+</Steps>
+
+Teams now ship a new hostname with a single YAML file, no tickets to networking or DNS teams.
+
+<Callout type="tip" title="Run a dry run first">
+`--dry-run` together with `--log-level=debug` prints the planned changes without touching the provider. Use it whenever you change filters, owner IDs or sources.
+</Callout>
+
+<KeyPoints>
+- MetalLB implements LoadBalancer Services on bare metal: the controller allocates IPs from pools, speakers announce them.
+- L2 mode uses ARP/NDP with a single owner node per IP: simple, but bounded by one node and with ARP-cache failover delay.
+- BGP mode advertises /32 routes from many nodes so routers spread flows with ECMP; coordinate filters with network teams.
+- `externalTrafficPolicy: Local` preserves client IPs and limits advertisements to nodes with endpoints.
+- ExternalDNS reconciles DNS records from Services, Ingresses, Gateway routes and DNSEndpoint CRDs.
+- TXT ownership records with a unique owner ID prevent ExternalDNS from touching records it did not create.
+- Start with `upsert-only` and dry runs; switch to `sync` when ready to garbage-collect stale records.
+</KeyPoints>
+
+<Interview>
+<QA q="Why does a LoadBalancer Service stay pending on bare metal?" level="easy">There is no cloud controller to provision a load balancer and populate status. Something like MetalLB, kube-vip or Cilium's LB IPAM must allocate and announce an address.</QA>
+<QA q="Compare MetalLB L2 and BGP modes." level="medium">L2 elects one node per IP that answers ARP/NDP; no router config but all traffic hits one node and failover depends on gratuitous ARP. BGP peers each node with routers and advertises the IP, so ECMP spreads flows across nodes; requires router cooperation and may reset flows on node changes.</QA>
+<QA q="How does ExternalDNS avoid deleting records it doesn't own?" level="medium">The TXT registry writes an ownership TXT record next to each managed record with an owner ID. ExternalDNS only modifies or deletes names whose TXT record matches its own owner ID.</QA>
+<QA q="Two clusters share one DNS zone and records flap. Why?" level="medium">Both ExternalDNS instances likely use the same txt-owner-id, so each believes it owns the records and overwrites the other's targets. Give each a unique owner ID and use domain or annotation filters.</QA>
+<QA q="What does externalTrafficPolicy Local change with MetalLB?" level="hard">kube-proxy only routes to local endpoints, preserving the client source IP. MetalLB only announces from nodes with ready endpoints (in L2 the owner is chosen among them), avoiding black-holed traffic. Distribution across pods may become uneven.</QA>
+<QA q="How would you safely roll out ExternalDNS to a production zone?" level="medium">Scope credentials to specific zones, set domain filters, use a unique owner ID, run with --dry-run to review the plan, start with upsert-only, then enable sync after confirming behavior.</QA>
+</Interview>

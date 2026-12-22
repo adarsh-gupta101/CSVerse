@@ -1,0 +1,227 @@
+---
+title: "Transactions and Isolation in Practice"
+description: "Applying transactions correctly in PostgreSQL: BEGIN/COMMIT/ROLLBACK and savepoints, autocommit and driver behaviour, Read Committed vs Repeatable Read vs Serializable as PostgreSQL actually implements them, lost updates, write skew, SELECT FOR UPDATE and SKIP LOCKED, optimistic locking with version columns, retry loops for serialization failures, idle-in-transaction dangers and timeouts."
+difficulty: intermediate
+tags: [sql, postgresql, transactions, isolation, serializable, locking, concurrency]
+---
+
+The theory of ACID and the isolation anomalies is covered in [transactions and ACID](/databases/transactions-and-acid) and [isolation levels](/databases/isolation-levels). This lesson is about writing correct concurrent code against PostgreSQL: which level to pick, which anomalies actually happen, and the concrete patterns that prevent them.
+
+## Transaction basics
+
+```sql
+BEGIN;
+UPDATE accounts SET balance = balance - 100 WHERE id = 1;
+UPDATE accounts SET balance = balance + 100 WHERE id = 2;
+COMMIT;   -- or ROLLBACK;
+```
+
+Without `BEGIN`, each statement is its own transaction (**autocommit**). Most drivers are autocommit by default except Python's psycopg, which opens a transaction implicitly on the first statement and waits for `commit()`.
+
+Any error inside a transaction puts it into an **aborted** state: every later statement fails with `current transaction is aborted, commands ignored until end of transaction block` until you roll back.
+
+### Savepoints
+
+```sql
+BEGIN;
+INSERT INTO orders (...) VALUES (...);
+SAVEPOINT before_coupon;
+INSERT INTO coupon_redemptions (...) VALUES (...);  -- may violate unique constraint
+ROLLBACK TO SAVEPOINT before_coupon;                -- undo just that part
+COMMIT;
+```
+
+Savepoints are subtransactions. They are useful but not free: more than 64 active subtransactions per backend overflows a shared cache and can cause severe slowdowns on busy replicas. ORMs that wrap every statement in a savepoint can trigger this.
+
+## Isolation levels as PostgreSQL implements them
+
+| Level | Snapshot taken | Prevents | Still allows |
+|---|---|---|---|
+| Read Uncommitted | Treated as Read Committed | Dirty reads | Everything below |
+| Read Committed (default) | Per statement | Dirty reads | Non-repeatable reads, phantoms, lost updates, write skew |
+| Repeatable Read | Once, at first statement | Non-repeatable reads, phantoms | Write skew |
+| Serializable | Once, plus SSI tracking | All anomalies | Nothing; but may abort transactions |
+
+```sql
+BEGIN ISOLATION LEVEL REPEATABLE READ;
+-- or
+SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;  -- first statement after BEGIN
+```
+
+PostgreSQL's Repeatable Read is really **snapshot isolation**, stronger than the SQL standard requires (no phantoms). Serializable uses **Serializable Snapshot Isolation (SSI)**: it runs like Repeatable Read but tracks read/write dependencies and aborts one transaction when a dangerous cycle appears. See [MVCC in Postgres](/sql/mvcc-in-postgres) for how snapshots work.
+
+### Read Committed behaviour on updates
+
+In Read Committed, if your `UPDATE` finds a row that a concurrent transaction is modifying, it waits. When that transaction commits, PostgreSQL **re-reads the newest version** of the row, re-checks the `WHERE` clause, and applies the update to it. This is why `balance = balance - 100` is safe at Read Committed, while read-then-write in application code is not.
+
+## The lost update
+
+```python
+row = db.fetch("SELECT balance FROM accounts WHERE id = 1")
+db.execute("UPDATE accounts SET balance = %s WHERE id = 1", row.balance - 100)
+```
+
+Two concurrent requests both read 500 and both write 400. One withdrawal vanished. Four fixes:
+
+**1. Do it in one statement.**
+```sql
+UPDATE accounts SET balance = balance - 100
+WHERE id = 1 AND balance >= 100
+RETURNING balance;
+```
+
+**2. Pessimistic lock.**
+```sql
+BEGIN;
+SELECT balance FROM accounts WHERE id = 1 FOR UPDATE;  -- others wait here
+UPDATE accounts SET balance = 400 WHERE id = 1;
+COMMIT;
+```
+
+**3. Optimistic locking with a version column.**
+```sql
+UPDATE documents SET body = $1, version = version + 1
+WHERE id = $2 AND version = $3;
+-- 0 rows affected => someone else changed it; reload and retry or report conflict
+```
+
+**4. Repeatable Read.** The second writer gets `ERROR: could not serialize access due to concurrent update` and must retry.
+
+## Write skew
+
+Two doctors are on call. Rule: at least one must remain. Both run, concurrently:
+
+```sql
+BEGIN ISOLATION LEVEL REPEATABLE READ;
+SELECT count(*) FROM on_call WHERE shift_id = 7;   -- both see 2
+UPDATE on_call SET active = false WHERE doctor_id = :me AND shift_id = 7;
+COMMIT;
+```
+
+They update **different rows**, so no write conflict is detected, and both commit. Zero doctors on call. Fixes:
+
+- Use `SERIALIZABLE`: SSI detects the read-write cycle and aborts one.
+- Lock the rows you based the decision on: `SELECT ... FOR UPDATE` on all on-call rows for the shift.
+- Materialize the conflict: lock a parent row (`SELECT ... FROM shifts WHERE id = 7 FOR UPDATE`).
+- Enforce it with a constraint where possible.
+
+## Row lock modes
+
+| Clause | Blocks | Typical use |
+|---|---|---|
+| `FOR UPDATE` | All other row locks | Will update or delete the row |
+| `FOR NO KEY UPDATE` | FOR UPDATE, FOR NO KEY UPDATE, FOR SHARE | Updating non-key columns (what UPDATE takes by default) |
+| `FOR SHARE` | Writers | Ensure row is not changed while you read |
+| `FOR KEY SHARE` | Deletes and key changes | Taken by foreign-key checks |
+
+Modifiers: `NOWAIT` errors immediately instead of waiting; `SKIP LOCKED` skips rows locked by others.
+
+### Job queue with SKIP LOCKED
+
+```sql
+WITH next_job AS (
+  SELECT id FROM jobs
+  WHERE status = 'queued'
+  ORDER BY run_at
+  LIMIT 1
+  FOR UPDATE SKIP LOCKED
+)
+UPDATE jobs SET status = 'running', started_at = now()
+FROM next_job WHERE jobs.id = next_job.id
+RETURNING jobs.*;
+```
+
+Many workers can run this concurrently; each grabs a different job without blocking. This is the core of queue libraries like Oban, graphile-worker, river and solid_queue.
+
+## Retrying serialization failures
+
+At Repeatable Read and Serializable you **must** retry on SQLSTATE `40001` (serialization_failure) and `40P01` (deadlock_detected).
+
+```python
+import psycopg
+from psycopg import errors
+
+def transfer(conn, src, dst, amount, attempts=5):
+    for i in range(attempts):
+        try:
+            with conn.transaction():
+                conn.execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+                conn.execute("UPDATE accounts SET balance = balance - %s WHERE id = %s", (amount, src))
+                conn.execute("UPDATE accounts SET balance = balance + %s WHERE id = %s", (amount, dst))
+            return
+        except (errors.SerializationFailure, errors.DeadlockDetected):
+            if i == attempts - 1:
+                raise
+```
+
+Retry the **whole transaction**, including the reads, and keep side effects (emails, HTTP calls) outside it.
+
+<Callout type="tip" title="Serializable is cheaper than people think">
+SSI adds bookkeeping and some false-positive aborts, but no extra blocking. For low-to-moderate contention workloads, running everything at Serializable with a retry wrapper is a simple way to make correctness automatic. Declare read-only transactions `READ ONLY` to reduce tracking.
+</Callout>
+
+## Keep transactions short
+
+Long transactions hurt PostgreSQL more than most databases:
+
+- They hold locks, blocking DDL and other writers.
+- They hold back the **xmin horizon**, so VACUUM cannot remove dead rows anywhere in the database (see [vacuum and autovacuum](/sql/vacuum-and-autovacuum)).
+- An "idle in transaction" session is pure cost.
+
+Defensive settings:
+
+```sql
+ALTER ROLE app SET idle_in_transaction_session_timeout = '30s';
+ALTER ROLE app SET statement_timeout = '15s';
+ALTER ROLE app SET lock_timeout = '5s';
+SET transaction_timeout = '60s';   -- PG 17+
+```
+
+Find offenders:
+
+```sql
+SELECT pid, state, now() - xact_start AS age, query
+FROM pg_stat_activity
+WHERE state LIKE 'idle in transaction%'
+ORDER BY age DESC;
+```
+
+## Advisory locks
+
+For application-level mutual exclusion not tied to a row:
+
+```sql
+SELECT pg_try_advisory_xact_lock(hashtext('nightly-report'));  -- true if acquired
+```
+
+Transaction-scoped variants release at commit; session-scoped ones must be released explicitly and do not play well with transaction-mode PgBouncer.
+
+## Choosing a strategy
+
+| Situation | Approach |
+|---|---|
+| Counter or balance arithmetic | Single atomic UPDATE |
+| Read, think, write on one row | `FOR UPDATE` or version column |
+| Invariant across many rows | Serializable with retries, or lock a parent row |
+| Work queue | `FOR UPDATE SKIP LOCKED` |
+| Uniqueness | Unique constraint plus `ON CONFLICT` |
+| Reports needing consistent view | `REPEATABLE READ READ ONLY` |
+
+<KeyPoints>
+- PostgreSQL defaults to Read Committed with a fresh snapshot per statement.
+- Repeatable Read is snapshot isolation and prevents phantoms; it still allows write skew.
+- Serializable uses SSI: no extra blocking, but transactions can abort with 40001 and must be retried in full.
+- Fix lost updates with atomic UPDATEs, FOR UPDATE, optimistic version columns or higher isolation.
+- `FOR UPDATE SKIP LOCKED` builds safe concurrent job queues.
+- Long and idle-in-transaction sessions block vacuum and DDL; set idle, statement and lock timeouts.
+- Keep external side effects outside retryable transactions.
+</KeyPoints>
+
+<Interview>
+<QA q="Why is UPDATE accounts SET balance = balance - 100 safe at Read Committed?" level="medium">The UPDATE locks the row; a concurrent updater waits, then re-reads the latest committed version and re-evaluates the expression and WHERE clause on it. The read and write are atomic per row.</QA>
+<QA q="What is write skew and which PostgreSQL level prevents it?" level="hard">Two transactions read overlapping data, make decisions, and write disjoint rows, jointly violating an invariant. Only Serializable (SSI) prevents it automatically; otherwise lock the rows or a parent row explicitly.</QA>
+<QA q="How does SKIP LOCKED help build a queue?" level="medium">Each worker selects candidate rows FOR UPDATE SKIP LOCKED, so rows locked by other workers are skipped instead of waited on. Workers claim distinct jobs concurrently without contention, and a crash releases the lock automatically.</QA>
+<QA q="What must the application do when using Serializable?" level="easy">Catch SQLSTATE 40001 (and 40P01) and retry the entire transaction from the start, keeping non-idempotent side effects outside the transaction.</QA>
+<QA q="Why are idle-in-transaction sessions dangerous?" level="medium">They hold locks and an old snapshot. The snapshot holds back the xmin horizon so vacuum cannot reclaim dead tuples, causing bloat, and their locks can queue up DDL and then all other queries behind it.</QA>
+<QA q="Optimistic vs pessimistic locking?" level="medium">Pessimistic takes a lock (FOR UPDATE) before modifying, best under high contention or short transactions. Optimistic checks a version column at write time and retries on conflict, best for low contention and for edits spanning user think-time where holding locks is impossible.</QA>
+</Interview>

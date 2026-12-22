@@ -1,0 +1,222 @@
+---
+title: "SIMD and Vectorization in C++"
+description: "Using SIMD from C++: how vector registers and lanes work, helping the auto-vectorizer and reading its reports, SSE/AVX2/AVX-512 and NEON intrinsics, alignment and tail handling, masks and branchless selection, std::experimental::simd and std::simd in C++26, Highway and xsimd, runtime dispatch across CPUs, and real examples like vectorized search and sum."
+difficulty: advanced
+tags: [cpp, simd, avx2, avx-512, neon, vectorization, intrinsics, performance, std::simd]
+---
+
+A modern CPU core can add 8 floats (AVX2) or 16 floats (AVX-512) in one instruction. Code that processes one element at a time leaves most of that hardware idle. **SIMD** (single instruction, multiple data) programming is how image codecs, JSON parsers like simdjson, databases, compression libraries and ML inference engines get 4-16x speedups on hot loops.
+
+## Registers and lanes
+
+| ISA | Register width | float32 lanes | Notes |
+|---|---|---|---|
+| SSE2 (x86-64 baseline) | 128-bit `xmm` | 4 | Always available on x86-64 |
+| AVX2 + FMA | 256-bit `ymm` | 8 | Haswell (2013) and later; `x86-64-v3` |
+| AVX-512 | 512-bit `zmm` | 16 | Masks as first-class registers; server CPUs, AMD Zen 4+ |
+| ARM NEON | 128-bit `v` | 4 | Every ARMv8/AArch64 core |
+| ARM SVE/SVE2 | 128-2048-bit, length-agnostic | varies | Graviton 3/4, newer ARM server parts |
+| RISC-V V | length-agnostic | varies | RVV 1.0 hardware is emerging |
+
+A SIMD instruction operates lane-wise: `c[i] = a[i] + b[i]` for every lane at once. Horizontal operations (summing lanes, shuffles) are more expensive.
+
+## Step 1: let the compiler do it
+
+Compilers auto-vectorize simple loops at `-O2` (GCC 12+ and Clang) or `-O3`:
+
+```cpp
+void saxpy(float a, const float* __restrict x, float* __restrict y, std::size_t n) {
+    for (std::size_t i = 0; i < n; ++i) y[i] = a * x[i] + y[i];
+}
+```
+
+```bash
+clang++ -O3 -march=x86-64-v3 -Rpass=loop-vectorize -Rpass-missed=loop-vectorize -c saxpy.cpp
+g++ -O3 -march=x86-64-v3 -fopt-info-vec-optimized -fopt-info-vec-missed -c saxpy.cpp
+```
+
+Common blockers and fixes:
+
+| Blocker | Fix |
+|---|---|
+| Possible aliasing between pointers | `__restrict`, or operate on local copies |
+| Floating-point reductions (`sum += x[i]`) | Reassociation not allowed without `-ffast-math` or `-fassociative-math`; or use `#pragma omp simd reduction(+:sum)`; or write multiple accumulators |
+| Function calls in the loop | Make them inline-able |
+| Data-dependent early exit (`break`) | Restructure, or use intrinsics |
+| Non-contiguous access (linked lists, AoS strides) | Use SoA layouts |
+| Unknown trip count with complex control flow | Simplify loop body; hoist branches |
+| `int` index overflow semantics vs `size_t` | Usually fine; signed indices help some analyses |
+
+`std::transform`, `std::reduce` with `std::execution::unseq` or `par_unseq` explicitly permit vectorization, including of reductions.
+
+## Step 2: intrinsics
+
+When the compiler cannot vectorize, intrinsics map almost one-to-one to instructions:
+
+```cpp
+#include <immintrin.h>
+
+float sum_avx2(const float* x, std::size_t n) {
+    __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+    std::size_t i = 0;
+    for (; i + 16 <= n; i += 16) {                     // two accumulators hide FP add latency
+        acc0 = _mm256_add_ps(acc0, _mm256_loadu_ps(x + i));
+        acc1 = _mm256_add_ps(acc1, _mm256_loadu_ps(x + i + 8));
+    }
+    __m256 acc = _mm256_add_ps(acc0, acc1);
+    // horizontal sum of 8 lanes
+    __m128 lo = _mm256_castps256_ps128(acc), hi = _mm256_extractf128_ps(acc, 1);
+    __m128 s = _mm_add_ps(lo, hi);
+    s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+    s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+    float total = _mm_cvtss_f32(s);
+    for (; i < n; ++i) total += x[i];                  // scalar tail
+    return total;
+}
+```
+
+Naming: `_mm256_add_ps` = 256-bit, add, packed single precision. `_epi32` means packed 32-bit integers, `_pd` packed doubles, `loadu` unaligned load. The Intel Intrinsics Guide is the reference; ARM's equivalent is the ACLE/NEON intrinsics reference (`vaddq_f32`, `vld1q_f32`).
+
+Compile with the right flags (`-mavx2 -mfma`, or `__attribute__((target("avx2,fma")))` on the function).
+
+### Multiple accumulators
+
+FP add has a latency of ~3-4 cycles but throughput of 2 per cycle. A single accumulator chain waits on itself; 2-4 independent accumulators keep the units busy. This one trick often doubles reduction speed.
+
+## Alignment and tails
+
+- `loadu`/`storeu` handle any alignment; on modern CPUs they are as fast as aligned loads when data happens to be aligned, with a small penalty for cache-line splits.
+- Allocate hot buffers 32- or 64-byte aligned (`std::aligned_alloc`, `alignas(64)`, or an aligned allocator).
+- Handle the **tail** (`n % width` elements) with a scalar loop, a masked load (AVX-512 `_mm512_maskz_loadu_ps`, AVX2 `_mm256_maskload_ps`), or by padding buffers so over-reading is safe.
+
+## Branchless logic with masks
+
+SIMD has no per-lane branches. Compute both sides and select with a mask:
+
+```cpp
+// y[i] = x[i] > 0 ? x[i] : 0.01f * x[i]   (leaky ReLU)
+__m256 v    = _mm256_loadu_ps(x + i);
+__m256 neg  = _mm256_mul_ps(v, _mm256_set1_ps(0.01f));
+__m256 mask = _mm256_cmp_ps(v, _mm256_setzero_ps(), _CMP_GT_OQ);
+_mm256_storeu_ps(y + i, _mm256_blendv_ps(neg, v, mask));
+```
+
+## Example: finding a byte
+
+`memchr`-style searches are the heart of parsers. With SSE2:
+
+```cpp
+const char* find_byte(const char* p, std::size_t n, char c) {
+    __m128i needle = _mm_set1_epi8(c);
+    std::size_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        __m128i chunk = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i));
+        int bits = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, needle));
+        if (bits) return p + i + std::countr_zero(static_cast<unsigned>(bits));
+    }
+    for (; i < n; ++i) if (p[i] == c) return p + i;
+    return nullptr;
+}
+```
+
+Compare 16 bytes at once, compress the comparison into a 16-bit mask, and find the first set bit. simdjson extends this idea to classify every structural character in 64-byte blocks.
+
+## Portable SIMD libraries
+
+Intrinsics tie code to one ISA. Portable abstractions:
+
+```cpp
+// C++26 std::simd (from Parallelism TS 2 std::experimental::simd)
+#include <experimental/simd>
+namespace stdx = std::experimental;
+
+float dot(const float* a, const float* b, std::size_t n) {
+    using V = stdx::native_simd<float>;
+    V acc = 0;
+    std::size_t i = 0;
+    for (; i + V::size() <= n; i += V::size()) {
+        V va(a + i, stdx::element_aligned), vb(b + i, stdx::element_aligned);
+        acc += va * vb;
+    }
+    float s = stdx::reduce(acc);
+    for (; i < n; ++i) s += a[i] * b[i];
+    return s;
+}
+```
+
+`std::experimental::simd` ships in libstdc++ (GCC 11+); `std::simd` was adopted for C++26 with a similar interface in `<simd>`. Check your toolchain's status.
+
+| Library | Highlights |
+|---|---|
+| **Google Highway** | Portable, runtime dispatch built in, supports SVE/RVV length-agnostic vectors; used in libjxl, Chromium |
+| **xsimd** | Header-only wrappers, used by xtensor and Apache Arrow |
+| **EVE** | Modern C++20 SIMD library with algorithms |
+| **SIMDe** | Implements x86 intrinsics on other ISAs (porting aid) |
+| **ISPC** | SPMD language compiling to SIMD (Intel) |
+
+## Runtime dispatch
+
+You usually ship one binary that must run on CPUs with and without AVX2/AVX-512:
+
+```cpp
+__attribute__((target("avx2,fma"))) float sum_avx2(const float*, std::size_t);
+float sum_sse2(const float*, std::size_t);
+
+using SumFn = float (*)(const float*, std::size_t);
+SumFn pick_sum() {
+    __builtin_cpu_init();
+    if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) return sum_avx2;
+    return sum_sse2;
+}
+static const SumFn sum = pick_sum();
+```
+
+GCC and Clang also support `__attribute__((target_clones("avx2","default")))`, which generates variants and an IFUNC resolver automatically. Highway does this for whole modules.
+
+## Pitfalls
+
+- **Frequency throttling**: heavy AVX-512 use lowered clock speeds on older Intel server CPUs (Skylake-SP), sometimes making mixed workloads slower. Newer parts largely fixed this; measure.
+- **Denormals** slow FP SIMD drastically; set flush-to-zero/denormals-are-zero (`_MM_SET_FLUSH_ZERO_MODE`) if acceptable.
+- **Memory-bound loops** do not speed up: if the loop streams data from DRAM, SIMD only helps until bandwidth saturates.
+- **Gathers and scatters** exist but are slow compared to contiguous loads; fix the layout instead.
+- **Floating-point results change** when reductions are reordered; tests must use tolerances.
+- **Strict aliasing**: casting `float*` to `__m256*` is allowed for intrinsic vector types (they are declared `may_alias`), but prefer `loadu`/`storeu`.
+
+## Workflow
+
+1. Profile and confirm a hot loop is compute-bound ([performance lesson](/cpp/cpp-performance-cache-and-optimization)).
+2. Make the data layout SIMD friendly (SoA, contiguous, aligned).
+3. Try auto-vectorization; read the missed-optimization remarks.
+4. Use `std::simd` or Highway for portable explicit vectorization; intrinsics for the last few percent.
+5. Add runtime dispatch and test every code path (run CI under emulators like Intel SDE for ISAs you lack).
+
+<KeyPoints>
+- SIMD applies one instruction to 4-16 lanes; register widths vary from 128-bit SSE/NEON to 512-bit AVX-512 and scalable SVE/RVV.
+- Help the auto-vectorizer with `__restrict`, SoA layouts, simple loops and explicit reduction permissions; read vectorization remarks.
+- Intrinsics give full control; use multiple accumulators to hide latency and handle tails with scalar code or masks.
+- Replace branches with compare-and-blend masks; movemask plus count-trailing-zeros powers fast searching.
+- `std::simd` (C++26), Highway and xsimd provide portable SIMD.
+- Ship one binary with runtime CPU dispatch (`__builtin_cpu_supports`, `target_clones`).
+- SIMD does not help memory-bound loops, and reordered FP reductions change results.
+</KeyPoints>
+
+<Interview>
+<QA q="What is SIMD?" level="easy">
+Single instruction, multiple data: one instruction performs the same operation on several values packed into a wide register, such as 8 float additions with one AVX2 instruction.
+</QA>
+<QA q="Why won't the compiler vectorize a float sum loop at -O2 or -O3?" level="medium">
+Vectorizing reorders the additions, and floating-point addition is not associative, so results could change. Without `-ffast-math`/`-fassociative-math`, an OpenMP simd reduction, or `std::reduce` with an unsequenced policy, the compiler keeps the strict order.
+</QA>
+<QA q="Why use multiple accumulators in a SIMD reduction?" level="medium">
+Each add depends on the previous one through a single accumulator, so throughput is limited by add latency. Independent accumulators let the CPU issue several adds per cycle in parallel.
+</QA>
+<QA q="How do you handle conditionals in SIMD code?" level="medium">
+Compute results for both branches across all lanes, build a comparison mask, and blend results per lane with the mask (blendv on AVX2, mask registers on AVX-512).
+</QA>
+<QA q="How do you ship SIMD code that runs on CPUs with different instruction sets?" level="hard">
+Compile several variants with function-level target attributes or target_clones, detect CPU features at startup with cpuid or `__builtin_cpu_supports`, and dispatch through a function pointer or IFUNC resolver.
+</QA>
+<QA q="When does SIMD fail to speed up a loop?" level="hard">
+When the loop is memory-bandwidth bound, has unpredictable control flow or dependencies between iterations, accesses data through scattered pointers, or runs on short arrays where setup and tail handling dominate.
+</QA>
+</Interview>

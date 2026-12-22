@@ -1,0 +1,258 @@
+---
+title: "Cilium and eBPF Networking"
+description: "How Cilium uses eBPF to implement Kubernetes networking, security and observability: eBPF programs, maps and hooks (TC, XDP, sockets, cgroups), identity-based security instead of IP rules, routing modes (VXLAN/Geneve overlay and native routing), IPAM, kube-proxy replacement with Maglev and DSR, L3-L7 network policies including DNS-aware FQDN rules, Hubble flow observability, Cluster Mesh, transparent encryption with WireGuard and IPsec, the sidecarless service mesh and Gateway API, BGP and LB IPAM, Tetragon runtime security, installation and troubleshooting."
+difficulty: advanced
+tags: [cilium, ebpf, kubernetes, cni, networking, network policy, hubble, service mesh]
+---
+
+Every Kubernetes cluster needs a **CNI plugin** to give pods IP addresses and connect them, and most clusters need network policy and service load balancing. Traditional implementations (Flannel plus kube-proxy with iptables) build these from Linux networking primitives designed decades ago. **Cilium** instead programs the kernel directly with **eBPF**, which lets it implement routing, load balancing, policy and observability in a way that scales better and sees more. It is a CNCF graduated project and the default or supported data plane on GKE (Dataplane V2), EKS options, AKS (Azure CNI powered by Cilium) and many others. Networking basics are in [Kubernetes networking deep dive](/containers/kubernetes-networking-deep-dive); this lesson is about Cilium itself.
+
+## eBPF in one section
+
+eBPF lets you load small, verified programs into the Linux kernel and attach them to **hooks**, without kernel modules or reboots.
+
+| Concept | Meaning |
+|---|---|
+| **Program** | Restricted C compiled to eBPF bytecode, JIT-compiled to native code |
+| **Verifier** | Checks every program before loading: bounded loops, safe memory access, no crashes |
+| **Hook** | Where it runs: XDP (NIC driver, earliest), TC ingress/egress (traffic control), socket and cgroup hooks (connect, sendmsg), kprobes and tracepoints, LSM |
+| **Map** | Kernel key-value storage shared between programs and user space: hash, LRU, array, ring buffer, LPM trie |
+| **Helper** | Kernel functions programs may call (redirect a packet, look up a map, get time) |
+
+Cilium compiles and loads programs per endpoint and node, keeping state (services, endpoints, identities, policy, connection tracking) in maps. The Cilium agent watches Kubernetes and updates maps; the data path never calls back to user space. For the tracing side of eBPF, see [tracing and debugging with eBPF](/linux/tracing-and-debugging-strace-gdb-and-ebpf).
+
+### Why not iptables?
+
+kube-proxy in iptables mode creates rules per service and endpoint, evaluated **sequentially**. With 10,000 services there can be tens of thousands of rules; every rule change rewrites large tables, and first-packet latency grows with rule count. IPVS mode improves lookup but still relies on netfilter and conntrack. eBPF hash-map lookups are constant time regardless of size, and updates touch single entries.
+
+## Architecture
+
+| Component | Role |
+|---|---|
+| **cilium-agent** (DaemonSet) | Watches Kubernetes, manages endpoints, compiles and loads eBPF, maintains maps, runs the DNS proxy and Envoy for L7 |
+| **cilium-operator** | Cluster-wide tasks: IPAM allocation, garbage collection, identity management |
+| **cilium-envoy** | Per-node Envoy (DaemonSet in recent versions) for L7 policy, Ingress, Gateway API and mesh |
+| **Hubble** | Flow observability: per-node server in the agent, **Hubble Relay** for cluster-wide view, **Hubble UI** |
+| **CRDs** | `CiliumNetworkPolicy`, `CiliumClusterwideNetworkPolicy`, `CiliumEndpoint`, `CiliumIdentity`, `CiliumNode`, LB IPAM pools, BGP configs |
+
+## Identity-based security
+
+The key idea behind Cilium's policy: **IP addresses are a poor identity for pods**. Pods churn, IPs get reused, and propagating IP allow-lists to every node does not scale.
+
+Cilium derives a **security identity** from a pod's security-relevant labels (namespace, service account, app labels). All pods with the same label set share a numeric identity, a 16-bit or larger number, allocated cluster-wide (stored in CRDs or kvstore). Each packet's source identity is known:
+
+- On the same node, from the endpoint the packet came from.
+- Across nodes in overlay mode, carried in the tunnel header (VXLAN VNI / Geneve option).
+- In native routing, by looking up the source IP in the ipcache map (IP to identity).
+
+Policy is compiled into per-endpoint maps of allowed `(identity, port, protocol)` tuples. Scaling a deployment from 3 to 300 pods changes nothing in policy maps because the identity is unchanged.
+
+```bash
+kubectl -n kube-system exec ds/cilium -- cilium-dbg identity list
+kubectl -n kube-system exec ds/cilium -- cilium-dbg endpoint list
+```
+
+## Network policies
+
+Cilium enforces standard Kubernetes `NetworkPolicy` and adds richer CRDs.
+
+### L3/L4
+
+```yaml
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: api-ingress
+  namespace: shop
+spec:
+  endpointSelector:
+    matchLabels: {app: api}
+  ingress:
+    - fromEndpoints:
+        - matchLabels: {app: web}
+      toPorts:
+        - ports: [{port: "8080", protocol: TCP}]
+  egress:
+    - toEndpoints:
+        - matchLabels: {app: postgres}
+      toPorts:
+        - ports: [{port: "5432", protocol: TCP}]
+    - toEndpoints:
+        - matchLabels:
+            "k8s:io.kubernetes.pod.namespace": kube-system
+            k8s-app: kube-dns
+      toPorts:
+        - ports: [{port: "53", protocol: ANY}]
+          rules:
+            dns:
+              - matchPattern: "*"
+    - toFQDNs:
+        - matchName: api.stripe.com
+        - matchPattern: "*.s3.amazonaws.com"
+      toPorts:
+        - ports: [{port: "443", protocol: TCP}]
+```
+
+**FQDN policies** solve the "allow egress to a SaaS API whose IPs change" problem. Cilium's DNS proxy intercepts the pod's lookups (that's why the DNS rule is needed), records the IPs returned for allowed names, and inserts them into the policy map with the record's TTL.
+
+Entities simplify common targets: `toEntities: [world]` (outside the cluster), `cluster`, `host`, `kube-apiserver`, `remote-node`. `toCIDR` and `toCIDRSet` with `except` handle IP ranges.
+
+### L7
+
+```yaml
+  ingress:
+    - fromEndpoints: [{matchLabels: {app: web}}]
+      toPorts:
+        - ports: [{port: "8080", protocol: TCP}]
+          rules:
+            http:
+              - method: GET
+                path: "/api/v1/products.*"
+              - method: POST
+                path: "/api/v1/cart"
+                headers: ["X-Tenant: .+"]
+```
+
+L7 rules redirect matching traffic through the node's Envoy, which enforces HTTP, gRPC and Kafka rules (topic and API key). L7 adds latency and CPU, so apply it selectively.
+
+A practical rollout: start with **policy audit mode** (`policyAuditMode: true`) and Hubble to observe what would be dropped, build policies from observed flows, then enforce. Default deny per namespace (`endpointSelector: {}` with empty ingress) after allow rules are in place.
+
+## Routing modes and IPAM
+
+| Mode | How | When |
+|---|---|---|
+| **Encapsulation** (default) | VXLAN or Geneve tunnels between nodes | Works on any network; small MTU overhead (50 bytes for VXLAN) |
+| **Native routing** | Pod IPs routed by the underlying network (cloud VPC routes, BGP, or same L2) | Better performance, no encapsulation; network must know pod CIDRs |
+
+IPAM modes include `cluster-pool` (operator hands out per-node CIDRs), `kubernetes` (use node `podCIDR`), and cloud-specific modes (`eni` on AWS assigns VPC IPs from ENIs, `azure`, GKE's). **Multi-pool IPAM** assigns different pools by namespace or annotation.
+
+## kube-proxy replacement
+
+With `kubeProxyReplacement: true`, Cilium implements ClusterIP, NodePort, LoadBalancer, externalIPs and hostPort in eBPF:
+
+- **Socket-level load balancing**: for traffic from pods, Cilium translates the service IP to a backend at `connect()` time in a cgroup hook. No per-packet NAT, no conntrack entry for the service translation; the application connects directly to a backend.
+- **Maglev consistent hashing** for external traffic so backend selection survives node changes with minimal disruption.
+- **DSR (direct server return)**: replies go from the backend's node straight to the client, skipping the ingress node, preserving client source IP.
+- **XDP acceleration** for NodePort/LoadBalancer on supported NICs, handling packets in the driver before the kernel network stack.
+- Session affinity, topology-aware hints, and graceful termination support.
+
+```bash
+kubectl -n kube-system exec ds/cilium -- cilium-dbg service list
+kubectl -n kube-system exec ds/cilium -- cilium-dbg bpf lb list
+```
+
+## Hubble: seeing every flow
+
+Because Cilium's programs see every packet with identity context, Hubble can show flows with pod, namespace, labels, verdict and L7 details, without sidecars.
+
+```bash
+cilium hubble enable --ui
+cilium hubble port-forward &
+hubble observe --namespace shop --verdict DROPPED
+hubble observe --pod shop/api-7c9f --protocol http --http-status 500
+hubble observe --to-fqdn "*.stripe.com" -o json
+hubble observe --type policy-verdict --last 100
+```
+
+A typical drop shows the reason: `Policy denied`, `Stale or unroutable IP`, `CT: Map insertion failed`. Hubble exports Prometheus metrics (DNS queries and errors, HTTP request rates and latencies by source and destination workload, drops by reason, TCP flags), which gives golden signals for every service with no instrumentation. Flows can also be exported to logs or SIEMs.
+
+## Encryption, Cluster Mesh and multi-cluster
+
+- **Transparent encryption** between nodes with **WireGuard** (simple, fast; one key pair per node, rotated by Cilium) or **IPsec** (FIPS requirements). Pod-to-pod traffic across nodes is encrypted with no application change. Optional node-to-node encryption covers host traffic.
+- **Cluster Mesh** connects multiple clusters: pods get unique CIDRs per cluster, identities are shared through each cluster's clustermesh-apiserver, policies can select pods in other clusters (`io.cilium.k8s.policy.cluster`), and **global services** (annotation `service.cilium.io/global: "true"`) load-balance across clusters with failover affinity.
+
+```bash
+cilium clustermesh enable --context prod-us
+cilium clustermesh connect --context prod-us --destination-context prod-eu
+cilium clustermesh status --wait
+```
+
+## Ingress, Gateway API and service mesh
+
+Cilium includes an Ingress controller and a full **Gateway API** implementation backed by its Envoy, so no separate NGINX or Envoy Gateway deployment is required.
+
+```yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata: {name: public, namespace: infra}
+spec:
+  gatewayClassName: cilium
+  listeners:
+    - {name: https, protocol: HTTPS, port: 443, hostname: "shop.example.com",
+       tls: {certificateRefs: [{name: shop-tls}]}}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: {name: shop, namespace: shop}
+spec:
+  parentRefs: [{name: public, namespace: infra}]
+  rules:
+    - matches: [{path: {type: PathPrefix, value: /api}}]
+      backendRefs:
+        - {name: api-v1, port: 8080, weight: 90}
+        - {name: api-v2, port: 8080, weight: 10}
+```
+
+The **Cilium service mesh** is sidecarless: L4 features (load balancing, mTLS-like authentication, observability) run in eBPF, L7 features in the per-node Envoy. **Mutual authentication** uses SPIFFE identities from SPIRE to authenticate identities between nodes ([SPIFFE and SPIRE](/infra-tools/spiffe-and-spire-workload-identity)), combined with WireGuard encryption. Compared with Istio ambient mode and Linkerd ([service mesh](/containers/service-mesh-istio-and-linkerd)), Cilium is strongest when you already use it as the CNI and want fewer moving parts; dedicated meshes still offer richer per-request L7 traffic management.
+
+## Bare metal: BGP and LB IPAM
+
+On bare metal there is no cloud load balancer. Cilium can allocate LoadBalancer IPs (`CiliumLoadBalancerIPPool`) and advertise them to routers via **BGP** (`CiliumBGPClusterConfig`, peer and advertisement resources), or answer ARP for them with **L2 announcements**. This overlaps with MetalLB; see [MetalLB and ExternalDNS](/infra-tools/metallb-and-externaldns).
+
+```yaml
+apiVersion: cilium.io/v2alpha1
+kind: CiliumLoadBalancerIPPool
+metadata: {name: public-pool}
+spec:
+  blocks: [{cidr: "203.0.113.0/27"}]
+```
+
+Egress gateway policies force traffic from selected pods out through specific nodes with stable IPs, useful when a partner allow-lists your source address. Bandwidth Manager uses EDT (earliest departure time) and BBR for pod egress rate limits.
+
+## Tetragon: runtime security
+
+**Tetragon**, a Cilium subproject, uses eBPF kprobes and LSM hooks for security observability and enforcement: process execution with full ancestry, file access, privilege changes, network connections, all with Kubernetes context. `TracingPolicy` resources can kill a process synchronously in the kernel when it, say, writes to `/etc/shadow` or a non-network binary opens a socket. It complements Falco-style detection with in-kernel enforcement.
+
+## Installing and troubleshooting
+
+```bash
+cilium install --version 1.16.4 \
+  --set kubeProxyReplacement=true \
+  --set k8sServiceHost=10.0.0.10 --set k8sServicePort=6443 \
+  --set hubble.relay.enabled=true --set hubble.ui.enabled=true \
+  --set encryption.enabled=true --set encryption.type=wireguard
+cilium status --wait
+cilium connectivity test            # extensive end-to-end validation suite
+```
+
+(Pin a current release; Helm values are equivalent.) Troubleshooting toolkit:
+
+| Question | Command |
+|---|---|
+| Is the agent healthy? | `cilium status`, `kubectl -n kube-system exec ds/cilium -- cilium-dbg status --verbose` |
+| Why was traffic dropped? | `hubble observe --verdict DROPPED`, `cilium-dbg monitor --type drop` |
+| What policy applies to a pod? | `cilium-dbg endpoint get <id>`, `cilium-dbg policy get` |
+| Is the service mapped? | `cilium-dbg service list`, `cilium-dbg bpf lb list` |
+| Conntrack or map pressure? | `cilium-dbg bpf ct list global`, `cilium-dbg metrics list`; tune `bpf-ct-global-tcp-max` |
+| Identity of an IP? | `cilium-dbg ip list` |
+
+Kernel requirements matter: recent features need recent kernels (5.10+ is a common baseline; some features need newer). Check the system requirements for your Cilium version and node OS.
+
+<KeyPoints>
+- eBPF runs verified programs at kernel hooks such as XDP, TC and socket/cgroup hooks, storing state in maps; Cilium uses it for networking, policy and observability.
+- Cilium assigns security identities from pod labels and enforces policy on identities rather than IPs, so policies scale with churn.
+- CiliumNetworkPolicy adds FQDN-based egress (via a DNS proxy), entities, and L7 rules for HTTP, gRPC and Kafka enforced by a per-node Envoy.
+- Routing can be overlay (VXLAN/Geneve) or native; IPAM supports cluster pools and cloud-native modes like AWS ENI.
+- kube-proxy replacement uses socket-level load balancing, Maglev, DSR and XDP for constant-time service handling.
+- Hubble exposes every flow with identity and verdicts plus Prometheus metrics, without sidecars.
+- Additional features: WireGuard or IPsec encryption, Cluster Mesh global services, Gateway API, sidecarless mesh, BGP and LB IPAM, egress gateways, and Tetragon runtime security.
+</KeyPoints>
+
+<Interview>
+<QA q="Why does Cilium scale better than kube-proxy in iptables mode?" level="medium">iptables evaluates rules sequentially and rewrites large tables on each change, so latency and update cost grow with the number of services and endpoints. Cilium stores services and backends in eBPF hash maps with constant-time lookups and updates single entries, and can even translate service IPs at connect time, avoiding per-packet NAT.</QA>
+<QA q="What is identity-based policy in Cilium?" level="medium">Cilium groups pods by security-relevant labels into numeric identities. Packets carry or are mapped to a source identity, and per-endpoint policy maps allow specific identity, port and protocol combinations. Policy does not depend on pod IPs, so scaling or rescheduling pods requires no policy updates.</QA>
+<QA q="How do FQDN egress policies work?" level="hard">Pod DNS traffic is redirected to Cilium's DNS proxy, which applies DNS rules and observes responses. For names matching toFQDNs selectors, the returned IPs are added to the endpoint's allowed destinations with the DNS TTL. Connections to IPs not learned through allowed lookups are dropped.</QA>
+<QA q="How would you debug a pod that can't reach another service in a Cilium cluster?" level="medium">Use hubble observe filtered by the source pod and DROPPED verdict to see the drop reason, such as policy denied. Check applicable policies with cilium-dbg endpoint get, confirm the service and backends exist with cilium-dbg service list, verify DNS works, and run cilium connectivity test for general health.</QA>
+<QA q="What does XDP give you compared with TC hooks?" level="hard">XDP runs in the NIC driver before the kernel allocates socket buffers, so it can drop, redirect or load-balance packets at very high rates with minimal CPU, ideal for DDoS filtering and NodePort acceleration. TC hooks run later with full packet metadata and in both directions, which suits per-pod policy and routing.</QA>
+<QA q="What is the difference between Cilium's service mesh and Istio with sidecars?" level="medium">Cilium does L4 load balancing, encryption and identity in eBPF and uses one shared Envoy per node only for L7 needs, so there are no per-pod sidecars. Istio's sidecar model gives each pod its own proxy with rich L7 traffic management at the cost of memory, latency and operational overhead; Istio ambient mode moves toward a similar node-level design.</QA>
+</Interview>

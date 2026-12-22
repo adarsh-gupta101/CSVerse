@@ -1,0 +1,255 @@
+---
+title: "Varnish and HTTP Caching Proxies"
+description: "HTTP caching proxies explained through Varnish: RFC 9111 freshness and validation, Cache-Control directives, the Vary header and cache keys, Varnish's architecture and storage, the VCL state machine (vcl_recv, vcl_hash, vcl_backend_response, vcl_deliver), grace and keep for stale serving, request coalescing, purges, bans and xkey tags, ESI, health probes and directors, varnishlog and varnishstat, and how Varnish compares with NGINX caching, Squid, Apache Traffic Server and CDNs."
+difficulty: advanced
+tags: [varnish, http caching, cdn, vcl, performance, reverse proxy]
+---
+
+A caching reverse proxy sits in front of an application and answers repeated requests from memory. A good one turns 10,000 requests per second into 50 at the origin. Varnish Cache is the classic dedicated HTTP accelerator: it does one thing, caching, and gives you a small programming language (VCL) to control it precisely. CDNs such as Fastly were built on Varnish, so VCL concepts transfer directly. For caching theory see [caching](/system-design/caching) and [CDN](/system-design/cdn).
+
+## HTTP caching rules you must know
+
+Caches follow RFC 9111. A response is **fresh** while its age is below its freshness lifetime, computed from:
+
+1. `Cache-Control: s-maxage=N` (shared caches only), else
+2. `Cache-Control: max-age=N`, else
+3. `Expires` minus `Date`, else
+4. a heuristic (often 10% of the time since `Last-Modified`).
+
+| Directive | Effect on a shared cache |
+|---|---|
+| `public` | cacheable even if normally not (e.g. with Authorization) |
+| `private` | only browsers may store it |
+| `no-store` | do not store at all |
+| `no-cache` | may store, but must revalidate before every use |
+| `max-age=0, must-revalidate` | similar to no-cache once stale |
+| `s-maxage=N` | lifetime for shared caches, overrides max-age |
+| `stale-while-revalidate=N` | may serve stale for N seconds while refreshing in background |
+| `stale-if-error=N` | may serve stale for N seconds when origin errors |
+| `immutable` | browsers need not revalidate during freshness |
+
+**Validation**: when stale, a cache sends a conditional request with `If-None-Match: "etag"` or `If-Modified-Since`. The origin replies `304 Not Modified` with no body, and the cache refreshes its copy cheaply.
+
+**Cache key and Vary**: by default the key is method plus URL (plus host). `Vary: Accept-Encoding` tells the cache to store separate variants per header value. `Vary: User-Agent` or `Vary: Cookie` fragments the cache into thousands of variants and effectively disables it; normalize such headers instead.
+
+The `Age` response header shows how long the object has been in cache; `Surrogate-Control` lets the origin give CDN-specific instructions that are stripped before reaching browsers.
+
+## Varnish architecture
+
+- A **manager** process and a **child** (cacher) process; if the child crashes, the manager restarts it (the cache is lost unless using persistent storage in Varnish Enterprise).
+- Thread pools: one thread per active client request and backend fetch. `thread_pool_min`, `thread_pool_max` and `thread_pools` control capacity.
+- Storage backends: `malloc` (memory, most common), `file` (mmap'd file, not persistent across restarts), and in Varnish Enterprise the Massive Storage Engine for persistent, very large caches.
+- VCL is compiled to C and then a shared object, so it runs at native speed. You can load several VCLs and switch atomically.
+- **No native TLS** in Varnish Cache: terminate TLS in front with Hitch, HAProxy or NGINX, and use plain HTTP (or a TLS-capable sidecar) to backends.
+
+```bash
+varnishd -a :6081 -a 127.0.0.1:8443,PROXY \
+  -f /etc/varnish/default.vcl \
+  -s malloc,8G \
+  -p thread_pool_min=200 -p thread_pool_max=5000 \
+  -p default_grace=3600
+```
+
+The `PROXY` listener accepts the PROXY protocol from a TLS terminator so Varnish sees the real client IP.
+
+## The VCL state machine
+
+VCL subroutines run at points in the request lifecycle. Each returns an action that moves to the next state.
+
+**Client side**
+- `vcl_recv`: request received. Normalize, choose backend, decide `hash` (lookup), `pass` (bypass cache), `pipe` (raw TCP tunnel), `purge` or `synth`.
+- `vcl_hash`: build the cache key.
+- `vcl_hit` / `vcl_miss` / `vcl_pass`: outcome of lookup.
+- `vcl_deliver`: modify the response before sending to client.
+- `vcl_synth`: generate a synthetic response (errors, redirects).
+
+**Backend side**
+- `vcl_backend_fetch`: modify the backend request.
+- `vcl_backend_response`: inspect the response, set TTL, grace, decide if cacheable (`beresp.uncacheable`).
+- `vcl_backend_error`: backend failed.
+
+Your VCL is prepended to the **built-in VCL**; if your subroutine does not `return`, the built-in logic runs. The built-in `vcl_recv` passes any request with `Authorization` or `Cookie` headers, and the built-in `vcl_backend_response` marks responses with `Set-Cookie` or `Cache-Control: private/no-store` as uncacheable (hit-for-miss). This is why "Varnish caches nothing" is the most common first complaint: every request carries analytics cookies.
+
+## A production VCL
+
+```vcl
+vcl 4.1;
+import std;
+import directors;
+
+probe healthz {
+    .url = "/healthz";
+    .timeout = 1s;
+    .interval = 5s;
+    .window = 5;
+    .threshold = 3;
+}
+
+backend app1 { .host = "10.0.1.10"; .port = "8080"; .probe = healthz; .connect_timeout = 2s; .first_byte_timeout = 30s; }
+backend app2 { .host = "10.0.1.11"; .port = "8080"; .probe = healthz; .connect_timeout = 2s; .first_byte_timeout = 30s; }
+
+acl purgers { "127.0.0.1"; "10.0.0.0"/8; }
+
+sub vcl_init {
+    new pool = directors.round_robin();
+    pool.add_backend(app1);
+    pool.add_backend(app2);
+}
+
+sub vcl_recv {
+    set req.backend_hint = pool.backend();
+
+    if (req.method == "PURGE") {
+        if (!client.ip ~ purgers) { return (synth(405, "Not allowed")); }
+        return (purge);
+    }
+    if (req.method == "BAN") {
+        if (!client.ip ~ purgers) { return (synth(405)); }
+        ban("obj.http.x-url ~ " + req.url);
+        return (synth(200, "Banned"));
+    }
+
+    if (req.method != "GET" && req.method != "HEAD") { return (pass); }
+    if (req.url ~ "^/(account|checkout|admin)") { return (pass); }
+    if (req.http.Authorization) { return (pass); }
+
+    # Strip tracking parameters and sort query string for a stable key
+    set req.url = regsuball(req.url, "(utm_[a-z]+|gclid|fbclid)=[^&]*&?", "");
+    set req.url = regsub(req.url, "[?&]$", "");
+    set req.url = std.querysort(req.url);
+
+    # Keep only the session cookie; drop analytics cookies
+    if (req.http.Cookie) {
+        set req.http.Cookie = regsuball(req.http.Cookie, "(^|;\s*)(_ga|_gid|_fbp)[^;]*", "");
+        set req.http.Cookie = regsub(req.http.Cookie, "^;\s*", "");
+        if (req.http.Cookie ~ "^\s*$") { unset req.http.Cookie; }
+    }
+    if (req.http.Cookie ~ "session=") { return (pass); }
+
+    # Static assets never need cookies
+    if (req.url ~ "\.(css|js|png|jpg|jpeg|gif|svg|webp|avif|woff2)(\?.*)?$") {
+        unset req.http.Cookie;
+    }
+    return (hash);
+}
+
+sub vcl_hash {
+    hash_data(req.url);
+    hash_data(req.http.host);
+    if (req.http.X-Country) { hash_data(req.http.X-Country); }
+    return (lookup);
+}
+
+sub vcl_backend_response {
+    set beresp.http.x-url = bereq.url;       # for ban lurker
+    set beresp.grace = 6h;                    # serve stale up to 6h if needed
+    set beresp.keep = 1d;                     # keep for conditional revalidation
+
+    if (bereq.url ~ "\.(css|js|png|jpg|svg|woff2)(\?.*)?$") {
+        unset beresp.http.Set-Cookie;
+        set beresp.ttl = 30d;
+    }
+    if (beresp.status >= 500 && bereq.is_bgfetch) {
+        return (abandon);                     # keep serving stale copy
+    }
+    if (beresp.http.Set-Cookie || beresp.http.Cache-Control ~ "private|no-store") {
+        set beresp.uncacheable = true;
+        set beresp.ttl = 120s;                # remember hit-for-miss for 2 minutes
+        return (deliver);
+    }
+    if (beresp.http.Content-Type ~ "text/html") {
+        set beresp.do_esi = true;
+    }
+    return (deliver);
+}
+
+sub vcl_deliver {
+    unset resp.http.x-url;
+    set resp.http.X-Cache = if (obj.hits > 0, "HIT", "MISS");
+    set resp.http.X-Cache-Hits = obj.hits;
+    unset resp.http.Via;
+    unset resp.http.X-Varnish;
+}
+```
+
+## Grace, keep and request coalescing
+
+An object's life has three windows: **TTL** (fresh), **grace** (stale but deliverable while a background fetch refreshes it), and **keep** (stale, not deliverable, but retained so a conditional request with its ETag can be sent). With grace, the first request after expiry gets the stale object instantly and triggers one asynchronous fetch. If the backend is down (probe sick), the object can be served for the full grace period, turning an origin outage into a non-event for cached pages.
+
+**Request coalescing** (the waiting list): when many clients miss on the same object simultaneously, Varnish sends one backend request and parks the others until it completes. This is built-in thundering herd protection. It is also why uncacheable responses must be marked hit-for-miss or hit-for-pass: otherwise requests for a private page queue serially behind each other.
+
+## Invalidation: purge, ban, xkey
+
+| Method | How | Cost |
+|---|---|---|
+| **TTL expiry** | short TTLs, versioned asset URLs | simplest |
+| **Purge** | `PURGE /url` removes one object (all variants) immediately | cheap, one URL |
+| **Ban** | regex expression on objects (e.g. by URL or header); added to a ban list checked on lookup and by the ban lurker | flexible, careful with many bans |
+| **xkey (surrogate keys)** | origin tags responses (`xkey: product-42 category-7`), purge all objects with a tag | best for content updates touching many pages |
+
+```bash
+curl -X PURGE http://varnish:6081/products/42
+curl -X BAN -H 'X-Ban-Url: ^/products/' http://varnish:6081/
+varnishadm "ban req.http.host == example.com && req.url ~ ^/blog/"
+```
+
+Bans written against `obj.*` fields (like the `x-url` copy above) can be evaluated by the background **ban lurker**; bans that reference `req.*` can only be tested at lookup time, so the ban list grows. Prefer `obj`-based bans.
+
+Surrogate-key purging is how large sites invalidate "every page showing product 42" in one call; Fastly exposes the same idea as `Surrogate-Key`.
+
+## ESI: caching fragments
+
+Edge Side Includes let a page be cached while one fragment varies:
+
+```html
+<header><esi:include src="/fragments/user-menu" /></header>
+<main>... product page cached for 1 hour ...</main>
+```
+
+With `beresp.do_esi = true`, Varnish parses the HTML, fetches `/fragments/user-menu` separately (with its own TTL or pass), and stitches them. Modern apps often do this client-side instead, but ESI remains useful for server-rendered pages.
+
+## Observability
+
+```bash
+varnishstat -1 | egrep 'cache_hit|cache_miss|n_object|backend_fail|threads_failed|sess_drop'
+varnishlog -g request -q 'RespStatus >= 500'
+varnishlog -g request -q 'ReqURL ~ "^/products"' -i ReqURL,VCL_call,VCL_return,Hit,TTL
+varnishtop -i BereqURL       # most fetched URLs from backend (cache misses)
+varnishncsa -F '%h %r %s %{Varnish:hitmiss}x %D'
+```
+
+Hit ratio = `cache_hit / (cache_hit + cache_miss)`. `varnishtop -i BereqURL` immediately reveals URLs that should be cached but are not. `varnishlog` shows every VCL decision for a single request, the fastest way to understand why something was passed. Prometheus exporters scrape `varnishstat`.
+
+Watch `MAIN.threads_failed`, `MAIN.sess_dropped` (thread exhaustion), `MAIN.n_lru_nuked` (cache too small, objects evicted), and backend `fail` counters.
+
+## Alternatives
+
+| Tool | Notes |
+|---|---|
+| NGINX proxy_cache | good for most needs, disk-backed, no VCL; see [NGINX configuration deep dive](/infra-tools/nginx-configuration-deep-dive) |
+| Squid | forward and reverse proxy, older, common in corporate egress |
+| Apache Traffic Server | Yahoo heritage, very large disk caches, used by some CDNs |
+| CDNs (Fastly, Cloudflare, Akamai, CloudFront) | the same model at global edge; Fastly uses VCL and Compute |
+| Application caches (Redis, Memcached) | cache data, not HTTP responses |
+
+<Callout type="tip" title="Design for cacheability at the origin">
+The best caching configuration is good origin headers: explicit `Cache-Control` with `s-maxage` and `stale-while-revalidate`, stable ETags, fingerprinted static assets with long TTLs, and personalized data split into separate API calls. Then VCL stays small.
+</Callout>
+
+<KeyPoints>
+- Shared caches use s-maxage, max-age or Expires for freshness, validate with ETag or Last-Modified, and must respect private and no-store.
+- `Vary` on high-cardinality headers destroys hit ratio; normalize headers and query strings in the cache layer instead.
+- Varnish's VCL state machine (recv, hash, backend_response, deliver) is compiled to native code and layered over a built-in VCL that passes cookies and Authorization.
+- Grace serves stale content while refreshing in the background or while the origin is down; keep enables cheap conditional revalidation.
+- Request coalescing protects origins from stampedes; mark uncacheable responses hit-for-miss to avoid serialization.
+- Invalidate with TTLs, purges, obj-based bans or surrogate keys (xkey) for tag-based purging.
+- varnishlog, varnishtop and varnishstat explain every caching decision and reveal misses and evictions.
+</KeyPoints>
+
+<Interview>
+<QA q="What is the difference between no-cache and no-store?" level="easy">`no-store` forbids storing the response anywhere. `no-cache` allows storing but requires revalidation with the origin before each reuse, typically via a conditional request that may return 304.</QA>
+<QA q="Why does Varnish often cache nothing on a new site?" level="medium">The built-in VCL passes requests with Cookie or Authorization headers and won't cache responses with Set-Cookie. Most sites send analytics or session cookies on every request, so everything bypasses the cache until VCL strips irrelevant cookies and the origin stops setting cookies on public pages.</QA>
+<QA q="Explain grace mode." level="medium">After an object's TTL expires, it stays deliverable during the grace period. Varnish serves the stale copy immediately and refreshes it with one background fetch. If the backend is unhealthy, the stale copy keeps being served for up to the grace period, hiding outages.</QA>
+<QA q="How would you invalidate all cached pages that display a given product?" level="hard">Have the origin tag responses with surrogate keys such as the product ID (via the xkey module or a Surrogate-Key header on a CDN), then purge by that key when the product changes. Alternatively use obj-based bans matching URLs, but tags are precise and cheap.</QA>
+<QA q="What is hit-for-miss and why does it matter?" level="hard">When a response is uncacheable, Varnish stores a marker for a short time saying requests for this object should go straight to the backend. Without it, request coalescing would make concurrent requests for the same uncacheable URL wait serially for each other's fetches, creating huge latency.</QA>
+</Interview>
